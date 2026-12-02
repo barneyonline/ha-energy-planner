@@ -604,6 +604,12 @@ use throughout; the Docker and pull-request gates enforce that result.
   and bounded so enum/datetime values are serialized and nested action evidence
   cannot exceed Recorder's state-attribute limit. Full bounded dry-run,
   forecast-health, and execution evidence remains available through diagnostics.
+- Current state, Next actions, Decision summary, Plan health, and Planning
+  duration keep concise Recorder history while publishing their detailed live
+  attributes. An actual Home Assistant state write and Recorder serialization
+  exercise retained health, decision counts, and timing in
+  `tests/test_next_actions_publication.py`. See [Recorder history for planner
+  status sensors](entity-publication.md#recorder-history-for-planner-status-sensors).
 - Forecast safety weighting is calculated from source metadata where exposed
   and uses a conservative lower weight for point-sensor fallback. The weight
   remains internal to fail-closed control gates; user-facing attributes instead

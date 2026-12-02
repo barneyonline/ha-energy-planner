@@ -156,3 +156,34 @@ reads fell from 13,080 to 3,096. Individual unprofiled attribute reads took
 7.377 ms before and 2.863 ms after. The test asserts work counts and published
 values, including expiry. These measurements do not reproduce the reported
 756 ms warning or establish its cause on the live host.
+
+## Recorder history for planner status sensors
+
+The five sensors below publish the same live state and bounded attributes for
+dashboards and templates. Home Assistant Recorder stores their state values,
+standard sensor metadata, and these planner attributes for new history rows.
+
+| Sensor | Planner attributes retained in history |
+| --- | --- |
+| Current state | Mode and health |
+| Next actions | Mode, health, and action count |
+| Decision summary | Planned and rejected action counts |
+| Plan health | Plan status, mode, input health, issue count, and bounded issue details |
+| Planning duration | Duration is the state value in milliseconds |
+
+Refresh timestamps, plan IDs, detailed action and forecast snapshots, and
+refresh telemetry remain available on the live entities. Historical views
+have the smaller set of attributes after upgrade. The Plan calendar reads its
+own stored history, and forecast learning and EV charge calibration continue
+reading the configured input entities from Recorder.
+
+Existing Recorder rows follow Home Assistant's configured retention. To reclaim
+disk space sooner, operators can purge history for specific planner entities
+and let Recorder repack the database. A targeted purge removes matching
+state history older than the chosen retention period.
+
+`tests/test_next_actions_publication.py` exercises platform-created sensors
+through Home Assistant's state writer and Recorder's serializer. It verifies
+that changing plan IDs and timestamps leaves the recorded attributes identical,
+live attributes still update, and health transitions, issue details, and
+duration values remain available in history.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import cProfile
 import json
 import pstats
@@ -13,6 +14,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from homeassistant.components.recorder.db_schema import StateAttributes
+from homeassistant.const import EVENT_STATE_CHANGED
+from homeassistant.core import Event, HomeAssistant
+from homeassistant.helpers.entity import EntityPlatformState
 from test_calendar import _action, _plan
 from test_discovery import FakeHass, FakeState
 from test_entity_publication import NOW
@@ -22,7 +27,7 @@ from custom_components.ha_energy_planner import enphase_export_limit
 from custom_components.ha_energy_planner import entity as entity_module
 from custom_components.ha_energy_planner import sensor as sensor_module
 from custom_components.ha_energy_planner.entity import RECORDER_STATE_ATTRIBUTES_TARGET_BYTES
-from custom_components.ha_energy_planner.models import ActionAsset, ActionKind
+from custom_components.ha_energy_planner.models import ActionAsset, ActionKind, InputHealth
 from custom_components.ha_energy_planner.sensor import SENSORS, PlannerSensor
 
 
@@ -87,6 +92,89 @@ def _full_presentation(monkeypatch, *, ai_status="disabled", evidence_characters
                 "plan_fingerprint": fingerprint, "status": "accepted",
                 "accepted": {"outcome": "no_action_needed", "summary": "Synthetic advice"}}]
     return owner
+
+
+def test_planner_sensor_history_omits_live_refresh_evidence(tmp_path, monkeypatch):
+    """Project platform-created states through Home Assistant's Recorder serializer."""
+    owner = _full_presentation(monkeypatch)
+    owner.last_update_success = True
+    history_fields = {
+        "current_state": {"mode", "health"},
+        "next_actions": {"mode", "health", "action_count"},
+        "decision_summary": {"planned_action_count", "rejected_action_count"},
+        "plan_health": {"plan_status", "mode", "input_health", "issue_count", "issues"},
+        "planning_duration": set(),
+    }
+
+    async def run():
+        hass = HomeAssistant(str(tmp_path))
+        entry = SimpleNamespace(data={}, runtime_data=owner)
+        added = []
+        await sensor_module.async_setup_entry(hass, entry, added.extend)
+        sensors = {entity.entity_description.key: entity for entity in added}
+        platform = SimpleNamespace(domain="sensor", platform_name="ha_energy_planner", config_entry=None)
+
+        def publish(key):
+            entity = sensors[key]
+            entity.async_write_ha_state()
+            state = hass.states.get(entity.entity_id)
+            assert state is not None
+            event = Event(EVENT_STATE_CHANGED, {"new_state": state})
+            return state, StateAttributes.shared_attrs_bytes_from_event(event, None)
+
+        try:
+            for key, entity in sensors.items():
+                entity.entity_description = replace(entity.entity_description, translation_key=None)
+                entity.hass = hass
+                entity.platform = platform
+                entity._platform_state = EntityPlatformState.ADDED
+                entity.entity_id = f"sensor.{key}"
+                await entity.async_internal_added_to_hass()
+
+            previous = {}
+            previous_live = {}
+            now = NOW
+            monkeypatch.setattr(sensor_module.dt_util, "utcnow", lambda: now)
+            for i in range(2):
+                now = NOW + timedelta(minutes=i)
+                owner.data.plan_id = f"refresh-{i}"
+                owner.data.created_at = now
+                owner.last_refresh_metadata = {
+                    "completed_at": now, "succeeded": True, "duration_ms": 20 + i,
+                    "exclusive_phases_ms": {"collect_inputs": 10},
+                }
+                for key, retained in history_fields.items():
+                    live, recorded = publish(key)
+                    extra = sensors[key].extra_state_attributes
+                    assert all(live.attributes[field] == value for field, value in extra.items())
+                    assert set(json.loads(recorded)) & extra.keys() == retained
+                    if i == 0:
+                        previous[key] = recorded
+                        previous_live[key] = extra
+                    else:
+                        assert extra != previous_live[key]
+                        assert recorded == previous[key]
+                    if key == "planning_duration":
+                        assert float(live.state) == 20 + i
+                        assert json.loads(recorded)["unit_of_measurement"] == "ms"
+
+            owner.data.input_issues = ["climate_zone_unavailable"]
+            owner.data.health = InputHealth.DEGRADED
+            live, recorded = publish("plan_health")
+            assert live.state == "degraded"
+            assert json.loads(recorded)["issues"][0]["code"] == "climate_zone_unavailable"
+            owner.data.input_issues = []
+            owner.data.health = InputHealth.HEALTHY
+            live, recorded = publish("plan_health")
+            assert live.state == "healthy"
+            assert json.loads(recorded)["issues"] == []
+
+            _, recorded = publish("load_forecast_coverage_score")
+            assert "required_threshold_percent" in json.loads(recorded)
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("ai_status", ["disabled", "pending", "accepted"])

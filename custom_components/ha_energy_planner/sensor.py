@@ -12,7 +12,7 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorEntityDescription,
 )
-from homeassistant.const import EntityCategory, UnitOfPower, UnitOfTemperature, UnitOfTime
+from homeassistant.const import MATCH_ALL, EntityCategory, UnitOfPower, UnitOfTemperature, UnitOfTime
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
@@ -182,7 +182,10 @@ async def async_setup_entry(
 ) -> None:
     """Set up sensors."""
     coordinator: EnergyPlannerCoordinator = entry.runtime_data
-    async_add_entities(PlannerSensor(coordinator, description) for description in SENSORS)
+    async_add_entities(
+        SENSOR_TYPES.get(description.key, PlannerSensor)(coordinator, description)
+        for description in SENSORS
+    )
     if VEHICLES in combined_entry_data(entry):
         async_add_entities([ActiveVehicleSensor(coordinator, "active_ev_vehicle")])
 
@@ -210,6 +213,87 @@ class PlannerSensor(EnergyPlannerEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return state attributes."""
         return recorder_safe_attributes(self.entity_description.attrs_fn(self.coordinator))
+
+
+_PLAN_SNAPSHOT_METADATA = frozenset({
+    "attributes_truncated", "available_attribute_keys", "plan_id", "plan_created_at",
+})
+
+
+class CurrentStateSensor(PlannerSensor):
+    """Record control summaries with mode and health."""
+
+    _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
+        "planning_status",
+        "controlled_assets",
+        "export_limit",
+        "climate_capability",
+        "weather_forecast",
+        "load_forecast",
+    })
+
+
+class NextActionsSensor(PlannerSensor):
+    """Record planned summaries with mode, health and action count."""
+
+    _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
+        "planning_status",
+        "data_quality",
+        "decision_summary",
+        "policy_order",
+        "marginal_budget",
+        "load_forecast",
+        "actions",
+        "ai_explanation",
+        "export_limit",
+        "climate_capability",
+        "weather_forecast",
+    })
+
+
+class DecisionSummarySensor(PlannerSensor):
+    """Record decision counts while keeping evidence available live."""
+
+    _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
+        "summary",
+        "policy_order",
+        "marginal_budget",
+        "planned_actions",
+        "rejected_actions",
+        "climate",
+        "ev_optimization",
+        "estimated_cost",
+        "estimated_cost_horizon_hours",
+    })
+
+
+class PlanHealthSensor(PlannerSensor):
+    """Record health and issue history with bounded issue details."""
+
+    _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
+        "summary",
+        "confidence_percent",
+        "planning_status",
+        "export_limit",
+        "pending_hvac_restore",
+        "data_quality",
+    })
+
+
+class PlanningDurationSensor(PlannerSensor):
+    """Record the duration value and its standard sensor metadata."""
+
+    _unrecorded_attributes = frozenset({MATCH_ALL})
+
+
+# Home Assistant reads Recorder exclusions from each entity class.
+SENSOR_TYPES: dict[str, type[PlannerSensor]] = {
+    "current_state": CurrentStateSensor,
+    "next_actions": NextActionsSensor,
+    "decision_summary": DecisionSummarySensor,
+    "plan_health": PlanHealthSensor,
+    "planning_duration": PlanningDurationSensor,
+}
 
 
 def _ev_charging_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
