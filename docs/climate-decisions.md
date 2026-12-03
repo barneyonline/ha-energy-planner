@@ -295,10 +295,13 @@ comfort helpers at 21/24°C, Main −2 and Bedrooms 0 produce:
 | Bedrooms | 21°C | 21°C |
 | Shared head, both rooms active | 19°C | Each mapped room must complete |
 
-The shared head follows the lowest active cooling equipment target so it can still
-demand while the compensated room prepares. Every active zone target must fit the
-head's ±2°C range. Incompatible combinations block control; offsets are never
-silently rounded or clamped. The adapter requires live head mode availability,
+The shared head starts at the coldest active zone's equipment target and raises
+the setpoint only as far as needed to keep every active zone within ±2°C. A 19°C
+Main room goal with a −2°C offset and a 21°C Bedrooms goal with no offset produce
+equipment targets of 17°C and 21°C.
+With both zones active, the head uses 19°C. Once only Main needs cooling, the head
+uses 17°C. Combinations with no shared range block control, and zone targets keep
+their exact configured offsets. The adapter requires live head mode availability,
 finite ordered min/max bounds and a positive target step, confirms the head first,
 then waits for each active zone's live range/step before sequential target writes.
 It rechecks after persistence yields. Cooling mode availability is required before
@@ -751,6 +754,16 @@ activation proof, including through zone-switch aliases. Bounded issue-order his
 preserves intervening off commands if a later on is unconfirmed or fails; dispatch
 errors cannot revive the retired proof. A later confirmed activation can provide
 new proof within its own transaction, without extending the target deadline.
+
+During cooling preconditioning, the same bounded settling period also covers an
+exact bounds clamp on a paused zone. The thermostat must stay Off, the paired
+damper must be observed Off, and the old target must match the target captured
+when the head command was issued. Within the first two minutes, a live matching
+head reading can establish the clamp before confirmation finishes. A newer
+write to the head, thermostat or its paired damper retires the evidence, even
+if the write fails. Reloading with an uncertain head command keeps the same
+paused-zone checks and original deadline.
+
 A temperature command alone cannot activate an off zone. Explicit
 users, unrelated automation contexts, auxiliary changes and conflicting targets
 retain manual priority, including attribution on newer current states.

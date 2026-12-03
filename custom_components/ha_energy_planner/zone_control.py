@@ -11,6 +11,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from .climate_inputs import finite, hvac_feedback_is_observed, instant
+from .const import DAIKIN_ZONE_TARGET_DELTA_C
 from .models import DecisionContext, InputHealth, OccupancyState
 
 if TYPE_CHECKING:
@@ -243,10 +244,11 @@ def desired_fields(context: DecisionContext, mode: str, target: float, phase: st
     if mode == "cool" and any(row["cooling_equipment_offset_c"] for row in intent["zones"].values()):
         active_targets = [intent["targets"][intent["pairs"][actuator]]
                           for actuator, power in intent["power"].items() if power == "on"]
-        # Keep the shared head demanding at the lowest equipment target.
-        # Every active subordinate must fit Daikin's head +/-2 C range.
-        head_target = min(active_targets)
-        if max(active_targets) - head_target > 2:
+        # Start at the coldest active zone's equipment target.
+        # The warmest zone sets the lower bound on Daikin's +/-2 C window.
+        coldest_target = min(active_targets)
+        head_target = max(coldest_target, max(active_targets) - DAIKIN_ZONE_TARGET_DELTA_C)
+        if head_target - coldest_target > DAIKIN_ZONE_TARGET_DELTA_C:
             return {"zone_control_blocked": "zone_equipment_range_incompatible"}
         equipment = {"target_temperature": head_target, "equipment_compensation": True}
     return {"zone_intent": intent, "zone_power": intent["power"], "zone_targets": intent["targets"],

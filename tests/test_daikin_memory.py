@@ -1096,13 +1096,23 @@ def test_asynchronous_mode_activation_and_readback_do_not_resend(system, monkeyp
     asyncio.run(run())
 
 
-def test_equipment_offset_uses_fresh_mode_bounds_and_restores_mode_memories(system):
+@pytest.mark.parametrize(("bedroom_target", "head_target", "completed_room", "followup_head"), [
+    (19, 17, None, None),
+    (21, 19, MAIN, 21),
+    (21, 19, BED, 17),
+])
+def test_equipment_offset_uses_fresh_mode_bounds_and_restores_mode_memories(
+    system, bedroom_target, head_target, completed_room, followup_head,
+):
     s = system
     s.data["hvac_zone_mappings"][MAIN]["cooling_equipment_offset_c"] = -2
     s.c.climate_inputs["zones"][MAIN]["cooling_equipment_offset_c"] = -2
+    s.data["hvac_zone_mappings"][BED]["low"] = "input_number.bed_low"
+    s.c.climate_inputs["zones"][BED]["low"] = bedroom_target
     s.c.occupied_temperature_low_c, s.c.occupied_temperature_high_c = 19, 22
     s.hass.states.values["input_number.low"] = FakeState("19")
     s.hass.states.values["input_number.high"] = FakeState("22")
+    s.hass.states.values["input_number.bed_low"] = FakeState(str(bedroom_target))
     s.adapter.entry_data = s.data
     desired = {**s.desired, "precondition_target": 19, **desired_fields(s.c, "cool", 19, "preconditioning")}
 
@@ -1111,10 +1121,29 @@ def test_equipment_offset_uses_fresh_mode_bounds_and_restores_mode_memories(syst
         zones, main = s.adapter.takeover_snapshot()[1], s.adapter.main_takeover_snapshot()
         result = await s.adapter.async_execute(_action(desired))
         assert result.applied, result.reason
-        assert s.modes["cool"] == {"head": 17, "zones": {MAIN_CLIMATE: 17, BED_CLIMATE: 19}}
+        assert s.modes["cool"] == {"head": head_target, "zones": {MAIN_CLIMATE: 17, BED_CLIMATE: bedroom_target}}
+        if completed_room is not None:
+            room = s.c.climate_inputs["zones"][completed_room]
+            room["temperature"] = 19 if completed_room == MAIN else bedroom_target
+            s.hass.states.values[room["temperature_entity"]].state = str(room["temperature"])
+            s.c.hvac_control = {"main_state": main, "zone_states": zones, "zone_intent": desired["zone_intent"]}
+            followup = {**desired, **desired_fields(s.c, "cool", 19, "preconditioning")}
+            adapter = DaikinHVACAdapter(s.hass, s.data)
+            adapter.set_zone_control_context({OFF_START_OPTION: True}, s.c.hvac_control)
+            result = await adapter.async_execute(_action(followup))
+            assert result.applied, result.reason
+            assert s.modes["cool"]["head"] == followup_head
+            assert s.hass.states.get("climate.head").state == "cool"
+            assert s.hass.states.get(completed_room).state == "off"
+            active_room = BED if completed_room == MAIN else MAIN
+            assert s.hass.states.get(active_room).state == "on"
+            assert s.modes["cool"]["zones"][PAIRS[active_room]] == followup_head
         result = await DaikinHVACAdapter(s.hass, s.data).async_restore({}, zones, main)
         assert result.applied, result.reason
         assert s.modes["cool"] == {"head": 23, "zones": {MAIN_CLIMATE: 24, BED_CLIMATE: 24}}
+        assert s.hass.states.get("climate.head").state == "off"
+        assert s.hass.states.get(MAIN).state == "on"
+        assert s.hass.states.get(BED).state == "off"
 
     asyncio.run(run())
 

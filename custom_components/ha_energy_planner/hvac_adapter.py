@@ -38,6 +38,7 @@ from .const import (
     CONF_CLIMATE_SCHEDULER_GUARD_TIMER,
     CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
+    DAIKIN_ZONE_TARGET_DELTA_C,
     HVAC_DRY_ZONE_TARGETS_ABSENT,
     HVAC_PENDING_AUTOMATION_OFF,
 )
@@ -361,7 +362,7 @@ class DaikinHVACAdapter:
             head_target = finite(head.attributes.get("temperature")) if head is not None else None
             return (head is not None and head.state == "cool" and head_target is not None
                     and head_target == self._zone_desired.get("target_temperature")
-                    and abs(value - head_target) <= 2)
+                    and abs(value - head_target) <= DAIKIN_ZONE_TARGET_DELTA_C)
         return True
 
     def _assert_equipment_command(self, service: str, data: dict[str, Any]) -> None:

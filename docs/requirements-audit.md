@@ -2012,6 +2012,16 @@ or live deployment was performed; live cycle acceptance remains outstanding.
 
 ### Delayed device feedback and EV execution deadlines
 
+- During cooling preconditioning, `coordinator.py` recognizes the exact delayed
+  bounds adjustment for a zone whose thermostat and paired damper stay Off.
+  The head readback and captured old zone target must agree with the issued
+  command. `executor.py` retains superseding head, zone and damper write evidence
+  even when a write fails. `tests/test_coordinator.py` replays both completion
+  directions at 60 and 121.408 seconds and verifies that explicit user or automation
+  changes, conflicting targets and superseded writes still take precedence.
+  The same checks apply after reloading an uncertain command from current or
+  older persisted data.
+
 - Confirmed main-temperature commands retain exact coupled-zone bounds clamps for
   150 seconds after their first confirmation, capped at three minutes after issue.
   Direct and unconfirmed feedback remain limited to the original two-minute
@@ -2240,8 +2250,9 @@ Valid charging evidence at or after the refusal remains an allowed reset.
 ## Cooling equipment compensation and thermal evidence retention
 
 - `config_flow.py` exposes bounded physical-zone cooling equipment offsets, updating paired aliases while preserving room sensors, comfort helpers and other mappings. `climate_inputs.py` validates −2 to 0°C in 0.5°C steps and requires explicit independent topology for nonzero compensation.
-- `zone_control.py` keeps room completion targets separate from equipment targets, derives a shared head target within the ±2°C active-zone range, retains pause/hysteresis/dwell behavior and rederives intent before I/O. `constraints.py` accepts an equipment target outside room bounds only after verifying the current compensated room/airflow intent; room comfort remains bounded. `preconditioning.py` reports the room preparation target.
+- `zone_control.py` keeps room completion targets separate from equipment targets, raises the shared head above the coldest active zone target only as needed to fit all active zone targets within ±2°C, retains pause/hysteresis/dwell behavior and rederives intent before I/O. `tests/test_hvac_equipment_learning.py` verifies 17°C and 21°C zone writes at a 19°C head and refusal when the targets have no common head setpoint. `constraints.py` verifies the current compensated room and airflow intent before accepting an equipment target outside room bounds. `preconditioning.py` reports the room preparation target.
 - `hvac_adapter.py` checks live mode/bounds/step availability, confirms the shared head before sequential zone writes, rechecks after command persistence, preserves inactive/hidden-target exclusions, original baselines and user supersession. Independent subset economic authority remains unqualified in `climate_runtime.py`.
+- `tests/test_daikin_memory.py` verifies compensated 17°C and 21°C zone writes at a 19°C head when starting from Off, continued cooling after either room reaches its target, and restoration of the original cooling setpoints and power states.
 - `thermal_learning.py` separates static source identity from stable physical regimes. Transitions reject spanning observation windows without erasing compatible evidence; current-regime selection, source-specific invalidation, 12-window/60-minute readiness, distinct nonoverlapping 5–30-minute sensor windows, 96-window bounds and 14-day expiry remain enforced. Old transient-key evidence requalifies once because its historical windows have no recoverable stable regime attribution.
 - Deterministic regressions: `tests/test_hvac_equipment_learning.py`, `tests/test_zone_control.py`, `tests/test_zone_temperature.py`, `tests/test_constraints.py` and `tests/test_preconditioning.py`. Real `PlannerStore` save/load with JSON serialization proves model retention, repeated Bedroom cycles select matching rates, and a source change preserves other-room history.
 - Acceptance gate: `scripts/docker-validate.sh`. Repository evidence does not establish deployed configuration, compressor operation, actual room comfort, airflow or measured savings. This patch authorizes no live changes, reload or restart.

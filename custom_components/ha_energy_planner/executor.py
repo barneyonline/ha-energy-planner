@@ -397,8 +397,10 @@ class Executor:
         if isinstance(recovery, dict):
             issued, deadline = timestamp(recovery.get("issued_at")), timestamp(recovery.get("deadline"))
             if issued is not None and deadline is not None and issued <= dt_util.utcnow() < deadline:
+                phase = recovery.get("phase", "restoration" if recovery.get("restoration") else control.get("phase"))
                 self.hvac_feedback_commands.append({
                     **recovery, "issued_at": issued, "deadline": deadline, "reconciling": True,
+                    "phase": phase,
                     "mode_commands": _restored_hvac_mode_commands(recovery.get("mode_commands")),
                 })
         self.ev_command_guard: Callable[[], Callable[[], bool]] = lambda: lambda: True
@@ -4973,7 +4975,15 @@ class Executor:
                 cycle.get("entity_id") == getattr(adapter, "entry_data", {}).get(CONF_DAIKIN_CLIMATE)
                 and isinstance(cycle.get("pending"), dict)))
         pending["deferred_zone_entities"] = adapter.deferred_zone_entities
-        pending.setdefault("transaction_id", Context().id)
+        transaction_id = pending.setdefault("transaction_id", Context().id)
+
+        def command_attribution() -> dict[str, Any]:
+            return {
+                "transaction_id": transaction_id,
+                "phase": pending.get("phase") or "restoration",
+                "requested_hvac_mode": pending.get("hvac_mode") or pending.get("restore_main", {}).get("hvac_mode"),
+            }
+
         baseline = getattr(getattr(self, "store", None), "data", {}).get("ownership", {}).get("hvac_control", {})
         if isinstance(baseline, dict):
             pending.setdefault("lifecycle_id", baseline.get("lifecycle_id"))
@@ -4988,9 +4998,7 @@ class Executor:
                     if record is not None and record is not recovery and "transaction_id" not in record:
                         record = {
                             **record,
-                            "transaction_id": pending["transaction_id"],
-                            "requested_hvac_mode": pending.get("hvac_mode") or pending.get("restore_main", {}).get(
-                                "hvac_mode"),
+                            **command_attribution(),
                             "zone_targets": pending.get("restore_zones") or self.store.data.get("ownership", {}).get(
                                 "hvac_control", {}).get("zone_states", {}),
                             "mode_commands": deepcopy(pending.get("mode_commands", [])[-30:]),
@@ -5022,28 +5030,18 @@ class Executor:
 
         def record_command(record: dict[str, Any]) -> None:
             now = dt_util.utcnow()
-            record = {
-                **record,
-                "requested_hvac_mode": pending.get("hvac_mode") or pending.get("restore_main", {}).get("hvac_mode"),
-            }
-            evidence = {
-                **record,
-                "transaction_id": pending.setdefault("transaction_id", record["context_id"]),
-                "lifecycle_id": pending.get("lifecycle_id"),
-                "phase": pending.get("phase") or "restoration",
-            }
+            evidence = {**record, **command_attribution(), "lifecycle_id": pending.get("lifecycle_id")}
             store = getattr(self, "store", None)
             audit = getattr(store, "record_climate_event", None)
             if callable(audit):
                 audit(evidence, now=now)
             if record["stage"] == "issued":
-                # Remember superseding entities on older head-mode evidence.
-                # Failed commands leave the live cache, but must never revive
-                # an earlier mode recall for their head/zone/actuator alias.
+                # Failed writes leave the live cache. Retain their conflicts
+                # on older head evidence for coupled zone feedback.
                 for command in self.hvac_feedback_commands:
                     if (command.get("entity_id") == adapter.entry_data.get(CONF_DAIKIN_CLIMATE)
-                            and command.get("service") == "set_hvac_mode"):
-                        retired = command.setdefault("recall_superseding_entities", [])
+                            and command.get("service") in {"set_hvac_mode", "set_temperature"}):
+                        retired = command.setdefault("coupled_feedback_superseding_entities", [])
                         if record["entity_id"] not in retired:
                             retired.append(record["entity_id"])
                 effect = "target" if record["service"] == "set_temperature" else "mode"

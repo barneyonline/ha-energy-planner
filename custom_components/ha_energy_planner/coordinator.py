@@ -112,12 +112,14 @@ from .const import (
     CONF_PV_FORECAST,
     CONF_PV_FORECAST_SECONDARY,
     CONF_WEATHER,
+    DAIKIN_ZONE_TARGET_DELTA_C,
     DEBOUNCE_SECONDS,
     DEFAULT_OPTIONS,
     DOMAIN,
     EV_RESERVATION_EXTERNAL_BASELINE,
     HVAC_DRY_TAKEOVER_SUMMARY,
     HVAC_DRY_ZONE_TARGETS_ABSENT,
+    HVAC_ZONE_DIRECT_SETTLE_SECONDS,
     HVAC_ZONE_SETTLE_MAX_SECONDS,
     HVAC_ZONE_SETTLE_SECONDS,
     MIN_NON_MANUAL_REFRESH_INTERVAL_SECONDS,
@@ -6106,22 +6108,60 @@ def _is_manual_hvac_zone_change(
     return True
 
 
-def _matches_confirmed_zone_feedback(
+def _clamp_daikin_zone_target(previous: float, head_target: float) -> float:
+    """Return the nearest zone target inside the shared head's window."""
+    return min(max(previous, head_target - DAIKIN_ZONE_TARGET_DELTA_C), head_target + DAIKIN_ZONE_TARGET_DELTA_C)
+
+
+def _matches_paused_cooling_zone_clamp(
+    entry_data: dict[str, Any], command: dict[str, Any], event: Any, hass: HomeAssistant, target: float,
+) -> bool:
+    """Match a required bounds adjustment while an independently controlled room stays off."""
+    from .zone_control import topology
+
+    old, new = event.data["old_state"], event.data["new_state"]
+    entity = event.data["entity_id"]
+    snapshot = command.get("coupled_zones", {}).get(entity, {})
+    if command.get("main_mode") != "cool" or command.get("restoration") or snapshot.get("mode") != "off":
+        return False
+    previous = finite(snapshot.get("target_temperature"))
+    if previous is None or not _matching_hvac_target(old.attributes.get("temperature"), previous):
+        return False
+    clamped = _clamp_daikin_zone_target(previous, target)
+    if clamped == previous or not _matching_hvac_target(new.attributes.get("temperature"), clamped):
+        return False
+    actuator = next((switch for switch, climate in topology(entry_data).get("pairs", {}).items() if climate == entity),
+                    None)
+    if actuator is None or {entity, actuator, command["entity_id"]}.intersection(
+        command.get("coupled_feedback_superseding_entities", [])
+    ):
+        return False
+    damper = hass.states.get(actuator)
+    return hvac_feedback_is_observed(damper) and damper.state == "off"
+
+
+def _matches_bounded_zone_feedback(
     entry_data: dict[str, Any], command: dict[str, Any], event: Any, now: datetime,
-    hass: HomeAssistant | None, changed: set[str],
+    hass: HomeAssistant | None, changed: set[str], *, paused_cooling: bool,
 ) -> bool:
     """Verify bounded zone settling against captured targets and current readback."""
     issued = _parse_datetime_or_none(command.get("issued_at"))
     confirmed = _parse_datetime_or_none(command.get("confirmed_at"))
     deadline = _parse_datetime_or_none(command.get("deadline"))
     if (
-        hass is None or issued is None or confirmed is None or deadline is None
+        hass is None or issued is None or deadline is None
         or command.get("entity_id") != entry_data.get(CONF_DAIKIN_CLIMATE)
-        or not issued <= confirmed <= now < min(
-            deadline, confirmed + timedelta(seconds=HVAC_ZONE_SETTLE_SECONDS),
-            issued + timedelta(seconds=HVAC_ZONE_SETTLE_MAX_SECONDS),
-        )
         or changed - {"temperature"}
+    ):
+        return False
+    if confirmed is None:
+        if not paused_cooling or not issued <= now < min(
+            deadline, issued + timedelta(seconds=HVAC_ZONE_DIRECT_SETTLE_SECONDS),
+        ):
+            return False
+    elif not issued <= confirmed <= now < min(
+        deadline, confirmed + timedelta(seconds=HVAC_ZONE_SETTLE_SECONDS),
+        issued + timedelta(seconds=HVAC_ZONE_SETTLE_MAX_SECONDS),
     ):
         return False
     old, new = event.data["old_state"], event.data["new_state"]
@@ -6154,7 +6194,9 @@ def _matches_confirmed_zone_feedback(
             and activation["issued_at"] <= activation["confirmed_at"] <= now
         ):
             activations.append(activation)
-    parents = {None, command["context_id"], *(activation["context_id"] for activation in activations)}
+    parents = {None, command["context_id"]}
+    if not paused_cooling:
+        parents.update(activation["context_id"] for activation in activations)
     # Reject queued events superseded by a newer state, or a changed head setting.
     if (
         current is None or hvac_feedback_is_assumed(current) or current.state != new.state
@@ -6171,6 +6213,8 @@ def _matches_confirmed_zone_feedback(
         )
     ):
         return False
+    if paused_cooling:
+        return _matches_paused_cooling_zone_clamp(entry_data, command, event, hass, target)
     snapshot = command.get("coupled_zones", {}).get(entity, {})
     baseline = command.get("zone_targets", {}).get(entity, {})
     previous = finite(old.attributes.get("temperature"))
@@ -6191,12 +6235,12 @@ def _matches_confirmed_zone_feedback(
         return new.state in {mode, *STATE_UNKNOWN_VALUES} or mode_pending
     if new.state in STATE_UNKNOWN_VALUES:
         return any(_matching_hvac_target(new.attributes.get("temperature"), expected) for expected in (
-            previous, min(max(previous, target - 2), target + 2),
+            previous, _clamp_daikin_zone_target(previous, target),
         ))
     if old.state != new.state and not changed:
         return bool(new.state == mode)
     return (new.state == mode or mode_pending) and _matching_hvac_target(
-        new.attributes.get("temperature"), min(max(previous, target - 2), target + 2),
+        new.attributes.get("temperature"), _clamp_daikin_zone_target(previous, target),
     )
 
 
@@ -6215,7 +6259,7 @@ def _matches_disabled_zone_mode_recall(
     previous_mode = command.get("observed", {}).get("hvac_mode")
     if (
         hass is None or issued is None or deadline is None
-        or not issued <= now < min(deadline, issued + timedelta(seconds=120))
+        or not issued <= now < min(deadline, issued + timedelta(seconds=HVAC_ZONE_DIRECT_SETTLE_SECONDS))
         or command.get("entity_id") != entry_data.get(CONF_DAIKIN_CLIMATE)
         or command.get("service") != "set_hvac_mode" or not command.get("transaction_id")
         or command.get("restoration") is not True or command.get("uncertainty_compensation")
@@ -6237,7 +6281,7 @@ def _matches_disabled_zone_mode_recall(
             or _unambiguous_coupled_zone_entity_ids_match(entry_data, later_entity, entity)
             for later_entity in [
                 *(later.get("entity_id") for later in later_commands),
-                *command.get("recall_superseding_entities", []),
+                *command.get("coupled_feedback_superseding_entities", []),
             ]
         )
     ):
@@ -6245,7 +6289,7 @@ def _matches_disabled_zone_mode_recall(
     head, current = hass.states.get(command["entity_id"]), hass.states.get(entity)
     center = finite(head.attributes.get("temperature")) if hvac_feedback_is_observed(head) else None
     if (
-        head is None or center is None or head.state != mode or not center - 2 <= target <= center + 2
+        head is None or center is None or head.state != mode or abs(center - target) > DAIKIN_ZONE_TARGET_DELTA_C
         or not hvac_feedback_is_observed(current) or current.state != new.state
         or any(current.attributes.get(key) != new.attributes.get(key) for key in _HVAC_CONTROL_ATTRIBUTE_KEYS)
         or (command.get("confirmed_at") is not None and not _matching_hvac_target(
@@ -6289,6 +6333,7 @@ def _matches_climate_transaction(
         deadline = _parse_datetime_or_none(command.get("deadline"))
         if issued is None or deadline is None or now < issued:
             continue
+        direct_until = issued + timedelta(seconds=HVAC_ZONE_DIRECT_SETTLE_SECONDS)
         same = entity == command.get("entity_id")
         activation = command.get("off_start_head_activation") or {}
         from .zone_control import topology
@@ -6300,7 +6345,7 @@ def _matches_climate_transaction(
             and command.get("entity_id") in topology(entry_data).get("pairs", {})
             and command.get("service") == "turn_on" and command.get("main_mode") == "off"
             and activation.get("hvac_mode") in {"heat", "cool", "dry"}
-            and now < min(deadline, issued + timedelta(seconds=120))
+            and now < min(deadline, direct_until)
             and head is not None and head.state in {"off", activation.get("hvac_mode")}
             and _matching_hvac_target(head.attributes.get("temperature"), activation.get("target_temperature"))
             and not any(later.get("entity_id") == entry_data.get(CONF_DAIKIN_CLIMATE)
@@ -6326,7 +6371,7 @@ def _matches_climate_transaction(
         requested, service = command.get("requested", {}), command.get("service")
         if (coupled and not same and entity in command.get("off_start_dry_zones", [])
                 and service == "set_hvac_mode" and requested.get("hvac_mode") == "dry"
-                and now < min(deadline, issued + timedelta(seconds=120))
+                and now < min(deadline, direct_until)
                 and old.state in {"off", "heat", "cool"} and new.state in {"off", "dry"}
                 and new_attributes.get("temperature") is None
                 and all(new_attributes.get(key) is None for key in changed)
@@ -6339,20 +6384,31 @@ def _matches_climate_transaction(
         ):
             return True
         delayed_or_recovering = (
-            now >= issued + timedelta(minutes=2)
+            now >= direct_until
             or old.state != new.state
             or finite(old_attributes.get("temperature")) is None
             or finite(new_attributes.get("temperature")) is None
         )
-        if coupled and not same and service == "set_temperature" and delayed_or_recovering:
-            if _matches_confirmed_zone_feedback(entry_data, command, event, now, hass, changed):
+        phase = command.get("phase")
+        legacy_cooling_recovery = (
+            phase is None and command.get("reconciling") is True and not command.get("restoration")
+        )
+        paused_cooling = (
+            (phase == "preconditioning" or legacy_cooling_recovery)
+            and (command.get("requested_hvac_mode") or command.get("confirmed_mode")) == "cool"
+            and old.state == new.state == "off"
+        )
+        if coupled and not same and service == "set_temperature" and (delayed_or_recovering or paused_cooling):
+            if _matches_bounded_zone_feedback(
+                entry_data, command, event, now, hass, changed, paused_cooling=paused_cooling,
+            ):
                 return True
             continue
         if any(getattr(context, "parent_id", None) not in {None, command["context_id"]} for context in contexts):
             continue
         direct_window = (
             HVAC_ZONE_SETTLE_MAX_SECONDS
-            if command.get("reconciling") and command.get("confirmed_at") is None else 120
+            if command.get("reconciling") and command.get("confirmed_at") is None else HVAC_ZONE_DIRECT_SETTLE_SECONDS
         )
         if now >= min(deadline, issued + timedelta(seconds=direct_window)):
             continue
@@ -6398,7 +6454,7 @@ def _matches_climate_transaction(
             if coupled and hass is not None:
                 center = finite(head.attributes.get("temperature")) if head is not None else None
                 if head is not None and head.state == new.state and center is not None:
-                    lower, upper = center - 2, center + 2
+                    lower, upper = center - DAIKIN_ZONE_TARGET_DELTA_C, center + DAIKIN_ZONE_TARGET_DELTA_C
                 else:
                     lower, upper = None, None
             value = finite(new_attributes.get("temperature"))
@@ -6418,7 +6474,7 @@ def _matches_climate_transaction(
             targets = {key: old_attributes.get(key) for key in targets}
             head_target, previous = finite(requested.get("temperature")), finite(old_attributes.get("temperature"))
             if head_target is not None and previous is not None:
-                clamped = min(max(previous, head_target - 2), head_target + 2)
+                clamped = _clamp_daikin_zone_target(previous, head_target)
                 if clamped != previous:
                     targets["temperature"] = clamped
         if service == "turn_on" and coupled and old.state == "off":
@@ -6426,8 +6482,8 @@ def _matches_climate_transaction(
             center = finite(command.get("main_target"))
             lower = finite(snapshot.get("min_temp"))
             upper = finite(snapshot.get("max_temp"))
-            lower = lower if lower is not None else center - 2 if center is not None else None
-            upper = upper if upper is not None else center + 2 if center is not None else None
+            lower = lower if lower is not None else center - DAIKIN_ZONE_TARGET_DELTA_C if center is not None else None
+            upper = upper if upper is not None else center + DAIKIN_ZONE_TARGET_DELTA_C if center is not None else None
             for key in changed:
                 value = finite(new_attributes.get(key))
                 if (
