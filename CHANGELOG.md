@@ -22,6 +22,28 @@
 
 - None
 
+## 1.7.1 - 2026-12-03
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- None
+
+### 🔧 Improvements
+
+- Reduce Home Assistant Recorder storage for eight planner sensors by omitting repeated diagnostic attributes from new history rows. Recorder still keeps sensor states and key health, recovery, charging, and forecast evidence. Live dashboards and templates retain the detailed attributes. Existing history follows Recorder's configured retention. ([#203](https://github.com/barneyonline/ha-energy-planner/pull/203), [Recorder history details](https://github.com/barneyonline/ha-energy-planner/blob/987c8d249f36546be9725457db63a77f19d5f46e/docs/entity-publication.md#recorder-history-for-planner-status-sensors))
+
+### 🔄 Other changes
+
+- None
+
 ## 1.7.0 - 2026-11-28
 
 ### 🚧 Breaking changes
