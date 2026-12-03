@@ -12,7 +12,8 @@
 
 ### 🐛 Bug fixes
 
-- None
+- Allow Daikin cooling preconditioning when different zone targets fit within the shared head's temperature range, while preserving each room's target and cooling equipment offset.
+- Keep cooling the remaining Daikin zone when a delayed setpoint adjustment arrives for a zone that has already finished.
 
 ### 🔧 Improvements
 

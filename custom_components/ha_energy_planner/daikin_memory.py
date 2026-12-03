@@ -23,6 +23,7 @@ from .const import (
     CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
     CONF_HVAC_ZONE_CONTROL,
+    DAIKIN_ZONE_TARGET_DELTA_C,
 )
 from .zone_control import read_topology
 
@@ -173,7 +174,8 @@ async def read_memory(
                 or not head_low <= target <= head_high
                 or abs((target - head_low) / head_step - round((target - head_low) / head_step)) > 1e-6
                 or len(values) != len(powers)
-                or any(value is None or abs(value - target) > 2 or value != round(value) for value in targets.values())
+                or any(value is None or abs(value - target) > DAIKIN_ZONE_TARGET_DELTA_C or value != round(value)
+                       for value in targets.values())
             ):
                 return None
             result["modes"][hvac_mode] = {"target_temperature": target, "zones": targets}

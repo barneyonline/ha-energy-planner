@@ -1010,6 +1010,13 @@ rules:
 # selecting matching physical regimes. tests/test_hvac_equipment_learning.py proves
 # Main 19 equipment vs 21 room, unchanged Bedrooms/heating, pause/restart, hidden targets,
 # restore/manual boundaries and real PlannerStore save/load, regime reuse and invalidation.
+# Distinct room targets retain exact compensation by raising the head from the
+# coldest active zone target only as needed to keep active targets within ±2°C
+# of the head. The same tests cover 17°C and 21°C zone writes and unsupported
+# spans. tests/test_daikin_memory.py exercises Off acquisition with the split,
+# then single-zone continuation and restoration.
+# tests/test_coordinator.py replays delayed clamps after either zone completes,
+# with exact readback, observed closure and superseding-write checks.
 # Existing threshold/expiry and full scripts/docker-validate.sh gates remain unchanged.
 
 # Review evidence: tests/test_hvac_equipment_learning.py exercises offset read/save

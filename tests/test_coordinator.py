@@ -12010,6 +12010,129 @@ def test_confirmed_head_command_retains_only_delayed_zone_clamp(monkeypatch, sce
         )
 
 
+@pytest.mark.parametrize(("head_target", "old_zone_target"), [(17, 21), (21, 17)])
+@pytest.mark.parametrize("elapsed", [60, 121.408])
+@pytest.mark.parametrize("scenario", [
+    "clamp", "sibling_write", "user", "external_parent", "wrong_target", "uncaptured_target",
+    "actuator_on", "actuator_assumed", "unpaired", "wrong_mode", "newer_alias_write",
+    "failed_actuator_write", "failed_head_write", "activation_then_failed_alias_write", "activation_parent",
+    "stale_head", "unconfirmed", "expired", "reload", "reload_stale_head", "reload_legacy", "reload_legacy_stale_head",
+    "reload_legacy_unphased", "reload_legacy_unphased_stale_head",
+])
+def test_delayed_paused_cooling_zone_clamp_preserves_owned_preconditioning(
+    monkeypatch, head_target, old_zone_target, elapsed, scenario,
+):
+    issued = datetime(2026, 10, 16, 4, tzinfo=UTC)
+    clock = [issued]
+    monkeypatch.setattr(dt_util, "utcnow", lambda: clock[0])
+    callbacks = []
+    monkeypatch.setattr(coordinator_module, "async_track_state_change_event",
+                        lambda hass, entities, callback: callbacks.append(callback) or (lambda: None))
+    monkeypatch.setattr(coordinator_module, "async_call_later", lambda *args: lambda: None)
+    pair = {"switch.paused": "climate.paused", "switch.active": "climate.active"}
+    coordinator = _coordinator_for_runtime_services(
+        entry_data={
+            CONF_DAIKIN_CLIMATE: "climate.daikin",
+            CONF_CLIMATE_ZONES: [*pair, *pair.values()],
+            **({} if scenario == "unpaired" else {"hvac_zone_control": {
+                "pairs": pair, "safe_open_sets": [[*pair], ["switch.active"], ["switch.paused"]],
+            }}),
+        },
+        store_data={"ownership": {"hvac_control": {"phase": "preconditioning", "main_state": {
+            "hvac_mode": "off", "target_temperature": 19,
+        }}}},
+    )
+    executor = Executor(coordinator.store, hass=coordinator.hass, entry_data=coordinator.entry_data)
+    coordinator.executor = executor
+    adapter = DaikinHVACAdapter(coordinator.hass, coordinator.entry_data)
+    executor._configure_pending_hvac_adapter(adapter, {"hvac_mode": "cool", "phase": "preconditioning"})
+    command = {
+        "entity_id": "climate.daikin", "domain": "climate", "service": "set_temperature",
+        "requested": {"temperature": head_target}, "main_mode": "heat" if scenario == "wrong_mode" else "cool",
+        "observed": {"hvac_mode": "cool", "target_temperature": 19},
+        "coupled_zones": {"climate.paused": {
+            "mode": "off", "target_temperature": 19 if scenario == "uncaptured_target" else old_zone_target,
+        }},
+        "context_id": "shared-head-target", "stage": "issued",
+    }
+    if scenario in {"activation_then_failed_alias_write", "activation_parent"}:
+        activation = {
+            **command, "service": "set_hvac_mode", "requested": {"hvac_mode": "cool"}, "context_id": "activation",
+        }
+        clock[0] = issued - timedelta(seconds=5)
+        adapter._command_callback(activation)
+        clock[0] = issued - timedelta(seconds=3)
+        adapter._command_callback({**activation, "stage": "confirmed"})
+    clock[0] = issued
+    reloading = scenario.startswith("reload")
+    if reloading:
+        command.update(issued_at=issued.isoformat(), deadline=(issued + timedelta(seconds=180)).isoformat())
+        asyncio.run(adapter._async_save_confirmation(command))
+    adapter._command_callback(command)
+    clock[0] = issued + timedelta(seconds=2)
+    if reloading:
+        ownership = json.loads(json.dumps(coordinator.store.data["ownership"]))
+        durable = ownership["hvac_control"]["command_confirmation"]
+        if scenario.startswith("reload_legacy"):
+            durable.pop("phase", None)
+        else:
+            assert durable["phase"] == "preconditioning"
+        unphased = scenario.startswith("reload_legacy_unphased")
+        if unphased:
+            ownership["hvac_control"].pop("phase")
+        coordinator.store.data["ownership"] = ownership
+        executor = Executor(coordinator.store, hass=coordinator.hass, entry_data=coordinator.entry_data)
+        coordinator.executor = executor
+        assert executor.hvac_feedback_commands[0]["phase"] == (None if unphased else "preconditioning")
+    elif scenario != "unconfirmed":
+        adapter._command_callback({**command, "stage": "confirmed"})
+    later_writes = {
+        "sibling_write": ("climate.active", "set_temperature"),
+        "newer_alias_write": ("climate.paused", "set_temperature"),
+        "activation_then_failed_alias_write": ("climate.paused", "set_temperature"),
+        "failed_actuator_write": ("switch.paused", "turn_on"),
+        "failed_head_write": ("climate.daikin", "set_hvac_mode"),
+    }
+    if scenario in later_writes:
+        entity, service = later_writes[scenario]
+        later = {**command, "entity_id": entity, "service": service, "context_id": "later-command"}
+        if service == "set_hvac_mode":
+            later["requested"] = {"hvac_mode": "heat"}
+        clock[0] = issued + timedelta(seconds=10)
+        adapter._command_callback(later)
+        if scenario.startswith("failed_") or scenario == "activation_then_failed_alias_write":
+            adapter._command_callback({**later, "stage": "service_failed"})
+    executor.pending_hvac_desired_state = None
+    coordinator._async_handle_manual_hvac_change = AsyncMock()
+    coordinator._schedule_debounced_refresh = Mock()
+    coordinator.async_start_listeners()
+    clock[0] = issued + timedelta(seconds=152 if scenario == "expired" else elapsed)
+    event = FakeEvent(
+        "climate.paused", "off", "off",
+        old_attributes={"temperature": old_zone_target},
+        new_attributes={"temperature": 20 if scenario == "wrong_target" else 19},
+        context_id="zone-feedback", context_user_id="operator" if scenario == "user" else None,
+        parent_context_id={"external_parent": "external-command", "activation_parent": "activation"}.get(scenario),
+    )
+    states = {
+        "climate.daikin": FakeState("cool", {"temperature": 19 if scenario.endswith("stale_head") else head_target}),
+        "climate.paused": FakeState("off", dict(event.data["new_state"].attributes)),
+        "switch.paused": FakeState("on" if scenario == "actuator_on" else "off", {
+            "assumed_state": scenario == "actuator_assumed",
+        }),
+    }
+    coordinator.hass.states = SimpleNamespace(get=states.get)
+    callbacks[0](event)
+    match_before_confirmation = scenario in {"unconfirmed", "reload", "reload_legacy", "reload_legacy_unphased"}
+    if scenario in {"clamp", "sibling_write"} or (match_before_confirmation and elapsed == 60):
+        coordinator._async_handle_manual_hvac_change.assert_not_called()
+        assert coordinator.store.data["ownership"]["hvac_control"]["main_state"]["target_temperature"] == 19
+    else:
+        coordinator._async_handle_manual_hvac_change.assert_called_once_with(
+            "climate_zone_changed", preserve_zone_entity_id="climate.paused",
+        )
+
+
 @pytest.mark.parametrize(
     "scenario",
     ["jitter", "downward", "lost_target", "unavailable", "unavailable_retained", "unknown_before_issue",
@@ -12527,6 +12650,29 @@ def test_review_pending_feedback_survives_json_reload_with_activation_proof(monk
         ) is (scenario == "valid")
 
     asyncio.run(run())
+
+
+def test_head_target_feedback_uses_current_restoration_stage():
+    entry_data = {CONF_DAIKIN_CLIMATE: "climate.daikin"}
+    coordinator = _coordinator_for_runtime_services(
+        entry_data=entry_data,
+        store_data={"ownership": {"hvac_control": {"main_state": {"hvac_mode": "off"}}}},
+    )
+    executor = Executor(coordinator.store, hass=coordinator.hass, entry_data=entry_data)
+    adapter = DaikinHVACAdapter(coordinator.hass, entry_data)
+    executor._configure_pending_hvac_adapter(adapter, {"restore_main": {"hvac_mode": "off"}})
+    adapter._set_pending_main_restore({"hvac_mode": "cool", "target_temperature": 24})
+    command = {
+        "entity_id": "climate.daikin", "domain": "climate", "service": "set_temperature",
+        "context_id": "restoring-cooling-target", "stage": "issued", "requested": {"temperature": 24},
+    }
+    asyncio.run(adapter._async_save_confirmation(command))
+    adapter._command_callback(command)
+    durable = coordinator.store.data["ownership"]["hvac_control"]["command_confirmation"]
+    feedback = executor.hvac_feedback_commands[-1]
+    assert durable["transaction_id"] == feedback["transaction_id"]
+    assert durable["phase"] == feedback["phase"] == "restoration"
+    assert durable["requested_hvac_mode"] == feedback["requested_hvac_mode"] == "cool"
 
 
 @pytest.mark.parametrize('key,value', [

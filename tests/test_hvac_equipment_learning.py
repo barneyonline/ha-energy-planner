@@ -37,6 +37,7 @@ from custom_components.ha_energy_planner.config_flow import OptionsFlow
 from custom_components.ha_energy_planner.const import DEFAULT_OPTIONS
 from custom_components.ha_energy_planner.constraints import ConstraintValidator
 from custom_components.ha_energy_planner.hvac_adapter import DaikinHVACAdapter
+from custom_components.ha_energy_planner.ownership import OwnershipState
 from custom_components.ha_energy_planner.plan_presentation import plain_action
 from custom_components.ha_energy_planner.planner_hvac import HVACPlanningPolicy
 from custom_components.ha_energy_planner.preconditioning import _preparation
@@ -160,6 +161,41 @@ def test_compensated_aliases_pause_room_completion_and_restart_from_serialized_i
     assert evaluate(c, "cool", 21)["reason"] == "zone_equipment_offset_invalid"
 
 
+def test_distinct_cooling_targets_fit_under_one_head_without_changing_room_goals():
+    c, config = compensated(main=24.15, bed=22.82)
+    c.occupied_temperature_low_c, c.occupied_temperature_high_c = 19, 22
+    c.hvac_control = {**ownership(c), "precondition_target": 19}
+    c.climate_inputs["zones"][BED]["low"] = 21
+    config["hvac_zone_mappings"][BED]["low"] = "input_number.bed_low"
+    hass = compensated_device(c)
+    hass.states.values["input_number.low"] = FakeState("19")
+    hass.states.values["input_number.high"] = FakeState("22")
+    hass.states.values["input_number.bed_low"] = FakeState("21")
+    for entity_id in ("climate.head", *PAIRS.values()):
+        hass.states.values[entity_id].attributes["target_temp_step"] = 1
+
+    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False}
+    fallback = HVACPlanningPolicy(options, {})._hvac_lifecycle_actions(c, NOW, NOW + timedelta(minutes=5))
+    command = next(action for action in economic_actions(c, options, fallback) if action.kind == "set_hvac")
+    fields = command.desired_state
+    assert fields["target_temperature"] == 19
+    assert fields["zone_targets"] == {MAIN_CLIMATE: 17, BED_CLIMATE: 21}
+    intent = fields["zone_intent"]
+    assert intent["zones"][MAIN]["target"] == 19
+    assert intent["zones"][BED]["target"] == 21
+    owned = OwnershipState(
+        planner_takeover_started_at=NOW - timedelta(minutes=30),
+        hvac_control_phase="preconditioning",
+    )
+    assert not ConstraintValidator(options).validate_action(c, _plan(NOW, command), command, now=NOW, ownership=owned)
+    adapter = DaikinHVACAdapter(hass, config)
+    adapter.set_zone_control_context(options, c.hvac_control)
+    assert asyncio.run(adapter.async_execute(command)).applied
+    assert hass.states.get("climate.head").attributes["temperature"] == 19
+    assert hass.states.get(MAIN_CLIMATE).attributes["temperature"] == 17
+    assert hass.states.get(BED_CLIMATE).attributes["temperature"] == 21
+
+
 def test_compensated_paused_hidden_target_is_not_written_or_reopened():
     c, config = compensated(bed=20.9)
     hass = compensated_device(c)
@@ -187,14 +223,17 @@ def test_incompatible_live_capabilities_block_compensated_writes(change):
     elif change == "missing":
         head.attributes.pop("target_temp_step")
     else:
-        c.climate_inputs["zones"][BED].update(low=23, high=25, temperature=24)
-        hass.states.values["sensor.bed"].state = "24"
+        c.climate_inputs["zones"][BED].update(low=24, high=26, temperature=25)
+        hass.states.values["sensor.bed"].state = "25"
         config["hvac_zone_mappings"][BED]["low"] = "input_number.bed_low"
-        hass.states.values["input_number.bed_low"] = FakeState("23")
+        hass.states.values["input_number.bed_low"] = FakeState("24")
     adapter = DaikinHVACAdapter(hass, config)
     adapter.set_zone_control_context(DEFAULT_OPTIONS, {})
     result = asyncio.run(adapter.async_execute(_action(desired(c))))
     assert not result.applied
+    if change == "head_range":
+        assert result.reason == "zone_equipment_range_incompatible"
+        assert not hass.services.calls
     assert all(not (service == "set_temperature" and payload.get("temperature") == 19)
                for _, service, payload in hass.services.calls)
 
@@ -382,7 +421,6 @@ def test_room_comfort_constraint_verifies_compensation_without_weakening_bounds(
         action.desired_state["zone_stop"] = True
     options = {**DEFAULT_OPTIONS, "occupied_temperature_tolerance_percent": 0,
                "planner_enabled": True, "dry_run": False}
-    from custom_components.ha_energy_planner.ownership import OwnershipState
     owned = OwnershipState(planner_takeover_started_at=NOW-timedelta(minutes=30),
                            hvac_control_phase='preconditioning')
     result = ConstraintValidator(options).validate_action(c, _plan(NOW, action), action, now=NOW, ownership=owned)
@@ -463,17 +501,21 @@ def test_many_airflow_regimes_share_the_existing_96_window_bound():
     assert all(row["minutes"] >= 5 for row in rows)
 
 
-def test_live_intent_rejects_an_incompatible_shared_head_range_from_an_old_producer():
-    c, config = compensated(bed=24)
-    c.climate_inputs["zones"][BED].update(low=23, high=25)
+@pytest.mark.parametrize(("bed_target", "reason"), [
+    (22, "zone_equipment_target_superseded"),
+    (24, "zone_equipment_range_incompatible"),
+])
+def test_live_intent_rechecks_shared_head_range_from_an_old_producer(bed_target, reason):
+    c, config = compensated(bed=25)
+    c.climate_inputs["zones"][BED].update(low=bed_target, high=26)
     config["hvac_zone_mappings"][BED]["low"] = "input_number.bed_low"
     config["hvac_zone_mappings"][BED]["high"] = "input_number.bed_high"
     hass = compensated_device(c)
-    hass.states.values["input_number.bed_low"] = FakeState("23")
-    hass.states.values["input_number.bed_high"] = FakeState("25")
+    hass.states.values["input_number.bed_low"] = FakeState(str(bed_target))
+    hass.states.values["input_number.bed_high"] = FakeState("26")
     old_intent = {"mode": "cool", "precondition_target": 21, "target_temperature": 19,
                   "equipment_compensation": True, "zone_intent": evaluate(c, "cool", 21)}
-    assert live_rejection(hass, config, DEFAULT_OPTIONS, old_intent, {}, NOW) == "zone_equipment_range_incompatible"
+    assert live_rejection(hass, config, DEFAULT_OPTIONS, old_intent, {}, NOW) == reason
 
 
 @pytest.mark.parametrize("target", [24, 24.0, "24.0"])
