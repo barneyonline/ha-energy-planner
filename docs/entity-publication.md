@@ -172,7 +172,7 @@ standard sensor metadata, and these planner attributes for new history rows.
 | Planning duration | Duration is the state value in milliseconds |
 | Recovery | Reason, stage, source identity, and recovery milestones. Sample readings and ages are live. |
 | EV charging status | Charging and recovery evidence, including the Charge now deadline. The fallback countdown is live. |
-| Current load forecast | Expected and conservative power, model status, and fallback evidence. Plan snapshot and age fields are live. |
+| Current load forecast | Expected and conservative power, model status, and fallback evidence. Plan snapshot fields, ages, and the recent correction factor are live. |
 
 Refresh timestamps, plan IDs, detailed action and forecast snapshots, and
 refresh telemetry remain available on the live entities. Historical views
@@ -193,17 +193,26 @@ values, recovery, charging, and forecast changes remain available in history.
 
 ### Storage comparison across planner entities
 
-Home Assistant 2026.12.0 recorded 240 synthetic one-minute refreshes with a
-30-refresh load outage, charging and ownership transitions, and an optional
-vehicle profile. The comparison starts with the first five sensor filters in
-place and measures all 27 planner entities. Bytes are the sum of JSON lengths
-for attributes stored once per distinct blob for each entity. SQLite state rows,
-indexes, and free space add to the database size.
+The replay runs in Home Assistant 2026.12.0 and records 240 synthetic one-minute
+refreshes for all 27 planner entities. It covers a 30-refresh load outage,
+charging and ownership transitions, an optional vehicle profile, and changes in
+the recent correction factor with stable rounded forecast values. The reference
+profile applies the original five filters from `c672e2a`. Both profiles run the
+same fixture in separate temporary databases.
+
+```sh
+docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/work:/work/tests \
+  -v "$PWD:/work:ro" -w /work ghcr.io/home-assistant/home-assistant:2026.12.0 \
+  sh -c 'sh scripts/install-test-dependencies.sh && python3 scripts/benchmark_recorder_storage.py'
+```
+
+Bytes are the sum of the JSON lengths of the distinct attribute blobs for each
+entity. SQLite state rows, indexes, and free space add to the database size.
 
 | Entity | State rows | Distinct attribute blobs before → after | Attribute bytes before → after |
 | --- | ---: | ---: | ---: |
-| Recovery | 240 | 240 → 2 | 205,080 → 1,378 |
-| Current load forecast | 240 | 240 → 2 | 152,900 → 991 |
+| Recovery | 240 | 240 → 2 | 205,710 → 1,378 |
+| Current load forecast | 240 | 240 → 2 | 153,530 → 929 |
 | EV charging status | 33 | 32 → 3 | 10,311 → 755 |
 | Current state | 240 | 1 → 1 | 44 → 44 |
 | Next actions | 240 | 1 → 1 | 61 → 61 |
@@ -219,7 +228,7 @@ indexes, and free space add to the database size.
 | Mode | 1 | 1 → 1 | 23 → 23 |
 | Each of the five switches and seven buttons | 1 | 1 → 1 | 2 → 2 |
 
-The three additional filters reduced their combined attribute JSON from 368,291
-to 3,124 bytes. Each entity kept the same row count and state transitions in
+The three additional filters reduced their combined attribute JSON from 369,551
+to 3,062 bytes. Each entity kept the same row count and state transitions in
 the two runs. The comparison uses synthetic data in a disposable database.
 Live disk usage depends on the installation's refresh patterns and retention.

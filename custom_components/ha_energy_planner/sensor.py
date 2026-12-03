@@ -83,81 +83,7 @@ class PlannerSensorDescription(SensorEntityDescription):
 
     value_fn: Callable[[EnergyPlannerCoordinator], Any]
     attrs_fn: Callable[[EnergyPlannerCoordinator], dict[str, Any]] = lambda coordinator: {}
-
-
-SENSORS: tuple[PlannerSensorDescription, ...] = (
-    PlannerSensorDescription(
-        key="recovery", translation_key="recovery",
-        value_fn=lambda coordinator: recovery_details(coordinator, dt_util.utcnow())["summary"],
-        attrs_fn=lambda coordinator: recovery_details(coordinator, dt_util.utcnow()),
-    ),
-    PlannerSensorDescription(
-        key="ev_charging_status", translation_key="ev_charging_status",
-        value_fn=lambda coordinator: _ev_charging_status(coordinator)["summary"],
-        attrs_fn=lambda coordinator: _ev_charging_status(coordinator),
-    ),
-    PlannerSensorDescription(
-        key="mode",
-        translation_key="mode",
-        device_class=SensorDeviceClass.ENUM,
-        options=["review", "recovery", "active"],
-        value_fn=lambda coordinator: _mode_state(coordinator),
-    ),
-    PlannerSensorDescription(
-        key="current_state",
-        translation_key="system_current_state",
-        value_fn=lambda coordinator: _controlled_state_summary(coordinator),
-        attrs_fn=lambda coordinator: _controlled_state_attrs(coordinator),
-    ),
-    PlannerSensorDescription(
-        key="next_actions",
-        translation_key="next_actions",
-        value_fn=lambda coordinator: _next_actions_state(coordinator),
-        attrs_fn=lambda coordinator: _next_actions_attrs(coordinator),
-    ),
-    PlannerSensorDescription(
-        key="load_forecast_coverage_score",
-        translation_key="load_forecast_coverage_score",
-        native_unit_of_measurement="%",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda coordinator: _load_forecast_coverage_score(coordinator),
-        attrs_fn=lambda coordinator: _load_forecast_coverage_attrs(coordinator),
-    ),
-    PlannerSensorDescription(
-        key="decision_summary",
-        translation_key="decision_summary",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda coordinator: _decision_summary_state(coordinator),
-        attrs_fn=lambda coordinator: _decision_summary_attrs(coordinator),
-    ),
-    PlannerSensorDescription(
-        key="plan_health",
-        translation_key="plan_health",
-        device_class=SensorDeviceClass.ENUM,
-        options=["healthy", "degraded", "unsafe"],
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda coordinator: _plan_health_state(coordinator),
-        attrs_fn=lambda coordinator: _plan_health_attrs(coordinator),
-    ),
-    PlannerSensorDescription(
-        key="current_load_forecast",
-        translation_key="current_load_forecast",
-        device_class=SensorDeviceClass.POWER,
-        native_unit_of_measurement=UnitOfPower.KILO_WATT,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda coordinator: _current_load_forecast_value(coordinator),
-        attrs_fn=lambda coordinator: _current_load_forecast_attrs(coordinator),
-    ),
-    PlannerSensorDescription(
-        key="planning_duration",
-        translation_key="planning_duration",
-        device_class=SensorDeviceClass.DURATION,
-        native_unit_of_measurement=UnitOfTime.MILLISECONDS,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda coordinator: _planning_duration_value(coordinator),
-        attrs_fn=lambda coordinator: _planning_duration_attrs(coordinator),
-    ),
-)
+    sensor_type: type[PlannerSensor] | None = None
 
 
 def _mode_state(coordinator: EnergyPlannerCoordinator) -> str:
@@ -183,7 +109,7 @@ async def async_setup_entry(
     """Set up sensors."""
     coordinator: EnergyPlannerCoordinator = entry.runtime_data
     async_add_entities(
-        SENSOR_TYPES.get(description.key, PlannerSensor)(coordinator, description)
+        (description.sensor_type or PlannerSensor)(coordinator, description)
         for description in SENSORS
     )
     if VEHICLES in combined_entry_data(entry):
@@ -307,6 +233,7 @@ class CurrentLoadForecastSensor(PlannerSensor):
     _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
         "valid_at",
         "model_age_hours",
+        "recent_correction_factor",
         "live_source_outage_seconds",
         "fallback_remaining_seconds",
     })
@@ -319,16 +246,87 @@ class PlanningDurationSensor(PlannerSensor):
 
 
 # Home Assistant reads Recorder exclusions from each entity class.
-SENSOR_TYPES: dict[str, type[PlannerSensor]] = {
-    "recovery": RecoverySensor,
-    "ev_charging_status": EVChargingStatusSensor,
-    "current_state": CurrentStateSensor,
-    "next_actions": NextActionsSensor,
-    "decision_summary": DecisionSummarySensor,
-    "plan_health": PlanHealthSensor,
-    "current_load_forecast": CurrentLoadForecastSensor,
-    "planning_duration": PlanningDurationSensor,
-}
+SENSORS: tuple[PlannerSensorDescription, ...] = (
+    PlannerSensorDescription(
+        sensor_type=RecoverySensor,
+        key="recovery", translation_key="recovery",
+        value_fn=lambda coordinator: recovery_details(coordinator, dt_util.utcnow())["summary"],
+        attrs_fn=lambda coordinator: recovery_details(coordinator, dt_util.utcnow()),
+    ),
+    PlannerSensorDescription(
+        sensor_type=EVChargingStatusSensor,
+        key="ev_charging_status", translation_key="ev_charging_status",
+        value_fn=lambda coordinator: _ev_charging_status(coordinator)["summary"],
+        attrs_fn=lambda coordinator: _ev_charging_status(coordinator),
+    ),
+    PlannerSensorDescription(
+        key="mode",
+        translation_key="mode",
+        device_class=SensorDeviceClass.ENUM,
+        options=["review", "recovery", "active"],
+        value_fn=lambda coordinator: _mode_state(coordinator),
+    ),
+    PlannerSensorDescription(
+        sensor_type=CurrentStateSensor,
+        key="current_state",
+        translation_key="system_current_state",
+        value_fn=lambda coordinator: _controlled_state_summary(coordinator),
+        attrs_fn=lambda coordinator: _controlled_state_attrs(coordinator),
+    ),
+    PlannerSensorDescription(
+        sensor_type=NextActionsSensor,
+        key="next_actions",
+        translation_key="next_actions",
+        value_fn=lambda coordinator: _next_actions_state(coordinator),
+        attrs_fn=lambda coordinator: _next_actions_attrs(coordinator),
+    ),
+    PlannerSensorDescription(
+        key="load_forecast_coverage_score",
+        translation_key="load_forecast_coverage_score",
+        native_unit_of_measurement="%",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda coordinator: _load_forecast_coverage_score(coordinator),
+        attrs_fn=lambda coordinator: _load_forecast_coverage_attrs(coordinator),
+    ),
+    PlannerSensorDescription(
+        sensor_type=DecisionSummarySensor,
+        key="decision_summary",
+        translation_key="decision_summary",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda coordinator: _decision_summary_state(coordinator),
+        attrs_fn=lambda coordinator: _decision_summary_attrs(coordinator),
+    ),
+    PlannerSensorDescription(
+        sensor_type=PlanHealthSensor,
+        key="plan_health",
+        translation_key="plan_health",
+        device_class=SensorDeviceClass.ENUM,
+        options=["healthy", "degraded", "unsafe"],
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda coordinator: _plan_health_state(coordinator),
+        attrs_fn=lambda coordinator: _plan_health_attrs(coordinator),
+    ),
+    PlannerSensorDescription(
+        sensor_type=CurrentLoadForecastSensor,
+        key="current_load_forecast",
+        translation_key="current_load_forecast",
+        device_class=SensorDeviceClass.POWER,
+        native_unit_of_measurement=UnitOfPower.KILO_WATT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda coordinator: _current_load_forecast_value(coordinator),
+        attrs_fn=lambda coordinator: _current_load_forecast_attrs(coordinator),
+    ),
+    PlannerSensorDescription(
+        sensor_type=PlanningDurationSensor,
+        key="planning_duration",
+        translation_key="planning_duration",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.MILLISECONDS,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda coordinator: _planning_duration_value(coordinator),
+        attrs_fn=lambda coordinator: _planning_duration_attrs(coordinator),
+    ),
+)
 
 
 def _ev_charging_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
