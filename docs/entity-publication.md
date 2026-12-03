@@ -156,3 +156,79 @@ reads fell from 13,080 to 3,096. Individual unprofiled attribute reads took
 7.377 ms before and 2.863 ms after. The test asserts work counts and published
 values, including expiry. These measurements do not reproduce the reported
 756 ms warning or establish its cause on the live host.
+
+## Recorder history for planner status sensors
+
+The sensors below publish the same live state and bounded attributes for
+dashboards and templates. Home Assistant Recorder stores their state values,
+standard sensor metadata, and these planner attributes for new history rows.
+
+| Sensor | Planner attributes retained in history |
+| --- | --- |
+| Current state | Mode and health |
+| Next actions | Mode, health, and action count |
+| Decision summary | Planned and rejected action counts |
+| Plan health | Plan status, mode, input health, issue count, and bounded issue details |
+| Planning duration | Duration is the state value in milliseconds |
+| Recovery | Reason, stage, source identity, and recovery milestones. Sample readings and ages are live. |
+| EV charging status | Charging and recovery evidence, including the Charge now deadline. The fallback countdown is live. |
+| Current load forecast | Expected and conservative power, model status, and fallback evidence. Plan snapshot fields, ages, and the recent correction factor are live. |
+
+Refresh timestamps, plan IDs, detailed action and forecast snapshots, and
+refresh telemetry remain available on the live entities. Historical views
+have the smaller set of attributes after upgrade. The Plan calendar reads its
+own stored history, and forecast learning and EV charge calibration continue
+reading the configured input entities from Recorder.
+
+Existing Recorder rows follow Home Assistant's configured retention. To reclaim
+disk space sooner, operators can purge history for specific planner entities
+and let Recorder repack the database. A targeted purge removes matching
+state history older than the chosen retention period.
+
+`tests/test_next_actions_publication.py` exercises platform-created sensors
+through Home Assistant's state writer and Recorder's serializer. It verifies
+that changing plan IDs and timestamps leaves the recorded attributes identical,
+live attributes still update, and health transitions, issue details, duration
+values, recovery, charging, and forecast changes remain available in history.
+
+### Storage comparison across planner entities
+
+The replay runs in Home Assistant 2026.12.0 and records 240 synthetic one-minute
+refreshes for all 27 planner entities. It covers a 30-refresh load outage,
+charging and ownership transitions, an optional vehicle profile, and changes in
+the recent correction factor with stable rounded forecast values. The reference
+profile applies the original five filters from `c672e2a`. Both profiles run the
+same fixture in separate temporary databases.
+
+```sh
+docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/work:/work/tests \
+  -v "$PWD:/work:ro" -w /work ghcr.io/home-assistant/home-assistant:2026.12.0 \
+  sh -c 'sh scripts/install-test-dependencies.sh && python3 scripts/benchmark_recorder_storage.py'
+```
+
+Bytes are the sum of the JSON lengths of the distinct attribute blobs for each
+entity. SQLite state rows, indexes, and free space add to the database size.
+
+| Entity | State rows | Distinct attribute blobs before → after | Attribute bytes before → after |
+| --- | ---: | ---: | ---: |
+| Recovery | 240 | 240 → 2 | 205,710 → 1,378 |
+| Current load forecast | 240 | 240 → 2 | 153,530 → 929 |
+| EV charging status | 33 | 32 → 3 | 10,311 → 755 |
+| Current state | 240 | 1 → 1 | 44 → 44 |
+| Next actions | 240 | 1 → 1 | 61 → 61 |
+| Decision summary | 240 | 1 → 1 | 52 → 52 |
+| Plan health | 240 | 1 → 1 | 124 → 124 |
+| Planning duration | 240 | 1 → 1 | 54 → 54 |
+| Armed | 1 | 1 → 1 | 870 → 870 |
+| Climate control active | 3 | 2 → 2 | 145 → 145 |
+| Plan calendar | 3 | 3 → 3 | 461 → 461 |
+| EV vehicle selector | 2 | 1 → 1 | 84 → 84 |
+| Active EV vehicle | 1 | 1 → 1 | 56 → 56 |
+| Load forecast coverage score | 1 | 1 → 1 | 297 → 297 |
+| Mode | 1 | 1 → 1 | 23 → 23 |
+| Each of the five switches and seven buttons | 1 | 1 → 1 | 2 → 2 |
+
+The three additional filters reduced their combined attribute JSON from 369,551
+to 3,062 bytes. The replay verifies that the recorded sequence of state values
+matches for every entity. This comparison uses synthetic data in disposable databases.
+Live disk usage depends on the installation's refresh patterns and retention.

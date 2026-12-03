@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import cProfile
 import json
 import pstats
@@ -13,6 +14,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from homeassistant.components.recorder.db_schema import StateAttributes
+from homeassistant.const import EVENT_STATE_CHANGED
+from homeassistant.core import Event, HomeAssistant
+from recorder_test_helpers import prepare_recorder_entities
 from test_calendar import _action, _plan
 from test_discovery import FakeHass, FakeState
 from test_entity_publication import NOW
@@ -21,8 +26,9 @@ from test_sensor import _coordinator
 from custom_components.ha_energy_planner import enphase_export_limit
 from custom_components.ha_energy_planner import entity as entity_module
 from custom_components.ha_energy_planner import sensor as sensor_module
+from custom_components.ha_energy_planner.const import CONF_HOUSEHOLD_LOAD
 from custom_components.ha_energy_planner.entity import RECORDER_STATE_ATTRIBUTES_TARGET_BYTES
-from custom_components.ha_energy_planner.models import ActionAsset, ActionKind
+from custom_components.ha_energy_planner.models import ActionAsset, ActionKind, InputHealth, Override
 from custom_components.ha_energy_planner.sensor import SENSORS, PlannerSensor
 
 
@@ -87,6 +93,147 @@ def _full_presentation(monkeypatch, *, ai_status="disabled", evidence_characters
                 "plan_fingerprint": fingerprint, "status": "accepted",
                 "accepted": {"outcome": "no_action_needed", "summary": "Synthetic advice"}}]
     return owner
+
+
+def test_planner_sensor_history_omits_live_refresh_evidence(tmp_path, monkeypatch):
+    """Project platform-created states through Home Assistant's Recorder serializer."""
+    owner = _full_presentation(monkeypatch)
+    owner.last_update_success = True
+    owner.entry_data[CONF_HOUSEHOLD_LOAD] = "sensor.home_load"
+    first_sample = NOW - timedelta(seconds=5)
+    owner.store.data["load_source_outage"] = {
+        "entity_id": "sensor.home_load", "started_at": NOW - timedelta(minutes=10),
+        "recovery_first_sample": first_sample, "recovery_stage": "bounded_degraded",
+    }
+    charge_now_deadline = NOW + timedelta(minutes=15)
+    owner.overrides = [Override("manual_ev_charging", "user", charge_now_deadline, "charge_now")]
+    snapshot = owner.store.data["forecast_snapshots"][0]
+    model = snapshot["built_in_load_forecast"]
+    fallback = {"fallback_applied": True, "recovery_stage": "bounded_degraded"}
+    owner._last_decision_context = SimpleNamespace(
+        ev_evidence={"load_fallback": fallback}, ev_charging=False,
+        current_ev_soc_percent=45, ev_target_soc_percent=80,
+    )
+    history_fields = {
+        "current_state": {"mode", "health"},
+        "next_actions": {"mode", "health", "action_count"},
+        "decision_summary": {"planned_action_count", "rejected_action_count"},
+        "plan_health": {"plan_status", "mode", "input_health", "issue_count", "issues"},
+        "planning_duration": set(),
+    }
+    live_only_fields = {
+        "recovery": {
+            "evaluated_at", "source_state", "sampled_at", "sample_age_seconds",
+            "first_sample_age_seconds", "sample_advance_seconds",
+        },
+        "current_load_forecast": {
+            "plan_id", "valid_at", "model_age_hours", "recent_correction_factor", "live_source_outage_seconds",
+            "fallback_remaining_seconds",
+        },
+        "ev_charging_status": {"fallback_remaining_seconds"},
+    }
+
+    async def run():
+        hass = HomeAssistant(str(tmp_path))
+        entry = SimpleNamespace(data={}, runtime_data=owner)
+        added = []
+        await sensor_module.async_setup_entry(hass, entry, added.extend)
+        sensors = {entity.entity_description.key: entity for entity in added}
+
+        def publish(key):
+            entity = sensors[key]
+            entity.async_write_ha_state()
+            state = hass.states.get(entity.entity_id)
+            assert state is not None
+            event = Event(EVENT_STATE_CHANGED, {"new_state": state})
+            return state, StateAttributes.shared_attrs_bytes_from_event(event, None)
+
+        try:
+            await prepare_recorder_entities(hass, added, domain="sensor")
+
+            previous = {}
+            previous_live = {}
+            now = NOW
+            monkeypatch.setattr(sensor_module.dt_util, "utcnow", lambda: now)
+            for i in range(2):
+                now = NOW + timedelta(seconds=i * 30)
+                owner.data.plan_id = f"refresh-{i}"
+                owner.data.created_at = now
+                snapshot.update(plan_id=owner.data.plan_id, created_at=now)
+                model.update(
+                    model_age_hours=i, recent_correction_factor=1.0001 + i / 10_000,
+                    fallback_remaining_seconds=180 - i * 60, live_source_outage_seconds=i * 60,
+                )
+                fallback["fallback_remaining_seconds"] = 180-i*60
+                owner.hass.states.values["sensor.home_load"] = FakeState(
+                    str(i+1), {"unit_of_measurement": "kW", "sampled_at_utc": now-timedelta(seconds=i)},
+                )
+                owner.last_refresh_metadata = {
+                    "completed_at": now, "succeeded": True, "duration_ms": 20 + i,
+                    "exclusive_phases_ms": {"collect_inputs": 10},
+                }
+                for key in history_fields | live_only_fields:
+                    live, recorded = publish(key)
+                    extra = sensors[key].extra_state_attributes
+                    assert all(live.attributes[field] == value for field, value in extra.items())
+                    historical = json.loads(recorded)
+                    if key in history_fields:
+                        assert historical.keys() & extra.keys() == history_fields[key]
+                    else:
+                        assert all(extra[field] is not None for field in live_only_fields[key])
+                        assert historical.keys() & extra.keys() == extra.keys() - live_only_fields[key]
+                    if i == 0:
+                        previous[key] = recorded
+                        previous_live[key] = extra
+                    else:
+                        assert extra != previous_live[key]
+                        assert recorded == previous[key]
+                    if key == "planning_duration":
+                        assert float(live.state) == 20 + i
+                        assert json.loads(recorded)["unit_of_measurement"] == "ms"
+
+            owner.data.input_issues = ["climate_zone_unavailable"]
+            owner.data.health = InputHealth.DEGRADED
+            live, recorded = publish("plan_health")
+            assert live.state == "degraded"
+            assert json.loads(recorded)["issues"][0]["code"] == "climate_zone_unavailable"
+            owner.data.input_issues = []
+            owner.data.health = InputHealth.HEALTHY
+            live, recorded = publish("plan_health")
+            assert live.state == "healthy"
+            assert json.loads(recorded)["issues"] == []
+
+            _, recorded = publish("load_forecast_coverage_score")
+            assert "required_threshold_percent" in json.loads(recorded)
+
+            _, recorded = publish("recovery")
+            assert json.loads(recorded)["first_sample_at"] == first_sample.isoformat()
+            _, recorded = publish("ev_charging_status")
+            assert json.loads(recorded)["charge_now_until"] == charge_now_deadline.isoformat()
+
+            owner.store.data.pop("load_source_outage")
+            owner._load_recovery_pending = True
+            live, recorded = publish("recovery")
+            assert live.state == "Consumption readings accepted; waiting for a healthy plan"
+            assert json.loads(recorded)["reason"] == "waiting_for_plan"
+            assert json.loads(recorded)["load_recovery_pending"] is True
+
+            model.update(first_expected_kw=2.3, first_upper_kw=3.0)
+            live, recorded = publish("current_load_forecast")
+            assert float(live.state) == 2.3
+            assert json.loads(recorded)["conservative_forecast_kw"] == 3.0
+
+            fallback.clear()
+            owner.overrides = []
+            owner._last_decision_context.ev_charging = True
+            live, recorded = publish("ev_charging_status")
+            assert live.state == "Charging"
+            assert json.loads(recorded)["charging_observed"] is True
+            assert json.loads(recorded)["recovery_stage"] == "normal"
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("ai_status", ["disabled", "pending", "accepted"])
