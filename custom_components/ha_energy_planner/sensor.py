@@ -220,6 +220,27 @@ _PLAN_SNAPSHOT_METADATA = frozenset({
 })
 
 
+class RecoverySensor(PlannerSensor):
+    """Record recovery progress and reasons without repeated sample telemetry."""
+
+    _unrecorded_attributes = frozenset({
+        "attributes_truncated",
+        "available_attribute_keys",
+        "evaluated_at",
+        "source_state",
+        "sampled_at",
+        "sample_age_seconds",
+        "first_sample_age_seconds",
+        "sample_advance_seconds",
+    })
+
+
+class EVChargingStatusSensor(PlannerSensor):
+    """Record charging and recovery transitions without the fallback countdown."""
+
+    _unrecorded_attributes = frozenset({"fallback_remaining_seconds"})
+
+
 class CurrentStateSensor(PlannerSensor):
     """Record control summaries with mode and health."""
 
@@ -280,6 +301,17 @@ class PlanHealthSensor(PlannerSensor):
     })
 
 
+class CurrentLoadForecastSensor(PlannerSensor):
+    """Record forecast values and model status without refresh clocks."""
+
+    _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
+        "valid_at",
+        "model_age_hours",
+        "live_source_outage_seconds",
+        "fallback_remaining_seconds",
+    })
+
+
 class PlanningDurationSensor(PlannerSensor):
     """Record the duration value and its standard sensor metadata."""
 
@@ -288,10 +320,13 @@ class PlanningDurationSensor(PlannerSensor):
 
 # Home Assistant reads Recorder exclusions from each entity class.
 SENSOR_TYPES: dict[str, type[PlannerSensor]] = {
+    "recovery": RecoverySensor,
+    "ev_charging_status": EVChargingStatusSensor,
     "current_state": CurrentStateSensor,
     "next_actions": NextActionsSensor,
     "decision_summary": DecisionSummarySensor,
     "plan_health": PlanHealthSensor,
+    "current_load_forecast": CurrentLoadForecastSensor,
     "planning_duration": PlanningDurationSensor,
 }
 
