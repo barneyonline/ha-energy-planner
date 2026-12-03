@@ -17,7 +17,7 @@ import pytest
 from homeassistant.components.recorder.db_schema import StateAttributes
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import Event, HomeAssistant
-from homeassistant.helpers.entity import EntityPlatformState
+from recorder_test_helpers import prepare_recorder_entities
 from test_calendar import _action, _plan
 from test_discovery import FakeHass, FakeState
 from test_entity_publication import NOW
@@ -139,7 +139,6 @@ def test_planner_sensor_history_omits_live_refresh_evidence(tmp_path, monkeypatc
         added = []
         await sensor_module.async_setup_entry(hass, entry, added.extend)
         sensors = {entity.entity_description.key: entity for entity in added}
-        platform = SimpleNamespace(domain="sensor", platform_name="ha_energy_planner", config_entry=None)
 
         def publish(key):
             entity = sensors[key]
@@ -150,13 +149,7 @@ def test_planner_sensor_history_omits_live_refresh_evidence(tmp_path, monkeypatc
             return state, StateAttributes.shared_attrs_bytes_from_event(event, None)
 
         try:
-            for key, entity in sensors.items():
-                entity.entity_description = replace(entity.entity_description, translation_key=None)
-                entity.hass = hass
-                entity.platform = platform
-                entity._platform_state = EntityPlatformState.ADDED
-                entity.entity_id = f"sensor.{key}"
-                await entity.async_internal_added_to_hass()
+            await prepare_recorder_entities(hass, added, domain="sensor")
 
             previous = {}
             previous_live = {}

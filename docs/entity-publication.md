@@ -229,6 +229,6 @@ entity. SQLite state rows, indexes, and free space add to the database size.
 | Each of the five switches and seven buttons | 1 | 1 → 1 | 2 → 2 |
 
 The three additional filters reduced their combined attribute JSON from 369,551
-to 3,062 bytes. Each entity kept the same row count and state transitions in
-the two runs. The comparison uses synthetic data in a disposable database.
+to 3,062 bytes. The replay verifies that the recorded sequence of state values
+matches for every entity. This comparison uses synthetic data in disposable databases.
 Live disk usage depends on the installation's refresh patterns and retention.

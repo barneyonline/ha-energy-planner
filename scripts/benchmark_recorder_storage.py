@@ -12,17 +12,17 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any
 
 from homeassistant import config_entries, loader
 from homeassistant.components.calendar import entity as calendar_entity
 from homeassistant.components.recorder import get_instance
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import Entity, EntityPlatformState
+from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.recorder import async_initialize_recorder
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from pytest import MonkeyPatch
+from recorder_test_helpers import prepare_recorder_entities
 from test_discovery import FakeState
 from test_entity_publication import NOW
 from test_next_actions_publication import _full_presentation
@@ -46,27 +46,20 @@ USAGE_QUERY = """
            COALESCE(SUM(attribute_bytes), 0)
     FROM by_attribute GROUP BY entity_id ORDER BY entity_id
 """
+STATE_QUERY = """
+    SELECT sm.entity_id, s.state FROM states s JOIN states_meta sm USING (metadata_id)
+    ORDER BY sm.entity_id, s.state_id
+"""
 
 
 async def _add_entities(hass: HomeAssistant, entry: SimpleNamespace) -> list[Entity]:
     entities: list[Entity] = []
     for module in (sensor, binary_sensor, switch, button, calendar, select):
-        added: list[Any] = []
+        added: list[Entity] = []
         await module.async_setup_entry(hass, entry, added.extend)
         domain = module.__name__.rsplit(".", 1)[-1]
-        platform = SimpleNamespace(domain=domain, platform_name="ha_energy_planner", config_entry=None)
-        for entity in added:
-            description = getattr(entity, "entity_description", None)
-            if description is None:
-                entity._attr_translation_key = None
-            else:
-                entity.entity_description = replace(description, translation_key=None)
-            entity.hass = hass
-            entity.platform = platform
-            entity._platform_state = EntityPlatformState.ADDED
-            entity.entity_id = f"{domain}.{entity._attr_suggested_object_id}"
-            await entity.async_internal_added_to_hass()
-            entities.append(entity)
+        await prepare_recorder_entities(hass, added, domain=domain)
+        entities.extend(added)
     return entities
 
 
@@ -127,7 +120,7 @@ def _replay(owner: SimpleNamespace, entities: list[Entity], vehicle: dict[str, s
                 entity.async_write_ha_state()
 
 
-async def _measure(directory: str, baseline: bool) -> dict[str, list[int]]:
+async def _measure(directory: str, baseline: bool) -> tuple[dict[str, list[int]], dict[str, list[str | None]]]:
     hass = HomeAssistant(directory)
     try:
         loader.async_setup(hass)
@@ -166,16 +159,23 @@ async def _measure(directory: str, baseline: bool) -> dict[str, list[int]]:
         await hass.async_stop(force=True)
     with closing(sqlite3.connect(Path(directory) / "home-assistant_v2.db")) as db:
         result = {entity_id: values for entity_id, *values in db.execute(USAGE_QUERY)}
+        state_rows: dict[str, list[str | None]] = {}
+        for entity_id, state in db.execute(STATE_QUERY):
+            state_rows.setdefault(entity_id, []).append(state)
     assert result.keys() == {entity.entity_id for entity in entities}
-    return result
+    return result, state_rows
 
 
 def main() -> None:
     """Report per-entity state rows, state changes, distinct blobs and JSON bytes."""
     results = {}
+    state_rows = {}
     for label, baseline in (("first_five_filters", True), ("all_filters", False)):
         with TemporaryDirectory() as directory:
-            results[label] = asyncio.run(asyncio.wait_for(_measure(directory, baseline), timeout=60))
+            measurement = asyncio.run(asyncio.wait_for(_measure(directory, baseline), timeout=60))
+            results[label], state_rows[label] = measurement
+    for entity_id, expected in state_rows["first_five_filters"].items():
+        assert state_rows["all_filters"].get(entity_id) == expected, f"Recorded state rows differ for {entity_id}"
     print(json.dumps({
         "columns": ["state_rows", "state_changes", "distinct_attribute_blobs", "attribute_json_bytes"],
         "refreshes": REFRESHES, "results": results,
