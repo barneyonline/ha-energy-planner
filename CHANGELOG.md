@@ -12,8 +12,30 @@
 
 ### 🐛 Bug fixes
 
-- Allow Daikin cooling preconditioning when different zone targets fit within the shared head's temperature range, while preserving each room's target and cooling equipment offset.
-- Keep cooling the remaining Daikin zone when a delayed setpoint adjustment arrives for a zone that has already finished.
+- None
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- None
+
+## 1.7.2 - 2026-12-03
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Allow Daikin cooling preconditioning when different zone targets fit within the shared head's temperature range, while preserving each room's target and cooling equipment offset. ([#205](https://github.com/barneyonline/ha-energy-planner/pull/205))
+- Keep cooling the remaining Daikin zone when a delayed setpoint adjustment arrives for a zone that has already finished. ([#205](https://github.com/barneyonline/ha-energy-planner/pull/205))
 
 ### 🔧 Improvements
 
