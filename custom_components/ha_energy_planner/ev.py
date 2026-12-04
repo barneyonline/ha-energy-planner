@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from math import ceil, isfinite
 from typing import Any
 
+from .export_limit_policy import capped_export
 from .planning_grid import slot_end, slot_hours
 
 EV_CHARGE_CALIBRATION_MODEL_VERSION = 1
@@ -638,13 +639,17 @@ class ChargeEconomics:
     import_price: float | None
     export_price: float
     surplus_kw: float
+    export_limit_kw: float | None = None
 
     @classmethod
-    def from_slot(cls, slot: Any) -> ChargeEconomics:
+    def from_slot(cls, slot: Any, export_limit_kw: float | None = None) -> ChargeEconomics:
         import_price = _float_or_none(getattr(slot, "import_price", None))
         if import_price is None:
             return cls(None, 0.0, 0.0)
-        return cls(import_price, _float_or_none(getattr(slot, "export_price", None)) or 0.0, _solar_surplus_kw(slot))
+        return cls(
+            import_price, _float_or_none(getattr(slot, "export_price", None)) or 0.0,
+            _solar_surplus_kw(slot), export_limit_kw,
+        )
 
     def components(self, charge_kw: float) -> tuple[float | None, float, float]:
         if charge_kw <= 0:
@@ -653,7 +658,12 @@ class ChargeEconomics:
             return None, 0.0, round(charge_kw, 6)
         solar_kw = min(charge_kw, self.surplus_kw)
         grid_kw = max(charge_kw - solar_kw, 0.0)
-        effective_price = ((solar_kw * self.export_price) + (grid_kw * self.import_price)) / charge_kw
+        displaced_export_kw = solar_kw
+        if self.export_limit_kw is not None:
+            displaced_export_kw = capped_export(self.surplus_kw, self.export_limit_kw) - capped_export(
+                self.surplus_kw - solar_kw, self.export_limit_kw,
+            )
+        effective_price = (displaced_export_kw * self.export_price + grid_kw * self.import_price) / charge_kw
         return round(effective_price, 6), round(solar_kw, 6), round(grid_kw, 6)
 
 

@@ -1767,6 +1767,35 @@ def test_decision_summary_preserves_climate_blockers_and_restore_targets() -> No
     assert climate["pending_restore"]["zone_states"]["climate.zone"]["target_temperature"] == 20
 
 
+def test_decision_summary_keeps_issued_ev_start_after_replan() -> None:
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    comparison = {
+        "decision": "start_now", "reason": "ev_start_clear_saving",
+        "start_now": {"start": now.isoformat(), "estimated_cost": 0.1},
+        "wait": {"start": (now + timedelta(minutes=30)).isoformat(), "estimated_cost": 0.2},
+    }
+    action = PlanAction(
+        "ev", "plan-1", now, now + timedelta(minutes=5), ActionAsset.EV, ActionKind.EV_SCHEDULE,
+        {"charging_required_now": True, "start_comparison": comparison}, [], [], None, 1.0,
+    )
+    issued = {
+        "asset": "ev", "attempted_at": now.isoformat(), "result": "applied", "reason": "charging_started",
+        "command_sent": True, "desired_state": action.desired_state,
+    }
+    coordinator = _coordinator(_plan(actions=[action]), store_data={"execution_audit": [
+        issued, {**issued, "command_sent": False}, {**issued, "desired_state": None},
+        {**issued, "desired_state": {"charging_required_now": False}}, {"asset": "enphase_export_limit"},
+    ]})
+    attrs = sensor_module._decision_summary_attrs(coordinator)
+    assert attrs["ev_start_comparison"] == comparison
+    coordinator.data = _plan()
+    replanned = sensor_module._decision_summary_attrs(coordinator)
+    assert replanned["ev_start_comparison"] == {}
+    assert replanned["ev_last_start_dispatch"] == {
+        "attempted_at": now.isoformat(), "result": "applied", "reason": "charging_started", "comparison": comparison,
+    }
+
+
 def test_clock_dependent_status_exposes_stalled_planning_without_new_plan(monkeypatch):
     plan = _plan()
     coordinator = _coordinator(plan, entry_data={"daikin_climate_entity": "climate.main"},

@@ -8,7 +8,7 @@
     {"at": "2026-09-05T00:05:00+00:00", "soc": 40, "prices": [0.1, 0.1, 1.0, 1.0], "offsets": [0, 5], "charging": true, "commands": ["turn_on"]},
     {"at": "2026-09-05T00:10:00+00:00", "soc": 45, "prices": [0.9, 0.8, 0.1, 0.1], "offsets": [0], "charging": true, "commands": []},
     {"at": "2026-09-05T00:15:00+00:00", "soc": 45, "prices": [0.9, 0.8, 0.1, 0.1], "manual_stop": true, "offsets": [0], "charging": false, "commands": ["turn_off"]},
-    {"at": "2026-09-05T00:20:00+00:00", "soc": 45, "prices": [0.1, 0.1, 0.8, 0.9], "offsets": [0], "charging": true, "commands": ["turn_on"]},
+    {"at": "2026-09-05T00:20:00+00:00", "soc": 45, "prices": [0.1, 0.11, 0.8, 0.9], "offsets": [0], "charging": true, "commands": ["turn_on"]},
     {"at": "2026-09-05T00:25:00+00:00", "soc": 46, "prices": [null, null, null, null], "health": "unsafe", "offsets": [], "charging": false, "commands": ["turn_off"]},
     {"at": "2026-09-05T00:30:00+00:00", "soc": 46, "prices": [0.2, 0.1, 0.3, 0.4], "offsets": [5], "charging": false, "commands": []},
     {"at": "2026-09-05T00:35:00+00:00", "soc": 46, "prices": [0.1, 0.3, 0.4, 0.5], "offsets": [0], "charging": true, "commands": ["turn_on"]},

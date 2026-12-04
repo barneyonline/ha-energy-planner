@@ -466,6 +466,20 @@ def _ev_charging_event(
                  if start <= datetime.fromisoformat(intervals.get(instant, {}).get("interval_start", instant)) < end]
         if rates:
             charging_details[0] = f"Physical limit: {min(rates):g}-{max(rates):g} kW; modelled average: {rate_text}"
+    comparison = action.desired_state.get("start_comparison")
+    if isinstance(comparison, dict):
+        for key, label in (("start_now", "Start now"), ("wait", "Wait")):
+            candidate = comparison.get(key)
+            if candidate is None:
+                charging_details.append(f"{label}: no schedule validated")
+                continue
+            begins = _local_datetime_text(datetime.fromisoformat(candidate["start"]))
+            finish = candidate["conservative_completion"]
+            outcome = (f"finish {_local_datetime_text(datetime.fromisoformat(finish))}" if finish
+                       else f"projected SOC {candidate['projected_soc']:g}%")
+            charging_details.append(
+                f"{label}: start {begins}, {outcome}, estimated cost {candidate['estimated_cost']:.4f}"
+            )
     _append_description_section(description_lines, "Charging", charging_details)
     _append_description_section(
         description_lines,

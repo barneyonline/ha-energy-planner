@@ -377,6 +377,11 @@ def assumed_zero_export(context: DecisionContext, at: datetime) -> bool:
     return assumed_export_limit_watts(context, at) == 0
 
 
+def capped_export(surplus: float, limit: float | None) -> float:
+    """Calculate export after a cap expressed in the same units as surplus."""
+    return surplus if limit is None else min(surplus, limit)
+
+
 def area_safe(plan: Any) -> bool:
     """Read additive area evidence without making legacy plan health optimistic."""
     return getattr(plan, "control_area_health", {}).get(EXPORT_ASSET, {}).get("ready") is True

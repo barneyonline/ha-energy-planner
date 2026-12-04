@@ -16,6 +16,7 @@ from typing import Any, NotRequired, TypedDict
 from .ev import ChargeEconomics, EVChargeAllocation, EVChargeSchedule
 from .ev_policy import finite, strategy
 from .ev_runtime import timestamp
+from .export_limit_policy import assumed_export_limit_watts, capped_export
 from .models import DecisionContext
 from .planning_grid import slot_end as interval_end
 
@@ -25,10 +26,27 @@ _SOC_BAND_STARTS = _SOC_BAND_BOUNDARIES[:-1]
 _SOC_BANDS = tuple((end, str(start)) for start, end in zip(_SOC_BAND_STARTS, _SOC_BAND_BOUNDARIES[1:], strict=True))
 
 
+class StartCandidate(TypedDict):
+    start: str
+    conservative_completion: str | None
+    estimated_cost: float
+    projected_soc: float
+
+
+class StartComparison(TypedDict):
+    decision: str
+    reason: str
+    start_now: StartCandidate | None
+    wait: StartCandidate | None
+    start_now_saving_min: float | None
+    start_now_saving_max: float | None
+
+
 class EVDecisionEvidence(TypedDict):
     """Version-independent factual evidence shared by actions and presentation."""
 
     cost_estimates_degraded: NotRequired[bool]
+    start_comparison: NotRequired[StartComparison]
     strategy: str
     search_status: str
     candidate_evaluations: int
@@ -82,6 +100,7 @@ class Simulation:
     schedule: EVChargeSchedule
     powers: dict[int, float]
     cost: float
+    scenario_costs: tuple[float, ...]
     carbon: float
     extra: float
     completion: datetime | None
@@ -91,6 +110,27 @@ class Simulation:
     battery_reason: str
     daylight_energy: float
     dwell_violations: int
+
+
+def _start_candidate(result: Simulation | None, slots: Mapping[int, ChargeSlot]) -> StartCandidate | None:
+    if result is None:
+        return None
+    return {
+        "start": slots[next(iter(result.powers))].start.isoformat(),
+        "conservative_completion": result.completion.isoformat() if result.completion else None,
+        "estimated_cost": round(result.cost, 4),
+        "projected_soc": round(result.schedule.scheduled_soc_percent, 3),
+    }
+
+
+def _paired_start_savings(now: Simulation | None, wait: Simulation | None) -> list[float]:
+    """Compare costs using the same battery assumptions for both schedules."""
+    if now is None or wait is None or now.schedule.infeasible or wait.schedule.infeasible:
+        return []
+    return [
+        round(later_cost - now_cost, 4)
+        for now_cost, later_cost in zip(now.scenario_costs, wait.scenario_costs, strict=True)
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +223,8 @@ def _battery_simulator(
     options: Mapping[str, Any],
     interval: timedelta,
     scenario: str | None = None,
+    *,
+    export_limits: Mapping[datetime, float | None] | None = None,
 ) -> Callable[[Mapping[int, float]], tuple[float, float, str]]:
     """Prepare invariant forecast data once for one synchronous search."""
     capacity = finite(options.get("battery_usable_capacity_kwh")) or 0.0
@@ -219,13 +261,15 @@ def _battery_simulator(
         net = (
             float(slot.baseline_load_forecast_kw or 0) + slot.projected_hvac_load_kw - float(slot.pv_forecast_kw or 0)
         ) * hours
+        export_limit = (export_limits or {}).get(slot.valid_at)
         rows.append((index, net, charge_limit * hours, discharge_limit * hours,
-                     float(slot.import_price or 0), float(slot.export_price or 0)))
+                     float(slot.import_price or 0), float(slot.export_price or 0),
+                     export_limit * hours if export_limit is not None else None))
 
     def simulate(energy: Mapping[int, float]) -> tuple[float, float, str]:
         current_stored = stored
         cost = 0.0
-        for index, base_net, charge_cap, discharge_cap, import_price, export_price in rows:
+        for index, base_net, charge_cap, discharge_cap, import_price, export_price, export_cap in rows:
             net = base_net + energy.get(index, 0.0)
             if net < 0:
                 charged = min(-net, charge_cap, max(capacity - current_stored, 0) / efficiency)
@@ -235,6 +279,8 @@ def _battery_simulator(
                 discharged = min(net, discharge_cap, max(current_stored - floor, 0) * efficiency)
                 current_stored -= discharged / efficiency
                 net -= discharged
+            if net < 0 and export_cap is not None:
+                net = -capped_export(-net, export_cap)
             cost += net * (import_price if net >= 0 else export_price)
         return cost - max(current_stored - floor, 0) * terminal_value, terminal_value, "observed_profile_simulation"
 
@@ -282,6 +328,11 @@ def optimise_ev(
     forecast_missing = False
     covered_until = context.created_at
     unknown_carbon = max((finite(s.carbon_intensity_g_per_kwh) or 0 for s in context.slots), default=0)
+    export_limits = {
+        slot.valid_at: watts / 1000
+        for slot in context.slots
+        if (watts := assumed_export_limit_watts(context, slot.valid_at)) is not None
+    } if context.export_limit else {}
     for index, source in enumerate(context.slots):
         start = max(source.valid_at, context.created_at)
         end = min(interval_end(source, interval.total_seconds() / 60), ready_by)
@@ -326,26 +377,32 @@ def optimise_ev(
             slots.append(ChargeSlot(
                 index, start, end, power, price, price <= normal_limit, daylight,
                 (end - start).total_seconds() / 3600,
-                max(intensity if intensity is not None else unknown_carbon, 0), ChargeEconomics.from_slot(source),
+                max(intensity if intensity is not None else unknown_carbon, 0),
+                ChargeEconomics.from_slot(source, export_limits.get(source.valid_at)),
             ))
     forecast_missing |= covered_until < ready_by
     by_index = {slot.index: slot for slot in slots}
-    battery_simulate = _battery_simulator(context, options, interval)
+    compare_start = (
+        context.ev_charging is False and current_soc < target and not force_current
+        and 0 in by_index and by_index[0].start == context.created_at
+        and not context.ev_evidence.get("load_fallback", {}).get("fallback_applied")
+        and not context.ev_evidence.get("vehicle_suspended")
+        and not any(override.kind == "manual_ev_charging" for override in context.active_overrides)
+    )
+    battery_simulate = _battery_simulator(context, options, interval, export_limits=export_limits)
     baseline, terminal_value, battery_reason = battery_simulate({})
     scenarios: list[tuple[Callable[[Mapping[int, float]], tuple[float, float, str]], float]] = []
-    if (
-        battery_reason == "battery_profile_or_model_unavailable"
-        and context.current_enphase_profile
-        and (context.enphase_self_consumption_profile or context.enphase_full_backup_profile)
-    ):
+    battery_present = context.current_battery_soc_percent is not None or bool(context.current_enphase_profile)
+    if battery_reason == "battery_profile_or_model_unavailable" and context.current_enphase_profile:
         for mode in ("self_consumption", "backup"):
-            scenario_simulate = _battery_simulator(context, options, interval, mode)
+            scenario_simulate = _battery_simulator(context, options, interval, mode, export_limits=export_limits)
             scenario_baseline, scenario_terminal, reason = scenario_simulate({})
             if reason == "observed_profile_simulation":
                 scenarios.append((scenario_simulate, scenario_baseline))
                 terminal_value = scenario_terminal
         if scenarios:
             battery_reason = "uncertain_profile_conservative_scenarios"
+    grid_sensitivity = battery_present and not scenarios and battery_reason != "observed_profile_simulation"
 
     evaluations = 0
     results: list[Simulation] = []
@@ -389,7 +446,7 @@ def optimise_ev(
         soc, expected_soc = current_soc, current_soc
         powers: dict[int, float] = {}
         energies: dict[int, float] = {}
-        cost = carbon = extra = daylight_energy = 0.0
+        cost = grid_cost = carbon = extra = daylight_energy = 0.0
         completion = expected_completion = context.created_at if soc >= target else None
         transitions = 0
         previous_active = context.ev_charging is True
@@ -459,6 +516,8 @@ def optimise_ev(
                 expected_energy / expected_hours if expected_hours else 0,
             )
             cost += expected_energy * (expected_effective if expected_effective is not None else item.import_price)
+            if grid_sensitivity:
+                grid_cost += expected_energy * item.import_price
             carbon += expected_grid * expected_hours * item.carbon_intensity
             if item.daylight:
                 daylight_energy += energy
@@ -475,14 +534,14 @@ def optimise_ev(
         if battery_reason == "observed_profile_simulation":
             total, _, _ = battery_simulate(energies)
             cost = total - baseline
+            scenario_costs: tuple[float, ...] = (cost,)
         elif scenarios:
-            cost = max(
-                cost,
-                *(
-                    scenario_simulate(energies)[0] - scenario_baseline
-                    for scenario_simulate, scenario_baseline in scenarios
-                ),
+            scenario_costs = (
+                cost, *(simulate_battery(energies)[0] - before for simulate_battery, before in scenarios),
             )
+            cost = max(scenario_costs)
+        else:
+            scenario_costs = (cost, grid_cost) if grid_sensitivity else (cost,)
 
         schedule = EVChargeSchedule(
             [], target, soc, max(target - current_soc, 0), soc < target - 1e-6, "bounded_ev_schedule"
@@ -491,6 +550,7 @@ def optimise_ev(
             schedule,
             powers,
             cost,
+            scenario_costs,
             carbon,
             extra,
             completion,
@@ -570,20 +630,35 @@ def optimise_ev(
                     solar_following[item.index] = power
             add(solar_following)
 
-    add({})
-    normal = [s for s in slots if s.normal_price]
-    generate(normal)
-    # A fragmented seed can exceed the action limit while a normal-price
-    # contiguous window is feasible. Search those windows before authorizing
-    # emergency spending, including when the buffer would favour premium slots.
-    if not continuous and not any(not r.schedule.infeasible for r in results):
-        for offset, first in enumerate(normal):
+    def contiguous_seeds(eligible: list[ChargeSlot], *, buffered_wait: bool = False) -> None:
+        for offset, first in enumerate(eligible):
+            if evaluations >= MAX_EVALUATIONS:
+                return
             run = [first]
-            for item in normal[offset + 1:]:
+            for item in eligible[offset + 1:]:
                 if item.start > run[-1].end + timedelta(seconds=1):
                     break
                 run.append(item)
-            add({item.index: item.power_kw for item in run})
+            candidate = add({item.index: item.power_kw for item in run})
+            if (buffered_wait and candidate and candidate.completion and candidate.completion <= buffered_deadline
+                    and candidate.dwell_violations == 0):
+                return
+
+    add({})
+    normal = [s for s in slots if s.normal_price]
+    generate(normal)
+    if compare_start and not continuous and normal and normal[0].index == 0:
+        later = normal[1:]
+        generate(later)
+        cheapest_later = sorted(later, key=lambda s: (s.economics.components(s.power_kw)[0], s.start))
+        add(fill([normal[0], *cheapest_later]))
+        # A later contiguous window can protect the buffer and dwell when
+        # fragmented seeds cannot.
+        if not any(0 not in r.powers and r.completion and r.completion <= buffered_deadline
+                   and r.dwell_violations == 0 for r in results):
+            contiguous_seeds(later, buffered_wait=True)
+    if not continuous and not any(not r.schedule.infeasible for r in results):
+        contiguous_seeds(normal)
     normal_feasible = any(not r.schedule.infeasible for r in results)
     normal_capacity_soc = current_soc
     for item in normal:
@@ -626,13 +701,14 @@ def optimise_ev(
             result.completion or ready_by,
         )
 
-    if selected_strategy in {"split", "adaptive"} and results:
-        seed = min(results, key=rank)
+    def refine(seed: Simulation, eligible: list[ChargeSlot], limit: int) -> None:
         for _ in range(4):
             before = seed
             for source_index in sorted(seed.powers):
-                for destination in slots:
-                    if destination.index in seed.powers or evaluations >= MAX_EVALUATIONS:
+                for destination in eligible:
+                    if evaluations >= limit:
+                        return
+                    if destination.index in seed.powers:
                         continue
                     if source_index not in seed.powers:
                         break
@@ -651,17 +727,24 @@ def optimise_ev(
                         seed = refined
             indices = sorted(seed.powers)
             if len(indices) > 1:
-                for destination in slots:
+                for destination in eligible:
+                    if evaluations >= limit:
+                        return
                     shifted = {destination.index + i - indices[0]: power for i, power in seed.powers.items()}
                     if any(i not in by_index for i in shifted):
                         continue
                     refined = add(shifted)
                     if refined is not None and rank(refined) < rank(seed):
                         seed = refined
-                    if evaluations >= MAX_EVALUATIONS:
-                        break
-            if seed is before or evaluations >= MAX_EVALUATIONS:
+            if seed is before or evaluations >= limit:
                 break
+
+    if selected_strategy in {"split", "adaptive"}:
+        if compare_start:
+            wait_seed = min((r for r in results if r.powers and 0 not in r.powers), key=rank, default=None)
+            if wait_seed is not None:
+                refine(wait_seed, [s for s in slots if s.index != 0], MAX_EVALUATIONS // 4)
+        refine(min(results, key=rank), slots, MAX_EVALUATIONS)
     best = min(results, key=rank)
     # Carbon uses the existing normalized cost/emission preference within the
     # same feasibility, buffer, and dwell class. Daylight is a tie-breaker,
@@ -704,6 +787,59 @@ def optimise_ev(
             if stable:
                 best = min(stable, key=rank)
                 retained_reason = "minimum_dwell_active"
+    start_comparison: StartComparison | None = None
+    if compare_start:
+        now_candidate = min((r for r in results if 0 in r.powers), key=rank, default=None)
+        wait_candidate = min((r for r in results if r.powers and 0 not in r.powers), key=rank, default=None)
+        savings = _paired_start_savings(now_candidate, wait_candidate)
+        wait_buffered = bool(wait_candidate and not wait_candidate.schedule.infeasible
+                             and wait_candidate.completion and wait_candidate.completion <= buffered_deadline)
+        start_policy_tie = bool(
+            now_candidate and wait_candidate and savings and min(savings) == max(savings) == 0
+            and ((carbon_weight > 0 and now_candidate.carbon < wait_candidate.carbon)
+                 or (daylight_enabled and now_candidate.daylight_energy > wait_candidate.daylight_energy))
+        )
+        if (0 in best.powers and now_candidate is not None and wait_candidate is not None
+                and wait_buffered and rank(wait_candidate)[:4] <= rank(best)[:4] and savings):
+            if min(savings) <= 0 and not start_policy_tie:
+                best = wait_candidate
+                retained_reason = "deferred_idle_start"
+            elif best is not now_candidate and min(_paired_start_savings(best, wait_candidate), default=0) <= 0:
+                # Authorize the economical start using the schedule that
+                # demonstrated it, even if a prior schedule also started now.
+                best = now_candidate
+                retained_reason = "idle_start_candidate_validated"
+        if 0 in best.powers:
+            if wait_candidate is None or wait_candidate.schedule.infeasible:
+                start_reason = "ev_wait_schedule_unvalidated"
+            elif not wait_buffered:
+                start_reason = "ev_wait_misses_readiness_buffer"
+            elif wait_candidate.dwell_violations > best.dwell_violations:
+                start_reason = "ev_start_respects_dwell"
+            elif start_policy_tie:
+                start_reason = "ev_start_preferred_by_policy"
+            else:
+                start_reason = "ev_start_clear_saving"
+        elif retained_reason not in {"candidate_selected", "deferred_idle_start"}:
+            start_reason = retained_reason
+        elif not savings or (now_candidate is not None and rank(best)[:4] < rank(now_candidate)[:4]):
+            start_reason = "ev_wait_preferred_by_constraints"
+        elif max(savings) < 0:
+            start_reason = "ev_wait_lower_cost"
+        elif min(savings) <= 0 < max(savings):
+            start_reason = "ev_wait_saving_uncertain"
+        elif min(savings) > 0:
+            start_reason = "ev_wait_preferred_by_policy"
+        else:
+            start_reason = "ev_wait_no_clear_start_saving"
+        start_comparison = {
+            "decision": "start_now" if 0 in best.powers else "wait",
+            "reason": start_reason,
+            "start_now": _start_candidate(now_candidate, by_index),
+            "wait": _start_candidate(wait_candidate, by_index),
+            "start_now_saving_min": min(savings, default=None),
+            "start_now_saving_max": max(savings, default=None),
+        }
     capacity_soc = current_soc
     for item in slots:
         capacity_soc, _, _ = _charge_interval(
@@ -748,7 +884,7 @@ def optimise_ev(
         if continuous and not best.schedule.infeasible
         else status
     )
-    return best.schedule, {
+    evidence: EVDecisionEvidence = {
         "strategy": selected_strategy,
         "search_status": status,
         "candidate_evaluations": evaluations,
@@ -789,3 +925,6 @@ def optimise_ev(
             for index, allocation in zip(best.powers, best.schedule.allocations, strict=True)
         },
     }
+    if start_comparison is not None:
+        evidence["start_comparison"] = start_comparison
+    return best.schedule, evidence

@@ -24,6 +24,21 @@ candidate. It does not claim a globally cheapest solution. Diagnostics distingui
 valid schedules, provable capacity/price shortfall, incomplete forecast coverage,
 and search that did not find a feasible schedule.
 
+### Starting an idle charger
+
+When an automatic start is eligible, the optimiser deliberately evaluates a
+schedule that skips the current interval. It compares both schedules using
+conservative delivery and the same charging limits. If the later schedule meets
+the readiness buffer and respects dwell, the planner can defer a new start whose
+saving is zero, negative, or depends on uncertain energy sourcing. An immediate
+start may still be needed to protect readiness or minimum run and pause durations.
+Manual charging and the opportunistic low-price policy keep their precedence.
+
+Decision summary and the EV calendar show the two candidate start times,
+conservative finishes and estimated costs when available. The Decision summary
+also exposes the latest issued economic-start comparison from the bounded
+execution audit, including its timestamp and outcome.
+
 Available EV power is calculated from the grid-import limit, conservative solar
 and household-load forecasts, and committed HVAC demand. A start/stop charger must
 fit at its full configured rate. Battery discharge is never assumed to create safe
@@ -113,13 +128,24 @@ Terminal usable energy is valued using the median nonnegative import price in th
 last three known forecast hours, adjusted for discharge efficiency. No value is
 invented for forecasts outside the available horizon. Missing or opaque battery
 behaviour is identified in diagnostics; opaque profiles use conservative self-consumption
-and backup scenarios where those models are supported. Existing Enphase profile authority and
-recovery rules remain unchanged. All reported savings are modelled estimates.
+and backup scenarios where those models are supported. With a known battery and
+incomplete modelling inputs, the idle-start comparison also checks sensitivity
+to paying the import tariff for the EV's energy. These scenarios estimate cost
+and do not create extra charging headroom.
+
+Solar uses the same projected export cap as the whole-home cost estimate. Only
+an actual reduction in modelled grid export earns a credit for avoiding a
+negative feed-in tariff. Solar that would otherwise be curtailed has zero export
+opportunity cost. Solar that could charge the home battery still has the storage
+value modelled above. Existing Enphase profile authority and recovery rules
+remain unchanged. All reported savings are modelled estimates.
 
 A retained feasible schedule is changed economically only when savings meet both
 the default absolute threshold of 0.50 tariff-currency units and the 5% relative
-threshold. Adaptive mode also uses a default 15-minute dwell. Safety, price limits,
-and readiness take precedence over economic stability.
+threshold. Before an idle charger starts, deferral can supersede a retained
+immediate start if a later schedule meets the buffer and the comparison finds no
+clear saving from starting. Adaptive mode also uses a default 15-minute dwell.
+Safety, price limits, and readiness take precedence over economic stability.
 
 ## Price policy and session budget
 

@@ -2465,6 +2465,11 @@ def test_startup_recovery_notification_is_deduplicated_and_dismissed() -> None:
 
 def test_executor_preserves_first_ev_pre_takeover_state() -> None:
     now = datetime.now(UTC)
+    comparison = {
+        "decision": "start_now", "reason": "ev_start_clear_saving",
+        "start_now": {"start": now.isoformat(), "estimated_cost": 0.10},
+        "wait": {"start": (now + timedelta(minutes=5)).isoformat(), "estimated_cost": 0.20},
+    }
     action = PlanAction(
         action_id="ev",
         plan_id="plan-1",
@@ -2472,7 +2477,7 @@ def test_executor_preserves_first_ev_pre_takeover_state() -> None:
         execute_not_after=now + timedelta(minutes=1),
         asset=ActionAsset.EV,
         kind=ActionKind.EV_START,
-        desired_state={},
+        desired_state={"charging_required_now": True, "start_comparison": comparison},
         hard_constraints=[],
         reason_codes=[],
         expected_cost_delta=None,
@@ -2521,6 +2526,9 @@ def test_executor_preserves_first_ev_pre_takeover_state() -> None:
 
     assert store.data["ownership"]["ev_smart_charging_state"][CONF_EV_CHARGER] == "off"
     assert hass.states.values["input_boolean.ev_start"] == "on"
+    dispatched = store.data["outcomes"][0]
+    assert dispatched.command_sent is True
+    assert dispatched.desired_state["start_comparison"] == comparison
 
 
 def test_executor_rate_limits_repeated_device_command() -> None:
