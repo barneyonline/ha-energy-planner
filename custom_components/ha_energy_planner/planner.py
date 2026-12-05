@@ -35,10 +35,16 @@ from .const import (
     HVAC_DRY_RELEASE_DURING_OFF_START,
     HVAC_DRY_ZONE_TARGETS_ABSENT,
 )
-from .ev import allocate_least_cost_charging, effective_ev_soc_per_kwh
+from .ev import EVStartAuthorization, allocate_least_cost_charging, effective_ev_soc_per_kwh
 from .ev_optimization import optimise_ev
-from .ev_policy import strategy
-from .export_limit_policy import EXPORT_ASSET, assumed_export_limit_watts, build_actions, curtailment_preview
+from .ev_policy import EV_CONTROL_STILL_ON, EV_CURRENT_EXPORT_PROJECTION, strategy
+from .export_limit_policy import (
+    EXPORT_ASSET,
+    assumed_export_limit_watts,
+    build_actions,
+    capped_export,
+    curtailment_preview,
+)
 from .hvac_cycle import cycle_active
 from .models import (
     ActionAsset,
@@ -386,7 +392,7 @@ class DryRunPlanner:
             )
             continuous_charging = strategy(self.options) == "continuous"
             daylight_lowest_cost_enabled = bool(self.options.get(CONF_EV_DAYLIGHT_LOWEST_COST_CHARGING_ENABLED, False))
-            continue_current_charging = continuous_charging and context.ev_charging is True
+            continue_current_charging = continuous_charging and context.ev_charging_for_planning is True
             available_charge_hours = max((ready_by - earliest_start).total_seconds() / 3600, 0.0)
             if (
                 current_slot is not None
@@ -511,6 +517,16 @@ class DryRunPlanner:
                 charging_reason = "ev_vehicle_suspended"
                 if current_slot is not None:
                     current_slot.projected_ev_load_kw = 0.0
+            start_comparison = optimization_evidence.pop("start_comparison", None)
+            regular_charging = manual_ev is None and fallback is None and not preconditioning_required_now
+            if not regular_charging or context.ev_evidence.get("vehicle_suspended"):
+                start_comparison = None
+            ev_constraints = ["ready_by", "charger_connected"]
+            if regular_charging and charging_required_now and not low_price_charge:
+                if schedule.start_authorization is EVStartAuthorization.CURRENT_EXPORT_REQUIRED:
+                    ev_constraints.append(EV_CURRENT_EXPORT_PROJECTION)
+                elif schedule.start_authorization is EVStartAuthorization.CONTINUATION_ONLY:
+                    ev_constraints.append(EV_CONTROL_STILL_ON)
             projected_load_kw_now = (
                 max(float(current_slot.projected_ev_load_kw), 0.0)
                 if charging_required_now and current_slot is not None
@@ -526,6 +542,7 @@ class DryRunPlanner:
                     kind=ActionKind.EV_SCHEDULE,
                     desired_state={
                         "charging_required_now": charging_required_now,
+                        **({"start_comparison": start_comparison} if start_comparison is not None else {}),
                         **({"charge_now_until": manual_ev.expires_at.isoformat()}
                            if manual_ev is not None and manual_ev.reason == "charge_now"
                            and manual_ev.expires_at is not None else {}),
@@ -601,7 +618,7 @@ class DryRunPlanner:
                         ],
                         "infeasible": schedule.infeasible or target_infeasible,
                     },
-                    hard_constraints=["ready_by", "charger_connected"],
+                    hard_constraints=ev_constraints,
                     reason_codes=list(
                         dict.fromkeys(
                             [
@@ -792,7 +809,7 @@ class DryRunPlanner:
                 total += net_kw * interval_hours * slot.import_price
             elif slot.export_price is not None:
                 limit = assumed_export_limit_watts(context, slot.valid_at)
-                exported_kw = -net_kw if limit is None else min(-net_kw, limit / 1000)
+                exported_kw = capped_export(-net_kw, None if limit is None else limit / 1000)
                 total -= exported_kw * interval_hours * slot.export_price
             has_data = True
         return round(total, 4) if has_data else None

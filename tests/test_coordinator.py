@@ -571,6 +571,7 @@ def test_configured_entity_ids_excludes_services_and_splits_lists() -> None:
         "sensor.ev_charging",
         "sensor.import_price",
         "sensor.pv_tomorrow",
+        "switch.ev_control",
     ]
 
 
@@ -8712,6 +8713,15 @@ def test_startup_grace_default_deadline_sleep_and_cancel(monkeypatch: object) ->
     )
 
 
+def test_startup_restore_watch_can_retire_without_a_main_subscription() -> None:
+    cancel = Mock()
+    coordinator = SimpleNamespace(_failed_startup_restore_watch_cancel=cancel)
+
+    startup_recovery_module._retire_failed_startup_restore_watch(coordinator)
+
+    cancel.assert_called_once_with()
+
+
 def test_startup_safe_recovery_restore_failure_paths() -> None:
     failed = _startup_recovery_test_coordinator()
     failed.async_restore_safe_state = AsyncMock(
@@ -11604,7 +11614,45 @@ def test_failed_export_preflight_keeps_other_device_actions_eligible(release_due
     assert execute.await_args.args[1].actions == ([ev, release] if release_due else [ev])
 
 
-def test_pending_export_does_not_suppress_owned_ev_safety_stop():
+@pytest.mark.parametrize("export_change", ["pending", "superseded"])
+def test_unsettled_export_projection_filters_economic_ev_starts(export_change: str) -> None:
+    coordinator = _coordinator_for_runtime_services()
+    coordinator._async_execute_plan_if_current = AsyncMock()
+    generation = coordinator._refresh_generation
+    if export_change == "pending":
+        coordinator._export_reconcile_pending = True
+    else:
+        coordinator._refresh_generation += 1
+        coordinator._export_replan_generations = (generation, coordinator._refresh_generation)
+    plan = _plan("export-change")
+    economic = _coordinated_action(plan, "economic", ActionAsset.EV, ActionKind.EV_SCHEDULE)
+    economic.hard_constraints.append("ev_current_export_projection")
+    readiness = _coordinated_action(plan, "readiness", ActionAsset.EV, ActionKind.EV_SCHEDULE)
+    plan.actions = [economic, readiness]
+    coordinator._pending_plan_execution = _PlanExecution(generation, plan, object(), {})
+
+    asyncio.run(coordinator._async_drain_plan_execution())
+
+    execute = coordinator._async_execute_plan_if_current
+    execute.assert_awaited_once()
+    assert execute.await_args.args[1].actions == [readiness]
+
+
+@pytest.mark.parametrize("mapping_key", ["ev_charger_entity", "ev_smart_charging_entity"])
+def test_ev_continuation_switch_is_visible_to_the_input_fingerprint(mapping_key: str) -> None:
+    charger = "switch.charger"
+    now = datetime.now(UTC)
+    data = {mapping_key: charger}
+    hass = FakeHass({charger: FakeState("on")})
+    fingerprint = _decision_input_fingerprint(hass, data, {}, [], now=now)
+    hass.states.values[charger] = FakeState("off")
+
+    assert charger in _configured_entity_ids(data)
+    assert _decision_input_fingerprint(hass, data, {}, [], now=now) != fingerprint
+
+
+@pytest.mark.parametrize("blocked_action", ["pending_export", "off_charger"])
+def test_unavailable_actions_do_not_suppress_owned_ev_safety_stop(blocked_action: str) -> None:
     from test_executor import FakeHass as ExecutorHass
     from test_executor import FakeStore as ExecutorStore
     from test_executor import _context
@@ -11631,10 +11679,22 @@ def test_pending_export_does_not_suppress_owned_ev_safety_stop():
         context.ev_connected = False
         plan = _plan("owned-stop")
         plan.created_at = now
-        owner._export_reconcile_pending = True
+        if blocked_action == "off_charger":
+            hass.states.values["input_boolean.ev_charger"] = "off"
+            context.ev_evidence.update(start_control_off=True, measured_charging=True)
+            continuation = _coordinated_action(plan, "continuation", ActionAsset.EV, ActionKind.EV_SCHEDULE)
+            continuation.desired_state["charging_required_now"] = True
+            continuation.hard_constraints.append("ev_control_still_on")
+            release = _coordinated_action(plan, "release", ActionAsset.DAIKIN, ActionKind.RELEASE_HVAC)
+            plan.actions = [continuation, release]
+        else:
+            owner._export_reconcile_pending = True
         owner._pending_plan_execution = _PlanExecution(owner._refresh_generation, plan, context, owner.planner_options)
         await owner._async_drain_plan_execution()
         assert hass.states.values["input_boolean.ev_charger"] == "off"
+        assert owner.executor._ev_safety_stop_attempted_plan_id == plan.plan_id
+        if blocked_action == "off_charger":
+            assert any(outcome.asset == ActionAsset.DAIKIN for outcome in owner.store.data["outcomes"])
 
     asyncio.run(run())
 

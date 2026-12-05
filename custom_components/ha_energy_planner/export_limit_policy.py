@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from math import isfinite
 from operator import itemgetter
 from sys import float_info
-from typing import Any
+from typing import Any, NamedTuple
 
 from .const import CONF_MIN_TARIFF_CONFIDENCE, CONF_PRICE_FRESHNESS_MINUTES
 from .forecasts import (
@@ -347,34 +347,62 @@ def export_action(plan_id: str, block: dict[str, Any]) -> PlanAction:
     )
 
 
-def assumed_export_limit_watts(context: DecisionContext, at: datetime) -> int | None:
-    """Project settled settings during a bounded hold, then eligible tariff intent."""
+class _ExportProjection(NamedTuple):
+    watts: int | None
+    verified: bool
+
+
+def _export_projection(context: DecisionContext, at: datetime) -> _ExportProjection:
+    """Resolve a verified setting or eligible tariff intent for the given interval."""
     evidence = context.export_limit
     ready = evidence.get("ready") is True
-    if (evidence.get("deferred") is True and evidence.get("feedback_ready") is True
-            and not evidence.get("ownership", {}).get("pending")):
+    ownership = evidence.get("ownership", {})
+    settled_feedback = evidence.get("feedback_ready") is True and not ownership.get("pending")
+    deferred = evidence.get("deferred") is True
+    if deferred and settled_feedback:
         eligible = aware_time(evidence.get("next_eligible_change_at"))
         if eligible is not None and at < eligible:
             # Feedback readiness validates confirmed watts independently of
             # whether another setting change can currently be issued.
             watts = evidence["feedback"]["watts"]
-            return None if watts is None else int(watts)
+            return _ExportProjection(None if watts is None else int(watts), True)
         if eligible is not None and at >= eligible:
             # A timing-only deferral can project eligible future tariff intent.
             # An outstanding restoration keeps authority over that intent.
             ready = ready or (evidence.get("reason") == "export_limit_change_rate_limited"
-                              and not evidence.get("ownership", {}).get("restoring"))
+                              and not ownership.get("restoring"))
     if ready:
         for block in evidence.get("blocks", []):
             if block_time(block["start"]) <= at < block_time(block["end"]):
                 watts = block["watts"]
-                return None if watts is None else int(watts)
-    return None
+                return _ExportProjection(None if watts is None else int(watts), True)
+    if not ready and not deferred and settled_feedback and not ownership.get("restoring") and at <= context.created_at:
+        watts = evidence["feedback"]["watts"]
+        return _ExportProjection(None if watts is None else int(watts), True)
+    return _ExportProjection(None, not evidence)
+
+
+def assumed_export_limit_watts(context: DecisionContext, at: datetime) -> int | None:
+    """Project settled settings during a bounded hold, then eligible tariff intent."""
+    return _export_projection(context, at).watts
 
 
 def assumed_zero_export(context: DecisionContext, at: datetime) -> bool:
     """Distinguish projected zero export from unrestricted or partially capped export."""
     return assumed_export_limit_watts(context, at) == 0
+
+
+def ev_cost_export_limit_watts(context: DecisionContext, slot: DecisionSlot) -> int | None:
+    """Withhold avoided export charges when the export setting is unverified."""
+    projection = _export_projection(context, slot.valid_at)
+    if not projection.verified and (slot.export_price or 0) < 0:
+        return 0
+    return projection.watts
+
+
+def capped_export(net_surplus: float, limit: float | None) -> float:
+    """Calculate nonnegative export after a cap in the same units as net surplus."""
+    return max(net_surplus if limit is None else min(net_surplus, limit), 0.0)
 
 
 def area_safe(plan: Any) -> bool:

@@ -8,6 +8,8 @@ from math import floor, isfinite
 from typing import Any
 
 EV_INPUTS = ("ev_power_entity", "ev_energy_entity", "ev_power_limit_entity")
+EV_CURRENT_EXPORT_PROJECTION = "ev_current_export_projection"
+EV_CONTROL_STILL_ON = "ev_control_still_on"
 EV_DEFAULTS = {
     "ev_charging_strategy": "legacy",
     "ev_readiness_buffer_minutes": 30,

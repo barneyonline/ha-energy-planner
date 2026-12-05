@@ -12,13 +12,13 @@ from custom_components.ha_energy_planner.ev import (
     _charge_cost_components,
     _effective_charge_price,
     _float_or_none,
-    _solar_surplus_kw,
     _state_timestamp,
     allocate_least_cost_charging,
     build_ev_charge_calibration,
     effective_ev_soc_per_kwh,
     ev_charging_state,
     ev_charging_state_proves_safe,
+    solar_surplus_kw,
 )
 from custom_components.ha_energy_planner.models import DecisionSlot
 
@@ -303,7 +303,7 @@ def test_solar_surplus_uses_conservative_forecast_bounds() -> None:
         baseline_load_forecast_upper_kw=3.0,
     )
 
-    assert _solar_surplus_kw(slot) == 1.0
+    assert solar_surplus_kw(slot) == 1.0
 
 
 def test_ev_solar_aware_cost_helpers_cover_fallbacks() -> None:
@@ -316,8 +316,8 @@ def test_ev_solar_aware_cost_helpers_cover_fallbacks() -> None:
     assert _charge_cost_components(zero_charge_slot, 0) == (None, 0.0, 0.0)
     assert _charge_cost_components(missing_import_slot, 6) == (None, 0.0, 6)
     assert _effective_charge_price(zero_charge_slot, 0) == 0.25
-    assert _solar_surplus_kw(missing_forecast_slot) == 0.0
-    assert _solar_surplus_kw(flexible_load_slot) == 4.5
+    assert solar_surplus_kw(missing_forecast_slot) is None
+    assert solar_surplus_kw(flexible_load_slot) == 4.5
     assert _charge_cost_components(flexible_load_slot, 6) == (0.0625, 4.5, 1.5)
 
 

@@ -24,6 +24,7 @@ from custom_components.ha_energy_planner.const import (
     CONF_ENPHASE_FULL_BACKUP_PROFILE,
     CONF_ENPHASE_PROFILE,
     CONF_ENPHASE_SELF_CONSUMPTION_PROFILE,
+    CONF_EV_CHARGER,
     CONF_EV_CHARGING,
     CONF_EV_CONNECTED,
     CONF_EV_SMART_CHARGING_READY_BY,
@@ -1877,6 +1878,27 @@ def test_input_manager_reports_missing_unavailable_and_unknown_occupancy() -> No
     assert context.occupancy_state == OccupancyState.UNKNOWN
     assert "amber_import_price_entity_unavailable" in context.input_issues
     assert "occupancy_unknown" in context.input_issues
+
+
+@pytest.mark.parametrize(("status", "observed", "power_kw", "planning_state"), [
+    ("Finishing", True, 0, False), ("unavailable", None, 0, False), ("off", False, 6, True),
+])
+def test_input_manager_captures_off_charger_when_charging_feedback_is_inconclusive(
+    status: str, observed: bool | None, power_kw: int, planning_state: bool,
+) -> None:
+    manager = InputManager(
+        FakeHass({
+            "switch.charger": FakeState("off"), "sensor.ev": FakeState(status),
+            "sensor.ev_power": FakeState(str(power_kw), {"unit_of_measurement": "kW"}),
+        }),
+        {CONF_EV_CHARGER: "switch.charger", CONF_EV_CHARGING: "sensor.ev", "ev_power_entity": "sensor.ev_power"},
+        {**DEFAULT_OPTIONS, "planning_horizon_hours": 1},
+    )
+
+    context = manager.build_context()
+
+    assert context.ev_charging is observed
+    assert context.ev_charging_for_planning is planning_state
 
 
 def test_input_manager_optional_state_edge_cases() -> None:

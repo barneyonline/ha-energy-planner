@@ -7,7 +7,8 @@ from math import isfinite
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .ev import EVChargeSchedule, allocate_least_cost_charging
+from .ev import ChargeEconomics, EVChargeSchedule, allocate_least_cost_charging
+from .export_limit_policy import ev_cost_export_limit_watts
 from .models import (
     DecisionContext,
 )
@@ -118,10 +119,18 @@ def _daylight_preferred_ev_schedule(
     def propose(candidate: EVChargeSchedule, reason: str) -> tuple[EVChargeSchedule, dict[str, Any]]:
         # Compare actual partial-slot delivery, not slot counts or the current
         # import price. Effective price includes the value of exported solar.
+        slots_by_time = {slot.valid_at: slot for slot in context.slots}
+
         def estimated_cost(schedule: EVChargeSchedule) -> float:
-            cost = sum(a.added_soc_percent / soc_per_kwh * (
-                a.import_price if a.effective_price is None else a.effective_price
-            ) for a in schedule.allocations)
+            cost = 0.0
+            for allocation in schedule.allocations:
+                price = allocation.effective_price
+                slot = slots_by_time.get(allocation.valid_at)
+                if slot is not None and (export_limit := ev_cost_export_limit_watts(context, slot)) is not None:
+                    price, _, _ = ChargeEconomics.from_slot(slot, export_limit / 1000).components(charge_rate_kw)
+                cost += allocation.added_soc_percent / soc_per_kwh * (
+                    allocation.import_price if price is None else price
+                )
             return round(cost, 4)
 
         evidence.update(daylight_candidate_cost=estimated_cost(candidate),
@@ -130,6 +139,7 @@ def _daylight_preferred_ev_schedule(
         # eligible before earliest_start until the optimiser checks capacity,
         # learned delivery rates, the readiness buffer and battery economics.
         evidence.update(selected=True, reason=reason)
+        candidate.daylight_window = window
         return candidate, evidence
 
     if not daylight_schedule.infeasible:

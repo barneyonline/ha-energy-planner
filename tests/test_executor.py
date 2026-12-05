@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -81,6 +82,7 @@ from custom_components.ha_energy_planner.hvac_adapter import DaikinHVACAdapter
 from custom_components.ha_energy_planner.models import (
     ActionAsset,
     ActionKind,
+    ActionOutcome,
     DecisionContext,
     DecisionSlot,
     EnergyPlan,
@@ -296,6 +298,9 @@ class FakeStore:
     async def async_add_outcome(self, outcome: Any) -> None:
         self.data["outcomes"].append(outcome)
 
+    def record_ev_start_dispatch(self, outcome: ActionOutcome) -> None:
+        self.data.setdefault("ev_start_dispatches", []).append(outcome)
+
     async def async_save_restore_notification_failures(self, failures: dict[str, Any]) -> None:
         self.data["restore_notification_failures"] = failures
 
@@ -399,6 +404,9 @@ class FakeHass:
     def __init__(self, values: dict[str, str | FakeState] | None = None) -> None:
         self.states = FakeStates(values)
         self.services = FakeServices(self.states)
+
+    def async_create_task(self, coroutine: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
+        return asyncio.create_task(coroutine, name=name)
 
 
 def _without_ev_restore_dismissals(hass: FakeHass) -> list[tuple[str, str, dict[str, Any]]]:
@@ -2463,8 +2471,15 @@ def test_startup_recovery_notification_is_deduplicated_and_dismissed() -> None:
     )
 
 
-def test_executor_preserves_first_ev_pre_takeover_state() -> None:
+@pytest.fixture
+def ev_start_execution() -> tuple[EnergyPlan, FakeStore, FakeHass, Executor]:
+    """Provide an armed automatic start with a cost comparison."""
     now = datetime.now(UTC)
+    comparison = {
+        "decision": "start_now", "reason": "ev_start_clear_saving",
+        "start_now": {"start": now.isoformat(), "estimated_cost": 0.10},
+        "wait": {"start": (now + timedelta(minutes=5)).isoformat(), "estimated_cost": 0.20},
+    }
     action = PlanAction(
         action_id="ev",
         plan_id="plan-1",
@@ -2472,7 +2487,7 @@ def test_executor_preserves_first_ev_pre_takeover_state() -> None:
         execute_not_after=now + timedelta(minutes=1),
         asset=ActionAsset.EV,
         kind=ActionKind.EV_START,
-        desired_state={},
+        desired_state={"charging_required_now": True, "start_comparison": comparison},
         hard_constraints=[],
         reason_codes=[],
         expected_cost_delta=None,
@@ -2516,11 +2531,133 @@ def test_executor_preserves_first_ev_pre_takeover_state() -> None:
     )
     _arm_store(store, executor)
 
-    asyncio.run(executor.async_evaluate(plan, _context(now)))
-    asyncio.run(executor.async_evaluate(plan, _context(now)))
+    return plan, store, hass, executor
 
-    assert store.data["ownership"]["ev_smart_charging_state"][CONF_EV_CHARGER] == "off"
+
+def _assert_ev_start_dispatch(plan: EnergyPlan, outcome: ActionOutcome) -> None:
+    from custom_components.ha_energy_planner.storage import _audit_entry
+
+    assert outcome.command_sent is True
+    assert outcome.desired_state["start_comparison"] == plan.actions[0].desired_state["start_comparison"]
+    assert outcome.ev_start_dispatched_at is not None
+    assert _audit_entry(outcome)["ev_start_dispatched_at"] == outcome.ev_start_dispatched_at.isoformat()
+
+
+def test_executor_preserves_ev_start_evidence_and_ownership(
+    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor],
+) -> None:
+    plan, store, hass, executor = ev_start_execution
+
+    asyncio.run(executor.async_evaluate(plan, _context(plan.created_at)))
+    asyncio.run(executor.async_evaluate(plan, _context(plan.created_at)))
+
     assert hass.states.values["input_boolean.ev_start"] == "on"
+    assert store.data["ownership"]["ev_smart_charging_state"][CONF_EV_CHARGER] == "off"
+    assert store.data["ev_start_dispatches"][0].result is OutcomeResult.PENDING
+    _assert_ev_start_dispatch(plan, store.data["outcomes"][0])
+
+
+def test_executor_keeps_the_ev_stop_timer_when_audit_save_fails(
+    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor],
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    plan, store, _, executor = ev_start_execution
+    deadline = plan.created_at + timedelta(seconds=30)
+    plan.actions[0].desired_state["optimization"] = {"conservative_completion": deadline.isoformat()}
+    deadlines: list[datetime | None] = []
+    executor.ev_allocation_deadline_callback = deadlines.append
+    monkeypatch.setattr(executor, "_ev_start_headroom_available", lambda *_: True)
+
+    async def fail_audit_flush() -> None:
+        if store.data.get("ev_start_dispatches"):
+            raise OSError("audit storage unavailable")
+
+    async def execute_and_observe_audit_failure() -> None:
+        await executor.async_evaluate(plan, _context(plan.created_at), plan_is_current=lambda: True)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(store, "async_flush", fail_audit_flush)
+    asyncio.run(execute_and_observe_audit_failure())
+
+    assert deadlines == [deadline]
+    assert store.data["outcomes"][0].result is OutcomeResult.APPLIED
+    assert "Unable to save EV start dispatch evidence" in caplog.text
+    _assert_ev_start_dispatch(plan, store.data["outcomes"][0])
+
+
+def test_executor_records_one_ev_start_decision_across_confirmation_retries(
+    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan, store, hass, executor = ev_start_execution
+    executor.entry_data[CONF_EV_CHARGING] = "binary_sensor.ev_charging"
+    executor.options[CONF_EV_CONFIRMATION_TIMEOUT_SECONDS] = 0
+    hass.states.values["binary_sensor.ev_charging"] = "off"
+    _arm_store(store, executor)
+    original = hass.services.async_call
+    starts = 0
+
+    async def start_on_retry(
+        domain: str, service: str, data: dict[str, Any], blocking: bool = False,
+        *, context: Context | None = None,
+    ) -> None:
+        nonlocal starts
+        if domain == "input_boolean" and service == "turn_on":
+            starts += 1
+            if starts == 1:
+                return
+            hass.states.values["binary_sensor.ev_charging"] = "on"
+        await original(domain, service, data, blocking, context=context)
+
+    monkeypatch.setattr(hass.services, "async_call", start_on_retry)
+    asyncio.run(executor.async_evaluate(plan, _context(plan.created_at)))
+
+    assert starts == 2
+    assert len(store.data["ev_start_dispatches"]) == 1
+    assert store.data["outcomes"][0].result is OutcomeResult.APPLIED
+    _assert_ev_start_dispatch(plan, store.data["outcomes"][0])
+
+
+def test_executor_records_ev_dispatch_when_the_start_service_is_cancelled(
+    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan, store, hass, executor = ev_start_execution
+    original = hass.services.async_call
+
+    async def cancel_after_start(
+        domain: str, service: str, data: dict[str, Any], blocking: bool = False,
+        *, context: Context | None = None,
+    ) -> None:
+        await original(domain, service, data, blocking, context=context)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(hass.services, "async_call", cancel_after_start)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(executor.async_evaluate(plan, _context(plan.created_at)))
+
+    assert hass.states.values["input_boolean.ev_start"] == "on"
+    assert store.data["outcomes"][0].reason == "ev_start_confirmation_interrupted"
+    _assert_ev_start_dispatch(plan, store.data["outcomes"][0])
+
+
+def test_executor_preserves_ev_dispatch_when_followup_is_cancelled(
+    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan, store, hass, executor = ev_start_execution
+    dismiss = executor._async_dismiss_plan_fallback_notification
+
+    async def cancel_after_confirmation(notification_id: str) -> None:
+        if hass.states.values["input_boolean.ev_start"] == "on":
+            raise asyncio.CancelledError
+        await dismiss(notification_id)
+
+    monkeypatch.setattr(executor, "_async_dismiss_plan_fallback_notification", cancel_after_confirmation)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(executor.async_evaluate(plan, _context(plan.created_at)))
+
+    assert hass.states.values["input_boolean.ev_start"] == "on"
+    pending = store.data["ev_start_dispatches"][0]
+    assert pending.result is OutcomeResult.PENDING
+    _assert_ev_start_dispatch(plan, pending)
 
 
 def test_executor_rate_limits_repeated_device_command() -> None:
