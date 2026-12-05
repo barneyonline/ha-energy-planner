@@ -750,7 +750,12 @@ template:
         attributes:
           unitOfMeasurement: "c/kWh"
           confidence: "{{ 0.94 }}"
-          detailedForecast: "{{ ([{'perKwh': ((states('input_number.import_price') | float) * 100) | round(3)}, {'perKwh': 11}, {'perKwh': 12}, {'perKwh': 13}, {'perKwh': 14}, {'perKwh': -5}, {'perKwh': 60}, {'perKwh': 61}, {'perKwh': 62}, {'perKwh': 63}, {'perKwh': 64}, {'perKwh': 65}] * 24) }}"
+          detailedForecast: >-
+            {% set current = ((states('input_number.import_price') | float) * 100) | round(3) %}
+            {% set recurring = [current, -5] | max %}
+            {{ ([{'perKwh': current}] + ([{'perKwh': 11}, {'perKwh': 12}, {'perKwh': 13},
+               {'perKwh': 14}, {'perKwh': -5}, {'perKwh': 60}, {'perKwh': 61}, {'perKwh': 62},
+               {'perKwh': 63}, {'perKwh': 64}, {'perKwh': 65}, {'perKwh': recurring}] * 24))[:288] }}
       - name: Smoke export price forecast
         state: "{{ states('input_number.export_price') }}"
         attributes:
@@ -956,6 +961,11 @@ automation:
         data:
           entity_id: input_select.enphase_profile
           option: AI Optimisation
+      # The home battery is at reserve, so the EV's early grid import is valuable across battery scenarios.
+      - action: input_number.set_value
+        data:
+          entity_id: input_number.battery_soc
+          value: 10
       - action: input_number.set_value
         data:
           entity_id: input_number.ev_soc
@@ -965,16 +975,25 @@ automation:
           ready_by: "23:45:00"
       - action: ha_energy_planner.replan
       - action: fake_planner_test.wait_for_planner_idle
+      # Review the updated production contract after changing the ready-by option.
+      - action: fake_planner_test.seed_production_evidence
+      - action: ha_energy_planner.arm_production_control
+        data:
+          reason: docker_smoke_ev_ready_by_review
+      # Give the idle EV a uniquely cheaper current slot to exercise its automatic start.
       - action: input_number.set_value
         data:
           entity_id: input_number.import_price
-          value: -0.05
+          value: -2.00
       - action: input_number.set_value
         data:
           entity_id: input_number.ev_soc
           value: 35
       - action: ha_energy_planner.replan
       - action: fake_planner_test.wait_for_planner_idle
+      - wait_template: "{{ is_state('input_boolean.ev_charging', 'on') }}"
+        timeout: "00:00:30"
+        continue_on_timeout: false
       - action: input_number.set_value
         data:
           entity_id: input_number.import_price
@@ -983,6 +1002,10 @@ automation:
         data:
           entity_id: input_number.ev_soc
           value: 80
+      - action: input_number.set_value
+        data:
+          entity_id: input_number.battery_soc
+          value: 55
       - action: input_boolean.turn_off
         data:
           entity_id: input_boolean.ev_connected
@@ -1852,11 +1875,12 @@ if not any(
 if not any(
     item.get("result") == "applied"
     and str(item.get("action_id", "")).endswith("-ev-native-smart-charge")
-    and item.get("reason")
-    in {"ev_charging_confirmed", "ev_charging_stopped_confirmed"}
+    and item.get("reason") == "ev_charging_confirmed"
+    and item.get("desired_state", {}).get("start_comparison", {}).get("decision") == "start_now"
+    and item["desired_state"]["start_comparison"].get("wait") is not None
     for item in outcomes
 ):
-    raise SystemExit("Active-mode native EV charger action was not applied in the smoke run")
+    raise SystemExit("Automatic EV start with a recorded wait comparison was not confirmed in the smoke run")
 if not any(
     item.get("result") == "applied"
     and str(item.get("action_id", "")).endswith("-ev-native-smart-charge")
