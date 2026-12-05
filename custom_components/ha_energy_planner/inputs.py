@@ -69,6 +69,7 @@ from .forecast_calibration import apply_forecast_calibration
 from .forecasts import (
     ForecastSource,
     TariffForecast,
+    TariffSnapshotMatch,
     capture_tariff_source_attributes,
     forecast_coverage_details,
     forecast_series_from_source,
@@ -194,6 +195,7 @@ class _TariffInput:
     attributes: dict[str, Any]
     price_columns: set[tuple[str, ...]] = field(default_factory=set)
     export_last_updated: datetime | None = None
+    shares_fingerprint: bool = False
 
 
 def _tariff_age_band(age: timedelta, timeout: timedelta) -> str:
@@ -239,6 +241,7 @@ class InputManager:
         *,
         read_cache: _InputReadCache | None = None,
         observe_export_limit: bool = False,
+        fingerprint_tariffs: Mapping[str, dict[str, Any] | None] | None = None,
     ) -> None:
         """Initialize input manager."""
         self.hass = hass
@@ -264,6 +267,7 @@ class InputManager:
         self._read_cache = read_cache or _InputReadCache()
         self._tariff_inputs: dict[str, tuple[State | None, _TariffInput | None]] = {}
         self._tariff_context_at: datetime | None = None
+        self._fingerprint_tariffs = fingerprint_tariffs or {}
 
     def build_context(self, overrides: list[Override] | None = None) -> DecisionContext:
         """Build planner inputs synchronously for offline callers."""
@@ -286,7 +290,15 @@ class InputManager:
             state = states[entity_id]
             if state is not None:
                 if entity_id not in captured:
-                    captured[entity_id] = _TariffInput(capture_tariff_source_attributes(state.attributes or {}))
+                    attributes: Mapping[str, Any] = state.attributes or {}
+                    reusable = self._fingerprint_tariffs.get(entity_id)
+                    if reusable is not None and tariff_snapshot_matches(
+                        tariff_source_attributes(attributes), reusable, acyclic_snapshot=True,
+                        match=TariffSnapshotMatch.SHARED,
+                    ):
+                        captured[entity_id] = _TariffInput(reusable, shares_fingerprint=True)
+                    else:
+                        captured[entity_id] = _TariffInput(capture_tariff_source_attributes(attributes))
                 if self._valid_state(state):
                     captured[entity_id].price_columns.add(keys)
                 if entity_id == export_entity and state.state not in {"unknown", "unavailable"}:
@@ -306,9 +318,12 @@ class InputManager:
         self._tariff_context_at = dt_util.utcnow()
         return self._build_context_with_extension(overrides, cache, self._tariff_context_at)
 
-    def tariff_inputs_current(self) -> bool:
-        """Check the captured tariff after a worker or publication await."""
+    def tariff_inputs_current(self, *, matched_fingerprint_entity_ids: set[str] | None = None) -> bool:
+        """Check current input and report fingerprint rows matched by this call."""
         now = dt_util.utcnow()
+        if matched_fingerprint_entity_ids is not None:
+            matched_fingerprint_entity_ids.clear()
+        matched_ids: set[str] = set()
         for entity_id, (state, snapshot) in self._tariff_inputs.items():
             current = self.hass.states.get(entity_id)
             if state is None or current is None:
@@ -316,9 +331,14 @@ class InputManager:
                     return False
                 continue
             assert snapshot is not None
-            if current.state != state.state or not tariff_snapshot_matches(
-                tariff_source_attributes(current.attributes or {}), snapshot.attributes,
+            if current.state != state.state:
+                return False
+            attributes = tariff_source_attributes(current.attributes or {})
+            if snapshot.shares_fingerprint and tariff_snapshot_matches(
+                attributes, snapshot.attributes, acyclic_snapshot=True, match=TariffSnapshotMatch.SHARED,
             ):
+                matched_ids.add(entity_id)
+            elif not tariff_snapshot_matches(attributes, snapshot.attributes, acyclic_snapshot=True):
                 # A provider can mutate nested attributes without replacing the
                 # State or emitting a state change event.
                 return False
@@ -326,6 +346,8 @@ class InputManager:
                 snapshot, state.last_updated, current.last_updated, now=now,
             ):
                 return False
+        if matched_fingerprint_entity_ids is not None:
+            matched_fingerprint_entity_ids.update(matched_ids)
         return True
 
     def _tariff_update_times_agree(

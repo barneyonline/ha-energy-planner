@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
@@ -40,6 +40,7 @@ from custom_components.ha_energy_planner.const import (
     CONF_WEATHER,
     DEFAULT_OPTIONS,
 )
+from custom_components.ha_energy_planner.forecasts import cacheable_tariff_snapshot
 from custom_components.ha_energy_planner.inputs import (
     InputManager as _RawInputManager,
 )
@@ -2764,6 +2765,46 @@ def test_async_tariff_capture_handles_malformed_row_attributes(monkeypatch, fiel
     if field == "import_price":
         row[field] = 0.30
         assert not manager.tariff_inputs_current()
+
+
+@pytest.mark.parametrize("copyable", [False, True])
+def test_async_tariff_fingerprint_preserves_datetime_capture(monkeypatch, copyable):
+    import asyncio
+
+    class ProviderTimezone(tzinfo):
+        def utcoffset(self, value):
+            return timedelta(hours=10)
+
+        def dst(self, value):
+            return timedelta()
+
+        def __deepcopy__(self, memo):
+            raise ValueError("Provider timezone cannot be copied")
+
+    now = datetime(2026, 11, 4, 8, tzinfo=UTC)
+    monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
+    zone = timezone(timedelta(hours=10)) if copyable else ProviderTimezone()
+    start = now.astimezone(zone)
+    attributes = {"detailedForecast": [{
+        "start_time": start, "end_time": start + timedelta(minutes=5), "duration": 5, "per_kwh": 0.15,
+    }]}
+    snapshot = cacheable_tariff_snapshot(attributes)
+    assert snapshot is not None
+    entity_id = "sensor.tariff"
+    hass = FakeHass({entity_id: FakeState("0.15", attributes, last_updated=now)})
+    hass.async_add_executor_job = asyncio.to_thread
+    manager = InputManager(
+        hass, {CONF_AMBER_IMPORT_PRICE: entity_id}, {**DEFAULT_OPTIONS, "planning_interval_minutes": 5},
+        fingerprint_tariffs={entity_id: snapshot},
+    )
+
+    context = asyncio.run(manager.async_build_context())
+
+    assert context is not None
+    assert context.slots[0].import_price == (0.15 if copyable else None)
+    matched = set()
+    assert manager.tariff_inputs_current(matched_fingerprint_entity_ids=matched)
+    assert matched == ({entity_id} if copyable else set())
 
 
 @pytest.mark.parametrize("configured", [False, True])

@@ -5,7 +5,7 @@ No Home Assistant I/O, speculative battery dispatch, or shared-EV scheduling.
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -301,10 +301,14 @@ def _battery_simulator(
             (export_limits or {}).get(slot.valid_at),
         ))
 
-    def simulate(draws: Mapping[int, _EVDraw]) -> float:
-        current_stored = stored
-        cost = 0.0
-        for index, hours, net_load_kw, import_price, export_price, export_limit_kw in rows:
+    # Keep both the stored energy and the running cost at each no-EV prefix.
+    # Resuming from the full cost also retains the original float addition order.
+    prefix = [(stored, 0.0)]
+
+    def run(draws: Mapping[int, _EVDraw], first: int, *, record_prefix: bool = False) -> float:
+        current_stored, cost = prefix[first]
+        remaining_rows = rows[first:] if first else rows
+        for index, hours, net_load_kw, import_price, export_price, export_limit_kw in remaining_rows:
             draw = draws.get(index)
             period_hours = draw.hours if draw else hours
             ev_energy = draw.energy_kwh if draw else 0.0
@@ -327,7 +331,16 @@ def _battery_simulator(
                 if idle_hours <= 0:
                     break
                 period_hours, idle_hours, ev_energy = idle_hours, 0.0, 0.0
+            if record_prefix:
+                prefix.append((current_stored, cost))
         return cost - max(current_stored - floor, 0) * terminal_value
+
+    baseline = run({}, 0, record_prefix=True)
+    row_indices = [row.slot_index for row in rows]
+
+    def simulate(draws: Mapping[int, _EVDraw]) -> float:
+        first = bisect_left(row_indices, min(draws)) if draws else len(rows)
+        return baseline if first == len(rows) else run(draws, first)
 
     return _BatteryModel(simulate, terminal_value, None)
 

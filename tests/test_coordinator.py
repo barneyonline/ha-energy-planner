@@ -31,6 +31,7 @@ from custom_components.ha_energy_planner.ai_advisor import AIAdviceResult
 from custom_components.ha_energy_planner.const import (
     CONF_AI_ENABLED,
     CONF_AI_TASK_ENTITY,
+    CONF_AMBER_EXPORT_PRICE,
     CONF_AMBER_IMPORT_PRICE,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
     CONF_CLIMATE_CONTROL_ENABLED,
@@ -1083,6 +1084,10 @@ class FakeEntry:
     ) -> object:
         """Create background work through the test Home Assistant instance."""
         return hass.async_create_task(coroutine)
+
+
+class EntryWithRuntime(FakeEntry):
+    """Fake entry that allows Core to attach and detach runtime_data."""
 
 
 def test_options_update_restores_when_direct_update_enables_safe_mode() -> None:
@@ -5142,6 +5147,74 @@ def test_refresh_fingerprint_matches_the_tariff_sampled_after_preparation(
         assert owner._refresh_counters["fingerprint_skipped"] == 1
 
     asyncio.run(refresh_three_times())
+
+
+@pytest.mark.parametrize("mutation", [None, "notification", "save", "stamp", "replace_nan"])
+def test_refresh_checks_tariffs_at_worker_and_publication_boundaries(monkeypatch, mutation):
+    from custom_components.ha_energy_planner import inputs, storage
+
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    row = {"valid_at": now.isoformat(), "price": float("nan") if mutation == "replace_nan" else 0.2}
+    import_id, export_id = "sensor.import_tariff", "sensor.export_tariff"
+    provider_state = FakeState("0.2", {"forecast": [row]}, now)
+    owner = _coordinator_for_runtime_services(
+        entry_data={CONF_AMBER_IMPORT_PRICE: import_id, CONF_AMBER_EXPORT_PRICE: export_id},
+        hass=FakeHass({import_id: provider_state, export_id: FakeState("0.1", {"forecast": [dict(row)]}, now)}),
+    )
+    previous = owner.data = _plan("published")
+    owner._async_create_listener_task = lambda coro: coro.close()
+    owner._schedule_plan_execution = Mock()
+    owner._schedule_debounced_refresh = Mock()
+    owner._schedule_tariff_validity_retry = Mock()
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    guard_compare = Mock(wraps=inputs.tariff_snapshot_matches)
+    fingerprint_compare = Mock(wraps=coordinator_module.tariff_snapshot_matches)
+    monkeypatch.setattr(inputs, "tariff_snapshot_matches", guard_compare)
+    monkeypatch.setattr(coordinator_module, "tariff_snapshot_matches", fingerprint_compare)
+
+    async def notify(*_args):
+        if mutation == "notification":
+            row["price"] = 0.6
+
+    async def save(data):
+        if "_pending_plan_publication" in data and mutation == "save":
+            row["price"] = 0.6
+        if "_pending_plan_publication" in data and mutation == "replace_nan":
+            row["price"] = float("nan")
+        if "_pending_plan_publication" in data and mutation == "stamp":
+            # Keep the new update within the fresh band at the sampling clock.
+            provider_state.last_updated = now - timedelta(seconds=1)
+
+    owner.executor.async_notify_plan_fallback = notify
+    monkeypatch.setattr(storage, "Store", lambda *_args, **_kwargs: SimpleNamespace(async_save=save))
+    owner.store = storage.PlannerStore(owner.hass)
+
+    async def refresh():
+        owner.data = await owner._async_update_data()
+        if mutation in {"notification", "save", "replace_nan"}:
+            assert owner.data is previous
+            assert not owner.store.data["active_plan"]
+            owner._schedule_plan_execution.assert_not_called()
+            return
+
+        assert owner.data is not previous
+        assert owner.store.data["active_plan"]["plan_id"] == owner.data.plan_id
+        assert (guard_compare.call_count, fingerprint_compare.call_count) == (12, 0)
+        if mutation == "stamp":
+            assert owner._last_decision_fingerprint is None
+            return
+
+        guard_compare.reset_mock()
+        fingerprint_compare.reset_mock()
+        assert await owner._async_update_data() is owner.data
+        assert (guard_compare.call_count, fingerprint_compare.call_count) == (0, 2)
+        guard_compare.reset_mock()
+        fingerprint_compare.reset_mock()
+        owner._force_next_refresh = True
+        owner.data = await owner._async_update_data()
+        assert (guard_compare.call_count, fingerprint_compare.call_count) == (12, 2)
+
+    asyncio.run(refresh())
 
 
 @pytest.mark.parametrize("through_refresh,disabled_export_mapping", [(False, False), (True, False), (True, True)])
@@ -9557,6 +9630,266 @@ def test_failed_unload_restarts_training_with_same_shared_entry_lock() -> None:
     assert coordinator.history_training is not old
     assert coordinator.history_training._lock is old._lock
     assert weather_module._parse_datetime_or_none(object()) is None
+
+
+@pytest.mark.parametrize(("resumed", "flush_fails"), [(False, False), (True, False), (True, True)])
+def test_permanently_removed_coordinator_cannot_restart_training(monkeypatch, resumed, flush_fails):
+    from custom_components import ha_energy_planner as integration
+    from custom_components.ha_energy_planner import notifications, storage, training
+
+    owner = _coordinator_for_runtime_services()
+    owner.entry = EntryWithRuntime(owner.entry.data, owner.entry.options)
+    owner.entry.runtime_data = owner
+    previous = owner.data = _plan("previous")
+    trainer = owner.history_training
+    owner._schedule_next_boundary_refresh = lambda: None
+    owner._start_load_forecast_source_listener = lambda _data: None
+    monkeypatch.setattr(integration, "async_clear_migration_issue", Mock())
+    monkeypatch.setattr(notifications, "async_dismiss_entry_notifications", AsyncMock())
+    remove_store = AsyncMock(return_value=True)
+    flush = owner.store.async_flush = AsyncMock()
+    if flush_fails:
+        flush.side_effect = OSError("recovery write failed")
+    monkeypatch.setattr(storage, "PlannerStore", lambda *_: SimpleNamespace(async_remove_if_safe=remove_store))
+
+    async def remove():
+        owner._begin_shutdown()
+        if resumed:
+            # A failed unload reattaches listeners before Core removes the entry.
+            owner.async_start_listeners()
+            assert not owner._tearing_down and "history_training" not in owner.__dict__
+            started, resume = asyncio.Event(), asyncio.Event()
+
+            async def save_discovery(_report):
+                started.set()
+                await resume.wait()
+
+            async def refresh():
+                async with owner._planner_lock:
+                    return await owner._async_update_data_locked()
+
+            owner.store.async_save_discovery = save_discovery
+            running_refresh = asyncio.create_task(refresh())
+            await started.wait()
+            removal = asyncio.create_task(integration.async_remove_entry(owner.hass, owner.entry))
+            await asyncio.sleep(0)
+            assert owner._tearing_down and owner.entry_removing
+            remove_store.assert_not_awaited()
+            resume.set()
+            assert await running_refresh is previous
+            assert "history_training" not in owner.__dict__
+            if flush_fails:
+                with pytest.raises(OSError, match="recovery write failed"):
+                    await removal
+            else:
+                await removal
+            flush.assert_awaited_once()
+        else:
+            await integration.async_remove_entry(owner.hass, owner.entry)
+        assert remove_store.await_count == int(not flush_fails)
+        assert owner._tearing_down and trainer.closed
+        assert await owner._async_update_data_locked() is previous
+        assert owner.entry.entry_id not in owner.hass.data[training._LOCKS_KEY]
+
+    asyncio.run(remove())
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_removal_blocks_queued_options_and_drains_admitted_options(monkeypatch, admitted):
+    from custom_components import ha_energy_planner as integration
+    from custom_components.ha_energy_planner import notifications, storage
+
+    owner = _coordinator_for_runtime_services(options={"max_daily_ev_actions": 4})
+    owner.entry = EntryWithRuntime(owner.entry.data, {"max_daily_ev_actions": 5})
+    owner.entry.runtime_data = owner
+    owner.entry_update_lock = asyncio.Lock()
+    owner._tearing_down = False
+    owner.async_handle_zone_mapping_update = AsyncMock()
+    owner.async_handle_vehicle_settings_update = AsyncMock()
+    owner.async_request_replan = AsyncMock()
+    monkeypatch.setattr(integration, "async_clear_migration_issue", Mock())
+    monkeypatch.setattr(notifications, "async_dismiss_entry_notifications", AsyncMock())
+
+    async def run():
+        started, resume = asyncio.Event(), asyncio.Event()
+        events = []
+
+        async def save_production(_state):
+            started.set()
+            await resume.wait()
+            events.append("save production")
+
+        async def remove_store():
+            events.append("remove store")
+            return True
+
+        owner._async_save_production = save_production
+        monkeypatch.setattr(storage, "PlannerStore", lambda *_: SimpleNamespace(async_remove_if_safe=remove_store))
+        if admitted:
+            update = asyncio.create_task(integration._async_update_listener(owner.hass, owner.entry))
+            await started.wait()
+            removal = asyncio.create_task(integration.async_remove_entry(owner.hass, owner.entry))
+            await asyncio.sleep(0)
+            assert owner.entry_removing and not events
+            resume.set()
+            await asyncio.gather(update, removal)
+            await owner.async_handle_options_update()
+            assert events == ["save production", "remove store"]
+        else:
+            async with owner.entry_update_lock:
+                update = asyncio.create_task(integration._async_update_listener(owner.hass, owner.entry))
+                await asyncio.sleep(0)
+                await integration.async_remove_entry(owner.hass, owner.entry)
+            await update
+            await owner.async_handle_options_update()
+            assert events == ["remove store"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("stage", "platform_ok"), [
+    ("options", True), ("zone", False), ("queued", True), ("queued", False),
+])
+def test_unload_orders_settings_before_detaching_runtime(monkeypatch, stage, platform_ok):
+    from custom_components import ha_energy_planner as integration
+    from custom_components.ha_energy_planner import notifications, storage
+
+    owner = _coordinator_for_runtime_services(options={"max_daily_ev_actions": 4})
+    entry = owner.entry = EntryWithRuntime(owner.entry.data, {"max_daily_ev_actions": 5})
+    entry.runtime_data = owner
+    owner.entry_update_lock = asyncio.Lock()
+    owner._tearing_down = False
+    owner.async_cancel_startup_auto_recovery = AsyncMock()
+    owner.async_restore_safe_state = AsyncMock()
+    owner.async_disarm_production_control = AsyncMock()
+    owner.async_handle_zone_mapping_update = AsyncMock()
+    owner.async_handle_vehicle_settings_update = AsyncMock()
+    owner.async_request_replan = AsyncMock()
+    owner._schedule_next_boundary_refresh = lambda: None
+    owner._start_load_forecast_source_listener = lambda _data: None
+    monkeypatch.setattr(integration, "async_clear_migration_issue", Mock())
+    monkeypatch.setattr(notifications, "async_dismiss_entry_notifications", AsyncMock())
+
+    async def run():
+        platform_started, release_platform = asyncio.Event(), asyncio.Event()
+        settings_started, release_settings = asyncio.Event(), asyncio.Event()
+        save_started = asyncio.Event()
+        events = []
+
+        async def unload_platforms(*_args):
+            platform_started.set()
+            await release_platform.wait()
+            return platform_ok
+
+        async def save_production(_state):
+            save_started.set()
+            if stage == "options":
+                settings_started.set()
+                await release_settings.wait()
+            events.append("save production")
+
+        async def change_zones():
+            if stage == "zone":
+                settings_started.set()
+                await release_settings.wait()
+
+        async def remove_store():
+            events.append("remove store")
+            return True
+
+        owner.hass.config_entries = SimpleNamespace(async_unload_platforms=unload_platforms)
+        owner.async_handle_zone_mapping_update = change_zones
+        owner._async_save_production = save_production
+        monkeypatch.setattr(storage, "PlannerStore", lambda *_: SimpleNamespace(async_remove_if_safe=remove_store))
+        if stage != "queued":
+            update = asyncio.create_task(integration._async_update_listener(owner.hass, entry))
+            await settings_started.wait()
+            unload = asyncio.create_task(integration.async_unload_entry(owner.hass, entry))
+            await asyncio.sleep(0)
+            assert not owner._tearing_down and not platform_started.is_set()
+            release_settings.set()
+        else:
+            unload = asyncio.create_task(integration.async_unload_entry(owner.hass, entry))
+            await platform_started.wait()
+            update = asyncio.create_task(integration._async_update_listener(owner.hass, entry))
+            await asyncio.sleep(0)
+            assert not save_started.is_set()
+
+        await platform_started.wait()
+        release_platform.set()
+        assert await unload is platform_ok
+        if platform_ok:
+            await integration.async_remove_entry(owner.hass, entry)
+            await update
+            assert not hasattr(entry, "runtime_data")
+            assert events == (["save production", "remove store"] if stage == "options" else ["remove store"])
+        else:
+            await update
+            assert entry.runtime_data is owner and events == ["save production"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["preparing", "reloading", "detached", "unknown_entry"])
+def test_entry_removal_drain_excludes_core_reload(monkeypatch, phase):
+    from homeassistant.config_entries import UnknownEntry
+
+    from custom_components import ha_energy_planner as integration
+    from custom_components.ha_energy_planner import notifications, storage
+
+    owner = _coordinator_for_runtime_services()
+    owner.entry = EntryWithRuntime({"household_load_entity": "sensor.new"})
+    owner.entry.runtime_data = owner
+    owner.entry_update_lock = asyncio.Lock()
+    owner.entry_topology_signature = ()
+    owner._tearing_down = False
+    monkeypatch.setattr(integration, "async_clear_migration_issue", Mock())
+    monkeypatch.setattr(notifications, "async_dismiss_entry_notifications", AsyncMock())
+    monkeypatch.setattr(storage, "PlannerStore", lambda *_: SimpleNamespace(
+        async_remove_if_safe=AsyncMock(return_value=True),
+    ))
+
+    async def run():
+        started, resume = asyncio.Event(), asyncio.Event()
+        reloads = []
+
+        async def prepare():
+            if phase == "preparing":
+                started.set()
+                await resume.wait()
+
+        async def reload(entry_id):
+            reloads.append(entry_id)
+            started.set()
+            await resume.wait()
+            raise UnknownEntry(entry_id)
+
+        owner.async_prepare_configuration_reload = prepare
+        owner.hass.config_entries = SimpleNamespace(async_reload=reload)
+        update = asyncio.create_task(integration._async_update_listener(owner.hass, owner.entry))
+        await started.wait()
+        if phase == "unknown_entry":
+            resume.set()
+            with pytest.raises(UnknownEntry):
+                await update
+        elif phase == "detached":
+            del owner.entry.runtime_data
+            resume.set()
+            await update
+        elif phase == "preparing":
+            removal = asyncio.create_task(integration.async_remove_entry(owner.hass, owner.entry))
+            await asyncio.sleep(0)
+            assert owner.entry_removing and not removal.done()
+            resume.set()
+            await asyncio.gather(removal, update)
+            assert not reloads
+        else:
+            await asyncio.wait_for(integration.async_remove_entry(owner.hass, owner.entry), timeout=1)
+            resume.set()
+            await update
+            assert reloads == [owner.entry.entry_id]
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("fault_moves", [False, True])

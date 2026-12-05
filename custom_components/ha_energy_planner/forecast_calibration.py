@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import isfinite
+from operator import itemgetter
 from statistics import median
 from typing import Any
 
@@ -23,6 +26,65 @@ MIN_UNCERTAINTY_FACTOR = 0.50
 MAX_UNCERTAINTY_FACTOR = 1.50
 MIN_HOLDOUT_IMPROVEMENT = 0.02
 MAX_REASONABLE_LEGACY_COUNT = MAX_STORED_SAMPLES * 4
+
+
+type _IndexedForecast = tuple[datetime, int, Mapping[str, Any]]
+
+
+@dataclass(slots=True)
+class _IndexedTrainingRows:
+    source: list[Any]
+    by_valid_at: list[_IndexedForecast]
+
+
+def _training_slot_lists(snapshots: Iterable[Mapping[str, Any]]) -> Iterator[list[Any]]:
+    for snapshot in snapshots:
+        if snapshot.get("forecast_calibration_version") == FORECAST_CALIBRATION_VERSION:
+            slots = snapshot.get("forecast_training_slots")
+            if isinstance(slots, list):
+                yield slots
+
+
+class ForecastCalibrationIndex:
+    """Index Store-owned training lists, which are replaced when rows change."""
+
+    def __init__(self) -> None:
+        self._rows: dict[int, _IndexedTrainingRows] = {}
+
+    def retain(self, snapshots: Iterable[Mapping[str, Any]]) -> None:
+        """Drop expired rows during a refresh without an eligible observation."""
+        if not self._rows:
+            return
+        self._rows = {
+            id(slots): record for slots in _training_slot_lists(snapshots)
+            if (record := self._rows.get(id(slots))) is not None
+        }
+
+    def forecasts_near(
+        self, snapshots: Iterable[Mapping[str, Any]], start: datetime, end: datetime,
+    ) -> Iterator[tuple[datetime, Mapping[str, Any]]]:
+        """Yield forecasts in Store order inside the observation time range."""
+        retained: dict[int, _IndexedTrainingRows] = {}
+        for slots in _training_slot_lists(snapshots):
+            key = id(slots)
+            record = self._rows.get(key)
+            if record is None:
+                rows = [
+                    (valid_at, offset, slot) for offset, slot in enumerate(slots)
+                    if isinstance(slot, Mapping) and (valid_at := _parse_datetime_or_none(slot.get("valid_at")))
+                ]
+                rows.sort(key=itemgetter(0))
+                record = _IndexedTrainingRows(slots, rows)
+            # Store replaces training lists when changing rows. Keeping the
+            # list alive makes its identity safe until the history drops it.
+            retained[key] = record
+            rows = record.by_valid_at
+            first = bisect_left(rows, -MAX_OBSERVATION_SKEW, key=lambda row: row[0] - start)
+            last = bisect_right(rows, MAX_OBSERVATION_SKEW, lo=first, key=lambda row: row[0] - end)
+            # Duplicate sample IDs keep the first valid forecast in Store order.
+            for valid_at, _, slot in sorted(rows[first:last], key=itemgetter(1)):
+                yield valid_at, slot
+        self._rows = retained
 
 
 def apply_forecast_calibration(
@@ -84,6 +146,7 @@ def update_forecast_calibration(
     actuals: Mapping[str, Any],
     *,
     now: datetime,
+    index: ForecastCalibrationIndex | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Update calibration using only forecasts paired to timestamped observations.
 
@@ -97,10 +160,13 @@ def update_forecast_calibration(
         for field in FORECAST_CALIBRATION_FIELDS
     }
     if not any(observations.values()):
+        if index is not None:
+            index.retain(snapshots)
         return updated, changed
-
-    for field in FORECAST_CALIBRATION_FIELDS:
-        field_observations = observations[field]
+    for field, field_observations in observations.items():
+        if index is None:
+            index = ForecastCalibrationIndex()
+        sampled_at = _as_utc(now)
         calibration = dict(updated.get(field, {})) if isinstance(updated.get(field), Mapping) else {}
         processed_sample_ids = _processed_sample_ids(calibration.get("processed_sample_ids"))
         samples = _stored_samples(calibration.get("samples", []), field)
@@ -108,40 +174,35 @@ def update_forecast_calibration(
         field_changed = False
         newly_processed_ids: set[str] = set()
 
-        for snapshot in snapshots:
-            if snapshot.get("forecast_calibration_version") != FORECAST_CALIBRATION_VERSION:
+        start = min(at for at, _ in field_observations)
+        end = max(at for at, _ in field_observations)
+        for valid_at, slot in index.forecasts_near(snapshots, start, end):
+            if valid_at > sampled_at:
                 continue
-            slots = snapshot.get("forecast_training_slots", [])
-            if not isinstance(slots, list):
+            issued_at = _parse_datetime_or_none(slot.get(f"{field}_issued_at", slot.get("issued_at")))
+            if issued_at is None or issued_at > valid_at:
                 continue
-            for slot in slots:
-                if not isinstance(slot, Mapping):
-                    continue
-                valid_at = _parse_datetime_or_none(slot.get("valid_at"))
-                issued_at = _parse_datetime_or_none(slot.get(f"{field}_issued_at", slot.get("issued_at")))
-                if valid_at is None or issued_at is None or valid_at > _as_utc(now) or issued_at > valid_at:
-                    continue
-                observation = _nearest_observation(field_observations, valid_at)
-                if observation is None or not _sample_valid(slot.get(field), observation[1]):
-                    continue
-                lead_bucket = max(int((valid_at - issued_at).total_seconds() // 1800), 0)
-                sample_id = f"{field}:{valid_at.isoformat()}:{lead_bucket}"
-                processed_id = f"{observation[0].isoformat()}:{sample_id}"
-                if sample_id in seen or processed_id in processed_sample_ids:
-                    continue
-                samples.append(
-                    {
-                        "sample_id": sample_id,
-                        "valid_at": valid_at.isoformat(),
-                        "lead_bucket": lead_bucket,
-                        "forecast": round(float(slot[field]), 6),
-                        "actual": round(observation[1], 6),
-                    }
-                )
-                seen.add(sample_id)
-                newly_processed_ids.add(processed_id)
-                changed = True
-                field_changed = True
+            observation = _nearest_observation(field_observations, valid_at)
+            if observation is None or not _sample_valid(slot.get(field), observation[1]):
+                continue
+            lead_bucket = max(int((valid_at - issued_at).total_seconds() // 1800), 0)
+            sample_id = f"{field}:{valid_at.isoformat()}:{lead_bucket}"
+            processed_id = f"{observation[0].isoformat()}:{sample_id}"
+            if sample_id in seen or processed_id in processed_sample_ids:
+                continue
+            samples.append(
+                {
+                    "sample_id": sample_id,
+                    "valid_at": valid_at.isoformat(),
+                    "lead_bucket": lead_bucket,
+                    "forecast": round(float(slot[field]), 6),
+                    "actual": round(observation[1], 6),
+                }
+            )
+            seen.add(sample_id)
+            newly_processed_ids.add(processed_id)
+            changed = True
+            field_changed = True
 
         if field_changed:
             rebuilt = _rebuild_model(_trim_samples(samples))

@@ -173,11 +173,12 @@ from .export_limit_policy import (
     export_tariff_is_fresh,
     export_tariff_issued_at,
 )
-from .forecast_calibration import FORECAST_CALIBRATION_VERSION, update_forecast_calibration
+from .forecast_calibration import FORECAST_CALIBRATION_VERSION, ForecastCalibrationIndex, update_forecast_calibration
 from .forecasts import (
     MAX_FORECAST_SOURCE_ROWS,
     TARIFF_VALUE_KEYS,
     TariffSnapshotBudget,
+    TariffSnapshotMatch,
     _canonical_key,
     cacheable_tariff_snapshot,
     tariff_mapping_items,
@@ -604,6 +605,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._ev_auto_start_compensation_generation = 0
         self._planner_lock = asyncio.Lock()
         self.entry_update_lock = asyncio.Lock()
+        self.entry_removing = False
         self._options_update_lock = asyncio.Lock()
         self._device_control_lock = asyncio.Lock()
         self._production_arm_request: object | None = None
@@ -3151,6 +3153,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         discovery = capabilities.inspect(hvac=dry_hvac)
         discovery_report = discovery.as_dict()
         await self.store.async_save_discovery(discovery_report)
+        if getattr(self, "_tearing_down", False):
+            return self.data
         request = self._training_request()
         self.history_training.request(request)
         ev_charge_calibration = request.ev_model
@@ -3169,12 +3173,18 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             weather_forecast=weather_forecast,
             weather_forecast_details=weather_forecast_details,
             observe_export_limit=bool(self.store.data.get("ownership", {}).get(EXPORT_ASSET)),
+            fingerprint_tariffs={
+                entity_id: fingerprint.attributes for entity_id, fingerprint in tariff_fingerprints.items()
+            },
         )
+        if (calibration_index := getattr(self, "_forecast_calibration_index", None)) is None:
+            calibration_index = self._forecast_calibration_index = ForecastCalibrationIndex()
         forecast_calibration, calibration_changed = update_forecast_calibration(
             dict(self.store.data.get("forecast_calibration", {})),
             list(self.store.data.get("forecast_snapshots", [])),
             manager.current_forecast_observations(),
             now=dt_util.utcnow(),
+            index=calibration_index,
         )
         if calibration_changed:
             await self.store.async_save_forecast_calibration(forecast_calibration)
@@ -3190,7 +3200,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._discard_superseded_refresh()
             return self.data
 
-        tariffs_current = getattr(manager, "tariff_inputs_current", None)
+        matched_fingerprint_entity_ids: set[str] = set()
+        if (check_tariffs := getattr(manager, "tariff_inputs_current", None)) is not None:
+            tariffs_current = partial(check_tariffs, matched_fingerprint_entity_ids=matched_fingerprint_entity_ids)
 
         context.active_overrides = _unexpired_overrides(context.active_overrides, context.created_at)
         self._schedule_tariff_validity_retry(
@@ -3365,7 +3377,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         )
         self._record_startup_auto_recovery_validation_candidate(plan, violations)
         await self.executor.async_notify_plan_fallback(plan, violations)
-        if not is_current():
+        # Publication checks the full tariff snapshot after taking the Store
+        # lock and before staging. Check generation and mappings here.
+        if not self._plan_inputs_current(started_generation, mapped_entry_data, None, entry_options=entry_options):
             self._discard_superseded_refresh()
             return self.data
         from .plan_presentation import latest_forecast_snapshot
@@ -3422,7 +3436,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 mapped_entry_data=mapped_entry_data, tariffs_current=tariffs_current,
                 entry_options=entry_options, record_evidence=record_evidence,
             )
-            if result is plan and is_current():
+            # Deferred execution returns directly from Store admission. The
+            # inline path may have awaited device work after that check.
+            if result is plan and self._plan_inputs_current(
+                started_generation, mapped_entry_data, None if defer_execution else tariffs_current,
+                entry_options=entry_options,
+            ):
                 # The early digest can precede the tariff snapshot used to
                 # build this plan. Leave the shortcut unset if they differ.
                 self._last_decision_fingerprint = (
@@ -3430,6 +3449,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     and _tariff_fingerprints_current(
                         self.hass, tariff_fingerprints, now=context.created_at, options=options,
                         export_entity=entry_data.get(CONF_AMBER_EXPORT_PRICE),
+                        matched_fingerprint_entity_ids=matched_fingerprint_entity_ids,
                     ) else None
                 )
                 self._sync_ai_request_to_plan(plan)
@@ -3497,6 +3517,29 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     def _listener_tasks(self) -> set[asyncio.Task[Any]]:
         """Allocate the entry task registry when the first listener is admitted."""
         return set()
+
+    @cached_property
+    def entry_mutation_lock(self) -> asyncio.Lock:
+        """Serialize settings work without holding Core's setup lock."""
+        return asyncio.Lock()
+
+    async def async_wait_for_option_updates(self) -> None:
+        """Wait for in-place option updates that already have the lock."""
+        async with self._options_update_lock:
+            pass
+
+    async def async_prepare_entry_removal(self) -> None:
+        """Stop and drain runtime work before checking durable recovery state."""
+        self.entry_removing = True
+        if not self._tearing_down:
+            # A failed unload can resume listeners before Core removes the entry.
+            self._begin_shutdown()
+        async with self.entry_mutation_lock:
+            # Wait for admitted settings work. Queued changes see entry_removing.
+            await self.async_wait_for_option_updates()
+        await self.async_wait_for_plan_execution()
+        await self.async_wait_for_refresh_shutdown()
+        await self.store.async_flush()
 
     @cached_property
     def history_training(self) -> HistoryTraining:
@@ -3748,6 +3791,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     async def async_handle_options_update(self) -> None:
         """Apply option transitions, restoring ownership when control becomes safe."""
         async with self._options_update_lock:
+            if getattr(self, "_tearing_down", False):
+                return
             option_state = dict(self.entry.options)
             previous_option_state = getattr(self, "_last_handled_options", None)
             if option_state == previous_option_state:
@@ -5694,7 +5739,9 @@ class _TariffFingerprint:
     def matches(self, evidence: dict[str, Any] | None, attributes: dict[str, Any]) -> bool:
         return (
             self.evidence == evidence and self.attributes is not None
-            and tariff_snapshot_matches(attributes, self.attributes, acyclic_snapshot=True, strict=True)
+            and tariff_snapshot_matches(
+                attributes, self.attributes, acyclic_snapshot=True, match=TariffSnapshotMatch.FINGERPRINT,
+            )
         )
 
 
@@ -5740,7 +5787,7 @@ def _digest_tariff_evidence(evidence: dict[str, Any] | None, attributes: dict[st
 
 def _tariff_fingerprints_current(
     hass: HomeAssistant, tariff_fingerprints: dict[str, _TariffFingerprint], *, now: datetime, options: dict[str, Any],
-    export_entity: str | None,
+    export_entity: str | None, matched_fingerprint_entity_ids: Collection[str] = (),
 ) -> bool:
     """Match the early digest to the tariff evidence just confirmed for publication."""
     price_timeout = _fingerprint_price_timeout(options)
@@ -5749,6 +5796,11 @@ def _tariff_fingerprints_current(
             hass.states.get(entity_id), now=now, price_timeout=price_timeout,
             export_options=options if entity_id == export_entity else None,
         )
+        if entity_id in matched_fingerprint_entity_ids:
+            # The synchronous admission check already matched these attributes.
+            if evidence != fingerprint.evidence:
+                return False
+            continue
         if fingerprint.matches(evidence, attributes):
             continue
         # The digest can represent provider containers that the detached cache rejects.

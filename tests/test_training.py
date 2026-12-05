@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
+from custom_components import ha_energy_planner as integration
+from custom_components.ha_energy_planner import notifications, storage
 from custom_components.ha_energy_planner import training as module
 from custom_components.ha_energy_planner.const import DEFAULT_OPTIONS
 
@@ -19,6 +23,53 @@ class Hass:
 
 def request(source: str = "sensor.load") -> module.TrainingRequest:
     return module.training_request({"household_load_entity": source}, DEFAULT_OPTIONS, {}, "UTC")
+
+
+def test_entry_removal_retires_training_lock_after_recorder_drains(monkeypatch) -> None:
+    async def publish(*_args: Any) -> None:
+        raise AssertionError("A retired trainer must not publish")
+
+    async def run():
+        hass = Hass()
+        entry = SimpleNamespace(entry_id="retired")
+        active = module.HistoryTraining(hass, "active", publish)
+        retired = module.HistoryTraining(hass, entry.entry_id, publish)
+        idle = module.HistoryTraining(hass, "idle", publish)
+        started, release = asyncio.Event(), asyncio.Event()
+        trained = []
+
+        async def train(_trainer, job):
+            trained.append(job.entry_data["household_load_entity"])
+            started.set()
+            await release.wait()
+            return module.TrainingResult({}, {}, False, False, "unchanged", "unchanged")
+
+        remove_store = AsyncMock(return_value=True)
+        monkeypatch.setattr(integration, "async_clear_migration_issue", Mock())
+        monkeypatch.setattr(notifications, "async_dismiss_entry_notifications", AsyncMock())
+        monkeypatch.setattr(storage, "PlannerStore", lambda *_: SimpleNamespace(async_remove_if_safe=remove_store))
+        monkeypatch.setattr(module.HistoryTraining, "_train", train)
+        locks = hass.data[module._LOCKS_KEY]
+        retired.request(request("sensor.old"))
+        await started.wait()
+        queued = module.HistoryTraining(hass, entry.entry_id, publish)
+        assert queued._lock is retired._lock
+        queued.request(request("sensor.queued"))
+        await asyncio.sleep(0)
+        await integration.async_remove_entry(hass, entry)
+        await integration.async_remove_entry(hass, SimpleNamespace(entry_id="idle"))
+        assert locks[entry.entry_id].lock is retired._lock
+        assert not retired.task.done()
+        assert "idle" not in locks and not idle.is_current(idle.generation)
+        assert remove_store.await_count == 2
+        idle.request(request())
+        assert idle.task is None
+        release.set()
+        await asyncio.gather(retired.task, queued.task)
+        assert trained == ["sensor.old"]
+        assert list(locks) == ["active"] and locks["active"].lock is active._lock
+
+    asyncio.run(run())
 
 
 def test_training_coalesces_sources_and_publishes_only_latest(monkeypatch: Any) -> None:
@@ -89,17 +140,19 @@ def test_reload_and_repeated_cancellation_keep_single_flight_lock(monkeypatch: A
         old.request(request("sensor.old"))
         await started.wait()
         old.stop()
-        old.task.cancel()
+        old_task = old.task
+        old_task.cancel()
         await asyncio.sleep(0)
-        old.task.cancel()
+        old_task.cancel()
         await asyncio.sleep(0)
+        del old
         new = module.HistoryTraining(hass, "entry", publish)
         new.request(request("sensor.new"))
         await asyncio.sleep(0)
         assert calls == ["sensor.old"]
-        assert old._lock.locked()
+        assert new._lock.locked()
         release.set()
-        await asyncio.gather(old.task, return_exceptions=True)
+        await asyncio.gather(old_task, return_exceptions=True)
         await new.task
         assert calls == ["sensor.old", "sensor.new"]
         assert published == ["sensor.new"]

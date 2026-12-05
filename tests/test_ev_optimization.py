@@ -331,20 +331,21 @@ def test_battery_reserve_and_opportunity_cost():
 @pytest.mark.parametrize(("cap", "effective_price", "battery_cost"), [
     (None, -0.08, -0.08 / 3), (0, 0, 0), (2, -0.02, -0.08 / 12),
 ])
+@pytest.mark.parametrize("charge_index", [0, 2])
 def test_ev_displaces_only_export_that_could_reach_the_grid(
-    cap: float | None, effective_price: float, battery_cost: float,
+    cap: float | None, effective_price: float, battery_cost: float, charge_index: int,
 ) -> None:
-    ctx = context((0.2,), pv=6)
-    slot = ctx.slots[0]
+    ctx = context((0.2,) * (charge_index + 1), pv=6)
+    slot = ctx.slots[charge_index]
     slot.export_price = -0.08
     economics = ChargeEconomics.from_slot(slot, cap)
     assert economics.components(4) == pytest.approx((effective_price, 4, 0))
     ctx.current_battery_soc_percent = 100
     ctx.current_enphase_profile = ctx.enphase_full_backup_profile = "backup"
-    simulate = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5), export_limits={NOW: cap}).cost
+    simulate = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5), export_limits={slot.valid_at: cap}).cost
     assert simulate is not None
     before = simulate({})
-    after = simulate({0: _EVDraw(4 / 12, 5 / 60)})
+    after = simulate({charge_index: _EVDraw(4 / 12, 5 / 60)})
     assert after - before == pytest.approx(battery_cost)
 
 
@@ -1490,6 +1491,18 @@ def test_prepared_battery_candidates_match_reference_and_reset_storage(mode, exp
     # Include elapsed/partial slots, negative prices, reserve, solar and HVAC.
     for index in (0, 1, 2, 1, 0):
         assert model.cost(draws[index]) == pytest.approx(expected[index], abs=1e-12)
+
+    class CountedDraws(dict):
+        def get(self, index, default=None):
+            inspected.append(index)
+            return super().get(index, default)
+
+    inspected = []
+    late_draw = {3: _EVDraw(0.4, 2.5 / 60)}
+    assert model.cost(CountedDraws(late_draw)) == model.cost(late_draw)
+    assert inspected == [3, 4]
+    assert model.cost(CountedDraws({5: _EVDraw(4.0, 5 / 60)})) == model.cost({})
+    assert inspected == [3, 4]
 
 
 def test_split_current_intervals_cannot_double_count_ev_energy():

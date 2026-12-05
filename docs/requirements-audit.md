@@ -199,7 +199,7 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 - Preconditioning acquisition survives the next planning cycle when heating from at or below the lower comfort boundary or cooling from at or above the upper boundary. Opposite-boundary handoffs remain active, and scheduled coasting boundaries override stale persisted phases. Home/away, mirrored heating/cooling, manual override, missing evidence, and unsafe-input regressions are covered in `tests/test_planner.py`.
 
-- EV battery economics prepares forecast validation, terminal value and slot inputs once per synchronous search; each candidate starts from the observed battery storage independently. Self-consumption and backup reference cases cover partial/elapsed slots, reserve, negative prices, solar and HVAC; the full-horizon five-second performance gate remains unchanged (`tests/test_ev_optimization.py`).
+- EV battery economics prepares forecast validation, terminal value and slot inputs once per synchronous search. Each candidate resumes from the baseline stored energy and running cost at its first changed slot. Self-consumption and backup reference cases verify the rows visited and cover partial or elapsed slots, reserve, negative prices, solar and HVAC. The full-horizon search has a five-second performance gate (`tests/test_ev_optimization.py`).
 - The EV search prepares slot prices, solar surplus, carbon intensity and learned charge bands before evaluating candidates. Capacity increases still invalidate in-flight decisions immediately. One worker persists the latest reservation independently of the coalesced planner refresh and drains observations already accepted when unload begins and retries a failed reservation write at handoff. Tariff digest reuse requires matching detached tariff content and freshness evidence. Payloads that cannot be cached keep the bounded digest check. Plan staging references unchanged replay and dry-run history by canonical index, preserving the previous accepted plan on an interrupted save. Regressions cover these paths in `tests/test_ev_optimization.py`, `tests/test_coordinator.py`, and `tests/test_storage.py`. `tests/test_control_runtime.py` reopens the real Store while a Core refresh remains blocked and after shutdown begins. It also verifies a single persistence worker across cancelled unload.
 - Recovery tests preserve operator disarm during interrupted writes and retry startup restoration when devices still under planner ownership report readiness. A delayed native cap readback can complete restoration without repeating the write. Ownership, capacity, premium exposure and the allocation deadline remain live while a release is being saved. Manual stops, scheduled stops and recovery compare meter and control timestamps before releasing ownership. Setup and unload retain evidence from the original native charger, including a positive reading followed by unavailability. Below-reservation draw timestamps use the coalesced Store worker without requesting a replan. Confirmed stop evidence can settle premium exposure while cap restoration is pending. If delayed activity falls inside an interval omitted from bounded stop history, settlement uses a later retained stop. The Recovery sensor reports a terminal save failure (`tests/test_control_runtime.py`, `tests/test_ev_runtime.py`, `tests/test_storage.py`, and `tests/test_recovery_presentation.py`).
 - Device service calls reject unavailable targets before dispatch, including during compensation; pending restoration is retained for retry. An Enphase pre-dispatch rejection consumes no command attempt and restores prior ownership without sending compensation. Never-pressed buttons remain usable, and expired manual-helper cleanup waits silently for availability (`tests/test_adapter_helpers.py`, `tests/test_ev_adapter.py`, `tests/test_enphase_adapter.py`, `tests/test_coordinator.py`).
@@ -374,6 +374,13 @@ use throughout; the Docker and pull-request gates enforce that result.
   A tariff change during input preparation also invalidates the reusable fingerprint
   for the newly sampled plan. A price State crossing its freshness threshold
   changes the fingerprint even within the same planning interval.
+  Exact tariff comparisons run at worker, Store admission and dispatch
+  boundaries. The worker shares the bounded fingerprint snapshot when the
+  source matches exactly. Datetimes with provider-specific timezones go through
+  the full input capture and validation (`tests/test_inputs.py`).
+  `tests/test_coordinator.py` counts cold, skipped and
+  forced refresh checks through the real Planner Store and covers mutations
+  during fallback notification and save acknowledgement.
   Supersession
   during preparation, planning, or persistence keeps the last published plan,
   calendar, retained schedule, and dry-run readiness credit. The candidate and
@@ -1035,7 +1042,10 @@ use throughout; the Docker and pull-request gates enforce that result.
   Forecast entities are never used as
   actuals, overdue slots are not paired to a current reading, and non-finite
   persisted factors and sample values are ignored. Obsolete external-load
-  calibration is discarded.
+  calibration is discarded. A per-entry index reuses valid times from retained
+  snapshots and searches within the observation window. Regression coverage
+  verifies that replaced snapshot rows can still backfill a new lead bucket and
+  expired index entries are dropped while PV observations are unavailable.
 - Built-in household-load forecasting is implemented in
   `custom_components/ha_energy_planner/load_forecast.py` and trained through
   `recorder_import.py`. Up to 28 days of Recorder state changes are converted
@@ -1631,6 +1641,11 @@ use throughout; the Docker and pull-request gates enforce that result.
   boundary. Teardown also drains any refresh already inside the planner lock;
   queued refreshes become no-ops, and ownership cleanup re-reads state after
   helper-service waits so concurrent device ownership cannot be erased.
+  Settings callbacks queued during unload recheck which runtime is still attached.
+  Permanent removal repeats the drain if a failed unload had resumed listeners,
+  drains admitted settings updates without waiting on Core's reload lock, and
+  checks persisted ownership after the final flush. The training lock is retired
+  at removal and released when any outstanding Recorder job drains.
 - Non-response integration services queue coordinator work in the Home
   Assistant task loop so service calls return quickly; only the explicit
   `export_diagnostics` response service awaits and returns a payload. Service
@@ -2143,7 +2158,9 @@ or live deployment was performed; live cycle acceptance remains outstanding.
   feedback. An unowned assumed zone remains visible in input diagnostics.
   A telemetry gap preserves earlier observations and original restoration
   settings. A concrete change with fresh user attribution still establishes
-  manual intent. A refused command retires its unsent intent. If assumed
+  manual intent. A refused command retires its unsent intent. A locally refused
+  Off restoration returns with ownership pending for retry. A dispatched stop
+  that times out can still settle on observed Off (`tests/test_hvac_cycle.py`). If assumed
   feedback prevents every actuator write, AirBase recovery retains its
   restoration attempt and the exact owned baseline. Regressions cover
   discovery, the HVAC adapter and coordinator, the calendar, mode cycles,

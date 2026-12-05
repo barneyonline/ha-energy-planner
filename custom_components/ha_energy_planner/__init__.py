@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack, nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -592,6 +592,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEntr
     disarm_started = False
     recovery_was_authorized = getattr(coordinator, "_startup_auto_recovery_authorized", False)
     observations = ExitStack()
+    settings = AsyncExitStack()
 
     async def finish_unload() -> None:
         nonlocal unload_completed
@@ -633,9 +634,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEntr
             observe_ev_unload(observations, lambda increased: coordinator._schedule_ev_capacity_feedback(
                 invalidate=increased, refresh=increased, retain_during_shutdown=True,
             ), preserve_control=preserve_automatic_state)
+        # Finish admitted settings before stopping the runtime. Other callbacks
+        # wait until Core can see whether the runtime was detached or resumed.
+        await settings.enter_async_context(getattr(coordinator, "entry_mutation_lock", nullcontext()))
         # Core invokes the irreversible coordinator shutdown only after a successful unload.
         coordinator._begin_shutdown()
         listeners_stopped = True
+        wait_for_options = getattr(coordinator, "async_wait_for_option_updates", None)
+        if callable(wait_for_options):
+            await wait_for_options()
         await coordinator.async_wait_for_plan_execution()
         await coordinator.async_wait_for_refresh_shutdown()
         if preserve_automatic_state:
@@ -664,6 +671,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEntr
         return unload_ok
     finally:
         observations.close()
+        await settings.aclose()
         if not unload_completed and entry.runtime_data is coordinator and not whole_system_shutdown:
             if configuration_reload_handoff:
                 coordinator._configuration_reload_handoff = False
@@ -711,13 +719,19 @@ async def _async_resume_recovery_after_failed_unload(
 
 async def async_remove_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEntry) -> None:
     """Remove resolved per-entry history; retain uncertain recovery evidence."""
+    from .coordinator import EnergyPlannerCoordinator
     from .notifications import async_dismiss_entry_notifications
     from .storage import PlannerStore
+    from .training import retire_training_lock
 
     async_clear_migration_issue(hass, entry.entry_id)
     handoff = hass.data.get(DOMAIN, {}).get(EV_SIGNAL_CLOCK_HANDOFFS, {}).pop(entry.entry_id, None)
     if handoff is not None:
         handoff.close()
+    retire_training_lock(hass, entry.entry_id)
+    coordinator = getattr(entry, "runtime_data", None)
+    if isinstance(coordinator, EnergyPlannerCoordinator):
+        await coordinator.async_prepare_entry_removal()
     if not await PlannerStore(hass, entry.entry_id).async_remove_if_safe():
         _LOGGER.warning("Energy Planner retained recovery storage for removed entry %s", entry.entry_id)
     else:
@@ -919,33 +933,54 @@ async def _async_update_listener(hass: HomeAssistant, entry: EnergyPlannerConfig
         # Data and options writes can queue separate callbacks before either
         # completes its reload. Only one may prepare and reload this runtime.
         async with coordinator.entry_update_lock:
-            if getattr(entry, "runtime_data", None) is not coordinator:
-                # The preceding callback replaced the coordinator. Recheck
-                # the current topology instead of unloading its recovery task
-                # with a handoff prepared on the discarded coordinator.
-                continue
-            topology_signature = _entry_topology_signature(entry)
-            previous_topology_signature = getattr(coordinator, "entry_topology_signature", None)
-            if previous_topology_signature is not None and topology_signature != previous_topology_signature:
+            async with getattr(coordinator, "entry_mutation_lock", nullcontext()):
+                if getattr(entry, "runtime_data", None) is not coordinator:
+                    # Reload may replace the coordinator while either lock is held.
+                    continue
+                if getattr(coordinator, "entry_removing", False):
+                    return
+                topology_signature = _entry_topology_signature(entry)
+                previous_topology_signature = getattr(coordinator, "entry_topology_signature", None)
+                reload_needed = (
+                    previous_topology_signature is not None and topology_signature != previous_topology_signature
+                )
+                if not reload_needed:
+                    await _async_apply_entry_settings(coordinator)
+                    return
                 prepare_reload = getattr(coordinator, "async_prepare_configuration_reload", None)
                 if callable(prepare_reload):
                     await prepare_reload()
-                await hass.config_entries.async_reload(entry.entry_id)
-                return
-            handle_zone_mapping_update = getattr(coordinator, "async_handle_zone_mapping_update", None)
-            if callable(handle_zone_mapping_update):
-                await handle_zone_mapping_update()
-            handle_options_update = getattr(coordinator, "async_handle_options_update", None)
-            if callable(handle_options_update):
-                await handle_options_update()
-                handle_vehicle_update = getattr(coordinator, "async_handle_vehicle_settings_update", None)
-                if callable(handle_vehicle_update):
-                    await handle_vehicle_update()
-                return
-            request_replan = getattr(coordinator, "async_request_replan", None)
-            if callable(request_replan):
-                await request_replan()
+            # Core holds the setup lock while removing an entry. Keep the
+            # reload outside the mutation lock that removal needs to drain.
+            if not getattr(coordinator, "entry_removing", False):
+                from homeassistant.config_entries import UnknownEntry
+
+                try:
+                    await hass.config_entries.async_reload(entry.entry_id)
+                except UnknownEntry:
+                    if (
+                        getattr(entry, "runtime_data", None) is coordinator
+                        and not getattr(coordinator, "entry_removing", False)
+                    ):
+                        raise
             return
+
+
+async def _async_apply_entry_settings(coordinator: EnergyPlannerCoordinator) -> None:
+    """Apply in-place settings changes before another lifecycle operation."""
+    handle_zone_mapping_update = getattr(coordinator, "async_handle_zone_mapping_update", None)
+    if callable(handle_zone_mapping_update):
+        await handle_zone_mapping_update()
+    handle_options_update = getattr(coordinator, "async_handle_options_update", None)
+    if callable(handle_options_update):
+        await handle_options_update()
+        handle_vehicle_update = getattr(coordinator, "async_handle_vehicle_settings_update", None)
+        if callable(handle_vehicle_update):
+            await handle_vehicle_update()
+        return
+    request_replan = getattr(coordinator, "async_request_replan", None)
+    if callable(request_replan):
+        await request_replan()
 
 
 def _entry_topology_signature(entry: EnergyPlannerConfigEntry) -> tuple[Any, ...]:
