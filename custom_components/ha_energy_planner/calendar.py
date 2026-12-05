@@ -371,7 +371,12 @@ def _ev_charging_events(
             )
     # The reason/constraint evidence is common to every window. Expanding a
     # fragmented schedule must not rebuild the entire action payload per slot.
-    presentation = plain_action(action) if windows else {}
+    if not windows:
+        return []
+    presentation = plain_action(action)
+    presentation["ev_start_comparison_details"] = _ev_start_comparison_details(
+        action.desired_state.get("start_comparison"),
+    )
     return [
         _ev_charging_event(action, window, index, presentation)
         for index, window in enumerate(windows, start=1)
@@ -466,20 +471,7 @@ def _ev_charging_event(
                  if start <= datetime.fromisoformat(intervals.get(instant, {}).get("interval_start", instant)) < end]
         if rates:
             charging_details[0] = f"Physical limit: {min(rates):g}-{max(rates):g} kW; modelled average: {rate_text}"
-    comparison = action.desired_state.get("start_comparison")
-    if isinstance(comparison, dict):
-        for key, label in (("start_now", "Start now"), ("wait", "Wait")):
-            candidate = comparison.get(key)
-            if candidate is None:
-                charging_details.append(f"{label}: no schedule validated")
-                continue
-            begins = _local_datetime_text(datetime.fromisoformat(candidate["start"]))
-            finish = candidate["conservative_completion"]
-            outcome = (f"finish {_local_datetime_text(datetime.fromisoformat(finish))}" if finish
-                       else f"projected SOC {candidate['projected_soc']:g}%")
-            charging_details.append(
-                f"{label}: start {begins}, {outcome}, estimated cost {candidate['estimated_cost']:.4f}"
-            )
+    charging_details.extend(details.get("ev_start_comparison_details", ()))
     _append_description_section(description_lines, "Charging", charging_details)
     _append_description_section(
         description_lines,
@@ -497,6 +489,24 @@ def _ev_charging_event(
         location=recorder_safe_text("EV", max_bytes=255),
         uid=recorder_safe_identifier(f"{action.action_id}-window-{index}", max_bytes=255),
     )
+
+
+def _ev_start_comparison_details(comparison: Any) -> list[str]:
+    """Describe the two candidates once for all charging windows."""
+    if not isinstance(comparison, dict):
+        return []
+    details = []
+    for key, label in (("start_now", "Start now"), ("wait", "Wait")):
+        candidate = comparison.get(key)
+        if candidate is None:
+            details.append(f"{label}: no schedule validated")
+            continue
+        begins = _local_datetime_text(datetime.fromisoformat(candidate["start"]))
+        finish = candidate["conservative_completion"]
+        outcome = (f"finish {_local_datetime_text(datetime.fromisoformat(finish))}" if finish
+                   else f"projected SOC {candidate['projected_soc']:g}%")
+        details.append(f"{label}: start {begins}, {outcome}, estimated cost {candidate['estimated_cost']:.4f}")
+    return details
 
 
 def _local_datetime_text(value: datetime) -> str:

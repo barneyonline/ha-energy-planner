@@ -905,9 +905,11 @@ rules:
 # Uncertain EV delivery cost and positive-power stall classification:
 # tests/test_ev_optimization.py; operator behavior documented in the wiki EV guides (docs/stable-release.md index).
 # EV start comparison: ev_optimization.py shares the export-cap projection with planner.py and
-# compares idle start and wait candidates under battery scenarios. tests/test_ev_daylight_cost.py,
-# tests/test_ev_optimization.py, tests/test_executor.py and tests/test_sensor.py cover the Saturday
-# forecast replay, readiness and cost exceptions, and issued comparison evidence. See docs/ev-scheduling.md.
+# compares idle start and wait candidates under paired forecast and battery scenarios.
+# tests/test_ev_daylight_cost.py, tests/test_ev_optimization.py, tests/test_control_runtime.py,
+# tests/test_executor.py and tests/test_sensor.py cover the Saturday replay, readiness, dwell,
+# export changes before dispatch, partial-slot billing and evidence through interrupted dispatch
+# confirmation and replans. See docs/ev-scheduling.md.
 
 # Review regressions: full safety-stop evidence, prepare/complete phase timing,
 # deferred Resume outcomes, refresh failure reporting and real HA debounce cooldown, off-state/legacy calendar handling and expired caps

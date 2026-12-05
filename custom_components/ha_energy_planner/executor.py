@@ -74,7 +74,7 @@ from .enphase_control import EnphaseControlTransaction
 from .enphase_export_limit import ExportLimitControl, RetryApply, preserve_retry_on_reload
 from .enphase_export_limit import evidence as export_limit_evidence
 from .enphase_export_limit import target_identity as export_target_identity
-from .ev import ev_charging_state_for_stop, ev_charging_state_proves_safe
+from .ev import ev_charger_control_entity, ev_charging_state_for_stop, ev_charging_state_proves_safe
 from .ev_adapter import EVChargerAdapter, EVCommandResult
 from .ev_control import (
     _ev_action_wants_power,
@@ -83,7 +83,7 @@ from .ev_control import (
     ev_requested_load_kw,
     reserve_ev_grid_capacity,
 )
-from .ev_policy import finite, power_capability, power_limit_options
+from .ev_policy import EV_CONTROL_STILL_ON, finite, power_capability, power_limit_options
 from .ev_runtime import (
     EV_CAP_FEEDBACK_CLOCK_INVALID,
     EV_RETIRED_CAP_KW,
@@ -1305,12 +1305,18 @@ class Executor:
         if reason is None and safety_ev_stop and not owned_safety_stop:
             reason = action_dispatch_rejection(action)
         if reason is None and action.asset == ActionAsset.EV and self.hass is not None:
+            hass = self.hass
             wants_power = _ev_action_wants_power(action)
+            ev_entry_data = self._ev_entry_data_for_action(action)
             ev_start_rejection: str | None = None
 
             def start_authorized() -> bool:
                 nonlocal ev_start_rejection
                 ev_start_rejection = action_dispatch_rejection(action)
+                if ev_start_rejection is None and EV_CONTROL_STILL_ON in action.hard_constraints:
+                    charger = ev_charger_control_entity(ev_entry_data)
+                    if charger and getattr(hass.states.get(charger), "state", None) == "off":
+                        ev_start_rejection = "ev_continuation_requires_start_comparison"
                 return ev_start_rejection is None and self._ev_start_headroom_available(action, context)
 
             start_guard = start_authorized if wants_power and plan_is_current is not None else None
@@ -1348,7 +1354,6 @@ class Executor:
                     )
                 )
                 return None
-            ev_entry_data = self._ev_entry_data_for_action(action)
             ev_provisional_ownership = False
             ev_preparation_rejection = None
             if wants_power:
@@ -1386,6 +1391,24 @@ class Executor:
             )
             native_stop = "ev_power_limit_entity" in saved_ev
             guarded_rollback = False
+            start_dispatched_at: datetime | None = None
+            start_comparison = action.desired_state.get("start_comparison") if wants_power else None
+
+            def mark_start_dispatched() -> None:
+                nonlocal start_dispatched_at
+                if start_dispatched_at is None:
+                    start_dispatched_at = dt_util.utcnow()
+                    pending = self._action_outcome(
+                        action, now, result=OutcomeResult.PENDING, reason="ev_start_dispatched",
+                        pre_state={}, post_state={}, plan_id=plan.plan_id, ev_entry_data=ev_entry_data,
+                        command_sent=True, ev_start_dispatched_at=start_dispatched_at,
+                    )
+                    pending.desired_state = {
+                        "charging_required_now": True, "start_comparison": start_comparison,
+                    }
+                    self.store.record_ev_start_dispatch(pending)
+                    hass.async_create_task(self._async_flush_ev_start_audit(), "energy_planner_ev_start_audit")
+
             if native_stop:
                 action.desired_state["restore_power_limit"] = saved_ev["ev_power_limit_entity"]
                 action.desired_state["restore_power_limit_unit"] = saved_ev.get("ev_power_limit_unit")
@@ -1411,6 +1434,7 @@ class Executor:
                         power_options=dict(self.options),
                         confirmation_timeout_seconds=float(self.options.get(CONF_EV_CONFIRMATION_TIMEOUT_SECONDS, 30)),
                         confirmation_retries=int(self.options.get(CONF_EV_CONFIRMATION_RETRIES, 1)),
+                        on_start_dispatch=mark_start_dispatched if start_comparison else None,
                     )
                     if native_stop or metered_cap_start:
                         self._observe_native_ev_adapter(observations, ev_adapter, ev_entry_data)
@@ -1426,6 +1450,14 @@ class Executor:
                         if start_guard is not None:
                             # Dispatch may already have happened when execution is interrupted.
                             retain_bounded_recovery()
+                        if start_dispatched_at is not None:
+                            with preserve_cancellation(sys.exception()):
+                                await self.store.async_add_outcome(self._action_outcome(
+                                    action, now, result=OutcomeResult.FAILED,
+                                    reason="ev_start_confirmation_interrupted",
+                                    pre_state={}, post_state={}, plan_id=plan.plan_id, ev_entry_data=ev_entry_data,
+                                    command_sent=True, ev_start_dispatched_at=start_dispatched_at,
+                                ))
                         raise
                     finally:
                         if limit_context is not None:
@@ -1603,6 +1635,7 @@ class Executor:
                     plan_id=plan.plan_id,
                     ev_entry_data=ev_entry_data,
                     command_sent=ev_result.command_sent,
+                    ev_start_dispatched_at=start_dispatched_at,
                 )
             )
             return None
@@ -2940,6 +2973,7 @@ class Executor:
         ev_entry_data: dict[str, Any] | None = None,
         command_sent: bool | None = None,
         capability_issues: tuple[str, ...] = (),
+        ev_start_dispatched_at: datetime | None = None,
     ) -> ActionOutcome:
         """Return an outcome enriched for the execution audit trail."""
         service_target = (
@@ -2964,6 +2998,7 @@ class Executor:
             desired_state=dict(action.desired_state),
             command_sent=command_sent,
             capability_issues=list(capability_issues),
+            ev_start_dispatched_at=ev_start_dispatched_at,
         )
 
     async def async_execute_export_limit(
@@ -4760,6 +4795,13 @@ class Executor:
         async_flush = getattr(self.store, "async_flush", None)
         if callable(async_flush):
             await async_flush()
+
+    async def _async_flush_ev_start_audit(self) -> None:
+        """Persist dispatch evidence without delaying charger feedback or lease handling."""
+        try:
+            await self.store.async_flush()
+        except Exception:  # noqa: BLE001 - audit I/O must remain independent of charger safety.
+            _LOGGER.exception("Unable to save EV start dispatch evidence")
 
     async def _async_rollback_ev_start(
         self, previous_reservation: dict[str, Any] | None, previous_ownership: dict[str, Any], *,

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import Enum, auto
 from math import ceil, isfinite
 from typing import Any
 
+from .const import CONF_EV_CHARGER, CONF_EV_SMART_CHARGING
+from .ev_policy import finite
 from .export_limit_policy import capped_export
+from .models import DaylightWindow
 from .planning_grid import slot_end, slot_hours
 
 EV_CHARGE_CALIBRATION_MODEL_VERSION = 1
@@ -72,6 +77,11 @@ _EV_SAFE_CONNECTED_INACTIVE_STATES = frozenset(
 )
 
 
+def ev_charger_control_entity(entry_data: Mapping[str, str]) -> str | None:
+    """Resolve the stateful EV control, including the legacy mapping."""
+    return entry_data.get(CONF_EV_CHARGER) or entry_data.get(CONF_EV_SMART_CHARGING)
+
+
 def ev_charging_state(value: object) -> bool | None:
     """Normalize charger feedback into active or inactive power delivery."""
     normalized = str(value).strip().lower()
@@ -118,6 +128,14 @@ class EVChargeAllocation:
     allocation_source: str = "ready_by"
 
 
+class EVStartAuthorization(Enum):
+    """Whether the schedule authorizes a new automatic start."""
+
+    CONTINUATION_ONLY = auto()
+    START_ALLOWED = auto()
+    CURRENT_EXPORT_REQUIRED = auto()
+
+
 @dataclass(slots=True)
 class EVChargeSchedule:
     """Least-cost EV charging schedule."""
@@ -128,6 +146,8 @@ class EVChargeSchedule:
     required_charge_percent: float
     infeasible: bool
     reason: str
+    daylight_window: DaylightWindow | None = None
+    start_authorization: EVStartAuthorization = EVStartAuthorization.CONTINUATION_ONLY
 
 
 def build_ev_charge_calibration(
@@ -640,41 +660,66 @@ class ChargeEconomics:
     export_price: float
     surplus_kw: float
     export_limit_kw: float | None = None
+    point_surplus_kw: float | None = None
 
     @classmethod
-    def from_slot(cls, slot: Any, export_limit_kw: float | None = None) -> ChargeEconomics:
+    def from_slot(
+        cls, slot: Any, export_limit_kw: float | None = None, *, include_point_forecast: bool = False,
+    ) -> ChargeEconomics:
         import_price = _float_or_none(getattr(slot, "import_price", None))
         if import_price is None:
             return cls(None, 0.0, 0.0)
         return cls(
             import_price, _float_or_none(getattr(slot, "export_price", None)) or 0.0,
-            _solar_surplus_kw(slot), export_limit_kw,
+            solar_surplus_kw(slot) or 0.0, export_limit_kw,
+            solar_surplus_kw(slot, use_forecast_bounds=False)
+            if include_point_forecast or export_limit_kw is not None else None,
         )
 
     def components(self, charge_kw: float) -> tuple[float | None, float, float]:
         if charge_kw <= 0:
             return None, 0.0, 0.0
-        if self.import_price is None:
+        prices = self.unit_prices(charge_kw)
+        if prices is None:
             return None, 0.0, round(charge_kw, 6)
         solar_kw = min(charge_kw, self.surplus_kw)
-        grid_kw = max(charge_kw - solar_kw, 0.0)
-        displaced_export_kw = solar_kw
-        if self.export_limit_kw is not None:
-            displaced_export_kw = capped_export(self.surplus_kw, self.export_limit_kw) - capped_export(
-                self.surplus_kw - solar_kw, self.export_limit_kw,
-            )
-        effective_price = (displaced_export_kw * self.export_price + grid_kw * self.import_price) / charge_kw
-        return round(effective_price, 6), round(solar_kw, 6), round(grid_kw, 6)
+        return max(prices), round(solar_kw, 6), self.grid_import_kw(charge_kw)
+
+    def grid_import_kw(self, charge_kw: float) -> float:
+        return round(max(charge_kw - self.surplus_kw, 0.0), 6)
+
+    def unit_prices(self, charge_kw: float) -> tuple[float, float] | None:
+        """Return prices under conservative and point forecasts, in that order."""
+        if charge_kw <= 0 or self.import_price is None:
+            return None
+        conservative = self._cost(charge_kw, self.surplus_kw, self.import_price)
+        point = conservative
+        if self.point_surplus_kw is not None:
+            point = self._cost(charge_kw, self.point_surplus_kw, self.import_price)
+        return round(conservative / charge_kw, 6), round(point / charge_kw, 6)
+
+    def _cost(self, charge_kw: float, surplus_kw: float, import_price: float) -> float:
+        remaining = surplus_kw - charge_kw
+        displaced_export = capped_export(surplus_kw, self.export_limit_kw) - capped_export(
+            remaining, self.export_limit_kw,
+        )
+        return displaced_export * self.export_price + max(-remaining, 0.0) * import_price
 
 
-def _solar_surplus_kw(slot: Any) -> float:
+def slot_pv_and_baseline_kw(slot: Any, *, use_forecast_bounds: bool = True) -> tuple[float | None, float | None]:
+    """Resolve PV generation and baseline load on the same forecast assumptions."""
+    pv_value = getattr(slot, "pv_forecast_lower_kw", None) if use_forecast_bounds else None
+    load_value = getattr(slot, "baseline_load_forecast_upper_kw", None) if use_forecast_bounds else None
+    pv = getattr(slot, "pv_forecast_kw", None) if pv_value is None else pv_value
+    load = getattr(slot, "baseline_load_forecast_kw", None) if load_value is None else load_value
+    return finite(pv), finite(load)
+
+
+def solar_surplus_kw(slot: Any, *, use_forecast_bounds: bool = True) -> float | None:
     """Return forecast PV surplus available for flexible EV charging."""
-    pv_value = getattr(slot, "pv_forecast_lower_kw", None)
-    load_value = getattr(slot, "baseline_load_forecast_upper_kw", None)
-    pv_kw = _float_or_none(getattr(slot, "pv_forecast_kw", None) if pv_value is None else pv_value)
-    load_kw = _float_or_none(getattr(slot, "baseline_load_forecast_kw", None) if load_value is None else load_value)
+    pv_kw, load_kw = slot_pv_and_baseline_kw(slot, use_forecast_bounds=use_forecast_bounds)
     if pv_kw is None or load_kw is None:
-        return 0.0
+        return None
     existing_flexible_load_kw = (_float_or_none(getattr(slot, "projected_hvac_load_kw", None)) or 0.0) + (
         _float_or_none(getattr(slot, "projected_ev_load_kw", None)) or 0.0
     )

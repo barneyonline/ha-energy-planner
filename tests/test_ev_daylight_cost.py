@@ -66,7 +66,7 @@ def test_peak_evening_waits_for_cheaper_morning_even_with_daylight_enabled(mode,
 @pytest.mark.parametrize(("case", "starts_now"), [
     ("cheaper_afternoon", False), ("later_capacity_shortfall", True), ("clear_morning_solar_saving", True),
 ])
-def test_saturday_ev_start_comparison(case, starts_now):
+def test_saturday_ev_start_comparison(case: str, starts_now: bool) -> None:
     """Replay the observed Saturday forecast shape from an idle charger."""
     first = datetime(2026, 12, 4, 23, tzinfo=UTC)
     now = first + timedelta(minutes=21)
@@ -130,11 +130,40 @@ def test_solar_export_opportunity_cost_is_not_overridden_by_daylight():
     assert all(row["import_price"] == 0.093 for row in desired["allocated_slots"])
 
 
+def test_export_capped_daylight_can_wait_in_a_slot_outside_the_legacy_seed() -> None:
+    rows = [(0.2, -0.10, 7), (0.2, -0.05, 7), (0.4, 0.05, 0)]
+    window_end = NOW + timedelta(minutes=10)
+    ctx = DecisionContext(
+        NOW, "daylight-cap", [
+            DecisionSlot(NOW + timedelta(minutes=5 * index), import_price, export_price, pv, 0.0)
+            for index, (import_price, export_price, pv) in enumerate(rows)
+        ],
+        None, 40, OccupancyState.OCCUPIED, InputHealth.HEALTHY,
+        ev_connected=True, ev_charging=False, ev_target_soc_percent=45, ev_ready_by="08:15",
+        daylight_windows=[DaylightWindow(NOW, window_end)],
+        export_limit={"ready": True, "blocks": [{
+            "start": NOW.isoformat(), "end": window_end.isoformat(), "watts": 0,
+        }]},
+    )
+
+    planned = action(
+        ctx, planning_interval_minutes=5, ev_earliest_start="08:10",
+        ev_charge_rate_kw=6, ev_soc_per_kwh=10, ev_readiness_buffer_minutes=0,
+    )
+
+    comparison = planned.desired_state["start_comparison"]
+    assert comparison["decision"] == "wait"
+    assert comparison["wait"]["start"] == (NOW + timedelta(minutes=5)).isoformat()
+    assert comparison["start_now"]["estimated_cost"] == comparison["wait"]["estimated_cost"] == 0
+    assert planned.desired_state["daylight_lowest_cost"]["daylight_candidate_cost"] == 0
+
+
 @pytest.mark.parametrize("mode", ["continuous", "split", "adaptive"])
 @pytest.mark.parametrize("late_capacity", [False, True])
 def test_daylight_survives_seed_cost_comparison_until_physical_readiness_is_checked(mode, late_capacity):
     ctx = evening()
     ctx.ev_target_soc_percent = 73
+    ctx.slots[0].import_price = 0.35
     ctx.daylight_windows = ctx.daylight_windows[:1]
     for slot in ctx.slots[3:]:
         if not late_capacity or slot is not ctx.slots[-1]:

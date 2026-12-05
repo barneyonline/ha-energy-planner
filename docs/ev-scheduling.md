@@ -27,17 +27,29 @@ and search that did not find a feasible schedule.
 ### Starting an idle charger
 
 When an automatic start is eligible, the optimiser deliberately evaluates a
-schedule that skips the current interval. It compares both schedules using
-conservative delivery and the same charging limits. If the later schedule meets
-the readiness buffer and respects dwell, the planner can defer a new start whose
-saving is zero, negative, or depends on uncertain energy sourcing. An immediate
-start may still be needed to protect readiness or minimum run and pause durations.
+schedule that skips the current interval. Split and Adaptive test whole charging
+windows before reserving refinement for each start choice. All strategies test
+contiguous lower-power runs when forecasts or the command allowance favour a
+fixed setpoint. An off charger control calls for a new
+comparison even if separate charging feedback is unavailable or still shows the
+previous session finishing. Fresh measured draw takes precedence. The planner
+rechecks the switch before dispatching a planned continuation. It compares both
+schedules using conservative delivery and the same charging limits. If the later schedule is
+at least as good for readiness and dwell, the planner can defer a new start whose
+saving is zero, negative, or depends on uncertain energy sourcing. The configured
+carbon preference can justify a start with a higher estimated cost. If neither
+schedule can meet the buffer, the comparison favours preserving the remaining
+time before ready-by. Future starts respect an active minimum pause. An immediate
+start may break that pause if waiting would leave the vehicle below target.
+Export reconciliation defers cost- or policy-driven starts until the planner has
+a current export projection. Readiness-driven starts and safety stops remain eligible.
 Manual charging and the opportunistic low-price policy keep their precedence.
 
 Decision summary and the EV calendar show the two candidate start times,
 conservative finishes and estimated costs when available. The Decision summary
-also exposes the latest issued economic-start comparison from the bounded
-execution audit, including its timestamp and outcome.
+also exposes the latest automatic idle-start comparison from the bounded execution
+audit, including the dispatch time, outcome, and the reason it started. An
+interrupted confirmation or follow-up retains the dispatch timestamp and comparison.
 
 Available EV power is calculated from the grid-import limit, conservative solar
 and household-load forecasts, and committed HVAC demand. A start/stop charger must
@@ -128,23 +140,33 @@ Terminal usable energy is valued using the median nonnegative import price in th
 last three known forecast hours, adjusted for discharge efficiency. No value is
 invented for forecasts outside the available horizon. Missing or opaque battery
 behaviour is identified in diagnostics; opaque profiles use conservative self-consumption
-and backup scenarios where those models are supported. With a known battery and
+and backup scenarios where those models are supported. When Enphase profile
+control is enabled, idle starts also account for a change from the observed
+supported profile during the planned charging session. Idle comparisons check
+these battery scenarios against both point and conservative forecasts. With a known battery and
 incomplete modelling inputs, the idle-start comparison also checks sensitivity
-to paying the import tariff for the EV's energy. These scenarios estimate cost
-and do not create extra charging headroom.
+to paying the import tariff for the EV's energy. Physical grid limits govern
+charging headroom.
 
-Solar uses the same projected export cap as the whole-home cost estimate. Only
-an actual reduction in modelled grid export earns a credit for avoiding a
-negative feed-in tariff. Solar that would otherwise be curtailed has zero export
-opportunity cost. Solar that could charge the home battery still has the storage
-value modelled above. Existing Enphase profile authority and recovery rules
-remain unchanged. All reported savings are modelled estimates.
+The idle-start comparison prices displaced exports using conservative and point
+forecasts. If a cap applies, both use the same cap as the whole-home cost estimate.
+It reports the higher estimated cost and checks the saving within each forecast
+before authorizing a cost-driven start. Conservative forecasts govern import headroom. Curtailed
+solar has zero export opportunity cost. Solar that could charge the home battery
+still has the storage value modelled above. The battery simulation prices
+charging and idle periods separately when an EV completes partway through an
+interval. All reported savings are modelled estimates.
+
+A confirmed export cap still applies to the current interval when the export
+control service is unavailable. Later intervals use validated limits or eligible
+tariff intent. Unverified export feedback earns no credit for avoiding a negative
+feed-in tariff.
 
 A retained feasible schedule is changed economically only when savings meet both
 the default absolute threshold of 0.50 tariff-currency units and the 5% relative
 threshold. Before an idle charger starts, deferral can supersede a retained
-immediate start if a later schedule meets the buffer and the comparison finds no
-clear saving from starting. Adaptive mode also uses a default 15-minute dwell.
+immediate start if a later schedule preserves readiness and dwell and the comparison
+finds no clear saving from starting. Adaptive mode also uses a default 15-minute dwell.
 Safety, price limits, and readiness take precedence over economic stability.
 
 ## Price policy and session budget

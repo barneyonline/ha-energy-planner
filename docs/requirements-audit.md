@@ -1787,10 +1787,12 @@ lookup uses the same 0.25°C grid in validation and runtime simulation.
   alongside the immediate candidate within the existing search budget. The
   Saturday forecast replay in `tests/test_ev_daylight_cost.py` covers deferral,
   insufficient later charging capacity, and a clear early solar saving.
-  `tests/test_ev_optimization.py` verifies partial and zero export caps and
-  sensitivity to opaque battery economics. Decision summary and the EV calendar
-  expose the comparison, and `tests/test_executor.py` and `tests/test_sensor.py`
-  cover command evidence surviving the change from idle to an active plan.
+  `tests/test_ev_optimization.py` verifies partial and zero export caps, paired
+  forecast and battery estimates, partial-slot costs, minimum dwell and equal
+  readiness. `tests/test_control_runtime.py` covers export changes before
+  dispatch. Decision summary and the EV calendar expose the comparison.
+  `tests/test_executor.py` and `tests/test_sensor.py` cover dispatch evidence
+  across confirmation retries, interrupted processing and replans.
 
 - `ev_optimization.py` evaluates physical charging, partial slots, capacity, soft readiness margins, battery opportunity cost, and bounded search; `tests/test_ev_optimization.py` includes an exhaustive small oracle and a 48-hour runtime bound.
 - `ev_policy.py`, `ev_telemetry.py`, and `ev_runtime.py` define optional number capabilities, measured performance, conservative session spending, and command leases. `tests/test_ev_runtime.py` verifies ordering and failure paths; synthetic schema/history fixtures exercise the same parsers.

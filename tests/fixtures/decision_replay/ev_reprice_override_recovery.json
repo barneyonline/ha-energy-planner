@@ -3,6 +3,7 @@
   "timezone": "UTC",
   "ready_by": "01:00",
   "target_soc": 50,
+  "options": {"ev_readiness_buffer_minutes": 15},
   "steps": [
     {"at": "2026-09-05T00:00:00+00:00", "soc": 40, "prices": [0.01, 1.0, 0.4, 0.41], "offsets": [10, 15], "charging": false, "commands": []},
     {"at": "2026-09-05T00:05:00+00:00", "soc": 40, "prices": [0.1, 0.1, 1.0, 1.0], "offsets": [0, 5], "charging": true, "commands": ["turn_on"]},

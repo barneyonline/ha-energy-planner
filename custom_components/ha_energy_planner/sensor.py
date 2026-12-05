@@ -385,13 +385,18 @@ def _decision_summary_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, 
 
 
 def _last_ev_start_dispatch(store_data: dict[str, Any]) -> dict[str, Any]:
-    """Keep the last issued economic start visible after the active plan is refreshed."""
+    """Keep the last issued automatic idle start visible after the plan is refreshed."""
     for row in reversed(audit_records(store_data)):
         desired = row.get("desired_state")
-        if (row.get("asset") == "ev" and row.get("command_sent") is True and isinstance(desired, dict)
+        dispatched_at = row.get("ev_start_dispatched_at")
+        if dispatched_at is None and row.get("result") == "applied" and row.get("reason") == "ev_charging_confirmed":
+            # Older audit rows only identify dispatch reliably through charging confirmation.
+            dispatched_at = row.get("attempted_at")
+        if (row.get("asset") == "ev" and isinstance(dispatched_at, str) and row.get("command_sent") is True
+                and isinstance(desired, dict)
                 and desired.get("charging_required_now") is True and (comparison := desired.get("start_comparison"))):
             return {
-                "attempted_at": row.get("attempted_at"),
+                "dispatched_at": dispatched_at,
                 "result": row.get("result"),
                 "reason": row.get("reason"),
                 "comparison": bounded_json(comparison),

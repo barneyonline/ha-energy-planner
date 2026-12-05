@@ -1067,6 +1067,46 @@ def test_ev_earliest_start_handles_window_timezone_and_invalid_values() -> None:
     assert _ev_earliest_start(created, ready, "20:00", "Missing/Timezone") == datetime(2026, 6, 27, 20, 0, tzinfo=UTC)
 
 
+@pytest.mark.parametrize("observed_profile", ["Backup", "Self Consumption"])
+def test_idle_start_accounts_for_a_possible_enphase_profile_change(observed_profile: str) -> None:
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "enphase_control_enabled": True,
+        "battery_max_discharge_kw": 6,
+        "default_ready_by": "00:10",
+        "ev_charge_rate_kw": 6,
+        "ev_soc_per_kwh": 10,
+        "ev_readiness_buffer_minutes": 0,
+        "grid_import_limit_kw": 20,
+    }
+    context = _context()
+    context.created_at = datetime(2026, 6, 27, tzinfo=UTC)
+    context.slots = [
+        DecisionSlot(context.created_at + timedelta(minutes=5 * index), price, 0, 0, 6 if index == 0 else 0)
+        for index, price in enumerate((0.10, 0.20, 0, 0, 0))
+    ]
+    context.current_battery_soc_percent = 95
+    context.current_ev_soc_percent = 40
+    context.ev_target_soc_percent = 45
+    context.ev_charging = False
+    context.current_enphase_profile = observed_profile
+    context.enphase_full_backup_profile = "Backup"
+    context.enphase_self_consumption_profile = "Self Consumption"
+    context.enphase_ai_profile = "AI Optimisation"
+
+    plan = DryRunPlanner(options).create_plan(context)
+
+    assert any(action.kind == ActionKind.RESTORE_AI for action in plan.actions)
+    ev = next(action for action in plan.actions if action.asset == ActionAsset.EV)
+    assert not ev.desired_state["charging_required_now"]
+    comparison = ev.desired_state["start_comparison"]
+    assert comparison["reason"] == "ev_wait_saving_uncertain"
+    assert comparison["start_now_saving_min"] == pytest.approx(-0.05)
+    assert comparison["start_now_saving_max"] == pytest.approx(0.05)
+
+
 def test_active_plan_exposes_solar_aware_ev_charge_allocation() -> None:
     options = {
         **DEFAULT_OPTIONS,

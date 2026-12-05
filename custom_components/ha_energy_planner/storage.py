@@ -56,6 +56,7 @@ _PENDING_EV_RELEASE = "_pending_ev_release"
 _PENDING_EV_RELEASE_RECOVERY = "_pending_ev_release_recovery"
 _EV_RELEASE_FIELDS = ("ownership", "ev_grid_reservation", "command_rate_limits", "ev_telemetry")
 _PUBLICATION_HISTORIES = ("forecast_snapshots", "dry_run_comparisons")
+_EXECUTION_AUDIT_LIMIT = 100
 _FORECAST_SNAPSHOT_BUCKET_MINUTES = 30
 _FORECAST_SNAPSHOT_HARD_CAP = 128
 _DRY_RUN_COMPARISON_BUCKET_MINUTES = 30
@@ -170,6 +171,11 @@ class PlannerStore:
         self._mutation_generation += 1
         return True
 
+    def record_ev_start_dispatch(self, outcome: ActionOutcome) -> None:
+        """Stage the issued start before awaiting confirmation or its follow-up work."""
+        self.data["execution_audit"] = [*audit_records(self.data), _audit_entry(outcome)][-_EXECUTION_AUDIT_LIMIT:]
+        self._mutation_generation += 1
+
     async def async_add_outcome(self, outcome: ActionOutcome) -> None:
         """Append an execution outcome."""
         self.data["action_attempts"] = recent_attempts(
@@ -180,6 +186,13 @@ class PlannerStore:
             self.data.get("preconditioning_history", {}), to_jsonable(outcome)
         )
         entry = _audit_entry(outcome)
+        if (dispatch_at := entry.get("ev_start_dispatched_at")) is not None:
+            audit = [
+                row for row in audit
+                if not (isinstance(row, dict) and row.get("result") == "pending"
+                        and row.get("ev_start_dispatched_at") == dispatch_at
+                        and row.get("action_id") == outcome.action_id)
+            ]
         if entry.get("asset") == "daikin":
             self.record_climate_event(
                 {
@@ -206,7 +219,7 @@ class PlannerStore:
             audit[-1] = previous
         else:
             audit.append(entry)
-        self.data["execution_audit"] = audit[-100:]
+        self.data["execution_audit"] = audit[-_EXECUTION_AUDIT_LIMIT:]
         await self._async_save()
 
     def record_climate_event(self, event: dict[str, Any], *, now: datetime | None = None) -> None:
@@ -656,7 +669,7 @@ def _normalize_loaded_data(loaded: dict[str, Any]) -> dict[str, Any]:
     data.pop(_PENDING_EV_RELEASE_RECOVERY, None)
     data.pop("haeo_runs", None)
     data.pop("trip_history", None)
-    data["execution_audit"] = [_audit_entry(record) for record in audit_records(loaded)][-100:]
+    data["execution_audit"] = [_audit_entry(record) for record in audit_records(loaded)][-_EXECUTION_AUDIT_LIMIT:]
     data["action_attempts"] = recent_attempts(
         loaded["action_attempts"] if isinstance(loaded.get("action_attempts"), list) else audit_records(loaded),
         datetime.now(UTC),
@@ -837,6 +850,8 @@ def _audit_entry(outcome: ActionOutcome | dict[str, Any]) -> dict[str, Any]:
     }
     if isinstance(entry.get("command_sent"), bool):
         audit["command_sent"] = entry["command_sent"]
+    if isinstance(entry.get("ev_start_dispatched_at"), str):
+        audit["ev_start_dispatched_at"] = entry["ev_start_dispatched_at"]
     if issues := outcome_capability_issues(entry):
         audit["capability_issues"] = issues
     if isinstance(entry.get("desired_state"), dict):
@@ -865,13 +880,15 @@ def _same_audit_outcome(previous: object, current: object) -> bool:
         "service_target",
         "pre_state",
         "post_state",
+        "ev_start_dispatched_at",
     )
     return all(previous.get(key) == current.get(key) for key in keys)
 
 
 def _deduplicable_outcome(value: object) -> bool:
     """Return whether repeated outcomes are safe to coalesce."""
-    return isinstance(value, dict) and value.get("result") == "skipped"
+    return (isinstance(value, dict) and value.get("result") == "skipped"
+            and value.get("ev_start_dispatched_at") is None)
 
 
 def _same_dry_run_comparison(previous: object, current: object) -> bool:

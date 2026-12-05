@@ -9,11 +9,12 @@ from unittest.mock import Mock
 import pytest
 
 from custom_components.ha_energy_planner.const import DEFAULT_OPTIONS
-from custom_components.ha_energy_planner.ev import ChargeEconomics, EVChargeSchedule
+from custom_components.ha_energy_planner.ev import ChargeEconomics, EVChargeSchedule, EVStartAuthorization
 from custom_components.ha_energy_planner.ev_optimization import (
     _battery_simulator,
     _charge_curve,
     _charge_interval,
+    _EVDraw,
     optimise_ev,
 )
 from custom_components.ha_energy_planner.ev_policy import finite, power_capability, strategy
@@ -161,6 +162,77 @@ def test_variable_power_uses_supported_steps_and_capacity():
     assert not schedule.allocations
 
 
+def test_continuous_idle_comparison_can_wait_for_a_variable_power_solar_run() -> None:
+    ctx = context((0.05, 0.30, 0.30, 0.30), load=0)
+    for slot, pv in zip(ctx.slots, (1, 3, 3, 0), strict=True):
+        slot.pv_forecast_kw = pv
+        slot.export_price = 0
+    ctx.ev_evidence["power_capability"] = power_capability(number(), {"ev_limit_min": 1, "ev_limit_max": 6})
+
+    schedule, evidence = solve(ctx, ev_charging_strategy="continuous", ev_readiness_buffer_minutes=5)
+
+    later_slots = [NOW + timedelta(minutes=5), NOW + timedelta(minutes=10)]
+    assert [allocation.valid_at for allocation in schedule.allocations] == later_slots
+    assert evidence["physical_power_by_time"] == {at.isoformat(): 3 for at in later_slots}
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_no_clear_start_saving"
+    assert comparison["wait"]["conservative_completion"] == (NOW + timedelta(minutes=15)).isoformat()
+    assert comparison["start_now"]["estimated_cost"] == comparison["wait"]["estimated_cost"] == 0
+
+
+@pytest.mark.parametrize(("target", "selected_strategy"), [
+    (45.0, "continuous"), (45.0, "split"), (45.0, "adaptive"), (45.5, "continuous"),
+])
+def test_wait_can_hold_a_solar_setpoint_to_preserve_action_allowance(target: float, selected_strategy: str) -> None:
+    ctx = context((0.05, 0.30, 0.30, 0.30), load=0)
+    for slot, pv in zip(ctx.slots, (0, 3, 4, 0), strict=True):
+        slot.pv_forecast_kw = pv
+        slot.export_price = 0
+    ctx.ev_target_soc_percent = target
+    ctx.ev_evidence["power_capability"] = power_capability(number(), {"ev_limit_min": 1, "ev_limit_max": 6})
+
+    schedule, evidence = solve(
+        ctx, ev_charging_strategy=selected_strategy, ev_readiness_buffer_minutes=5, max_daily_ev_actions=2,
+    )
+
+    comparison = evidence["start_comparison"]
+    if target == 45:
+        later_slots = [NOW + timedelta(minutes=5), NOW + timedelta(minutes=10)]
+        assert [allocation.valid_at for allocation in schedule.allocations] == later_slots
+        assert evidence["physical_power_by_time"] == {at.isoformat(): 3 for at in later_slots}
+        assert comparison["reason"] == "ev_wait_lower_cost"
+        assert comparison["wait"]["estimated_cost"] == 0
+    else:
+        assert schedule.allocations[0].valid_at == NOW
+        assert comparison["reason"] == "ev_start_clear_saving"
+
+
+@pytest.mark.parametrize("selected_strategy", ["continuous", "split", "adaptive"])
+def test_wait_can_hold_one_setpoint_when_grid_headroom_varies(selected_strategy: str) -> None:
+    ctx = context((0.30,) * 3 + (0.60,) * 6 + (0.05,) * 12, load=0)
+    ctx.created_at = NOW + timedelta(minutes=15)
+    for index, slot in enumerate(ctx.slots):
+        slot.valid_at = ctx.created_at + timedelta(minutes=5 * index)
+        if index >= 3:
+            slot.baseline_load_forecast_kw = 1 + index % 2
+    ctx.ev_target_soc_percent = 54
+    ctx.ev_evidence["remaining_actions"] = 2
+    ctx.ev_evidence["power_capability"] = power_capability(number(), {"ev_limit_min": 1, "ev_limit_max": 6})
+
+    schedule, evidence = solve(
+        ctx, ready_by=NOW + timedelta(hours=2), ev_charging_strategy=selected_strategy,
+        ev_readiness_buffer_minutes=30, grid_import_limit_kw=6,
+    )
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(hours=1)
+    assert set(evidence["physical_power_by_time"].values()) == {4}
+    assert evidence["planned_transitions"] == 2
+    comparison = evidence["start_comparison"]
+    assert comparison["decision"] == "wait"
+    assert comparison["wait"]["conservative_completion"] == (NOW + timedelta(hours=1, minutes=21)).isoformat()
+    assert comparison["wait"]["estimated_cost"] == pytest.approx(0.07)
+
+
 def test_emergency_only_when_normal_prices_cannot_meet_target():
     ctx = context((0.5, 0.1))
     schedule, evidence = solve(
@@ -197,6 +269,31 @@ def test_emergency_only_when_normal_prices_cannot_meet_target():
     assert evidence["emergency_budget_remaining"] == 0
 
 
+@pytest.mark.parametrize("selected_strategy", ["split", "adaptive"])
+def test_premium_search_compares_a_later_contiguous_window(selected_strategy: str) -> None:
+    tariffs = (
+        (0, 2.5, 0.20), (2.5, 5, 0.20), (5, 15, 0.80), (15, 20, 0.20),
+        (20, 25, 0.80), (25, 27.5, 0.19), (35, 37.5, 0.19),
+    )
+    ctx = context(tuple(price for _, _, price in tariffs), load=0)
+    for slot, (start, end, _) in zip(ctx.slots, tariffs, strict=True):
+        slot.valid_at = NOW + timedelta(minutes=start)
+        slot.end_at = NOW + timedelta(minutes=end)
+
+    schedule, evidence = solve(
+        ctx, ready_by=NOW + timedelta(minutes=40), ev_charging_strategy=selected_strategy,
+        ev_readiness_buffer_minutes=5, max_daily_ev_actions=2, ev_price_limit_enabled=True,
+        ev_max_import_price=0.10, ev_price_policy="departure_priority",
+        ev_emergency_price=0.50, ev_emergency_budget=0.20,
+    )
+
+    assert [allocation.valid_at for allocation in schedule.allocations] == [NOW + timedelta(minutes=15)]
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_no_clear_start_saving"
+    assert comparison["start_now_saving_min"] == comparison["start_now_saving_max"] == 0
+    assert comparison["wait"]["conservative_completion"] == (NOW + timedelta(minutes=20)).isoformat()
+
+
 def test_retained_plan_requires_meaningful_savings():
     ctx = context((0.3, 0.2, 0.1))
     retained = NOW + timedelta(minutes=5)
@@ -214,24 +311,29 @@ def test_battery_reserve_and_opportunity_cost():
     ctx.slots[0].pv_forecast_kw = 7
     ctx.current_battery_soc_percent = 10
     ctx.current_enphase_profile = ctx.enphase_self_consumption_profile = "self"
-    baseline, terminal, reason = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5))({})
-    candidate, _, _ = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5))({0: 0.5})
-    assert reason == "observed_profile_simulation"
-    assert terminal > 0
+    model = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5))
+    assert model.cost is not None
+    baseline = model.cost({})
+    candidate = model.cost({0: _EVDraw(0.5, 5 / 60)})
+    assert model.unavailable_reason is None
+    assert model.terminal_value > 0
     assert candidate > baseline
     ctx.current_enphase_profile = "opaque ai"
-    unavailable = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5))({})
-    assert unavailable[2] == "battery_profile_or_model_unavailable"
+    unavailable = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5))
+    assert unavailable.unavailable_reason == "battery_profile_or_model_unavailable"
     ctx.current_enphase_profile = ctx.enphase_full_backup_profile = "backup"
-    assert _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5))({})[2] == "observed_profile_simulation"
+    assert _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5)).cost is not None
     ctx.slots[-1].import_price = None
-    assert _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5))({})[2] == "battery_forecast_incomplete"
+    incomplete = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5))
+    assert incomplete.unavailable_reason == "battery_forecast_incomplete"
 
 
 @pytest.mark.parametrize(("cap", "effective_price", "battery_cost"), [
     (None, -0.08, -0.08 / 3), (0, 0, 0), (2, -0.02, -0.08 / 12),
 ])
-def test_ev_displaces_only_export_that_could_reach_the_grid(cap, effective_price, battery_cost):
+def test_ev_displaces_only_export_that_could_reach_the_grid(
+    cap: float | None, effective_price: float, battery_cost: float,
+) -> None:
     ctx = context((0.2,), pv=6)
     slot = ctx.slots[0]
     slot.export_price = -0.08
@@ -239,13 +341,188 @@ def test_ev_displaces_only_export_that_could_reach_the_grid(cap, effective_price
     assert economics.components(4) == pytest.approx((effective_price, 4, 0))
     ctx.current_battery_soc_percent = 100
     ctx.current_enphase_profile = ctx.enphase_full_backup_profile = "backup"
-    simulate = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5), export_limits={NOW: cap})
-    before = simulate({})[0]
-    after = simulate({0: 4 / 12})[0]
+    simulate = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5), export_limits={NOW: cap}).cost
+    assert simulate is not None
+    before = simulate({})
+    after = simulate({0: _EVDraw(4 / 12, 5 / 60)})
     assert after - before == pytest.approx(battery_cost)
 
 
-def test_unknown_battery_cost_can_make_a_solar_saving_inconclusive():
+def test_partial_ev_charge_can_import_while_the_rest_of_the_slot_exports() -> None:
+    ctx = context((0.50, 0), pv=5)
+    ctx.slots[0].export_price = -0.20
+    ctx.slots[1].pv_forecast_kw = 0
+    ctx.current_battery_soc_percent = 100
+    ctx.current_enphase_profile = ctx.enphase_full_backup_profile = "backup"
+    ctx.ev_target_soc_percent = 42.5
+    ctx.export_limit = {"ready": True, "blocks": [{
+        "start": NOW.isoformat(), "end": (NOW + timedelta(minutes=5)).isoformat(), "watts": 3000,
+    }]}
+
+    schedule, evidence = solve(ctx)
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_lower_cost"
+    # During the 2.5-minute charge, grid imports rise by 2 kW and exports fall by 3 kW.
+    assert comparison["start_now"]["estimated_cost"] == pytest.approx(0.0167)
+    assert comparison["wait"]["estimated_cost"] == 0
+
+
+def test_capped_export_credits_use_the_same_point_forecast_as_home_exports() -> None:
+    ctx = context((0.1, 0.1), load=0, pv=12)
+    ctx.slots[0].pv_forecast_lower_kw = 7
+    ctx.slots[1].pv_forecast_lower_kw = 12
+    for slot in ctx.slots:
+        slot.export_price = -0.20
+    ctx.export_limit = {"ready": True, "blocks": [{
+        "start": NOW.isoformat(), "end": (NOW + timedelta(minutes=10)).isoformat(), "watts": 5000,
+    }]}
+
+    schedule, evidence = solve(ctx)
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_saving_uncertain"
+    assert comparison["start_now"]["estimated_cost"] == comparison["wait"]["estimated_cost"] == 0
+
+
+@pytest.mark.parametrize("confirmed_watts", [0, 2000, None])
+def test_unready_export_control_uses_the_verified_current_limit(confirmed_watts: int | None) -> None:
+    ctx = context((0.20, 0), load=0)
+    ctx.slots[0].pv_forecast_kw = 6
+    ctx.slots[0].export_price = -0.20
+    ctx.export_limit = {
+        "ready": False, "feedback_ready": True, "feedback": {"watts": confirmed_watts},
+        "reason": "export_limit_services_unavailable",
+    }
+
+    schedule, evidence = solve(ctx)
+
+    comparison = evidence["start_comparison"]
+    if confirmed_watts == 0:
+        assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+        assert comparison["reason"] == "ev_wait_no_clear_start_saving"
+    else:
+        assert schedule.allocations[0].valid_at == NOW
+        assert comparison["reason"] == "ev_start_clear_saving"
+
+
+@pytest.mark.parametrize("unsettled_by", ["feedback", "pending", "restoring"])
+def test_unverified_export_feedback_cannot_authorize_a_start_from_avoided_export_cost(unsettled_by: str) -> None:
+    ctx = context((0.20, 0.20, 0.20), load=0, pv=6)
+    for slot, export_price in zip(ctx.slots, (-0.30, 0, 0), strict=True):
+        slot.export_price = export_price
+    ctx.export_limit = {
+        "ready": False,
+        "feedback_ready": unsettled_by != "feedback",
+        "feedback": {"watts": 0},
+        "ownership": {unsettled_by: True},
+    }
+
+    schedule, evidence = solve(ctx, ev_readiness_buffer_minutes=5)
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+    assert evidence["start_comparison"]["reason"] == "ev_wait_no_clear_start_saving"
+
+
+@pytest.mark.parametrize("later_export_allowed", [False, True])
+def test_wait_credits_negative_export_only_after_a_projected_cap_release(later_export_allowed: bool) -> None:
+    ctx = context((0.20, 0.20), load=0, pv=6)
+    ctx.slots[0].export_price = 0
+    ctx.slots[1].pv_forecast_kw = 4
+    ctx.slots[1].export_price = -0.30
+    later = NOW + timedelta(minutes=5)
+    ctx.export_limit = {
+        "ready": later_export_allowed, "feedback_ready": True, "feedback": {"watts": 0},
+        "blocks": [
+            {"start": NOW.isoformat(), "end": later.isoformat(), "watts": 0},
+            {"start": later.isoformat(), "end": (NOW + timedelta(minutes=10)).isoformat(), "watts": None},
+        ],
+    }
+
+    schedule, evidence = solve(ctx)
+
+    assert schedule.allocations[0].valid_at == (later if later_export_allowed else NOW)
+    comparison = evidence["start_comparison"]
+    assert comparison["wait"]["estimated_cost"] == pytest.approx(-0.0667 if later_export_allowed else 0.0333)
+
+
+@pytest.mark.parametrize("export_limit_kw", [0.0, 1.0])
+@pytest.mark.parametrize("export_price", [-0.2, 0.2])
+def test_capped_exports_cannot_go_negative_when_charging_imports_grid_power(
+    export_limit_kw: float, export_price: float,
+) -> None:
+    slot = DecisionSlot(NOW, 0.3, export_price, 2, 0)
+
+    effective_price, solar_kw, grid_kw = ChargeEconomics.from_slot(slot, export_limit_kw).components(6)
+
+    assert (solar_kw, grid_kw) == (2, 4)
+    assert effective_price == pytest.approx((4 * 0.3 + export_limit_kw * export_price) / 6, abs=1e-6)
+
+
+@pytest.mark.parametrize("profile", ["Backup", "AI Optimisation"])
+def test_capped_battery_simulation_checks_the_conservative_forecast(profile: str) -> None:
+    ctx = context((0.30, 0.10), load=0)
+    ctx.slots[0].pv_forecast_kw = 6
+    ctx.slots[0].pv_forecast_lower_kw = 0
+    ctx.slots[0].baseline_load_forecast_upper_kw = 1
+    ctx.slots[0].export_price = -0.20
+    ctx.current_battery_soc_percent = 100
+    ctx.current_enphase_profile = profile
+    ctx.enphase_full_backup_profile = "Backup"
+    ctx.export_limit = {"ready": True, "blocks": [{
+        "start": NOW.isoformat(), "end": (NOW + timedelta(minutes=10)).isoformat(), "watts": 6000,
+    }]}
+
+    schedule, evidence = solve(ctx)
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_saving_uncertain"
+    assert comparison["start_now"]["estimated_cost"] == pytest.approx(0.15)
+    assert comparison["start_now_saving_min"] == pytest.approx(-0.10)
+    assert comparison["start_now_saving_max"] >= 0.15
+
+
+@pytest.mark.parametrize("export_setting", [6000, None, "unmapped"])
+def test_idle_comparison_pairs_each_forecast_before_claiming_savings(export_setting: int | str | None) -> None:
+    ctx = context((0.10, 0.20, 0.30), load=0, pv=6)
+    for slot, export_price in zip(ctx.slots, (0.09, 0.0, 0.0), strict=True):
+        slot.pv_forecast_lower_kw = 0
+        slot.export_price = export_price
+    if export_setting != "unmapped":
+        ctx.export_limit = {"ready": True, "blocks": [{
+            "start": NOW.isoformat(), "end": (NOW + timedelta(minutes=15)).isoformat(), "watts": export_setting,
+        }]}
+
+    schedule, evidence = solve(ctx, ev_readiness_buffer_minutes=5)
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_saving_uncertain"
+    assert comparison["start_now"]["estimated_cost"] == pytest.approx(0.05)
+    assert comparison["wait"]["estimated_cost"] == pytest.approx(0.10)
+    assert comparison["start_now_saving_min"] == pytest.approx(-0.045)
+    assert comparison["start_now_saving_max"] == pytest.approx(0.05)
+
+
+def test_capped_forecast_can_use_conservative_capacity_when_point_solar_is_missing() -> None:
+    ctx = context((0.2, 0.1), load=0)
+    ctx.slots[0].pv_forecast_kw = None
+    ctx.slots[0].pv_forecast_lower_kw = 0
+    ctx.ev_evidence["power_capability"] = power_capability(number(), {"ev_limit_min": 1, "ev_limit_max": 6})
+    ctx.export_limit = {"ready": True, "blocks": [{
+        "start": NOW.isoformat(), "end": (NOW + timedelta(minutes=5)).isoformat(), "watts": 0,
+    }]}
+
+    schedule, evidence = solve(ctx)
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+    assert evidence["start_comparison"]["reason"] == "ev_wait_lower_cost"
+
+
+def test_unknown_battery_cost_can_make_a_solar_saving_inconclusive() -> None:
     ctx = context((0.2, 0.1), pv=7)
     ctx.slots[1].pv_forecast_kw = 0
     ctx.current_enphase_profile = "AI Optimisation"
@@ -257,17 +534,69 @@ def test_unknown_battery_cost_can_make_a_solar_saving_inconclusive():
     assert comparison["start_now_saving_max"] == pytest.approx(0.025)
 
 
-def test_a_cheaper_wait_does_not_reduce_the_readiness_buffer():
+@pytest.mark.parametrize("profile", [None, "AI Optimisation"])
+def test_unobserved_battery_profile_uses_supported_scenarios(profile: str | None) -> None:
+    ctx = context((0.10, 0.20, 0, 0, 0), load=0)
+    ctx.slots[0].baseline_load_forecast_kw = 6
+    ctx.current_battery_soc_percent = 95
+    ctx.current_enphase_profile = profile
+    ctx.enphase_self_consumption_profile = "Self Consumption"
+
+    schedule, evidence = solve(
+        ctx, ready_by=NOW + timedelta(minutes=10), battery_max_discharge_kw=6, grid_import_limit_kw=15,
+    )
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_saving_uncertain"
+    assert comparison["start_now_saving_min"] == pytest.approx(-0.05)
+    assert comparison["start_now_saving_max"] == pytest.approx(0.05)
+
+
+def test_uncapped_battery_comparison_uses_conservative_and_point_forecasts() -> None:
+    ctx = context((0.20, 0.40, 1.00), load=3)
+    ctx.current_battery_soc_percent = 22
+    ctx.current_enphase_profile = "AI Optimisation"
+    for slot, upper_load, pv in zip(ctx.slots, (3, 7, 4), (0, 6, 5), strict=True):
+        slot.baseline_load_forecast_upper_kw = upper_load
+        slot.pv_forecast_kw = pv
+        slot.pv_forecast_lower_kw = 0
+
+    schedule, evidence = solve(
+        ctx, ready_by=NOW + timedelta(minutes=10), battery_max_discharge_kw=6, grid_import_limit_kw=30,
+    )
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_saving_uncertain"
+    assert comparison["start_now_saving_min"] == pytest.approx(-0.0669)
+    assert comparison["start_now_saving_max"] == pytest.approx(0.10)
+
+
+def test_a_cheaper_wait_does_not_reduce_the_readiness_buffer() -> None:
     ctx = context((0.4, 0.1, 0.1))
     schedule, evidence = solve(ctx, ev_readiness_buffer_minutes=10)
     assert schedule.allocations[0].valid_at == NOW
     comparison = evidence["start_comparison"]
     assert comparison["reason"] == "ev_wait_misses_readiness_buffer"
+    assert schedule.start_authorization is EVStartAuthorization.START_ALLOWED
     assert comparison["wait"]["conservative_completion"] == (NOW + timedelta(minutes=10)).isoformat()
     assert comparison["start_now_saving_min"] == pytest.approx(-0.15)
 
 
-def test_idle_start_comparison_explains_the_carbon_preference():
+def test_idle_start_preserves_remaining_margin_when_both_schedules_miss_the_buffer() -> None:
+    ctx = context((0.30, 0.10, 0.10))
+    ctx.ev_target_soc_percent = 50
+    schedule, evidence = solve(ctx, ev_readiness_buffer_minutes=10)
+
+    assert schedule.allocations[0].valid_at == NOW
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_start_preserves_readiness_margin"
+    assert comparison["start_now"]["conservative_completion"] == (NOW + timedelta(minutes=10)).isoformat()
+    assert comparison["wait"]["conservative_completion"] == (NOW + timedelta(minutes=15)).isoformat()
+
+
+def test_idle_start_comparison_explains_the_carbon_preference() -> None:
     ctx = context((0.1, 0.2))
     ctx.slots[0].carbon_intensity_g_per_kwh = 900
     ctx.slots[1].carbon_intensity_g_per_kwh = 10
@@ -282,9 +611,15 @@ def test_idle_start_comparison_explains_the_carbon_preference():
     schedule, evidence = solve(ctx, carbon_weight=1)
     assert schedule.allocations[0].valid_at == NOW
     assert evidence["start_comparison"]["reason"] == "ev_start_preferred_by_policy"
+    assert schedule.start_authorization is EVStartAuthorization.CURRENT_EXPORT_REQUIRED
+    ctx.slots[0].import_price = 0.2
+    schedule, evidence = solve(ctx, carbon_weight=1)
+    assert schedule.allocations[0].valid_at == NOW
+    assert evidence["start_comparison"]["reason"] == "ev_start_preferred_by_policy"
+    assert evidence["start_comparison"]["start_now_saving_min"] == pytest.approx(-0.05)
 
 
-def test_idle_start_comparison_respects_the_active_minimum_pause():
+def test_idle_start_comparison_respects_the_active_minimum_pause() -> None:
     ctx = context((0.1, 0.2))
     ctx.ev_evidence["last_transition_at"] = (NOW - timedelta(minutes=10)).isoformat()
     schedule, evidence = solve(ctx, ev_charging_strategy="adaptive")
@@ -292,7 +627,85 @@ def test_idle_start_comparison_respects_the_active_minimum_pause():
     assert evidence["start_comparison"]["reason"] == "minimum_dwell_active"
 
 
-def test_idle_start_can_avoid_a_short_future_charge_and_pause():
+@pytest.mark.parametrize("observed_charging", [True, None])
+def test_off_charger_must_compare_before_starting_with_ambiguous_feedback(observed_charging: bool | None) -> None:
+    ctx = context((0.4, 0.1))
+    ctx.ev_charging = observed_charging
+    ctx.ev_evidence["start_control_off"] = True
+
+    schedule, evidence = solve(ctx, ev_charging_strategy="continuous")
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=5)
+    assert evidence["start_comparison"]["reason"] == "ev_wait_lower_cost"
+    assert schedule.start_authorization is EVStartAuthorization.CONTINUATION_ONLY
+
+
+def test_measured_draw_preserves_continuous_charging_when_the_connector_reports_off() -> None:
+    ctx = context((0.4, 0.1))
+    ctx.ev_evidence.update(start_control_off=True, measured_charging=True)
+
+    schedule, evidence = solve(ctx, ev_charging_strategy="continuous")
+
+    assert schedule.allocations[0].valid_at == NOW
+    assert "start_comparison" not in evidence
+
+
+def test_idle_wait_cannot_claim_readiness_inside_an_active_pause() -> None:
+    ctx = context((0.1, 0.2, 0.25, 0.3))
+    ctx.ev_evidence["last_transition_at"] = (NOW - timedelta(minutes=1)).isoformat()
+
+    schedule, evidence = solve(ctx, ev_charging_strategy="adaptive", ev_readiness_buffer_minutes=10)
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=15)
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "minimum_dwell_active"
+    assert comparison["wait"]["conservative_completion"] == (NOW + timedelta(minutes=20)).isoformat()
+
+
+def test_equal_cost_carbon_comparison_preserves_the_cleanest_start() -> None:
+    ctx = context((0.1, 0.1, 0.1, 0.1))
+    ctx.ev_target_soc_percent = 50
+    for slot, intensity in zip(ctx.slots, (2, 1000, 1, 100), strict=True):
+        slot.carbon_intensity_g_per_kwh = intensity
+
+    schedule, evidence = solve(ctx, ev_charging_strategy="split", carbon_weight=1)
+
+    assert [item.valid_at for item in schedule.allocations] == [NOW, NOW + timedelta(minutes=10)]
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_start_preferred_by_policy"
+    assert comparison["wait"]["start"] == (NOW + timedelta(minutes=10)).isoformat()
+    assert comparison["start_now_saving_min"] == comparison["start_now_saving_max"] == 0
+
+
+@pytest.mark.parametrize("retained_start", [False, True])
+def test_equal_readiness_with_no_clear_saving_waits_even_if_buffer_is_impossible(retained_start: bool) -> None:
+    ctx = context((0.20, 0.10, 0.30), load=0)
+    ctx.created_at += timedelta(minutes=2, seconds=30)
+    ctx.slots[0].pv_forecast_kw = 6
+    ctx.slots[1].valid_at += timedelta(minutes=5)
+    ctx.slots[1].baseline_load_forecast_upper_kw = 3
+    ctx.slots[2].valid_at += timedelta(minutes=10)
+    ctx.ev_target_soc_percent = 47.5
+    ctx.ev_evidence["power_capability"] = power_capability(number(), {"ev_limit_min": 1, "ev_limit_max": 6})
+    ctx.current_enphase_profile = "AI Optimisation"
+    if retained_start:
+        ctx.ev_evidence["retained_schedule"] = [
+            {"valid_at": ctx.slots[index].valid_at.isoformat(), "physical_power_kw": 6} for index in (0, 2)
+        ]
+
+    schedule, evidence = solve(
+        ctx, ready_by=NOW + timedelta(minutes=25), ev_charging_strategy="split",
+        ev_readiness_buffer_minutes=20, grid_import_limit_kw=6, max_daily_ev_actions=4,
+    )
+
+    assert schedule.allocations[0].valid_at == NOW + timedelta(minutes=10)
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_saving_uncertain"
+    assert comparison["start_now"]["conservative_completion"] == comparison["wait"]["conservative_completion"]
+    assert comparison["start_now_saving_min"] <= 0 < comparison["start_now_saving_max"]
+
+
+def test_idle_start_can_avoid_a_short_future_charge_and_pause() -> None:
     ctx = context((0.2, 0.1, 0.1))
     ctx.ev_target_soc_percent = 50
     ctx.slots[2].valid_at = NOW + timedelta(minutes=20)
@@ -301,7 +714,7 @@ def test_idle_start_can_avoid_a_short_future_charge_and_pause():
     assert evidence["start_comparison"]["reason"] == "ev_start_respects_dwell"
 
 
-def test_fragmented_seeds_still_allow_a_later_contiguous_window():
+def test_fragmented_seeds_still_allow_a_later_contiguous_window() -> None:
     ctx = context((0.10, 0.50, 0.10, 0.30, 0.30, 0.20))
     ctx.ev_target_soc_percent = 50
     for slot, offset in zip(ctx.slots, (0, 15, 25, 45, 50, 70), strict=True):
@@ -314,7 +727,35 @@ def test_fragmented_seeds_still_allow_a_later_contiguous_window():
     assert evidence["start_comparison"]["decision"] == "wait"
 
 
-def test_idle_search_respects_a_budget_exhausted_during_seed_generation(monkeypatch):
+@pytest.mark.parametrize("selected_strategy", ["split", "adaptive"])
+def test_idle_comparison_checks_cheaper_whole_windows_before_fragmented_refinement(selected_strategy: str) -> None:
+    prices = [0.50] * 144
+    prices[:12] = [0.20] * 12
+    prices[24:30] = [0.05] * 6
+    prices[48:66] = [0.10] * 18
+    prices[84:90] = [0.05] * 6
+    ctx = context(prices, load=0)
+    ctx.ev_target_soc_percent = 49.2
+    ctx.ev_evidence["remaining_actions"] = 2
+
+    schedule, evidence = optimise_ev(
+        ctx, {**DEFAULT_OPTIONS, "ev_charging_strategy": selected_strategy, "ev_readiness_buffer_minutes": 30},
+        target=49.2, ready_by=NOW + timedelta(hours=12), earliest_start=NOW, charge_rate_kw=6, soc_per_kwh=1.6,
+        standard=EVChargeSchedule([], 49.2, 40, 9.2, True, "test"),
+    )
+
+    assert not schedule.infeasible
+    assert schedule.allocations[0].valid_at == NOW + timedelta(hours=4)
+    comparison = evidence["start_comparison"]
+    assert comparison["reason"] == "ev_wait_lower_cost"
+    finish = NOW + timedelta(hours=4, minutes=57, seconds=30)
+    assert comparison["wait"]["conservative_completion"] == finish.isoformat()
+    assert comparison["wait"]["estimated_cost"] == pytest.approx(0.575)
+    assert evidence["planned_transitions"] == 2
+    assert evidence["candidate_evaluations"] <= evidence["search_limit"]
+
+
+def test_idle_search_respects_a_budget_exhausted_during_seed_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     from custom_components.ha_energy_planner import ev_optimization
 
     monkeypatch.setattr(ev_optimization, "MAX_EVALUATIONS", 1)
@@ -325,7 +766,7 @@ def test_idle_search_respects_a_budget_exhausted_during_seed_generation(monkeypa
     assert evidence["start_comparison"]["wait"] is None
 
 
-def test_idle_search_can_keep_a_valid_wait_when_refinement_runs_out_of_budget(monkeypatch):
+def test_idle_search_can_keep_a_valid_wait_when_refinement_runs_out_of_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     from custom_components.ha_energy_planner import ev_optimization
 
     ctx = context((0.1, 0.1, 0.05, 0.1))
@@ -343,7 +784,7 @@ def test_idle_search_can_keep_a_valid_wait_when_refinement_runs_out_of_budget(mo
     assert evidence["start_comparison"]["decision"] == "wait"
 
 
-def test_idle_continuous_start_rejects_a_retained_schedule_with_a_gap():
+def test_idle_continuous_start_rejects_a_retained_schedule_with_a_gap() -> None:
     ctx = context((0.2, 0.01, 0.01))
     ctx.ev_target_soc_percent = 50
     ctx.ev_evidence["retained_schedule"] = [
@@ -356,7 +797,7 @@ def test_idle_continuous_start_rejects_a_retained_schedule_with_a_gap():
     assert evidence["start_comparison"]["decision"] == "wait"
 
 
-def test_idle_start_can_replace_a_retained_more_expensive_start():
+def test_idle_start_can_replace_a_retained_more_expensive_start() -> None:
     ctx = context((0.2, 0.1, 0.3))
     ctx.ev_evidence["retained_schedule"] = [{"valid_at": NOW.isoformat(), "physical_power_kw": 6}]
     schedule, evidence = solve(ctx)
@@ -365,16 +806,49 @@ def test_idle_start_can_replace_a_retained_more_expensive_start():
     assert evidence["start_comparison"]["reason"] == "ev_wait_lower_cost"
 
 
-def test_idle_start_is_based_on_the_economical_schedule_instead_of_a_retained_start():
+def test_deferral_overrides_an_unjustified_retained_start_with_a_small_schedule_saving() -> None:
     ctx = context((0.09, 0.5, 0.1, 0.2))
     ctx.ev_target_soc_percent = 50
     ctx.ev_evidence["retained_schedule"] = [
         {"valid_at": slot.valid_at.isoformat(), "physical_power_kw": 6} for slot in ctx.slots[:2]
     ]
     schedule, evidence = solve(ctx, ev_charging_strategy="split")
-    assert [item.valid_at for item in schedule.allocations] == [NOW, NOW + timedelta(minutes=10)]
-    assert evidence["schedule_change_reason"] == "idle_start_candidate_validated"
-    assert evidence["start_comparison"]["start_now_saving_min"] == pytest.approx(0.055)
+    assert [item.valid_at for item in schedule.allocations] == [
+        NOW + timedelta(minutes=10), NOW + timedelta(minutes=15),
+    ]
+    assert evidence["schedule_change_reason"] == "deferred_idle_start"
+    assert evidence["start_comparison"]["start_now_saving_min"] == pytest.approx(-0.145)
+    assert evidence["start_comparison"]["reason"] == "ev_wait_lower_cost"
+
+
+def test_idle_search_refines_an_immediate_candidate_after_a_partial_current_slot() -> None:
+    ctx = context((0.13, 0.20, 0.02, 0.26))
+    ctx.created_at = NOW + timedelta(minutes=1)
+    ctx.ev_target_soc_percent = 50
+
+    schedule, evidence = solve(ctx, ev_charging_strategy="split")
+
+    assert [item.valid_at for item in schedule.allocations] == [
+        NOW, NOW + timedelta(minutes=10), NOW + timedelta(minutes=15),
+    ]
+    comparison = evidence["start_comparison"]
+    assert comparison["start_now"]["estimated_cost"] == pytest.approx(0.088)
+    assert comparison["wait"]["estimated_cost"] == pytest.approx(0.11)
+
+
+def test_start_comparison_reports_the_retained_start_that_will_be_sent() -> None:
+    ctx = context((0.08, 0.21, 0.10, 0.30))
+    ctx.ev_target_soc_percent = 50
+    ctx.ev_evidence["retained_schedule"] = [
+        {"valid_at": slot.valid_at.isoformat(), "physical_power_kw": 6} for slot in ctx.slots[:2]
+    ]
+    schedule, evidence = solve(ctx, ev_charging_strategy="split")
+    assert [item.valid_at for item in schedule.allocations] == [NOW, NOW + timedelta(minutes=5)]
+    assert evidence["schedule_change_reason"] == "saving_below_schedule_change_threshold"
+    comparison = evidence["start_comparison"]
+    assert comparison["start_now"]["estimated_cost"] == pytest.approx(0.145)
+    assert comparison["start_now"]["conservative_completion"] == (NOW + timedelta(minutes=10)).isoformat()
+    assert comparison["start_now_saving_min"] == pytest.approx(0.01)
 
 
 def test_band_rates_integrate_across_boundaries():
@@ -682,12 +1156,22 @@ def test_planner_emits_safe_physical_limit_for_active_manual_continuation():
     assert planner._ev_power_command(ctx, evidence, True) == {}
 
 
-def test_block_move_escapes_a_local_minimum_without_exceeding_action_limit():
+@pytest.mark.parametrize(("budget", "expected_indices"), [(None, (4, 5, 6)), (32, (0, 1, 2))])
+def test_block_move_respects_action_and_evaluation_limits(
+    budget: int | None, expected_indices: tuple[int, ...], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_components.ha_energy_planner import ev_optimization
+
     ctx = context((5, 5, 5, 9, 3, 3, 3, 9, 0, 9, 0, 9))
     ctx.ev_target_soc_percent = 55
+    ctx.ev_charging = None
+    if budget is not None:
+        monkeypatch.setattr(ev_optimization, "MAX_EVALUATIONS", budget)
     schedule, evidence = solve(ctx, ev_charging_strategy="split", max_daily_ev_actions=2)
-    assert [a.valid_at for a in schedule.allocations] == [NOW + timedelta(minutes=5 * i) for i in (4, 5, 6)]
+    assert [a.valid_at for a in schedule.allocations] == [NOW + timedelta(minutes=5 * i) for i in expected_indices]
     assert evidence["planned_transitions"] == 2
+    if budget is not None:
+        assert evidence["candidate_evaluations"] == budget
 
 
 def test_positive_but_insufficient_emergency_budget_cannot_buy_a_full_slot():
@@ -923,6 +1407,18 @@ def test_expensive_daylight_remains_available_when_required_for_readiness(strate
     assert schedule.scheduled_soc_percent == 50
 
 
+def test_current_daylight_can_win_an_equal_cost_idle_comparison() -> None:
+    from custom_components.ha_energy_planner.models import DaylightWindow
+
+    ctx = context((0.1, 0.1))
+    ctx.daylight_windows = [DaylightWindow(NOW, NOW + timedelta(minutes=5))]
+
+    schedule, evidence = solve(ctx, ev_daylight_lowest_cost_charging_enabled=True)
+
+    assert schedule.allocations[0].valid_at == NOW
+    assert evidence["start_comparison"]["reason"] == "ev_start_preferred_by_policy"
+
+
 @pytest.mark.parametrize("remaining", [0, 1])
 def test_action_cap_identifies_otherwise_feasible_schedule_and_recovers(remaining):
     ctx = context()
@@ -982,15 +1478,18 @@ def test_prepared_battery_candidates_match_reference_and_reset_storage(mode, exp
     ctx.slots[2].pv_forecast_kw = 20
     ctx.slots[3].baseline_load_forecast_kw = 15
     ctx.slots[4].projected_hvac_load_kw = 2
-    simulate = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5), mode)
-    energies = [{}, {0: 10, 1: 0.2, 2: 0.4, 3: 0.8}, {1: 0.7, 4: 0.5}]
+    model = _battery_simulator(ctx, DEFAULT_OPTIONS, timedelta(minutes=5), mode)
+    assert model.cost is not None
+    assert model.terminal_value == pytest.approx(0.2846049894151541, abs=1e-12)
+    draws = [
+        {},
+        {0: _EVDraw(10, 5 / 60), 1: _EVDraw(0.2, 3 / 60), 2: _EVDraw(0.4, 5 / 60), 3: _EVDraw(0.8, 5 / 60)},
+        {1: _EVDraw(0.7, 3 / 60), 4: _EVDraw(0.5, 5 / 60)},
+    ]
     # Reference values captured from the original per-candidate simulator.
     # Include elapsed/partial slots, negative prices, reserve, solar and HVAC.
     for index in (0, 1, 2, 1, 0):
-        cost, terminal, reason = simulate(energies[index])
-        assert cost == pytest.approx(expected[index], abs=1e-12)
-        assert terminal == pytest.approx(0.2846049894151541, abs=1e-12)
-        assert reason == "observed_profile_simulation"
+        assert model.cost(draws[index]) == pytest.approx(expected[index], abs=1e-12)
 
 
 def test_split_current_intervals_cannot_double_count_ev_energy():

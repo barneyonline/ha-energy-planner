@@ -35,9 +35,9 @@ from .const import (
     HVAC_DRY_RELEASE_DURING_OFF_START,
     HVAC_DRY_ZONE_TARGETS_ABSENT,
 )
-from .ev import allocate_least_cost_charging, effective_ev_soc_per_kwh
+from .ev import EVStartAuthorization, allocate_least_cost_charging, effective_ev_soc_per_kwh
 from .ev_optimization import optimise_ev
-from .ev_policy import strategy
+from .ev_policy import EV_CONTROL_STILL_ON, EV_CURRENT_EXPORT_PROJECTION, strategy
 from .export_limit_policy import (
     EXPORT_ASSET,
     assumed_export_limit_watts,
@@ -392,7 +392,7 @@ class DryRunPlanner:
             )
             continuous_charging = strategy(self.options) == "continuous"
             daylight_lowest_cost_enabled = bool(self.options.get(CONF_EV_DAYLIGHT_LOWEST_COST_CHARGING_ENABLED, False))
-            continue_current_charging = continuous_charging and context.ev_charging is True
+            continue_current_charging = continuous_charging and context.ev_charging_for_planning is True
             available_charge_hours = max((ready_by - earliest_start).total_seconds() / 3600, 0.0)
             if (
                 current_slot is not None
@@ -518,9 +518,15 @@ class DryRunPlanner:
                 if current_slot is not None:
                     current_slot.projected_ev_load_kw = 0.0
             start_comparison = optimization_evidence.pop("start_comparison", None)
-            if (manual_ev is not None or fallback is not None or preconditioning_required_now
-                    or context.ev_evidence.get("vehicle_suspended")):
+            regular_charging = manual_ev is None and fallback is None and not preconditioning_required_now
+            if not regular_charging or context.ev_evidence.get("vehicle_suspended"):
                 start_comparison = None
+            ev_constraints = ["ready_by", "charger_connected"]
+            if regular_charging and charging_required_now and not low_price_charge:
+                if schedule.start_authorization is EVStartAuthorization.CURRENT_EXPORT_REQUIRED:
+                    ev_constraints.append(EV_CURRENT_EXPORT_PROJECTION)
+                elif schedule.start_authorization is EVStartAuthorization.CONTINUATION_ONLY:
+                    ev_constraints.append(EV_CONTROL_STILL_ON)
             projected_load_kw_now = (
                 max(float(current_slot.projected_ev_load_kw), 0.0)
                 if charging_required_now and current_slot is not None
@@ -612,7 +618,7 @@ class DryRunPlanner:
                         ],
                         "infeasible": schedule.infeasible or target_infeasible,
                     },
-                    hard_constraints=["ready_by", "charger_connected"],
+                    hard_constraints=ev_constraints,
                     reason_codes=list(
                         dict.fromkeys(
                             [

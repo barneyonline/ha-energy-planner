@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -325,6 +326,28 @@ def test_store_add_outcome_updates_bounded_execution_audit(monkeypatch: object) 
         }
     ]
     assert FakeStore.save_count == 1
+
+
+def test_store_replaces_only_the_matching_pending_ev_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(storage_module, "Store", FakeStore)
+    FakeStore.loaded = None
+    store = PlannerStore(object())
+    now = datetime(2026, 12, 5, tzinfo=UTC)
+    issued = ActionOutcome(
+        action_id="ev-start", attempted_at=now, result=OutcomeResult.PENDING,
+        reason="ev_start_dispatched", pre_state={}, post_state={}, plan_id="plan",
+        asset="ev", kind="ev_start", command_sent=True, ev_start_dispatched_at=now,
+        desired_state={"charging_required_now": True, "start_comparison": {"decision": "start_now"}},
+    )
+    store.record_ev_start_dispatch(issued)
+    store.record_ev_start_dispatch(replace(issued, action_id="other-start"))
+    asyncio.run(store.async_flush())
+
+    assert [row["result"] for row in FakeStore.saved["execution_audit"]] == ["pending", "pending"]
+    asyncio.run(store.async_add_outcome(replace(issued, result=OutcomeResult.APPLIED, reason="ev_charging_confirmed")))
+    assert [(row["action_id"], row["result"]) for row in FakeStore.saved["execution_audit"]] == [
+        ("other-start", "pending"), ("ev-start", "applied"),
+    ]
 
 
 def test_store_delay_save_batches_multiple_mutations(monkeypatch: object) -> None:
@@ -1004,6 +1027,35 @@ def test_store_does_not_coalesce_applied_outcomes(monkeypatch: object) -> None:
 
     assert len(store.data["execution_audit"]) == 2
     assert "outcomes" not in store.data
+
+
+@pytest.mark.parametrize("first_dispatched", [False, True])
+def test_store_preserves_a_distinct_dispatch_for_skipped_ev_outcomes(
+    first_dispatched: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(storage_module, "Store", FakeStore)
+    store = PlannerStore(object())
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    refused = ActionOutcome(
+        "first", now, OutcomeResult.SKIPPED, "ev_vehicle_suspended", {}, {}, "plan", asset="ev", kind="ev_start",
+        command_sent=first_dispatched, ev_start_dispatched_at=now if first_dispatched else None,
+    )
+    second = now + timedelta(minutes=1)
+    dispatched = replace(refused, action_id="second", attempted_at=second,
+                         command_sent=True, ev_start_dispatched_at=second)
+
+    async def record_outcomes() -> None:
+        await store.async_add_outcome(refused)
+        store.record_ev_start_dispatch(replace(dispatched, result=OutcomeResult.PENDING))
+        await store.async_add_outcome(dispatched)
+        await store.async_add_outcome(replace(dispatched, action_id="third", ev_start_dispatched_at=None))
+
+    asyncio.run(record_outcomes())
+
+    audit = store.data["execution_audit"]
+    assert [row["action_id"] for row in audit] == ["first", "second", "third"]
+    assert audit[1]["ev_start_dispatched_at"] == second.isoformat()
+    assert audit[1]["command_sent"] is True
 
 
 def test_time_based_retention_preserves_recent_evidence_across_bursts(monkeypatch: object) -> None:

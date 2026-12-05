@@ -972,7 +972,9 @@ automation:
           value: 35
       - action: ha_energy_planner.set_ev_ready_by
         data:
-          ready_by: "23:45:00"
+          ready_by: >-
+            {% set deadline = now() + timedelta(hours=3) %}
+            {{ (deadline + timedelta(minutes=(deadline.strftime('%H:%M') == '07:00') | int)).strftime('%H:%M') }}
       - action: ha_energy_planner.replan
       - action: fake_planner_test.wait_for_planner_idle
       # Review the updated production contract after changing the ready-by option.
@@ -1876,15 +1878,20 @@ if not any(
     item.get("result") == "applied"
     and str(item.get("action_id", "")).endswith("-ev-native-smart-charge")
     and item.get("reason") == "ev_charging_confirmed"
+    and isinstance(item.get("ev_start_dispatched_at"), str)
     and item.get("desired_state", {}).get("start_comparison", {}).get("decision") == "start_now"
-    and item["desired_state"]["start_comparison"].get("wait") is not None
+    and item["desired_state"]["start_comparison"].get("reason") == "ev_start_clear_saving"
+    and (item["desired_state"]["start_comparison"].get("start_now_saving_min") or 0) > 0
     for item in outcomes
 ):
-    raise SystemExit("Automatic EV start with a recorded wait comparison was not confirmed in the smoke run")
+    raise SystemExit("Automatic EV start with a clear saving over waiting was not confirmed in the smoke run")
+ready_by = planner_entry.get("options", {}).get("default_ready_by")
+if not isinstance(ready_by, str) or ready_by == "07:00":
+    raise SystemExit("The updated EV ready-by time was not persisted")
 if not any(
     item.get("result") == "applied"
     and str(item.get("action_id", "")).endswith("-ev-native-smart-charge")
-    and item.get("desired_state", {}).get("ready_by") == "23:45"
+    and item.get("desired_state", {}).get("ready_by") == ready_by
     for item in outcomes
 ):
     if not any(

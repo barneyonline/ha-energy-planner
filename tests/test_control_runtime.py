@@ -537,7 +537,7 @@ def test_hvac_plan_honors_current_options_when_entry_reverts_before_listener(
 
 @pytest.mark.parametrize(
     "change", ["mapping", "tariff", "own_feedback", "polled_feedback", "no_timer", "invalid_limit", "expired",
-               "cancelled"],
+               "cancelled", "pending_export", "superseded_export", "charger_switch_off", "charger_still_on"],
 )
 def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, change) -> None:
     async def run() -> None:
@@ -598,12 +598,17 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
             plan, context = _command("ev")
             assert context is not None
             assert plan.next_action is not None
+            if change in {"pending_export", "superseded_export"}:
+                plan.next_action.hard_constraints.append("ev_current_export_projection")
+            if change in {"charger_switch_off", "charger_still_on"}:
+                hass.states.async_set("switch.charger", "on")
+                plan.next_action.hard_constraints.append("ev_control_still_on")
             prior_deadline = context.created_at + timedelta(hours=1)
             candidate_deadline = context.created_at + timedelta(minutes=2)
             owner._schedule_ev_allocation_deadline(prior_deadline)
             owner.executor.ev_start_feedback_expected_until = prior_deadline
             previous_ownership, previous_reservation = {}, {"active": False}
-            if change in {"invalid_limit", "expired"}:
+            if change in {"invalid_limit", "expired", "charger_switch_off", "charger_still_on"}:
                 previous_ownership = {"ev_smart_charging_state": {CONF_EV_CHARGER: "off"}}
                 await store.async_save_ownership(previous_ownership)
                 reservation = {"load_kw": 3.0, "limit_kw": 10.0}
@@ -655,9 +660,13 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
                     await store.async_save_ev_telemetry({
                         **store.data["ev_telemetry"], "vehicle_suspended": False,
                     })
+                if change == "pending_export":
+                    owner._export_reconcile_pending = True
+                if change == "charger_switch_off":
+                    hass.states.async_set("switch.charger", "off")
                 assert owner._refresh_generation == saved_generation
                 assert calls == []
-                if change in {"own_feedback", "polled_feedback", "no_timer"}:
+                if change in {"own_feedback", "polled_feedback", "no_timer", "superseded_export"}:
                     owner._refresh_generation += 1
                     owner._export_replan_generations = (saved_generation, owner._refresh_generation)
 
@@ -688,6 +697,10 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
                 return
             await execute()
             assert changed, store.data["execution_audit"]
+            if change == "charger_still_on":
+                assert calls == []
+                assert store.data["execution_audit"][-1]["reason"] == "already_in_desired_state"
+                return
             if change in {"own_feedback", "polled_feedback", "no_timer"}:
                 assert calls == [
                     ("number", "set_value", {"entity_id": "number.limit", "value": 6}),
@@ -705,7 +718,10 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
             assert owner._ev_allocation_deadline == prior_deadline
             assert owner.executor.ev_start_feedback_expected_until == prior_deadline
             assert owner.executor.ev_start_limit_feedback is None
-            reason = {"invalid_limit": "ev_grid_projection_stale", "expired": "ev_allocation_expired"}
+            reason = {
+                "invalid_limit": "ev_grid_projection_stale", "expired": "ev_allocation_expired",
+                "charger_switch_off": "ev_continuation_requires_start_comparison",
+            }
             assert store.data["execution_audit"][-1]["reason"] == reason.get(change, "plan_superseded_before_dispatch")
             assert store.data["execution_audit"][-1]["command_sent"] is False
             assert store.data["action_attempts"] == []
