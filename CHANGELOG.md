@@ -22,6 +22,30 @@
 
 - None
 
+## 1.7.3 - 2026-12-05
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Compare starting an idle EV charger now with waiting. Defer a cost-driven start when waiting preserves readiness and minimum run and pause times, and starting now offers no clear saving across the applicable solar, tariff, export and battery scenarios. The Decision Summary and EV calendar show the comparison when available. ([#208](https://github.com/barneyonline/ha-energy-planner/pull/208))
+- Skip HVAC readback polling when a stop command never reached the Home Assistant service. Commands sent to the service still use confirmation and recovery. ([#207](https://github.com/barneyonline/ha-energy-planner/pull/207))
+
+### 🔧 Improvements
+
+- Find feasible lower-cost EV charging schedules by evaluating whole charging windows in Split and Adaptive mode and contiguous fixed-power runs across all strategies. ([#208](https://github.com/barneyonline/ha-energy-planner/pull/208))
+- Reduce repeated tariff, EV battery and solar calibration work during planner refreshes. Release Recorder training locks after permanent removal once outstanding work finishes. ([#207](https://github.com/barneyonline/ha-energy-planner/pull/207))
+
+### 🔄 Other changes
+
+- None
+
 ## 1.7.2 - 2026-12-03
 
 ### 🚧 Breaking changes

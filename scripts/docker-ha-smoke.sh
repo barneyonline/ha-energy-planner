@@ -603,7 +603,7 @@ input_number:
     min: 0
     max: 100
     step: 1
-    initial: 40
+    initial: 80
   ev_target_soc:
     name: EV target SOC
     min: 0
@@ -966,10 +966,7 @@ automation:
         data:
           entity_id: input_number.battery_soc
           value: 10
-      - action: input_number.set_value
-        data:
-          entity_id: input_number.ev_soc
-          value: 35
+      # Keep the vehicle above target until ready-by and the cheap tariff are set.
       - action: ha_energy_planner.set_ev_ready_by
         data:
           ready_by: >-
