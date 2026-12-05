@@ -143,7 +143,11 @@ def ev_decision_explanation(desired: dict[str, Any]) -> str:
         " Consumption is unavailable; cost estimates are degraded and charging is limited using the forecast."
         if evidence.get("cost_estimates_degraded") else ""
     )
-    return f" {status}." + readiness + " Savings and completion are modelled estimates." + degraded
+    comparison = desired.get("start_comparison")
+    start_reason = f" {plain_reason(comparison['reason'])}" if isinstance(comparison, dict) and comparison.get(
+        "reason"
+    ) else ""
+    return f" {status}." + readiness + start_reason + " Savings and completion are modelled estimates." + degraded
 
 
 def plain_state_details(state: dict[str, Any]) -> dict[str, Any]:
@@ -663,6 +667,20 @@ def plain_reason(value: Any) -> str:
         ),
         "enphase_arbitrage_below_threshold": "The expected Enphase value is below the configured savings threshold.",
         "ev_vehicle_suspended": "The vehicle declined or paused charging; its SOC target remains separate.",
+        "ev_wait_schedule_unvalidated": "The planner found no later schedule that reaches the target.",
+        "ev_wait_misses_readiness_buffer": "Starting now protects the readiness buffer.",
+        "ev_start_preserves_readiness_margin": "Starting now keeps more time before the ready-by deadline.",
+        "ev_start_respects_dwell": "Starting now avoids a short charging or pause window.",
+        "ev_start_preferred_by_constraints": "Starting now better satisfies the charging constraints.",
+        "ev_start_preferred_by_policy": "Starting now follows the configured carbon or daylight preference.",
+        "ev_start_clear_saving": "Starting now costs less across the modelled scenarios.",
+        "ev_wait_preferred_by_constraints": "Waiting better satisfies the charging constraints.",
+        "ev_wait_lower_cost": "Waiting costs less across the modelled scenarios.",
+        "ev_wait_saving_uncertain": "The cost advantage of starting now depends on the energy source.",
+        "ev_wait_no_clear_start_saving": "Waiting preserves readiness with no demonstrated saving from starting now.",
+        "ev_wait_preferred_by_policy": "Waiting follows the configured scheduling preferences.",
+        "minimum_dwell_active": "The current charging or pause period is still within its minimum duration.",
+        "saving_below_schedule_change_threshold": "The modelled saving is below the schedule-change threshold.",
         "ev_soc_below_target": "The EV battery is below the target state of charge.",
         "least_cost_slots_before_ready_by": "Charging was placed in the cheapest slots before the ready-by time.",
         "least_cost_solar_aware_slots_before_ready_by": (

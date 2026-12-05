@@ -70,6 +70,7 @@ from .safety import (
     parse_production_state,
     strict_bool,
 )
+from .storage import audit_records
 from .type_defs import EnergyPlannerConfigEntry
 from .vehicles import VEHICLES
 
@@ -209,6 +210,8 @@ class DecisionSummarySensor(PlannerSensor):
         "rejected_actions",
         "climate",
         "ev_optimization",
+        "ev_start_comparison",
+        "ev_last_start_dispatch",
         "estimated_cost",
         "estimated_cost_horizon_hours",
     })
@@ -356,6 +359,7 @@ def _decision_summary_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, 
     audit = plan.decision_audit if isinstance(plan.decision_audit, dict) else {}
     rejected = plan.rejected_actions if isinstance(plan.rejected_actions, list) else []
     accepted = _accepted_decisions(plan)
+    ev_state = next((action.desired_state for action in plan.actions if action.asset == ActionAsset.EV), {})
     return {
         "plan_id": plan.plan_id,
         "plan_created_at": plan.created_at.isoformat(),
@@ -372,12 +376,32 @@ def _decision_summary_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, 
             key: bounded_json(value)
             for key, value in climate_diagnostics(coordinator.store.data, plan, coordinator.options).items()
         },
-        "ev_optimization": bounded_json(next((
-            action.desired_state.get("optimization", {}) for action in plan.actions if action.asset == ActionAsset.EV
-        ), {})),
+        "ev_optimization": bounded_json(ev_state.get("optimization", {})),
+        "ev_start_comparison": bounded_json(ev_state.get("start_comparison", {})),
+        "ev_last_start_dispatch": _last_ev_start_dispatch(coordinator.store.data),
         "estimated_cost": plan.estimated_daily_cost,
         "estimated_cost_horizon_hours": plan.estimated_cost_horizon_hours,
     }
+
+
+def _last_ev_start_dispatch(store_data: dict[str, Any]) -> dict[str, Any]:
+    """Keep the last issued automatic idle start visible after the plan is refreshed."""
+    for row in reversed(audit_records(store_data)):
+        desired = row.get("desired_state")
+        dispatched_at = row.get("ev_start_dispatched_at")
+        if dispatched_at is None and row.get("result") == "applied" and row.get("reason") == "ev_charging_confirmed":
+            # Older audit rows only identify dispatch reliably through charging confirmation.
+            dispatched_at = row.get("attempted_at")
+        if (row.get("asset") == "ev" and isinstance(dispatched_at, str) and row.get("command_sent") is True
+                and isinstance(desired, dict)
+                and desired.get("charging_required_now") is True and (comparison := desired.get("start_comparison"))):
+            return {
+                "dispatched_at": dispatched_at,
+                "result": row.get("result"),
+                "reason": row.get("reason"),
+                "comparison": bounded_json(comparison),
+            }
+    return {}
 
 
 def _plan_health_state(coordinator: EnergyPlannerCoordinator) -> str | None:

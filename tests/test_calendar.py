@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -486,14 +487,30 @@ def test_ev_calendar_includes_factual_readiness_and_physical_power():
         "strategy": "adaptive", "search_status": "valid_schedule", "readiness_margin_minutes": 30,
         "physical_power_by_time": {now.isoformat(): 6}, "emergency_budget_remaining": 1,
     }}
+    action.desired_state["start_comparison"] = {
+        "reason": "ev_wait_schedule_unvalidated",
+        "start_now": {
+            "start": now.isoformat(), "conservative_completion": (now + timedelta(minutes=5)).isoformat(),
+            "estimated_cost": 0.14, "projected_soc": 80,
+        },
+        "wait": {"start": (now + timedelta(minutes=5)).isoformat(), "conservative_completion": None,
+                 "estimated_cost": 0.08, "projected_soc": 76},
+    }
     event = calendar_module._ev_charging_events(action, 5)[0]
     assert "Physical limit: 6-6 kW; modelled average: 2 kW" in event.description
     assert "Strategy: adaptive" in event.description
     assert "Conservative readiness margin: 30 minutes" in event.description
     assert "Emergency budget remaining: 1" in event.description
+    assert "Start now: start " in event.description
+    assert "estimated cost 0.1400" in event.description
+    assert "projected SOC 76%" in event.description
+    assert "The planner found no later schedule that reaches the target." in event.description
     action.desired_state["optimization"]["readiness_margin_minutes"] = None
     action.desired_state["optimization"]["physical_power_by_time"] = {}
-    assert "not established" in calendar_module._ev_charging_events(action, 5)[0].description
+    action.desired_state["start_comparison"]["wait"] = None
+    description = calendar_module._ev_charging_events(action, 5)[0].description
+    assert "not established" in description
+    assert "Wait: no schedule validated" in description
 
 
 def test_fragmented_ev_calendar_bounds_presentation_work_without_stale_metadata(monkeypatch) -> None:
@@ -512,15 +529,23 @@ def test_fragmented_ev_calendar_bounds_presentation_work_without_stale_metadata(
     )
     calls = []
     original = calendar_module.plain_action
+    comparison_calls = []
+    original_comparison = calendar_module._ev_start_comparison_details
 
     def presentation(value):
         calls.append(value.action_id)
         return original(value)
 
+    def comparison(value: Any) -> list[str]:
+        comparison_calls.append(value)
+        return original_comparison(value)
+
     monkeypatch.setattr(calendar_module, "plain_action", presentation)
+    monkeypatch.setattr(calendar_module, "_ev_start_comparison_details", comparison)
     events = calendar_module._ev_charging_events(action, 5)
     assert len(events) == 288
     assert calls == ["fragmented"]
+    assert comparison_calls == [None]
     assert all("Target SOC: 80%" in event.description for event in events)
     assert events[-1].start == now + timedelta(minutes=574 * 5)
 
@@ -528,6 +553,7 @@ def test_fragmented_ev_calendar_bounds_presentation_work_without_stale_metadata(
     action.reason_codes = ["history_max_daily_consumption"]
     refreshed = calendar_module._ev_charging_events(action, 5)
     assert calls == ["fragmented", "fragmented"]
+    assert comparison_calls == [None, None]
     assert all("Target SOC: 90%" in event.description for event in refreshed)
     assert all("Trip history raised the EV target" in event.description for event in refreshed)
 

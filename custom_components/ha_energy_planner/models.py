@@ -168,6 +168,13 @@ class DecisionContext:
     export_limit: dict[str, Any] = field(default_factory=dict)
     dry_during_provisional_off_start: bool = False
 
+    @property
+    def ev_charging_for_planning(self) -> bool | None:
+        """Use measured draw before the switch and raw confirmation states."""
+        if self.ev_evidence.get("measured_charging") is True:
+            return True
+        return False if self.ev_evidence.get("start_control_off") is True else self.ev_charging
+
 
 @dataclass(slots=True)
 class PlanAction:
@@ -203,6 +210,7 @@ class ActionOutcome:
     desired_state: dict[str, Any] | None = None
     command_sent: bool | None = None
     capability_issues: list[str] = field(default_factory=list)
+    ev_start_dispatched_at: datetime | None = None
 
 
 @dataclass(slots=True)

@@ -153,9 +153,10 @@ from .enphase_export_limit import feedback as export_limit_feedback
 from .enphase_export_limit import feedback_entity_id as export_limit_feedback_entity_id
 from .enphase_export_limit import target_identity as export_target_identity
 from .entry_data import combined_entry_data
-from .ev import ev_charging_state
+from .ev import ev_charger_control_entity, ev_charging_state
 from .ev_adapter import EVChargerAdapter, EVCommandResult
 from .ev_control import _ev_action_wants_power
+from .ev_policy import EV_CURRENT_EXPORT_PROJECTION
 from .ev_runtime import EVRestoreFeedback, audit_evidence, ev_cap_may_become_active
 from .ev_telemetry import reported_at, sample_ev, update_ev_telemetry
 from .executor import _EV_SAFETY_PLAN_ISSUES, PLAN_FALLBACK_STARTUP_NOTIFICATION_GRACE, Executor, _ev_control_topology
@@ -370,9 +371,11 @@ _DECISION_INPUT_ENTITY_KEYS = frozenset(
         CONF_CLIMATE_TARGET_LOW,
         CONF_CLIMATE_TARGET_HIGH,
         CONF_PERSON_ENTITIES,
+        CONF_EV_CHARGER,
         CONF_EV_SOC,
         CONF_EV_CHARGING,
         CONF_EV_CONNECTED,
+        CONF_EV_SMART_CHARGING,
         CONF_EV_SMART_CHARGING_READY_BY,
         CONF_EV_SMART_CHARGING_TARGET_SOC,
         CONF_PV_FORECAST_SECONDARY,
@@ -460,6 +463,10 @@ class _PlanExecution:
     tariffs_current: Callable[[], bool] | None = None
     entry_options: dict[str, Any] | None = None
     ev_capacity_request: object | None = None
+
+
+def _action_depends_on_export_projection(action: PlanAction) -> bool:
+    return action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT or EV_CURRENT_EXPORT_PROJECTION in action.hard_constraints
 
 
 @dataclass(slots=True)
@@ -1611,6 +1618,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         },
                         now=now,
                     )
+            if (entity_id == ev_charger_control_entity(entry_data) and entity_id != entry_data.get(CONF_EV_CHARGING)
+                    and getattr(event.data.get("new_state"), "state", None) == "on"
+                    and _ev_start_feedback_is_expected(executor, now)):
+                # The control may acknowledge an issued start before the
+                # separate charging sensor confirms it.
+                return
             if _event_reports_ev_charging_started(entry_data, event):
                 if self._ev_command_guard()() and self.active_control and strict_bool(
                     self.options.get(CONF_EV_CONTROL_ENABLED),
@@ -5327,11 +5340,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     if superseded and not self._generation_changed_only_by_export_replan(started_generation):
                         continue
                     if superseded or getattr(self, "_export_reconcile_pending", False):
-                        # Export readiness does not change other device actions.
+                        # An economic idle start uses the export projection.
                         # Even an empty action list lets the executor check for
                         # a planner-owned EV safety stop using current evidence.
                         plan = replace(plan, actions=[
-                            action for action in plan.actions if action.asset != ActionAsset.ENPHASE_EXPORT_LIMIT
+                            action for action in plan.actions if not _action_depends_on_export_projection(action)
                         ])
                     try:
                         evaluated_current_plan = await self._async_execute_plan_if_current(
@@ -5391,13 +5404,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         verify_ev_capacity_completion: bool = False,
     ) -> bool:
         """Execute a plan and report whether evaluation stayed current."""
-        independent_of_export = all(action.asset != ActionAsset.ENPHASE_EXPORT_LIMIT for action in plan.actions)
+        independent_of_export = not any(_action_depends_on_export_projection(action) for action in plan.actions)
         invalidated = False
 
         def has_current_generation() -> bool:
-            return started_generation == self._refresh_generation or (
-                independent_of_export and self._generation_changed_only_by_export_replan(started_generation)
-            )
+            if started_generation == self._refresh_generation:
+                return independent_of_export or not getattr(self, "_export_reconcile_pending", False)
+            return independent_of_export and self._generation_changed_only_by_export_replan(started_generation)
 
         def is_current() -> bool:
             if not has_current_generation():

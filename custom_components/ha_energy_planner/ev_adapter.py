@@ -22,7 +22,13 @@ from .const import (
     CONF_EV_SMART_CHARGING_READY_BY,
     CONF_EV_SMART_CHARGING_TARGET_SOC,
 )
-from .ev import ev_charging_state, ev_charging_state_for_stop, ev_charging_state_proves_active, ev_vehicle_suspended
+from .ev import (
+    ev_charger_control_entity,
+    ev_charging_state,
+    ev_charging_state_for_stop,
+    ev_charging_state_proves_active,
+    ev_vehicle_suspended,
+)
 from .ev_policy import PowerCapability, finite, native_limit_value_matches, power_capability
 from .ev_runtime import NativeEVStopObservations, timestamp
 from .ev_telemetry import current_sample_reported_at, measured, stop_signal_reported_at
@@ -82,6 +88,7 @@ class EVChargerAdapter:
         stopped_power_limit_baseline: dict[str, Any] | None = None,
         power_options: dict[str, Any] | None = None,
         retained_draw_at: Callable[[], datetime | None] | None = None,
+        on_start_dispatch: Callable[[], None] | None = None,
     ) -> None:
         """Initialize adapter."""
         self.hass = hass
@@ -96,6 +103,7 @@ class EVChargerAdapter:
         self.stopped_power_limit_baseline = stopped_power_limit_baseline
         self.power_options = dict(power_options or {})
         self.retained_draw_at = retained_draw_at
+        self.on_start_dispatch = on_start_dispatch
         self.stop_observations = NativeEVStopObservations()
 
     async def async_execute(self, action: PlanAction) -> EVCommandResult:
@@ -386,6 +394,7 @@ class EVChargerAdapter:
             return EVCommandResult(False, "ev_start_control_not_configured", self._snapshot(), self._snapshot())
         return await self._async_control_with_confirmation(
             start_entity, enabled=True, valid_until=deadline, power_limit=power_limit,
+            on_dispatch=self.on_start_dispatch,
         )
 
     def _start_connection_rejection(self) -> str | None:
@@ -416,6 +425,7 @@ class EVChargerAdapter:
         valid_until: datetime | None = None,
         power_limit: dict[str, Any] | None = None,
         require_stop_feedback: bool = False,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> EVCommandResult:
         """Issue a command and confirm the mapped charging feedback state."""
         charging_entity = confirmation_entity or self.entry_data.get(CONF_EV_CHARGING)
@@ -471,7 +481,9 @@ class EVChargerAdapter:
                     require_stop_feedback and self._has_current_meter_draw()
                 )
                 stop_feedback_required = stop_feedback_required or force_stop
-            result = await self._async_call_control(entity_id, turn_on=enabled, force=force_stop)
+            result = await self._async_call_control(
+                entity_id, turn_on=enabled, force=force_stop, on_dispatch=on_dispatch,
+            )
             command_sent = (
                 command_sent or result.command_sent or (result.applied and result.reason != "already_in_desired_state")
             )
@@ -1181,7 +1193,7 @@ class EVChargerAdapter:
 
     def _keep_on_entity(self) -> str | None:
         """Return the single stateful charger control."""
-        return self.entry_data.get(CONF_EV_CHARGER) or self.entry_data.get(CONF_EV_SMART_CHARGING)
+        return ev_charger_control_entity(self.entry_data)
 
     def _stop_entity(self) -> str | None:
         return self._keep_on_entity()
@@ -1198,6 +1210,7 @@ class EVChargerAdapter:
         *,
         turn_on: bool,
         force: bool = False,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> EVCommandResult:
         if not self.command_guard():
             return EVCommandResult(False, "ev_vehicle_session_changed", self._snapshot(), self._snapshot())
@@ -1212,7 +1225,9 @@ class EVChargerAdapter:
             if not force and ((turn_on and _truthy_state(state)) or (not turn_on and not _truthy_state(state))):
                 return EVCommandResult(True, "already_in_desired_state", self._snapshot(), self._snapshot())
             try:
-                await async_call_device_service(self.hass, domain, service, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+                await async_call_device_service(
+                    self.hass, domain, service, {ATTR_ENTITY_ID: entity_id}, blocking=True, on_dispatch=on_dispatch,
+                )
             except Exception:  # noqa: BLE001 - device adapter must fail closed on service-layer errors.
                 return EVCommandResult(
                     False,

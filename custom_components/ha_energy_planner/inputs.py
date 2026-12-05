@@ -56,7 +56,8 @@ from .const import (
     DEFAULT_ENPHASE_SELF_CONSUMPTION_PROFILE,
     STATE_UNKNOWN_VALUES,
 )
-from .ev import ev_charging_state, ev_vehicle_suspended
+from .ev import ev_charger_control_entity, ev_charging_state, ev_vehicle_suspended
+from .ev_telemetry import measured
 from .export_limit_policy import (
     ExportTariffSource,
     export_tariff_is_fresh,
@@ -509,6 +510,8 @@ class InputManager:
             ev_connected = None
             ev_connected_issue = None
         ev_charging, ev_charging_issue = self._optional_bool_state(CONF_EV_CHARGING)
+        ev_control = self._state(ev_charger_control_entity(self.entry_data))
+        ev_power_kw = measured(self._state(self.entry_data.get("ev_power_entity")), now, "power")
         if self.entry_data.get(CONF_EV_SMART_CHARGING_TARGET_SOC):
             ev_target_soc, ev_target_soc_issue = self._optional_soc_state(CONF_EV_SMART_CHARGING_TARGET_SOC)
         else:
@@ -633,9 +636,13 @@ class InputManager:
             ev_session_generation=self.entry_data.get("ev_session_generation"),
             ev_connected=ev_connected,
             ev_charging=ev_charging,
-            ev_evidence={"vehicle_suspended": ev_vehicle_suspended(
-                getattr(self._state(self.entry_data.get(CONF_EV_CHARGING)), "state", None)
-            )},
+            ev_evidence={
+                "vehicle_suspended": ev_vehicle_suspended(
+                    getattr(self._state(self.entry_data.get(CONF_EV_CHARGING)), "state", None)
+                ),
+                "start_control_off": getattr(ev_control, "state", None) == "off",
+                "measured_charging": bool(ev_power_kw),
+            },
             ev_target_soc_percent=ev_target_soc,
             ev_ready_by=ev_ready_by,
             occupied_temperature_low_c=comfort_low,
