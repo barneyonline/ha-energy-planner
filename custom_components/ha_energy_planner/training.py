@@ -30,6 +30,27 @@ _LOGGER = logging.getLogger(__name__)
 _LOCKS_KEY = f"{DOMAIN}_history_training_locks"
 
 
+@dataclass(slots=True)
+class _EntryTrainingLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    retired: bool = False
+
+
+def _drop_drained_training_lock(
+    locks: dict[str, _EntryTrainingLock], entry_id: str, record: _EntryTrainingLock,
+) -> None:
+    if record.retired and not record.lock.locked() and locks.get(entry_id) is record:
+        del locks[entry_id]
+
+
+def retire_training_lock(hass: HomeAssistant, entry_id: str) -> None:
+    """Retire an entry immediately and let its existing Recorder job drain."""
+    locks: dict[str, _EntryTrainingLock] = hass.data.get(_LOCKS_KEY, {})
+    if (record := locks.get(entry_id)) is not None:
+        record.retired = True
+        _drop_drained_training_lock(locks, entry_id, record)
+
+
 @dataclass(frozen=True, slots=True)
 class TrainingRequest:
     """Immutable configuration identity and detached model snapshot."""
@@ -116,14 +137,15 @@ class HistoryTraining:
         self.identity: tuple[Any, ...] | None = None
         self.load_training_attempted = False
         self.last_result: TrainingResult | None = None
-        # A stopped coordinator cannot cancel a thread already in Recorder. The
-        # next lifetime waits on this same entry lock until that work completes.
-        locks = hass.data.setdefault(_LOCKS_KEY, {})
-        self._lock: asyncio.Lock = locks.setdefault(entry_id, asyncio.Lock())
+        # Every reload uses the same lock until this entry is removed.
+        self._locks: dict[str, _EntryTrainingLock] = hass.data.setdefault(_LOCKS_KEY, {})
+        self._entry_id = entry_id
+        self._training_lock = self._locks.setdefault(entry_id, _EntryTrainingLock())
+        self._lock = self._training_lock.lock
 
     def request(self, request: TrainingRequest) -> None:
         """Coalesce requests, invalidating publication when configuration changes."""
-        if self.closed:
+        if self.closed or self._training_lock.retired:
             return
         changed = request.identity != self.identity
         if changed:
@@ -144,7 +166,7 @@ class HistoryTraining:
         self.pending = None
 
     def is_current(self, generation: int) -> bool:
-        return not self.closed and generation == self.generation
+        return not self.closed and not self._training_lock.retired and generation == self.generation
 
     async def _train(self, request: TrainingRequest) -> TrainingResult:
         now = dt_util.utcnow()
@@ -195,3 +217,5 @@ class HistoryTraining:
                 await self.publish(generation, request, result)
         except Exception as err:  # noqa: BLE001 - training cannot fail a planner refresh.
             _LOGGER.warning("History training failed: %s", type(err).__name__)
+        finally:
+            _drop_drained_training_lock(self._locks, self._entry_id, self._training_lock)

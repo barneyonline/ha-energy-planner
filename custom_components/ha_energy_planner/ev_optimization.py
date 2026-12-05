@@ -5,7 +5,7 @@ No Home Assistant I/O, speculative battery dispatch, or shared-EV scheduling.
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -222,10 +222,13 @@ def _battery_simulator(
         rows.append((index, net, charge_limit * hours, discharge_limit * hours,
                      float(slot.import_price or 0), float(slot.export_price or 0)))
 
-    def simulate(energy: Mapping[int, float]) -> tuple[float, float, str]:
-        current_stored = stored
-        cost = 0.0
-        for index, base_net, charge_cap, discharge_cap, import_price, export_price in rows:
+    # Keep both the stored energy and the running cost at each no-EV prefix.
+    # Resuming from the full cost also retains the original float addition order.
+    prefix = [(stored, 0.0)]
+
+    def run(energy: Mapping[int, float], first: int, *, record_prefix: bool = False) -> float:
+        current_stored, cost = prefix[first]
+        for index, base_net, charge_cap, discharge_cap, import_price, export_price in rows[first:] if first else rows:
             net = base_net + energy.get(index, 0.0)
             if net < 0:
                 charged = min(-net, charge_cap, max(capacity - current_stored, 0) / efficiency)
@@ -236,7 +239,17 @@ def _battery_simulator(
                 current_stored -= discharged / efficiency
                 net -= discharged
             cost += net * (import_price if net >= 0 else export_price)
-        return cost - max(current_stored - floor, 0) * terminal_value, terminal_value, "observed_profile_simulation"
+            if record_prefix:
+                prefix.append((current_stored, cost))
+        return cost - max(current_stored - floor, 0) * terminal_value
+
+    baseline = run({}, 0, record_prefix=True)
+    row_indices = [row[0] for row in rows]
+
+    def simulate(energy: Mapping[int, float]) -> tuple[float, float, str]:
+        first = bisect_left(row_indices, min(energy)) if energy else len(rows)
+        cost = baseline if first == len(rows) else run(energy, first)
+        return cost, terminal_value, "observed_profile_simulation"
 
     return simulate
 

@@ -394,26 +394,83 @@ def test_aborted_mandatory_stop_retains_the_earlier_unresolved_start(monkeypatch
     assert not hass.services.calls
 
 
-def test_release_retires_unsent_stop_when_target_becomes_assumed_unavailable():
+@pytest.mark.parametrize("refusal", ["before_intent", "after_intent", "scheduler_guard"])
+def test_release_keeps_unsent_stop_pending_without_polling(monkeypatch, refusal):
     hass = FakeHass({HEAD: FakeState("heat", {"temperature": 20})})
     store = FakeStore()
-    store.data["ownership"] = {"hvac_control": {"main_state": {"hvac_mode": "off"}}}
+    main_state = {"hvac_mode": "off"}
+    if refusal == "before_intent":
+        main_state["target_temperature"] = 20
+    store.data["ownership"] = {"hvac_control": {"main_state": main_state}}
     executor = Executor(store, hass=hass, entry_data={"daikin_climate_entity": HEAD}, options=OPTIONS)
     save = store.async_save_ownership
 
     async def lose_feedback_after_intent(ownership):
         await save(ownership)
         record = ownership.get("hvac_control", {}).get("command_confirmation")
-        if record is not None and record["service"] == "turn_off":
+        if refusal == "after_intent" and record is not None and record["service"] == "turn_off":
             hass.states.values[HEAD] = FakeState("unavailable", {"assumed_state": True})
 
+    apply = DaikinHVACAdapter._async_apply_hvac_state
+
+    async def lose_feedback_after_target(adapter, entity, desired, **kwargs):
+        sent = await apply(adapter, entity, desired, **kwargs)
+        if "target_temperature" in desired:
+            hass.states.values[HEAD] = FakeState("unavailable", {"assumed_state": True})
+        return sent
+
+    async def reject_command_guard(*_args, **kwargs):
+        return "deadline" not in kwargs
+
+    if refusal == "before_intent":
+        monkeypatch.setattr(DaikinHVACAdapter, "_async_apply_hvac_state", lose_feedback_after_target)
+    elif refusal == "scheduler_guard":
+        monkeypatch.setattr(DaikinHVACAdapter, "_async_arm_scheduler_guard", reject_command_guard)
+
+    confirmation_waits = []
+
+    async def record_wait(adapter, entity_id, predicate):
+        if refusal == "before_intent" and (observed := adapter._state(entity_id)) is not None and predicate(observed):
+            return True
+        confirmation_waits.append(entity_id)
+        return False
+
+    monkeypatch.setattr(DaikinHVACAdapter, "_async_wait_for_climate", record_wait)
     store.async_save_ownership = lose_feedback_after_intent
     result = asyncio.run(executor.async_release_hvac_control("hvac_comfort_handoff"))
+    assert not confirmation_waits
     assert result.reason == "hvac_release_failed"
     assert not hass.services.calls
-    assert "pending" not in store.data["hvac_cycle"]
+    assert "pending" not in store.data.get("hvac_cycle", {})
     assert "command_confirmation" not in store.data["ownership"]["hvac_control"]
-    assert store.data["ownership"]["hvac_control"]["main_state"] == {"hvac_mode": "off"}
+    assert store.data["ownership"]["hvac_control"]["main_state"] == main_state
+
+
+def test_release_confirms_late_off_after_dispatched_stop_times_out(monkeypatch):
+    hass = FakeHass({HEAD: FakeState("heat", {"temperature": 20})})
+    store = FakeStore()
+    store.data["ownership"] = {"hvac_control": {"main_state": {"hvac_mode": "off"}}}
+    executor = Executor(store, hass=hass, entry_data={"daikin_climate_entity": HEAD}, options=OPTIONS)
+    dispatched = []
+
+    async def timeout(domain, service, data, **_kwargs):
+        dispatched.append((domain, service, data["entity_id"]))
+        raise TimeoutError
+
+    confirmations = []
+    wait = DaikinHVACAdapter._async_wait_for_climate
+
+    async def late_off(adapter, entity_id, predicate):
+        confirmations.append(entity_id)
+        assert dispatched == [("climate", "turn_off", HEAD)]
+        asyncio.get_running_loop().call_soon(hass.states.values.__setitem__, HEAD, FakeState("off"))
+        return await wait(adapter, entity_id, predicate)
+
+    monkeypatch.setattr(hass.services, "async_call", timeout)
+    monkeypatch.setattr(DaikinHVACAdapter, "_async_wait_for_climate", late_off)
+    result = asyncio.run(executor.async_release_hvac_control("hvac_comfort_handoff"))
+    assert confirmations and result.reason == "hvac_control_released"
+    assert "hvac_control" not in store.data["ownership"]
 
 
 @pytest.mark.parametrize("feedback", [

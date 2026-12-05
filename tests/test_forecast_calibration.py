@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+from custom_components.ha_energy_planner import forecast_calibration as module
 from custom_components.ha_energy_planner.forecast_calibration import (
+    FORECAST_CALIBRATION_VERSION,
     MIN_CALIBRATION_SAMPLES,
+    ForecastCalibrationIndex,
     _as_utc,
     _bounded_factor,
     _bounded_uncertainty_factor,
@@ -20,6 +23,64 @@ from custom_components.ha_energy_planner.forecast_calibration import (
     apply_forecast_calibration,
     update_forecast_calibration,
 )
+
+
+def test_calibration_indexes_retained_valid_times_and_accepts_replacement_leads(monkeypatch) -> None:
+    now = datetime(2026, 12, 5, tzinfo=UTC)
+    field = "pv_forecast_kw"
+    old = (now - timedelta(hours=1)).isoformat()
+    index = ForecastCalibrationIndex()
+    snapshot = {
+        "forecast_calibration_version": FORECAST_CALIBRATION_VERSION,
+        "forecast_training_slots": [
+            {"valid_at": now.isoformat(), "issued_at": now.isoformat(), field: 2.0},
+            {"valid_at": old, "issued_at": old, field: 4.0},
+            {"valid_at": now.isoformat(), "issued_at": now.isoformat(), field: 3.0},
+        ],
+    }
+    observations = {field: {"observed_at": now, "value": 2.2}}
+    model, changed = update_forecast_calibration({}, [snapshot], observations, now=now, index=index)
+    assert changed
+    assert [row["forecast"] for row in model[field]["samples"]] == [2.0]
+
+    original_parse = module._parse_datetime_or_none
+
+    def parse(value):
+        assert value != old, "A retained row outside the observation window was parsed again"
+        return original_parse(value)
+
+    monkeypatch.setattr(module, "_parse_datetime_or_none", parse)
+    assert update_forecast_calibration(model, [snapshot], observations, now=now, index=index) == (model, False)
+    replacement = {
+        **snapshot,
+        "forecast_training_slots": [
+            {"valid_at": now.isoformat(), "issued_at": (now - timedelta(minutes=30)).isoformat(), field: 2.4},
+        ],
+    }
+    updated, changed = update_forecast_calibration(model, [replacement], observations, now=now, index=index)
+    assert changed
+    assert {row["lead_bucket"] for row in updated[field]["samples"]} == {0, 1}
+    assert list(index._rows) == [id(replacement["forecast_training_slots"])]
+    assert update_forecast_calibration(updated, [replacement, snapshot], {}, now=now, index=index) == (updated, False)
+    assert list(index._rows) == [id(replacement["forecast_training_slots"])]
+    assert update_forecast_calibration(updated, [], {}, now=now, index=index) == (updated, False)
+    assert not index._rows
+
+
+def test_calibration_index_filters_future_rows_and_gaps_between_observations() -> None:
+    now = datetime(2026, 12, 5, tzinfo=UTC)
+    before = now - timedelta(minutes=10)
+    field = "pv_forecast_kw"
+    snapshots = [{
+        "forecast_calibration_version": FORECAST_CALIBRATION_VERSION,
+        "forecast_training_slots": [
+            {"valid_at": now + timedelta(seconds=30), "issued_at": now, field: 2.0},
+            {"valid_at": now - timedelta(minutes=5), "issued_at": before, field: 2.0},
+            {"valid_at": now, field: 2.0},
+        ],
+    }]
+    observations = {field: {before.isoformat(): 1.2, now.isoformat(): 1.5}}
+    assert update_forecast_calibration({}, snapshots, observations, now=now) == ({}, False)
 
 
 def _evidence(

@@ -2632,6 +2632,7 @@ class DaikinHVACAdapter:
                     raise
                 except Exception:  # noqa: BLE001 - continue to the mandatory off cleanup.
                     restore_succeeded = False
+            previous_command = self._last_commands.get(entity_id)
             try:
                 await self._async_apply_hvac_state(
                     entity_id,
@@ -2643,6 +2644,10 @@ class DaikinHVACAdapter:
             except _HVACManualOverrideError:
                 raise
             except Exception:  # noqa: BLE001 - retain ownership even if the service changed state.
+                if not self._command_dispatched_since(entity_id, previous_command):
+                    # A local refusal leaves ownership pending for fresh feedback.
+                    self._raise_if_manual_override_requested(include_zones=False)
+                    return False
                 restore_succeeded = False
             main_state_restored = await self._async_confirm_hvac_state(
                 entity_id,

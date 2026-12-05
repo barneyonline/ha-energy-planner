@@ -1281,6 +1281,7 @@ def test_reload_drains_and_suppresses_queued_manual_listener_jobs(helper_off: bo
         coordinator = object.__new__(EnergyPlannerCoordinator)
         coordinator._command_lock = asyncio.Lock()
         coordinator._planner_lock = asyncio.Lock()
+        coordinator._options_update_lock = asyncio.Lock()
         coordinator._debounce_cancel = None
         coordinator._boundary_cancel = None
         coordinator._unsub_listeners = []

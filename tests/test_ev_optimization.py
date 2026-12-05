@@ -839,6 +839,17 @@ def test_prepared_battery_candidates_match_reference_and_reset_storage(mode, exp
         assert terminal == pytest.approx(0.2846049894151541, abs=1e-12)
         assert reason == "observed_profile_simulation"
 
+    class CountedEnergy(dict):
+        def get(self, index, default=None):
+            inspected.append(index)
+            return super().get(index, default)
+
+    inspected = []
+    assert simulate(CountedEnergy({3: 0.8})) == simulate({3: 0.8})
+    assert inspected == [3, 4]
+    assert simulate(CountedEnergy({5: 4.0})) == simulate({})
+    assert inspected == [3, 4]
+
 
 def test_split_current_intervals_cannot_double_count_ev_energy():
     from custom_components.ha_energy_planner.ev import allocate_least_cost_charging

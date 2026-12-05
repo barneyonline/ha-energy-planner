@@ -85,6 +85,23 @@ def test_tariff_snapshot_treats_invalid_provider_offset_as_changed():
     assert not tariff_snapshot_matches(invalid, recovered)
 
 
+def test_tariff_input_capture_preserves_datetime_subclasses():
+    class ProviderDatetime(datetime):
+        @property
+        def tzinfo(self):
+            raise ValueError("Provider timezone accessor is unavailable")
+
+    start = ProviderDatetime(2026, 11, 4, 8, tzinfo=UTC)
+    attributes = {"forecast": [{"start_time": start}]}
+
+    captured = capture_tariff_source_attributes(attributes)
+
+    captured_start = captured["forecast"][0]["start_time"]
+    assert captured_start is not start
+    assert type(captured_start) is ProviderDatetime
+    assert tariff_snapshot_matches(attributes, captured)
+
+
 def test_tariff_capture_preserves_nested_time_maps_and_price_aliases():
     class DebugMetadata(NamedTuple):
         value: str
