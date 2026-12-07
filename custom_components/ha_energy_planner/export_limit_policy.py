@@ -39,6 +39,15 @@ _LAST_INFERRED_BLOCK_START = datetime.max.replace(tzinfo=UTC) - BLOCK_DURATION
 
 
 READBACK_MAX_AGE = timedelta(minutes=10)
+EXPORT_LIMIT_UNCONFIRMED = "export_limit_unconfirmed"
+
+
+def confirmed_setting_label(feedback: dict[str, Any]) -> str:
+    """Display the confirmed setting independently of pending commands."""
+    if "watts" not in feedback:
+        return "Unknown"
+    watts = feedback["watts"]
+    return "Disabled" if watts is None else f"Enabled — {watts} W"
 
 
 def confirmed_feedback(state: Any, now: datetime) -> tuple[dict[str, Any], str | None]:

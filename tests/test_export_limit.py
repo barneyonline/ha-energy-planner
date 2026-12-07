@@ -95,7 +95,7 @@ def amber_price_state(prices=(-0.1, 0.0, 0.2), *, start=None):
     return state
 
 
-def limit_state(watts=None, *, pending=False, slew=100.0, readback=None):
+def limit_state(watts=None, *, pending=False, slew=100.0, readback=None, gateway=GATEWAY):
     return SimpleNamespace(
         state="pending" if pending else "disabled" if watts is None else "zero_export" if watts == 0 else "limited",
         last_updated=NOW,
@@ -108,8 +108,7 @@ def limit_state(watts=None, *, pending=False, slew=100.0, readback=None):
             "pending_requested_at": NOW.isoformat() if pending else None,
             "request_status": "pending" if pending else "confirmed",
             "last_successful_readback": readback if readback is not None else NOW.timestamp(),
-            "gateway_identity": GATEWAY,
-            "gateway_identity_verified": True,
+            **({"gateway_identity": gateway, "gateway_identity_verified": True} if gateway else {}),
         },
     )
 
@@ -203,6 +202,7 @@ def setup(monkeypatch):
             pending=mode["value"] == "pending",
             slew=data.get("slew_rate", states[ENTITY].attributes["slew_rate"]),
             readback=clock["now"].timestamp(),
+            gateway=mode.get("gateway", GATEWAY),
         )
         if mode["value"] == "pending":
             states[ENTITY].attributes.update(
@@ -887,11 +887,10 @@ def test_uncertain_and_rejected_requests_never_repeat(setup, mode):
             setup.clock["now"] = NOW + timedelta(minutes=10)
             assert await clone.reconcile(setup.clock["now"]) == "export_limit_unconfirmed"
             assert await clone.reconcile(setup.clock["now"]) == "export_limit_unconfirmed"
-            # A fresh late readback resolves the command, retaining the explicit pause.
+            # Matching verified readback resolves both the command and its timeout.
             setup.clock["now"] = NOW + timedelta(minutes=11)
             setup.states[ENTITY] = limit_state(0, readback=setup.clock["now"].timestamp())
-            assert await clone.reconcile(setup.clock["now"]) == "export_limit_unconfirmed"
-            await clone.resume()
+            assert await clone.reconcile(setup.clock["now"]) is None
             assert "pause" not in clone.state
 
     asyncio.run(run())
@@ -3102,13 +3101,14 @@ def test_target_race_at_service_boundary_and_upstream_controls_disabled(setup, m
     async def run():
         a = action(setup)
 
-        async def unavailable(*args):
+        async def unavailable(*args, on_dispatch):
             raise DeviceTargetUnavailable(ENTITY)
 
         monkeypatch.setattr(runtime, "async_call_device_service", unavailable)
         assert (await setup.control.execute(a, NOW))[1] == "export_limit_entity_unavailable"
 
-        async def disabled(*args):
+        async def disabled(*args, on_dispatch):
+            on_dispatch()
             raise ServiceValidationError(translation_domain="enphase_ev", translation_key="export_limit_disabled")
 
         monkeypatch.setattr(runtime, "async_call_device_service", disabled)
@@ -3129,7 +3129,8 @@ def test_target_race_at_service_boundary_and_upstream_controls_disabled(setup, m
     (TimeoutError(), "other", False),
 ])
 def test_export_retry_requires_evidence_of_a_temporary_rejection(setup, monkeypatch, cause, domain, temporary):
-    async def reject(*args):
+    async def reject(*args, on_dispatch):
+        on_dispatch()
         raise ServiceValidationError(translation_domain=domain, translation_key="export_limit_unavailable") from cause
 
     monkeypatch.setattr(runtime, "async_call_device_service", reject)
@@ -3159,8 +3160,9 @@ def test_identity_bound_service_rejection_rolls_back_unsent_write(setup, monkeyp
         now = advance_clock(setup) if restore else NOW
         prior_timing = setup.control.cooldown(now)["last_dispatch_reserved_at"]
 
-        async def reject(hass, domain, service, data):
+        async def reject(hass, domain, service, data, *, on_dispatch):
             assert domain == "enphase_ev" and data["expected_gateway"] == GATEWAY
+            on_dispatch()
             raise installer_rejection(key)
 
         monkeypatch.setattr(runtime, "async_call_device_service", reject)
@@ -3910,8 +3912,9 @@ def test_pending_restore_requires_fresh_readback_after_cooldown_save(setup, monk
 
 @pytest.mark.parametrize("restore", [False, True])
 @pytest.mark.parametrize("outer_batch", [False, True])
+@pytest.mark.parametrize("delay", [30, 1980])
 def test_export_confirmation_persists_timing_outcome_and_ownership_together(
-    setup, monkeypatch, restore, outer_batch,
+    setup, monkeypatch, restore, outer_batch, delay,
 ):
     from custom_components.ha_energy_planner import storage
 
@@ -3939,7 +3942,7 @@ def test_export_confirmation_persists_timing_outcome_and_ownership_together(
         prepare = AsyncMock(wraps=control.prepare_cooldown)
         monkeypatch.setattr(control, "prepare_cooldown", prepare)
         pending = control.state["pending"]
-        now = advance_clock(setup, 30)
+        now = advance_clock(setup, delay)
         setup.states[ENTITY] = limit_state(pending["watts"], readback=now.timestamp())
 
         with store.defer_save() if outer_batch else nullcontext():
@@ -3954,6 +3957,12 @@ def test_export_confirmation_persists_timing_outcome_and_ownership_together(
         assert saved["execution_audit"][-1]["result"] == (
             OutcomeResult.RESTORED.value if restore else OutcomeResult.APPLIED.value
         )
+        audit = saved["execution_audit"][-1]
+        base_reason = "export_limit_restored" if restore else "export_limit_confirmed"
+        assert audit["reason"] == (base_reason + "_late" if delay >= 600 else base_reason)
+        assert audit["post_state"]["confirmation_delay_seconds"] == delay
+        assert audit["post_state"]["request_sent_at"] == (now - timedelta(seconds=delay)).isoformat()
+        assert audit["post_state"]["identity"]["entity_id"] == ENTITY
         assert saved["calendar_history"]["history"][-1]["confirmed_start"] == now.isoformat()
         if restore:
             assert EXPORT_ASSET not in saved["ownership"]
@@ -6352,7 +6361,7 @@ def test_unsent_restoration_remains_outstanding_after_target_race(setup, monkeyp
             elif race == "replacement":
                 setup.registry[ENTITY].device_id = "replacement"
 
-        async def unavailable(*args):
+        async def unavailable(*args, on_dispatch):
             raise DeviceTargetUnavailable(ENTITY)
 
         if race == "service_boundary":
@@ -6440,7 +6449,10 @@ def test_external_change_during_restoration_retires_baseline_without_key_error(s
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure", ["rejected", "unsupported", "late_confirmation", "late_slew_change"])
+@pytest.mark.parametrize("failure", [
+    "rejected", "unsupported", "legacy_late_confirmation", "first_read_legacy_late_confirmation",
+    "late_slew_change", "first_read_late_slew_change",
+])
 def test_external_feedback_preserves_failure_pause_until_explicit_resume(setup, failure):
     async def run():
         requested = action(setup)
@@ -6459,15 +6471,19 @@ def test_external_feedback_preserves_failure_pause_until_explicit_resume(setup, 
             now = setup.clock["now"]
             setup.states[ENTITY] = limit_state(5000, slew=77)
         else:
+            gateway = None if failure.endswith("legacy_late_confirmation") else GATEWAY
+            setup.mode["gateway"] = gateway
+            setup.states[ENTITY] = limit_state(gateway=gateway)
             await setup.control.execute(action(setup), NOW)
             setup.clock["now"] = now = NOW + timedelta(minutes=10)
             reason = "export_limit_unconfirmed"
-            assert await setup.control.reconcile(now) == reason
-            setup.states[ENTITY] = limit_state(0, readback=now.timestamp(),
-                                             slew=77 if failure == "late_slew_change" else 100)
-            assert await setup.control.reconcile(now) == reason
-            if failure == "late_confirmation":
-                setup.states[ENTITY] = limit_state(5000, slew=77, readback=now.timestamp())
+            if not failure.startswith("first_read_"):
+                assert await setup.control.reconcile(now) == reason
+            setup.states[ENTITY] = limit_state(0, readback=now.timestamp(), gateway=gateway,
+                                             slew=100 if gateway is None else 77)
+            if gateway is None:
+                assert await setup.control.reconcile(now) == reason
+                setup.states[ENTITY] = limit_state(5000, slew=77, readback=now.timestamp(), gateway=gateway)
         assert await setup.control.reconcile(now) == reason
         assert setup.control.state["pause"] == reason
         assert "baseline" not in setup.control.state
@@ -6478,6 +6494,7 @@ def test_external_feedback_preserves_failure_pause_until_explicit_resume(setup, 
         await setup.control.resume()
         assert "pause" not in setup.control.state
         setup.mode["value"] = "confirm"
+        setup.mode.pop("gateway", None)
         setup.states["sensor.export_price"] = price_state((-1, 0, 1))
         setup.states[ENTITY] = limit_state(5000, slew=77)
         setup.clock["now"] = now
@@ -6715,7 +6732,12 @@ def test_background_export_restore_reconciles_pending_readback_once(setup, monke
             assert "pending" not in setup.control.state
             owner.executor.async_resolve_restore_notifications.assert_awaited_once_with(EXPORT_ASSET)
         else:
-            assert setup.control.state == pending_state
+            assert setup.control.state == {**pending_state, "pending": {
+                **pending_state["pending"],
+                "last_confirmed": {
+                    "watts": 0, "last_readback": now.timestamp(), "pending": True, "request_status": "pending",
+                },
+            }}
             owner.executor.async_resolve_restore_notifications.assert_not_awaited()
 
     asyncio.run(run())

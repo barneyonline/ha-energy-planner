@@ -35,6 +35,7 @@ from .export_limit_cooldown import (
 )
 from .export_limit_policy import (
     EXPORT_ASSET,
+    EXPORT_LIMIT_UNCONFIRMED,
     READBACK_MAX_AGE,
     ExportTariffCache,
     aware_time,
@@ -88,6 +89,7 @@ RETRY_DEFERRED_REASONS = _RECHECK_GATEWAY_AFTER_DEFERRAL | {
 }
 MAX_RETRY_ATTEMPTS = 3
 RETRY_INTERVAL = timedelta(seconds=MIN_CHANGE_SECONDS)
+CONFIRMATION_TIMEOUT = timedelta(minutes=10)
 _OPERATOR_PAUSES = {
     UNAVAILABLE_REJECTION,
     UPSTREAM_CONTROLS_DISABLED,
@@ -124,6 +126,39 @@ def expected_setting_matches(ownership: dict[str, Any], observed: dict[str, Any]
     """Check whether a settled observation agrees with the saved expectation."""
     expected = ownership.get("expected")
     return not expected or all(expected.get(key) == observed[key] for key in ("watts", "slew_rate"))
+
+
+def pending_submission_time(pending: dict[str, Any], now: datetime) -> datetime | None:
+    """Read the recorded service boundary when it survived clock and crash recovery."""
+    stamp = pending.get("submitted_at")
+    if pending.get("request_clock_recovered") or not valid_stamp(stamp, now):
+        return None
+    return datetime.fromtimestamp(stamp, UTC)
+
+
+def confirmation_deadline(pending: object, now: datetime) -> datetime | None:
+    """Use the recorded submission or the reservation for an uncertain request."""
+    if not isinstance(pending, dict):
+        return None
+    if (submitted_at := pending_submission_time(pending, now)) is not None:
+        return submitted_at + CONFIRMATION_TIMEOUT
+    sent_at = pending.get("sent_at")
+    return datetime.fromtimestamp(sent_at, UTC) + CONFIRMATION_TIMEOUT if valid_stamp(sent_at, now) else None
+
+
+def pending_feedback_is_current(pending: dict[str, Any], observed: dict[str, Any], now: datetime) -> bool:
+    """Reject replayed readings once a newer poll for the request has been seen."""
+    if "watts" not in observed:
+        return False
+    stamp = observed["last_readback"]
+    if previous := pending.get("last_confirmed"):
+        previous_stamp = previous["last_readback"]
+        return (
+            not valid_stamp(previous_stamp, now) or stamp > previous_stamp
+            or stamp == previous_stamp and previous.get("pending") is True and observed.get("pending") is False
+        )
+    baseline_stamp = (pending.get("pre_state") or {}).get("last_readback")
+    return not valid_stamp(baseline_stamp, now) or stamp >= baseline_stamp
 
 
 class RetryWriteDeferred(ServiceValidationError):
@@ -337,15 +372,6 @@ def feedback(hass: HomeAssistant, entity: str | None, now: datetime) -> tuple[di
     observed, issue = confirmed_feedback(readback, now)
     observed["identity"] = identity
     return observed, issue
-
-
-def live_export_identity_issue(
-    hass: HomeAssistant, entity: str | None, ownership: dict[str, Any], now: datetime,
-) -> str | None:
-    """Check current registered control and gateway evidence without parsing tariffs."""
-    observed, issue = feedback(hass, entity, now)
-    issue = owned_feedback_issue(ownership, observed, issue)
-    return issue if issue in EXPORT_IDENTITY_ISSUES else None
 
 
 def current_tariff_blocks(
@@ -726,8 +752,8 @@ class ExportLimitControl:
         return observed, owned_feedback_issue(state, observed, issue)
 
     async def reconcile(self, now: datetime) -> str | None:
-        """Resolve durable commands and reconcile external changes without latching a pause."""
-        await self.prepare_cooldown(now)
+        """Resolve durable commands and reconcile external settings changes."""
+        timing = await self.prepare_cooldown(now)
         state = self.state
         if not state:
             return None
@@ -752,10 +778,12 @@ class ExportLimitControl:
                 return None
             return issue
         pending = state.get("pending")
+        deadline = confirmation_deadline(pending, now)
+        timed_out = deadline is not None and now >= deadline
         if issue:
-            if pending and now.timestamp() - pending["sent_at"] >= READBACK_MAX_AGE.total_seconds():
-                await self.unconfirmed(state, pending, now, observed)
-                return "export_limit_unconfirmed"
+            if pending and timed_out and state.get("pause") != INSTALLER_WRITE_REJECTED:
+                await self._pause_pending(state, pending, now, observed)
+                return EXPORT_LIMIT_UNCONFIRMED
             if issue == "export_limit_unsupported" and not pending:
                 state["pause"] = issue
                 if retry := state.get("retry"):
@@ -770,14 +798,41 @@ class ExportLimitControl:
             await self.adopt_external_feedback(observed, now)
             return None
         if pending:
-            matches = (
-                not observed["pending"]
-                and observed["watts"] == pending["watts"]
+            current_feedback = pending_feedback_is_current(pending, observed, now)
+            settled = (
+                current_feedback and not observed["pending"]
                 and observed["last_readback"] >= max(pending["sent_at"], pending["confirmation_not_before"])
+            )
+            rejected = settled and observed.get("request_status") == "rejected"
+            previous = pending.get("last_confirmed", pending["pre_state"])
+            if (rejected and previous.get("request_status") != "rejected"
+                    and pending_submission_time(pending, now) is not None):
+                await self._pause_pending(state, pending, now, observed,
+                                          reason=INSTALLER_WRITE_REJECTED, result=OutcomeResult.REJECTED)
+            if settled and state.get("pause") == INSTALLER_WRITE_REJECTED and observed.get("gateway_identity"):
+                # The gateway has settled an explicitly rejected request. Keep the operator
+                # pause and original reservation while releasing the completed transaction.
+                unchanged = all(observed[key] == pending["pre_state"][key] for key in ("watts", "slew_rate"))
+                if pending["restore"] or unchanged:
+                    state.pop("pending")
+                    state.pop("retry", None)
+                    state["expected"] = {"watts": observed["watts"], "slew_rate": observed["slew_rate"]}
+                    await self.save(state)
+                    await self.store.async_flush()
+                else:
+                    await self.adopt_external_feedback(observed, now)
+                return INSTALLER_WRITE_REJECTED
+            matches = (
+                settled and not rejected and observed["watts"] == pending["watts"]
                 and (pending.get("slew_rate") is None or observed["slew_rate"] == pending["slew_rate"])
             )
             if matches:
+                if state.get("pause") == INSTALLER_WRITE_REJECTED:
+                    await self.adopt_external_feedback(observed, now)
+                    return self.state.get("pause")
                 if not pending["restore"] and observed["slew_rate"] != pending["pre_state"]["slew_rate"]:
+                    if timed_out:
+                        await self._pause_pending(state, pending, now, observed)
                     await self.audit(pending, OutcomeResult.REJECTED, "external_export_limit_changed", now, observed)
                     await self.adopt_external_feedback(observed, now)
                     return self.state.get("pause")
@@ -786,6 +841,21 @@ class ExportLimitControl:
                     configured_interval=interval(self.options),
                 )
                 restoring = pending["restore"]
+                if not restoring and timed_out and not observed.get("gateway_identity"):
+                    await self._pause_pending(state, pending, now, observed)
+                post_state = observed
+                reason = "export_limit_restored" if restoring else "export_limit_confirmed"
+                if timed_out or state.get("pause") == EXPORT_LIMIT_UNCONFIRMED:
+                    reason = "export_limit_restored_late" if restoring else "export_limit_confirmed_late"
+                if (submitted_at := pending_submission_time(pending, now)) is not None:
+                    # A settled observation no longer needs the upstream request fields.
+                    post_state = {
+                        **{key: value for key, value in observed.items() if key not in {
+                            "requested_watts", "requested_action", "requested_at",
+                        }},
+                        "request_sent_at": submitted_at.isoformat(),
+                        "confirmation_delay_seconds": (now - submitted_at).total_seconds(),
+                    }
                 # Commit the confirmation, its cooldown and the pending-command
                 # release together, even when a planning batch is still open.
                 with self.store.defer_save():
@@ -798,28 +868,45 @@ class ExportLimitControl:
                     await self.audit(
                         pending,
                         OutcomeResult.RESTORED if restoring else OutcomeResult.APPLIED,
-                        "export_limit_restored" if restoring else "export_limit_confirmed",
+                        reason,
                         now,
-                        observed,
+                        post_state,
                     )
                     if not restoring:
                         state.pop("pending")
                         state.pop("retry", None)
+                        # Owned feedback already checked that the current gateway
+                        # matches the request. Legacy, unverified controls still
+                        # require operator resume after timing out.
+                        if state.get("pause") == EXPORT_LIMIT_UNCONFIRMED and observed.get("gateway_identity"):
+                            state.pop("pause")
                         state["expected"] = {"watts": observed["watts"], "slew_rate": observed["slew_rate"]}
                     await self.save({} if restoring else state)
                 await self.store.async_flush()
                 if restoring:
                     return None
-            elif now.timestamp() - pending["sent_at"] >= READBACK_MAX_AGE.total_seconds():
-                await self.unconfirmed(state, pending, now, observed)
-                return "export_limit_unconfirmed"
             else:
+                if current_feedback:
+                    last_confirmed = {
+                        key: observed[key] for key in ("watts", "last_readback", "pending", "request_status")
+                    }
+                    state["pending"] = {**pending, "last_confirmed": last_confirmed}
+                    await self.save(state)
+                if state.get("pause") == INSTALLER_WRITE_REJECTED:
+                    return INSTALLER_WRITE_REJECTED
+                if timed_out:
+                    await self._pause_pending(state, pending, now, observed)
+                    return EXPORT_LIMIT_UNCONFIRMED
                 return "export_limit_pending"
         elif observed["pending"]:
             return "export_limit_pending"
         elif not expected_setting_matches(state, observed):
             await self.adopt_external_feedback(observed, now)
             return self.state.get("pause")
+        elif self._previously_confirmed_timeout(state, timing, observed, now):
+            state.pop("pause")
+            await self.save(state)
+            await self.store.async_flush()
         if state.get("retry", {}).get("state") == "ready" and not state.get("pause") and not state.get("restoring"):
             current = evidence(self.hass, self.data, self.options, now)
             if current["ready"] and current["blocks"][0]["watts"] == observed["watts"]:
@@ -827,14 +914,33 @@ class ExportLimitControl:
                 await self.save(state)
         return self.state.get("pause")
 
-    async def unconfirmed(
-        self, state: dict[str, Any], pending: dict[str, Any], now: datetime, observed: dict[str, Any]
+    @staticmethod
+    def _previously_confirmed_timeout(
+        state: dict[str, Any], timing: dict[str, Any] | None, observed: dict[str, Any], now: datetime,
+    ) -> bool:
+        """Recover old pauses only where the original confirmation and ownership survived."""
+        if (state.get("pause") != EXPORT_LIMIT_UNCONFIRMED or not state.get("baseline") or not state.get("expected")
+                or not observed.get("gateway_identity") or observed.get("request_status") == "rejected"
+                or timing is None):
+            return False
+        requested_at = timing.get("confirmation_request")
+        confirmed_at = timing.get("confirmed_at")
+        last_attempt = timing.get("attempted_at")
+        return (
+            valid_stamp(requested_at, now) and valid_stamp(confirmed_at, now) and valid_stamp(last_attempt, now)
+            and confirmed_at - requested_at >= CONFIRMATION_TIMEOUT.total_seconds()
+            and last_attempt <= confirmed_at <= observed["last_readback"]
+        )
+
+    async def _pause_pending(
+        self, state: dict[str, Any], pending: dict[str, Any], now: datetime, observed: dict[str, Any],
+        *, reason: str = EXPORT_LIMIT_UNCONFIRMED, result: OutcomeResult = OutcomeResult.FAILED,
     ) -> None:
-        """Pause once even if readback itself has become unavailable or stale."""
-        if state.get("pause") != "export_limit_unconfirmed":
+        """Save a pending-command pause and its audit once."""
+        if state.get("pause") != reason:
             async with self.store.async_delay_save():
-                await self.audit(pending, OutcomeResult.FAILED, "export_limit_unconfirmed", now, observed)
-                state["pause"] = "export_limit_unconfirmed"
+                await self.audit(pending, result, reason, now, observed)
+                state["pause"] = reason
                 await self.save(state)
 
     async def resume(self) -> None:
@@ -853,7 +959,7 @@ class ExportLimitControl:
             and owned_identity and same_control(observed["identity"], owned_identity)
         )
         if pending := state.get("pending"):
-            if owned_identity and can_retire and (gateway or state.get("pause") == "export_limit_unconfirmed"):
+            if owned_identity and can_retire and (gateway or state.get("pause") == EXPORT_LIMIT_UNCONFIRMED):
                 if observed["pending"]:
                     upstream = installer_runtime(self.hass, owned_identity)
                     retire = getattr(upstream, "async_retire_replaced_intent", None)
@@ -874,7 +980,7 @@ class ExportLimitControl:
                 # dispatch without treating the replacement as confirmation.
                 async with self.store.async_delay_save():
                     await self._recover_pending(state, pending, now)
-                    await self.unconfirmed(state, state["pending"], now, observed)
+                    await self._pause_pending(state, state["pending"], now, observed)
                     await self.save({})
                 await self.store.async_flush()
             return
@@ -1014,19 +1120,20 @@ class ExportLimitControl:
             data["slew_rate"] = pending["slew_rate"]
         if state.get("gateway_identity"):
             data["expected_gateway"] = state["gateway_identity"]
+        pending["pre_state"] = latest
         pending["confirmation_not_before"] = dispatch_now.timestamp()
-        dispatch_reached = retry_apply is None
+        dispatch_reached = False
 
         def mark_dispatched() -> None:
             nonlocal dispatch_reached
             dispatch_reached = True
             sent_at = datetime.now(UTC).timestamp()
-            pending.update(sent_at=sent_at, confirmation_not_before=sent_at)
+            pending.update(sent_at=sent_at, confirmation_not_before=sent_at, submitted_at=sent_at)
             reservation.update(attempted_at=sent_at, checked_at=sent_at)
 
         try:
             if retry_apply is None:
-                await async_call_device_service(self.hass, "enphase_ev", service, data)
+                await async_call_device_service(self.hass, "enphase_ev", service, data, on_dispatch=mark_dispatched)
             else:
                 async with asyncio.timeout(DEVICE_SERVICE_TIMEOUT_SECONDS):
                     await retry_apply(watts, mark_dispatched, deadline)
@@ -1037,7 +1144,7 @@ class ExportLimitControl:
             return OutcomeResult.REJECTED, "export_limit_entity_unavailable", False
         except asyncio.CancelledError:
             if dispatch_reached:
-                await self.record_pending(state, pending, observed, reservation=reservation)
+                await self.record_pending(state, pending, latest, reservation=reservation)
             else:
                 await rollback_reservation("export_limit_retry_not_sent")
             raise
@@ -1116,7 +1223,7 @@ class ExportLimitControl:
             if not dispatch_reached:
                 await rollback_reservation("export_limit_already_desired")
                 return OutcomeResult.SKIPPED, "export_limit_already_desired", False
-        await self.record_pending(state, pending, observed, reservation=reservation)
+        await self.record_pending(state, pending, latest, reservation=reservation)
         await self.reconcile(datetime.now(UTC))
         return OutcomeResult.PENDING, "export_limit_pending", True
 

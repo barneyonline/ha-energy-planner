@@ -15,11 +15,16 @@ from .enphase_export_limit import (
     GATEWAY_CHANGED,
     GATEWAY_UNVERIFIED,
     TARGET_CHANGED,
-    live_export_identity_issue,
+    expected_setting_matches,
+    feedback,
+    owned_feedback_issue,
+    pending_feedback_is_current,
+    pending_submission_time,
     retry_status,
     target_identity,
 )
 from .export_limit_cooldown import cooldown_status
+from .export_limit_policy import EXPORT_LIMIT_UNCONFIRMED, confirmed_setting_label
 from .models import ActionAsset, ActionKind, InputHealth, PlanAction, to_jsonable
 from .preflight import _current_plan_report
 from .safety import control_pause_reason
@@ -50,6 +55,7 @@ def planning_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
 
 def export_limit_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
     """Combine planned tariff intent with current durable execution blockers."""
+    now = dt_util.utcnow()
     plan = coordinator.data
     status = dict(plan.device_plans.get("enphase_export_limit", {})) if plan is not None else {}
     ownership = coordinator.store.data.get("ownership", {}).get("enphase_export_limit", {})
@@ -63,7 +69,7 @@ def export_limit_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]
         if runtime_reason:
             status.update(ready=False, reason=runtime_reason)
     if getattr(coordinator, "options", {}).get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True:
-        pause = control_pause_reason(coordinator.store.data.get("control_pause"), dt_util.utcnow(),
+        pause = control_pause_reason(coordinator.store.data.get("control_pause"), now,
                                      asset="enphase_export_limit")
         if pause:
             runtime_reason = pause
@@ -73,14 +79,29 @@ def export_limit_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]
     identity = target_identity(hass, entity) if hass is not None and entity else None
     if identity is None and isinstance(ownership, dict):
         identity = ownership.get("identity")
-    if hass is not None and isinstance(ownership, dict) and (
-        identity_issue := live_export_identity_issue(hass, entity, ownership, dt_util.utcnow())
-    ):
-        runtime_reason = identity_issue
-        status.update(ready=False, feedback_ready=False, reason=identity_issue, summary=plain_reason(identity_issue))
+    observed: dict[str, Any] = {}
+    evidence_issue: str | None = None
+    if hass is not None and isinstance(ownership, dict):
+        observed, evidence_issue = feedback(hass, entity, now)
+        evidence_issue = owned_feedback_issue(ownership, observed, evidence_issue)
+        if evidence_issue in EXPORT_IDENTITY_ISSUES:
+            runtime_reason = evidence_issue
+            status.update(ready=False, feedback_ready=False, reason=evidence_issue,
+                          summary=plain_reason(evidence_issue))
+    if isinstance(ownership, dict) and isinstance(pending := ownership.get("pending"), dict) and "watts" in pending:
+        status["pending_request"] = _export_pending_request(pending, observed if evidence_issue is None else {}, now)
     timing = cooldown_status(coordinator.store.data, identity,
-                             getattr(coordinator, "options", {}), dt_util.utcnow())
+                             getattr(coordinator, "options", {}), now)
     status.update(timing)
+    if (status.get("reason") == EXPORT_LIMIT_UNCONFIRMED and not runtime_reason and not evidence_issue
+            and observed.get("gateway_identity") and not observed["pending"]
+            and ownership.get("gateway_identity") == observed["gateway_identity"]
+            and ownership.get("expected") and expected_setting_matches(ownership, observed)):
+        # The previous plan can still be published while durable reconciliation has already settled the request.
+        label = confirmed_setting_label(observed)
+        status.update(ready=False, reason=timing.get("cooldown_reason") or "export_reconciliation_pending",
+                      current_state_label=label, confirmed_setting=label, feedback=observed, feedback_ready=True,
+                      summary="Waiting for the next plan to use the confirmed setting.")
     if timing.get("deferred"):
         status.update(ready=False, reason=(timing["cooldown_reason"]
             if status.get("reason") in {None, "export_limit_restoration_pending"} else status["reason"]))
@@ -114,6 +135,19 @@ def export_limit_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]
             status["summary"] = retry["operator_action"]
         status["retry"] = retry
     return status
+
+
+def _export_pending_request(pending: dict[str, Any], observed: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Present recorded request timing and attributable confirmed settings."""
+    details = {"requested_watts": pending["watts"]}
+    if (submitted_at := pending_submission_time(pending, now)) is not None:
+        details.update(requested_at=submitted_at.isoformat(), elapsed_seconds=int((now - submitted_at).total_seconds()))
+    confirmed = pending.get("last_confirmed") or pending.get("pre_state") or {}
+    if pending_feedback_is_current(pending, observed, now):
+        confirmed = observed
+    if "watts" in confirmed:
+        details["last_confirmed_watts"] = confirmed["watts"]
+    return details
 
 
 def plain_action(action: PlanAction) -> dict[str, Any]:

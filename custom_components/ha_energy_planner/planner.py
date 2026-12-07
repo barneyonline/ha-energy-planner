@@ -40,9 +40,11 @@ from .ev_optimization import optimise_ev
 from .ev_policy import EV_CONTROL_STILL_ON, EV_CURRENT_EXPORT_PROJECTION, strategy
 from .export_limit_policy import (
     EXPORT_ASSET,
+    EXPORT_LIMIT_UNCONFIRMED,
     assumed_export_limit_watts,
     build_actions,
     capped_export,
+    confirmed_setting_label,
     curtailment_preview,
 )
 from .hvac_cycle import cycle_active
@@ -124,9 +126,8 @@ class DryRunPlanner:
         if context.export_limit:
             observed = context.export_limit.get("feedback", {})
             ownership = context.export_limit.get("ownership", {})
-            confirmed_label = ("Unknown" if "watts" not in observed else "Disabled" if observed["watts"] is None
-                               else f"Enabled — {observed['watts']} W")
-            current_label = ("Unconfirmed" if ownership.get("pause") == "export_limit_unconfirmed"
+            confirmed_label = confirmed_setting_label(observed)
+            current_label = ("Unconfirmed" if ownership.get("pause") == EXPORT_LIMIT_UNCONFIRMED
                              or observed.get("state") == "unconfirmed" else "Pending"
                              if observed.get("pending") or ownership.get("pending") else confirmed_label)
             blocks = context.export_limit.get("blocks", [])

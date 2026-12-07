@@ -138,6 +138,7 @@ from .enphase_export_limit import (
     UPSTREAM_CONTROLS_DISABLED,
     ExportLimitControl,
     RetryWriteDeferred,
+    confirmation_deadline,
     current_tariff_blocks,
     expected_setting_matches,
     gateway_identity_issue,
@@ -487,6 +488,7 @@ class _ExportReconciliationInputs:
     change_interval: float
     startup_validation: bool
     restore_deferred: bool
+    confirmation_due: bool
     ownership: dict[str, Any]
     reusable: bool = field(compare=False)
 
@@ -2088,7 +2090,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self.hass, max((deadline-dt_util.utcnow()).total_seconds(), 0), due)
 
     @callback
-    def _schedule_export_boundary(self, evidence: dict[str, Any]) -> None:
+    def _schedule_export_boundary(self, evidence: dict[str, Any], *, earlier_only: bool = False) -> None:
+        now = dt_util.utcnow()
+        previous_deadline = getattr(self, "_export_boundary_at", None)
         blocks = evidence.get("blocks", [])
         deadlines = [block_time(blocks[0]["end"])] if blocks else []
         eligible = evidence.get("next_eligible_change_at")
@@ -2097,8 +2101,18 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # evidence. Keep the deadline: the clamped delay below queues one
             # immediate refresh, whose fresh evidence ends this deferral.
             deadlines.append(block_time(eligible))
+        ownership = evidence.get("ownership", {})
+        if (pending := ownership.get("pending")) and not ownership.get("pause"):
+            if (confirm_by := confirmation_deadline(pending, now)) is not None:
+                checked = getattr(self, "_export_reconciled_for", None)
+                due_check_finished = checked is not None and checked.confirmation_due and checked.ownership == ownership
+                followup_due = getattr(self, "_export_boundary_followup_due", False)
+                if confirm_by > now or not (followup_due or due_check_finished):
+                    deadlines.append(confirm_by)
         deadline = min(deadlines, default=None)
-        delay = max((deadline - dt_util.utcnow()).total_seconds(), 0) if deadline is not None else 0
+        if earlier_only and (deadline is None or previous_deadline is not None and previous_deadline <= deadline):
+            return
+        delay = max((deadline - now).total_seconds(), 0) if deadline is not None else 0
         fire_at = monotonic() + delay
         if self._export_boundary_cancel is not None:
             previous_fire_at = getattr(self, "_export_boundary_fire_at", None)
@@ -2553,6 +2567,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         options = self.options
         ownership = self.store.data.get("ownership", {}).get(EXPORT_ASSET, {})
         issue = owned_feedback_issue(ownership, observed, issue)
+        confirm_by = confirmation_deadline(ownership.get("pending"), now)
         restore_deferred = bool(ownership.get("restoring")) and cooldown_status(
             self.store.data, observed.get("identity"), options, now,
         ).get("deferred") is True
@@ -2574,6 +2589,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True, export_change_interval(options),
             getattr(self, "_startup_auto_recovery_validation_active", False),
             restore_deferred,
+            confirm_by is not None and now >= confirm_by,
             deepcopy(ownership),
             reusable,
         )
@@ -2627,9 +2643,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 await self._async_reconcile_export_limit_locked()
                 if observed_inputs is None:
                     return None
-                return replace(observed_inputs, ownership=deepcopy(
-                    self.store.data.get("ownership", {}).get(EXPORT_ASSET, {}),
-                ))
+                ownership = self.store.data.get("ownership", {}).get(EXPORT_ASSET, {})
+                # Preserve the phase checked before reconciliation so a deadline
+                # that elapsed while publishing can invalidate this result.
+                return replace(observed_inputs, ownership=deepcopy(ownership),
+                               confirmation_due=observed_inputs.confirmation_due and bool(ownership.get("pending")))
         return None
 
     async def _async_reconcile_export_limit_locked(self) -> None:
@@ -5465,6 +5483,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 from .calendar import calendar_event_records
 
                 self._schedule_export_retry()
+                ownership = self.store.data.get("ownership", {}).get(EXPORT_ASSET, {})
+                if ownership.get("pending") and not getattr(self, "_tearing_down", False):
+                    # Execution can create a pending request without an upstream state event.
+                    self._schedule_export_boundary({"ownership": ownership}, earlier_only=True)
                 # Capture each completed transaction before later asynchronous
                 # work can end its activity. Also retain confirmation on failure
                 # or generation change without republishing an obsolete plan.

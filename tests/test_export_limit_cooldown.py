@@ -7,7 +7,7 @@ import json
 from copy import deepcopy
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.core import State
@@ -74,19 +74,31 @@ def test_attempt_confirmation_and_restore_boundaries(setup, general, eligible):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("latency", [0, 152.5, 239.8, 254.6, 720])
-def test_late_confirmation_starts_full_observed_wait_once(setup, latency):
+@pytest.mark.parametrize("latency", [0, 152.5, 239.8, 254.6, 1980])
+@pytest.mark.parametrize("requested_watts", [0, None])
+def test_late_confirmation_starts_full_observed_wait_once(setup, latency, requested_watts):
     async def run():
         s = setup
-        requested = action(s)
+        negative = requested_watts == 0
+        s.states[ENTITY] = limit_state(None if negative else 0)
+        requested = latest_action(s, negative)
         await s.control.execute(requested, NOW)
         if latency >= 600:
             assert await s.control.reconcile(move(s, 600)) == "export_limit_unconfirmed"
+            s.store.data = json.loads(json.dumps(s.store.data))
+            s.control = runtime.ExportLimitControl(s.hass, s.store, DATA)
         observed = move(s, latency + 10)
         # The matching API read completed ten seconds before Planner saw it.
-        s.states[ENTITY] = limit_state(0, readback=(NOW + timedelta(seconds=latency)).timestamp())
-        await s.control.reconcile(observed)
-        await s.control.resume()
+        s.states[ENTITY] = limit_state(requested_watts, readback=(NOW + timedelta(seconds=latency)).timestamp())
+        assert await s.control.reconcile(observed) is None
+        assert "pause" not in s.control.state
+        confirmation = s.store.data["execution_audit"][-1]
+        assert confirmation["attempted_at"] == observed.isoformat()
+        assert confirmation["post_state"]["request_sent_at"] == NOW.isoformat()
+        assert confirmation["post_state"]["confirmation_delay_seconds"] == latency + 10
+        assert confirmation["reason"] == (
+            "export_limit_confirmed_late" if latency >= 600 else "export_limit_confirmed"
+        )
         first_deadline = s.control.cooldown(observed)["next_eligible_change_at"]
         assert first_deadline == (observed + timedelta(seconds=300)).isoformat()
         for delta in (1, 60, 299):
@@ -94,13 +106,248 @@ def test_late_confirmation_starts_full_observed_wait_once(setup, latency):
             assert await s.control.reconcile(now) is None
             assert s.control.cooldown(now)["next_eligible_change_at"] == first_deadline
             assert (await s.control.execute(requested, now))[0] == OutcomeResult.SKIPPED
-            assert (await s.control.execute(latest_action(s, False), now))[2] is False
+            assert (await s.control.execute(latest_action(s, not negative), now))[2] is False
         s.mode["value"] = "confirm"
-        assert (await s.control.execute(latest_action(s, False), move(s, latency + 310)))[2]
+        assert (await s.control.execute(latest_action(s, not negative), move(s, latency + 310)))[2]
         applied = [x for x in s.store.data["execution_audit"] if x["result"] == "applied"]
         assert len(applied) == 2
         assert applied[-1]["attempted_at"] >= first_deadline
         assert len(s.calls) == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_confirmation_deadline_and_audit_start_after_reservation_save(setup, rejected):
+    async def run():
+        s = setup
+        flush = s.store.async_flush
+
+        async def delayed_flush():
+            if not s.store.flushes:
+                move(s, 75)
+            await flush()
+
+        s.store.async_flush = delayed_flush
+        if rejected:
+            s.mode["value"] = "reject"
+        await s.control.execute(action(s), NOW)
+        pending = s.store.data["execution_audit"][-1]
+        assert pending["attempted_at"] == (NOW + timedelta(seconds=75)).isoformat()
+        if rejected:
+            assert pending["result"] == "failed"
+            assert "request_sent_at" not in pending["post_state"]
+            return
+        assert await s.control.reconcile(move(s, 674)) == "export_limit_pending"
+        assert await s.control.reconcile(move(s, 675)) == "export_limit_unconfirmed"
+        now = move(s, 700)
+        s.states[ENTITY] = limit_state(0, readback=now.timestamp())
+        assert await s.control.reconcile(now) is None
+        confirmation = s.store.data["execution_audit"][-1]
+        assert confirmation["post_state"]["request_sent_at"] == (NOW + timedelta(seconds=75)).isoformat()
+        assert confirmation["post_state"]["confirmation_delay_seconds"] == 625
+
+    asyncio.run(run())
+
+
+def test_pre_upgrade_crash_anchor_is_not_recorded_as_submission(setup):
+    async def run():
+        s = setup
+        await s.control.execute(action(s), NOW)
+        pending = s.store.data["ownership"][EXPORT_ASSET]["pending"]
+        pending.pop("submitted_at")
+        pending["confirmation_not_before"] = move(s, 300).timestamp()
+        s.states[ENTITY] = limit_state(readback=s.clock["now"].timestamp())
+        s.states[ENTITY].attributes["request_status"] = "rejected"
+        assert await s.control.reconcile(move(s, 600)) == "export_limit_unconfirmed"
+        now = move(s, 650)
+        s.states[ENTITY] = limit_state(0, readback=now.timestamp())
+        assert await s.control.reconcile(now) is None
+        audit = s.store.data["execution_audit"][-1]
+        assert "request_sent_at" not in audit["post_state"]
+        assert "confirmation_delay_seconds" not in audit["post_state"]
+        assert len(s.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_pending_retains_newest_confirmed_watts_when_readback_is_lost(setup):
+    async def run():
+        s = setup
+        await s.control.execute(action(s), NOW)
+        now = move(s, 60)
+        s.states[ENTITY] = limit_state(500, readback=now.timestamp())
+        assert await s.control.reconcile(now) == "export_limit_pending"
+        now = move(s, 90)
+        assert await s.control.reconcile(now) == "export_limit_pending"
+        for watts, readback in ((1000, 75), (1000, 90), (0, 82)):
+            s.states[ENTITY] = limit_state(watts, readback=(NOW + timedelta(seconds=readback)).timestamp())
+            assert await s.control.reconcile(now) == "export_limit_pending"
+        s.states.pop(ENTITY)
+        s.clock["now"] = NOW + timedelta(seconds=601)
+        assert await s.control.reconcile(s.clock["now"]) == "export_limit_unconfirmed"
+        assert s.control.state["pending"]["last_confirmed"] == {
+            "watts": 500, "last_readback": now.timestamp(), "pending": False, "request_status": "confirmed",
+        }
+        s.clock["now"] = now = NOW + timedelta(seconds=620)
+        s.states[ENTITY] = limit_state(500, readback=now.timestamp())
+        assert await s.control.reconcile(now) == "export_limit_unconfirmed"
+        s.states[ENTITY] = limit_state(0, readback=now.timestamp() - 1)
+        assert await s.control.reconcile(now) == "export_limit_unconfirmed"
+        s.states[ENTITY] = limit_state(0, readback=now.timestamp() + 1)
+        assert await s.control.reconcile(move(s, 621)) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_explicit_rejected_feedback_blocks_late_automatic_recovery(setup, matching):
+    async def run():
+        s = setup
+        await s.control.execute(action(s), NOW)
+        assert await s.control.reconcile(move(s, 600)) == "export_limit_unconfirmed"
+        now = move(s, 650)
+        s.states[ENTITY] = limit_state(0 if matching else None, readback=now.timestamp())
+        s.states[ENTITY].attributes["request_status"] = "rejected"
+        assert await s.control.reconcile(now) == runtime.INSTALLER_WRITE_REJECTED
+        assert "pending" not in s.control.state
+        assert s.control.state.get("baseline") == (None if matching else {"watts": None, "slew_rate": 100})
+        s.states[ENTITY].state = "unavailable"
+        assert await s.control.reconcile(now) == "export_limit_entity_unavailable"
+        assert s.control.state["pause"] == runtime.INSTALLER_WRITE_REJECTED
+        now = move(s, 660)
+        s.states[ENTITY] = limit_state(0 if matching else None, readback=now.timestamp())
+        assert await s.control.reconcile(now) == runtime.INSTALLER_WRITE_REJECTED
+        history = s.store.data["execution_audit"]
+        assert not any(row["result"] == "applied" for row in history)
+        assert sum(row["reason"] == runtime.INSTALLER_WRITE_REJECTED for row in history) == 1
+        assert (await s.control.execute(latest_action(s, not matching), now))[2] is False
+        assert len(s.calls) == 1
+        if not matching:
+            s.states[ENTITY] = limit_state(500, readback=now.timestamp())
+            assert await s.control.reconcile(now) == runtime.INSTALLER_WRITE_REJECTED
+            assert "baseline" not in s.control.state
+        await s.control.resume()
+        assert "pause" not in s.control.state
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("delay", [60, 650])
+@pytest.mark.parametrize("during_reservation", [False, True])
+def test_sticky_rejection_leaves_request_unresolved_until_confirmed(setup, delay, during_reservation):
+    async def run():
+        s = setup
+        if during_reservation:
+            flush = s.store.async_flush
+
+            async def publish_prior_rejection():
+                if not s.store.flushes:
+                    s.states[ENTITY].attributes["request_status"] = "rejected"
+                await flush()
+
+            s.store.async_flush = publish_prior_rejection
+        else:
+            s.states[ENTITY].attributes["request_status"] = "rejected"
+        s.mode["value"] = "timeout"
+        await s.control.execute(action(s), NOW)
+        now = move(s, delay)
+        s.states[ENTITY] = limit_state(0, readback=now.timestamp())
+        s.states[ENTITY].attributes["request_status"] = "rejected"
+        reason = "export_limit_unconfirmed" if delay >= 600 else "export_limit_pending"
+        assert await s.control.reconcile(now) == reason
+        assert "pending" in s.control.state
+        assert not any(row["result"] in {"applied", "rejected"} for row in s.store.data["execution_audit"])
+        now = move(s, delay + 1)
+        s.states[ENTITY] = limit_state(0, readback=now.timestamp())
+        assert await s.control.reconcile(now) is None
+        assert s.control.state["expected"]["watts"] == 0
+        assert "pending" not in s.control.state and "pause" not in s.control.state
+
+    asyncio.run(run())
+
+
+def test_legacy_explicit_rejection_stays_paused_until_manual_recovery(setup):
+    async def run():
+        s = setup
+        s.mode["gateway"] = None
+        s.states[ENTITY] = limit_state(gateway=None)
+        await s.control.execute(action(s), NOW)
+        now = move(s, 601)
+        s.states[ENTITY] = limit_state(0, readback=now.timestamp(), gateway=None)
+        s.states[ENTITY].attributes["request_status"] = "rejected"
+        assert await s.control.reconcile(now) == runtime.INSTALLER_WRITE_REJECTED
+        assert s.control.state["pending"]
+        now = move(s, 602)
+        s.states[ENTITY] = limit_state(0, readback=now.timestamp(), gateway=None)
+        assert await s.control.reconcile(now) == runtime.INSTALLER_WRITE_REJECTED
+        assert "pending" not in s.control.state
+        assert not any(row["result"] == "applied" for row in s.store.data["execution_audit"])
+        await s.control.resume()
+        assert "pause" not in s.control.state
+
+    asyncio.run(run())
+
+
+def test_verified_rejected_restoration_keeps_original_baseline_for_manual_resume(setup):
+    async def run():
+        s = setup
+        s.states[ENTITY] = limit_state(3000, slew=80)
+        s.mode["value"] = "confirm"
+        await s.control.execute(action(s), NOW)
+        s.mode["value"] = "timeout"
+        await s.control.restore(move(s, 300))
+        now = move(s, 340)
+        s.states[ENTITY] = limit_state(5000, readback=now.timestamp())
+        s.states[ENTITY].attributes["request_status"] = "rejected"
+        assert await s.control.reconcile(now) == runtime.INSTALLER_WRITE_REJECTED
+        assert s.control.state["restoring"] and "pending" not in s.control.state
+        assert s.control.state["baseline"] == {"watts": 3000, "slew_rate": 80}
+        assert s.control.state["expected"] == {"watts": 5000, "slew_rate": 100}
+        assert (await s.control.restore(move(s, 600)))[2] is False
+        await s.control.resume()
+        s.mode["value"] = "confirm"
+        assert (await s.control.restore(move(s, 601)))[0] == OutcomeResult.RESTORED
+        assert s.states[ENTITY].attributes["confirmed_watts"] == 3000
+        assert s.states[ENTITY].attributes["slew_rate"] == 80
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("evidence", [
+    "retained", "missing", "early", "later_attempt", "older_poll", "no_baseline", "rejected",
+])
+def test_upgrade_recovers_only_a_proven_completed_timeout(setup, evidence):
+    async def run():
+        s = setup
+        await s.control.execute(action(s), NOW)
+        assert await s.control.reconcile(move(s, 600)) == "export_limit_unconfirmed"
+        now = move(s, 1980)
+        s.states[ENTITY] = limit_state(0, readback=now.timestamp())
+        assert await s.control.reconcile(now) is None
+        # The previous release durably confirmed the request but retained the timeout pause.
+        ownership = s.store.data["ownership"][EXPORT_ASSET]
+        ownership["pause"] = "export_limit_unconfirmed"
+        record = s.store.data["command_rate_limits"][control_key(ownership["identity"])]
+        now = move(s, 1985)
+        if evidence == "missing":
+            record["confirmation_request"] = None
+        elif evidence == "early":
+            record["confirmation_request"] = record["confirmed_at"] - 599
+        elif evidence == "later_attempt":
+            record["attempted_at"] = now.timestamp()
+        elif evidence == "older_poll":
+            s.states[ENTITY].attributes["last_successful_readback"] = record["confirmed_at"] - 1
+        elif evidence == "no_baseline":
+            ownership.pop("baseline")
+        elif evidence == "rejected":
+            s.states[ENTITY].attributes["request_status"] = "rejected"
+        earlier_attempts = list(s.store.data["execution_audit"])
+        clone = runtime.ExportLimitControl(s.hass, s.store, DATA)
+        assert await clone.reconcile(now) == (None if evidence == "retained" else "export_limit_unconfirmed")
+        assert s.store.data["execution_audit"] == earlier_attempts
+        assert clone.cooldown(now)["last_change_observed_at"] == record["confirmed_at"]
+        assert len(s.calls) == 1
+
     asyncio.run(run())
 
 
@@ -721,20 +968,155 @@ def test_cooldown_wakeup_diagnostics_and_calendar_show_deferred_plan(setup, monk
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stamp", ["invalid", None, float("nan"), NOW.timestamp() + 86400])
-def test_invalid_pending_request_time_requires_fresh_match_before_new_budget(setup, stamp):
+def test_confirmation_window_wakes_reconciliation_without_new_readback(setup, monkeypatch):
+    from test_coordinator import _coordinator_for_runtime_services
+
+    from custom_components.ha_energy_planner import coordinator as coordinator_module
+    from custom_components.ha_energy_planner.planner import DryRunPlanner
+
+    async def run():
+        s = setup
+        s.mode["value"] = "timeout"
+        owner = _coordinator_for_runtime_services(entry_data=DATA, options=OPTIONS, hass=s.hass)
+        owner.store = s.store
+        owner._export_boundary_cancel = None
+        owner._async_reconcile_vehicle_ownership = AsyncMock()
+        callbacks = []
+        monkeypatch.setattr(coordinator_module, "async_call_later", lambda hass, delay, cb: (
+            callbacks.append((delay, cb)) or (lambda: None)))
+        owner._schedule_export_boundary({"ownership": {"pending": {"sent_at": "invalid"}}})
+        assert not callbacks
+
+        async def evaluate(plan, _context, *, plan_is_current=None):
+            requested = plan.actions[0]
+            await s.control.execute(requested, NOW)
+            return requested
+
+        owner.executor.async_evaluate = evaluate
+        evidence = runtime.evidence(s.hass, DATA, OPTIONS, NOW)
+        ctx = context(evidence)
+        plan = owner.data = DryRunPlanner(OPTIONS).create_plan(ctx)
+        owner._schedule_export_boundary(evidence)
+        assert callbacks[-1][0] == 1200
+        assert await owner._async_execute_plan_if_current(0, plan, ctx, OPTIONS)
+        assert callbacks[-1][0] == 600
+        now = move(s, 600)
+        owner._schedule_export_boundary({"ownership": s.control.state})
+        assert callbacks[-1][0] == 0
+        callbacks[-1][1](now)
+        assert owner._export_boundary_followup_due
+        assert owner._force_next_refresh
+        assert callbacks[-1][0] == 0
+        owner._schedule_export_boundary({"ownership": s.control.state})
+        assert owner._export_boundary_cancel is None
+        assert await s.control.reconcile(now) == "export_limit_unconfirmed"
+        owner._schedule_export_boundary({"ownership": s.control.state})
+        assert owner._export_boundary_cancel is None
+        assert len(s.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_confirmation_deadline_invalidates_reconciliation_already_waiting_to_publish(setup, monkeypatch):
+    from test_coordinator import _coordinator_for_runtime_services
+
+    from custom_components.ha_energy_planner import coordinator as coordinator_module
+
     async def run():
         s = setup
         await s.control.execute(action(s), NOW)
+        move(s, 599)
+        owner = _coordinator_for_runtime_services(entry_data=DATA, options=OPTIONS, hass=s.hass)
+        owner.store = s.store
+        owner._export_boundary_cancel = None
+        owner._schedule_debounced_refresh = Mock()
+        s.hass.async_create_task = asyncio.create_task
+        callbacks = []
+        monkeypatch.setattr(coordinator_module, "async_call_later", lambda hass, delay, cb: (
+            callbacks.append((delay, cb)) or (lambda: None)))
+        owner._schedule_export_boundary({"ownership": s.control.state})
+        assert callbacks[-1][0] == 1
+        reconciled = asyncio.Event()
+        original = owner._async_reconcile_export_limit
+
+        async def reconcile(*args):
+            result = await original(*args)
+            reconciled.set()
+            return result
+
+        owner._async_reconcile_export_limit = reconcile
+        async with owner._planner_lock:
+            task = owner._admit_export_reconciliation()
+            assert task is not None
+            await reconciled.wait()
+            s.clock["now"] = NOW + timedelta(seconds=600)
+            callbacks[-1][1](s.clock["now"])
+        await task
+        assert owner._export_reconciled_for is None
+        followup = owner._admit_export_reconciliation()
+        assert followup is not None
+        await followup
+        assert s.control.state["pause"] == "export_limit_unconfirmed"
+        assert len(s.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_earlier_export_wakeup_does_not_drop_timeout_crossed_during_planning(setup, monkeypatch):
+    from test_coordinator import _coordinator_for_runtime_services
+
+    from custom_components.ha_energy_planner import coordinator as coordinator_module
+
+    async def run():
+        s = setup
+        await s.control.execute(action(s), NOW)
+        owner = _coordinator_for_runtime_services(entry_data=DATA, options=OPTIONS, hass=s.hass)
+        owner.store = s.store
+        owner._export_boundary_cancel = None
+        owner._schedule_debounced_refresh = Mock()
+        s.hass.async_create_task = asyncio.create_task
+        callbacks = []
+        monkeypatch.setattr(coordinator_module, "async_call_later", lambda hass, delay, cb: (
+            callbacks.append((delay, cb)) or (lambda: None)))
+        owner._schedule_export_boundary({
+            "ownership": s.control.state, "blocks": [{"end": (NOW + timedelta(seconds=590)).isoformat()}],
+        })
+        assert callbacks[-1][0] == 590
+        callbacks[-1][1](move(s, 590))
+        move(s, 599)
+        await owner._admit_export_reconciliation()
+        assert not owner._export_reconciled_for.confirmation_due
+        assert owner._export_boundary_at is None
+        s.clock["now"] = NOW + timedelta(seconds=601)
+        owner._schedule_export_boundary({"ownership": s.control.state})
+        assert callbacks[-1][0] == 0
+        callbacks[-1][1](s.clock["now"])
+        await owner._admit_export_reconciliation()
+        assert s.control.state["pause"] == "export_limit_unconfirmed"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stamp", ["invalid", None, float("nan"), NOW.timestamp() + 86400])
+@pytest.mark.parametrize("prior_timeout", [False, True])
+def test_invalid_pending_request_time_requires_fresh_match_before_new_budget(setup, stamp, prior_timeout):
+    async def run():
+        s = setup
+        await s.control.execute(action(s), NOW)
+        if prior_timeout:
+            assert await s.control.reconcile(move(s, 600)) == "export_limit_unconfirmed"
         s.store.data["ownership"][EXPORT_ASSET]["pending"]["sent_at"] = stamp
-        now = move(s, 1)
+        now = move(s, 601 if prior_timeout else 1)
         assert await s.control.reconcile(now) == "export_limit_pending"
         assert s.control.state["pending"]["request_clock_recovered"]
         assert len(s.calls) == 1
         s.states[ENTITY] = limit_state(0, readback=now.timestamp())
         assert await s.control.reconcile(now) is None
+        audit = s.store.data["execution_audit"][-1]
+        assert audit["reason"] == ("export_limit_confirmed_late" if prior_timeout else "export_limit_confirmed")
+        assert "request_sent_at" not in audit["post_state"]
         assert s.control.cooldown(now)["next_eligible_change_at"] == (now + timedelta(seconds=300)).isoformat()
-        assert not (await s.control.restore(move(s, 300)))[2]
+        assert not (await s.control.restore(move(s, 900 if prior_timeout else 300)))[2]
         assert len(s.calls) == 1
     asyncio.run(run())
 
