@@ -887,11 +887,10 @@ def test_uncertain_and_rejected_requests_never_repeat(setup, mode):
             setup.clock["now"] = NOW + timedelta(minutes=10)
             assert await clone.reconcile(setup.clock["now"]) == "export_limit_unconfirmed"
             assert await clone.reconcile(setup.clock["now"]) == "export_limit_unconfirmed"
-            # A fresh late readback resolves the command, retaining the explicit pause.
+            # Matching verified readback resolves both the command and its timeout.
             setup.clock["now"] = NOW + timedelta(minutes=11)
             setup.states[ENTITY] = limit_state(0, readback=setup.clock["now"].timestamp())
-            assert await clone.reconcile(setup.clock["now"]) == "export_limit_unconfirmed"
-            await clone.resume()
+            assert await clone.reconcile(setup.clock["now"]) is None
             assert "pause" not in clone.state
 
     asyncio.run(run())
@@ -6440,8 +6439,12 @@ def test_external_change_during_restoration_retires_baseline_without_key_error(s
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure", ["rejected", "unsupported", "late_confirmation", "late_slew_change"])
+@pytest.mark.parametrize("failure", ["rejected", "unsupported", "legacy_late_confirmation", "late_slew_change"])
 def test_external_feedback_preserves_failure_pause_until_explicit_resume(setup, failure):
+    def remove_verification():
+        setup.states[ENTITY].attributes.pop("gateway_identity")
+        setup.states[ENTITY].attributes.pop("gateway_identity_verified")
+
     async def run():
         requested = action(setup)
         if failure in {"rejected", "unsupported"}:
@@ -6459,15 +6462,22 @@ def test_external_feedback_preserves_failure_pause_until_explicit_resume(setup, 
             now = setup.clock["now"]
             setup.states[ENTITY] = limit_state(5000, slew=77)
         else:
+            legacy = failure == "legacy_late_confirmation"
+            if legacy:
+                remove_verification()
             await setup.control.execute(action(setup), NOW)
+            if legacy:
+                remove_verification()
             setup.clock["now"] = now = NOW + timedelta(minutes=10)
             reason = "export_limit_unconfirmed"
             assert await setup.control.reconcile(now) == reason
             setup.states[ENTITY] = limit_state(0, readback=now.timestamp(),
                                              slew=77 if failure == "late_slew_change" else 100)
-            assert await setup.control.reconcile(now) == reason
-            if failure == "late_confirmation":
+            if legacy:
+                remove_verification()
+                assert await setup.control.reconcile(now) == reason
                 setup.states[ENTITY] = limit_state(5000, slew=77, readback=now.timestamp())
+                remove_verification()
         assert await setup.control.reconcile(now) == reason
         assert setup.control.state["pause"] == reason
         assert "baseline" not in setup.control.state

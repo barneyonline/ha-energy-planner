@@ -1850,6 +1850,28 @@ def test_export_execution_blocker_is_visible_in_state_actions_and_health():
     assert presentation_module.export_limit_status(coordinator)["reason"] == "export_limit_restoration_pending"
 
 
+def test_export_pending_request_shows_requested_and_confirmed_settings(monkeypatch):
+    plan = _plan()
+    now = plan.created_at + timedelta(seconds=600)
+    monkeypatch.setattr(presentation_module.dt_util, "utcnow", lambda: now)
+    ownership = {"pause": "export_limit_unconfirmed", "pending": {
+        "watts": None, "sent_at": plan.created_at.timestamp(), "pre_state": {"watts": 0},
+    }}
+    coordinator = _coordinator(plan, store_data={"ownership": {"enphase_export_limit": ownership}})
+    assert presentation_module.export_limit_status(coordinator)["pending_request"] == {
+        "requested_watts": None, "last_confirmed_watts": 0,
+        "requested_at": plan.created_at.isoformat(), "elapsed_seconds": 600,
+    }
+    plan.device_plans["enphase_export_limit"] = {"feedback": {"watts": 500}}
+    assert presentation_module.export_limit_status(coordinator)["pending_request"]["last_confirmed_watts"] == 500
+    plan.device_plans["enphase_export_limit"]["feedback"] = {"pending": True}
+    assert presentation_module.export_limit_status(coordinator)["pending_request"]["last_confirmed_watts"] == 0
+    ownership["pending"].pop("pre_state")
+    assert "last_confirmed_watts" not in presentation_module.export_limit_status(coordinator)["pending_request"]
+    ownership["pending"].pop("watts")
+    assert "pending_request" not in presentation_module.export_limit_status(coordinator)
+
+
 
 def test_explicit_export_pause_is_visible_and_unrelated_pause_does_not_block_export():
     coordinator = _coordinator(_plan(), options={"enphase_export_limit_control_enabled": True},

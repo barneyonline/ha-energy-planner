@@ -74,19 +74,31 @@ def test_attempt_confirmation_and_restore_boundaries(setup, general, eligible):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("latency", [0, 152.5, 239.8, 254.6, 720])
-def test_late_confirmation_starts_full_observed_wait_once(setup, latency):
+@pytest.mark.parametrize("latency", [0, 152.5, 239.8, 254.6, 1980])
+@pytest.mark.parametrize("requested_watts", [0, None])
+def test_late_confirmation_starts_full_observed_wait_once(setup, latency, requested_watts):
     async def run():
         s = setup
-        requested = action(s)
+        negative = requested_watts == 0
+        s.states[ENTITY] = limit_state(None if negative else 0)
+        requested = latest_action(s, negative)
         await s.control.execute(requested, NOW)
         if latency >= 600:
             assert await s.control.reconcile(move(s, 600)) == "export_limit_unconfirmed"
+            s.store.data = json.loads(json.dumps(s.store.data))
+            s.control = runtime.ExportLimitControl(s.hass, s.store, DATA)
         observed = move(s, latency + 10)
         # The matching API read completed ten seconds before Planner saw it.
-        s.states[ENTITY] = limit_state(0, readback=(NOW + timedelta(seconds=latency)).timestamp())
-        await s.control.reconcile(observed)
-        await s.control.resume()
+        s.states[ENTITY] = limit_state(requested_watts, readback=(NOW + timedelta(seconds=latency)).timestamp())
+        assert await s.control.reconcile(observed) is None
+        assert "pause" not in s.control.state
+        confirmation = s.store.data["execution_audit"][-1]
+        assert confirmation["attempted_at"] == observed.isoformat()
+        assert confirmation["post_state"]["request_sent_at"] == NOW.isoformat()
+        assert confirmation["post_state"]["confirmation_delay_seconds"] == latency + 10
+        assert confirmation["reason"] == (
+            "export_limit_confirmed_late" if latency >= 600 else "export_limit_confirmed"
+        )
         first_deadline = s.control.cooldown(observed)["next_eligible_change_at"]
         assert first_deadline == (observed + timedelta(seconds=300)).isoformat()
         for delta in (1, 60, 299):
@@ -94,9 +106,9 @@ def test_late_confirmation_starts_full_observed_wait_once(setup, latency):
             assert await s.control.reconcile(now) is None
             assert s.control.cooldown(now)["next_eligible_change_at"] == first_deadline
             assert (await s.control.execute(requested, now))[0] == OutcomeResult.SKIPPED
-            assert (await s.control.execute(latest_action(s, False), now))[2] is False
+            assert (await s.control.execute(latest_action(s, not negative), now))[2] is False
         s.mode["value"] = "confirm"
-        assert (await s.control.execute(latest_action(s, False), move(s, latency + 310)))[2]
+        assert (await s.control.execute(latest_action(s, not negative), move(s, latency + 310)))[2]
         applied = [x for x in s.store.data["execution_audit"] if x["result"] == "applied"]
         assert len(applied) == 2
         assert applied[-1]["attempted_at"] >= first_deadline

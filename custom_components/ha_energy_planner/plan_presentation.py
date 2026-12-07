@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +19,7 @@ from .enphase_export_limit import (
     retry_status,
     target_identity,
 )
-from .export_limit_cooldown import cooldown_status
+from .export_limit_cooldown import cooldown_status, valid_stamp
 from .models import ActionAsset, ActionKind, InputHealth, PlanAction, to_jsonable
 from .preflight import _current_plan_report
 from .safety import control_pause_reason
@@ -50,6 +50,7 @@ def planning_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
 
 def export_limit_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
     """Combine planned tariff intent with current durable execution blockers."""
+    now = dt_util.utcnow()
     plan = coordinator.data
     status = dict(plan.device_plans.get("enphase_export_limit", {})) if plan is not None else {}
     ownership = coordinator.store.data.get("ownership", {}).get("enphase_export_limit", {})
@@ -62,8 +63,20 @@ def export_limit_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]
         )
         if runtime_reason:
             status.update(ready=False, reason=runtime_reason)
+        pending = ownership.get("pending")
+        if isinstance(pending, dict) and "watts" in pending and valid_stamp(sent_at := pending.get("sent_at"), now):
+            confirmed = status.get("feedback", {})
+            if "watts" not in confirmed:
+                confirmed = pending.get("pre_state")
+            status["pending_request"] = {
+                "requested_watts": pending["watts"],
+                "requested_at": datetime.fromtimestamp(sent_at, UTC).isoformat(),
+                "elapsed_seconds": int(now.timestamp() - sent_at),
+            }
+            if isinstance(confirmed, dict) and "watts" in confirmed:
+                status["pending_request"]["last_confirmed_watts"] = confirmed["watts"]
     if getattr(coordinator, "options", {}).get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True:
-        pause = control_pause_reason(coordinator.store.data.get("control_pause"), dt_util.utcnow(),
+        pause = control_pause_reason(coordinator.store.data.get("control_pause"), now,
                                      asset="enphase_export_limit")
         if pause:
             runtime_reason = pause
@@ -74,12 +87,12 @@ def export_limit_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]
     if identity is None and isinstance(ownership, dict):
         identity = ownership.get("identity")
     if hass is not None and isinstance(ownership, dict) and (
-        identity_issue := live_export_identity_issue(hass, entity, ownership, dt_util.utcnow())
+        identity_issue := live_export_identity_issue(hass, entity, ownership, now)
     ):
         runtime_reason = identity_issue
         status.update(ready=False, feedback_ready=False, reason=identity_issue, summary=plain_reason(identity_issue))
     timing = cooldown_status(coordinator.store.data, identity,
-                             getattr(coordinator, "options", {}), dt_util.utcnow())
+                             getattr(coordinator, "options", {}), now)
     status.update(timing)
     if timing.get("deferred"):
         status.update(ready=False, reason=(timing["cooldown_reason"]

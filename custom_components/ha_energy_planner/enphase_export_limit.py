@@ -786,6 +786,18 @@ class ExportLimitControl:
                     configured_interval=interval(self.options),
                 )
                 restoring = pending["restore"]
+                confirmed = observed
+                reason = "export_limit_restored" if restoring else "export_limit_confirmed"
+                if not pending.get("request_clock_recovered"):
+                    sent_at = datetime.fromtimestamp(pending["sent_at"], UTC)
+                    delay = (now - sent_at).total_seconds()
+                    confirmed = {
+                        **observed,
+                        "request_sent_at": sent_at.isoformat(),
+                        "confirmation_delay_seconds": delay,
+                    }
+                    if not restoring and delay >= READBACK_MAX_AGE.total_seconds():
+                        reason = "export_limit_confirmed_late"
                 # Commit the confirmation, its cooldown and the pending-command
                 # release together, even when a planning batch is still open.
                 with self.store.defer_save():
@@ -798,13 +810,18 @@ class ExportLimitControl:
                     await self.audit(
                         pending,
                         OutcomeResult.RESTORED if restoring else OutcomeResult.APPLIED,
-                        "export_limit_restored" if restoring else "export_limit_confirmed",
+                        reason,
                         now,
-                        observed,
+                        confirmed,
                     )
                     if not restoring:
                         state.pop("pending")
                         state.pop("retry", None)
+                        # Owned feedback already checked that the current gateway
+                        # matches the request. Legacy, unverified controls still
+                        # require operator resume after timing out.
+                        if state.get("pause") == "export_limit_unconfirmed" and observed.get("gateway_identity"):
+                            state.pop("pause")
                         state["expected"] = {"watts": observed["watts"], "slew_rate": observed["slew_rate"]}
                     await self.save({} if restoring else state)
                 await self.store.async_flush()
