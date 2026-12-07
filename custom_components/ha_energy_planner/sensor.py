@@ -651,7 +651,9 @@ def _controlled_state_groups(coordinator: EnergyPlannerCoordinator) -> list[dict
                 if (temperature := _finite_number(head["details"].get("current_temperature"))) is not None:
                     state = f"{state} ({temperature:g} {unit})"
         if asset == ActionAsset.ENPHASE_EXPORT_LIMIT:
-            reason = export_limit_status(coordinator).get("reason")
+            export = export_limit_status(coordinator)
+            state = export.get("current_state_label", state)
+            reason = export.get("reason")
             if reason:
                 state += f" (control blocked: {plain_reason(reason)})"
         groups.append(

@@ -1854,22 +1854,66 @@ def test_export_pending_request_shows_requested_and_confirmed_settings(monkeypat
     plan = _plan()
     now = plan.created_at + timedelta(seconds=600)
     monkeypatch.setattr(presentation_module.dt_util, "utcnow", lambda: now)
-    ownership = {"pause": "export_limit_unconfirmed", "pending": {
-        "watts": None, "sent_at": plan.created_at.timestamp(), "pre_state": {"watts": 0},
+    identity = {"entity_id": "sensor.export", "unique_id": "test_export_limit"}
+    ownership = {"pause": "export_limit_unconfirmed", "gateway_identity": "a" * 64, "identity": identity, "pending": {
+        "watts": None, "submitted_at": plan.created_at.timestamp(), "pre_state": {"watts": 0},
     }}
-    coordinator = _coordinator(plan, store_data={"ownership": {"enphase_export_limit": ownership}})
+    observed = {"watts": 500, "gateway_identity": "b" * 64, "identity": identity, "last_readback": now.timestamp()}
+    monkeypatch.setattr(presentation_module, "feedback", lambda *_: (observed, None))
+    coordinator = _coordinator(plan, hass=_hass_with_states({"sensor.export": "pending"}),
+                               store_data={"ownership": {"enphase_export_limit": ownership}})
     assert presentation_module.export_limit_status(coordinator)["pending_request"] == {
         "requested_watts": None, "last_confirmed_watts": 0,
         "requested_at": plan.created_at.isoformat(), "elapsed_seconds": 600,
     }
-    plan.device_plans["enphase_export_limit"] = {"feedback": {"watts": 500}}
+    observed["gateway_identity"] = ownership["gateway_identity"]
     assert presentation_module.export_limit_status(coordinator)["pending_request"]["last_confirmed_watts"] == 500
-    plan.device_plans["enphase_export_limit"]["feedback"] = {"pending": True}
+    observed.pop("watts")
     assert presentation_module.export_limit_status(coordinator)["pending_request"]["last_confirmed_watts"] == 0
+    ownership["pending"].pop("submitted_at")
+    assert presentation_module.export_limit_status(coordinator)["pending_request"] == {
+        "requested_watts": None, "last_confirmed_watts": 0,
+    }
     ownership["pending"].pop("pre_state")
     assert "last_confirmed_watts" not in presentation_module.export_limit_status(coordinator)["pending_request"]
+    ownership["pending"]["last_confirmed"] = {"watts": None, "last_readback": now.timestamp()}
+    observed.update(watts=500, last_readback=now.timestamp() - 1)
+    assert presentation_module.export_limit_status(coordinator)["pending_request"]["last_confirmed_watts"] is None
+    observed.clear()
+    assert presentation_module.export_limit_status(coordinator)["pending_request"]["last_confirmed_watts"] is None
     ownership["pending"].pop("watts")
     assert "pending_request" not in presentation_module.export_limit_status(coordinator)
+
+
+def test_export_sensors_show_settled_confirmation_while_waiting_for_new_plan(monkeypatch):
+    from custom_components.ha_energy_planner.export_limit_cooldown import control_key
+
+    plan = _plan()
+    plan.device_plans["enphase_export_limit"] = {
+        "ready": False, "reason": "export_limit_unconfirmed", "current_state_label": "Unconfirmed",
+    }
+    identity = {"entity_id": "sensor.export", "unique_id": "test_export_limit"}
+    observed = {"watts": None, "slew_rate": 100, "pending": False, "identity": identity, "gateway_identity": "a" * 64}
+    now = plan.created_at + timedelta(minutes=12)
+    monkeypatch.setattr(presentation_module.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(presentation_module, "target_identity", lambda *_: identity)
+    monkeypatch.setattr(presentation_module, "feedback", lambda *_: (observed, None))
+    coordinator = _coordinator(plan, hass=_hass_with_states({"sensor.export": "disabled"}),
+        entry_data={"enphase_export_limit_entity": "sensor.export"},
+        options={"enphase_export_limit_control_enabled": True},
+        store_data={"ownership": {"enphase_export_limit": {
+            "expected": {"watts": None, "slew_rate": 100}, "identity": identity, "gateway_identity": "a" * 64,
+        }}, "command_rate_limits": {control_key(identity): {
+            "version": 1, "attempted_at": plan.created_at.timestamp(), "checked_at": now.timestamp(),
+            "confirmation_request": plan.created_at.timestamp(), "confirmed_at": now.timestamp(),
+            "interval_seconds": 300,
+        }}})
+    assert "Disabled" in sensor_module._controlled_state_summary(coordinator)
+    assert "Unconfirmed" not in sensor_module._controlled_state_summary(coordinator)
+    assert "Change Rate Limited" in sensor_module._next_actions_state(coordinator)
+    assert sensor_module._plan_health_attrs(coordinator)["issues"][0]["code"] == "export_limit_change_rate_limited"
+    now += timedelta(minutes=5)
+    assert presentation_module.export_limit_status(coordinator)["reason"] == "export_reconciliation_pending"
 
 
 
