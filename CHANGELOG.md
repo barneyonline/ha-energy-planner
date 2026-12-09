@@ -22,6 +22,28 @@
 
 - None
 
+## 1.7.4 - 2026-12-09
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Resume Enphase Export Limit tariff control when fresh matching confirmation arrives from the same verified gateway after a timeout. Unresolved requests keep blocking writes, and a new rejection still requires operator action. ([#210](https://github.com/barneyonline/ha-energy-planner/pull/210))
+
+### 🔧 Improvements
+
+- Show the requested and last confirmed Export Limit settings while a request is pending. Record submission time and confirmation delay when the service call time is known. ([#210](https://github.com/barneyonline/ha-energy-planner/pull/210))
+
+### 🔄 Other changes
+
+- None
+
 ## 1.7.3 - 2026-12-05
 
 ### 🚧 Breaking changes
