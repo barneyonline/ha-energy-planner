@@ -1227,11 +1227,15 @@ def test_export_only_reports_inactive_until_startup_preflight_opens_write_gate(s
 
     options = {**OPTIONS, CONF_DRY_RUN: False, CONF_BYPASS_SAFETY_GATES: bypassed}
     owner = _coordinator_for_runtime_services(entry_data=DATA, options=options, hass=setup.hass)
-    owner.data = DryRunPlanner(options).create_plan(context(runtime.evidence(setup.hass, DATA, options, NOW)))
+    runtime_options = owner.options
+    assert runtime_options[CONF_BYPASS_SAFETY_GATES] is False
+    owner.data = DryRunPlanner(runtime_options).create_plan(
+        context(runtime.evidence(setup.hass, DATA, runtime_options, NOW)),
+    )
     owner.last_refresh_metadata = {"succeeded": True, "completed_at": NOW, "generation": 0}
     owner.store.data["production"] = {
         "armed": True, "dry_run_ready_cycles": 3, "export_operator_arm_revalidate": "completed",
-        "dry_run_evidence_fingerprint": production_evidence_fingerprint(DATA, options),
+        "dry_run_evidence_fingerprint": production_evidence_fingerprint(DATA, runtime_options),
     }
 
     assert build_preflight_report(setup.hass, owner)["safe_to_activate_now"]

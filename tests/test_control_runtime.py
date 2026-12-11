@@ -9390,8 +9390,7 @@ def test_extended_preconditioning_options_survive_home_assistant_restart(tmp_pat
             flow.hass = hass
             climate = next(validator for marker, validator in flow._settings_schema().schema.items()
                            if marker.schema == INPUT_STEP_CLIMATE)
-            submitted = climate({"hvac_precondition_lead_minutes": base,
-                                 "hvac_precondition_max_lead_minutes": base})
+            submitted = climate({"preconditioning_timing": "adaptive", "hvac_precondition_lead_minutes": base})
             result = await flow.async_step_settings({INPUT_STEP_CLIMATE: submitted})
             assert result["type"] == "create_entry"
             hass.config_entries.async_update_entry(entry, options=result["data"])
@@ -9402,7 +9401,7 @@ def test_extended_preconditioning_options_survive_home_assistant_restart(tmp_pat
             restored = restarted.config_entries.async_get_entry(entry.entry_id)
             assert restored is not None
             assert restored.options["hvac_precondition_lead_minutes"] == base
-            assert restored.options["hvac_precondition_max_lead_minutes"] == base
+            assert restored.options["hvac_precondition_max_lead_minutes"] == max(240, base)
             assert restored.options["ev_charge_rate_kw"] == 5.5
             flow = OptionsFlow(restored)
             climate = next(validator for marker, validator in flow._settings_schema().schema.items()

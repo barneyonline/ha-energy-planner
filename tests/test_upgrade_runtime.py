@@ -107,7 +107,7 @@ def test_previous_release_setup_reload_restart_preserves_recovery(tmp_path: Path
                 menu = await hass.config_entries.options.async_init(current.entry_id)
                 assert menu["type"] == "menu"
                 assert menu["menu_options"] == [
-                    "settings", "zone_temperatures", "zone_equipment", "add_vehicle", "edit_vehicle", "remove_vehicle",
+                    "settings", "advanced", "add_vehicle", "edit_vehicle", "remove_vehicle",
                 ]
                 selection = await hass.config_entries.options.async_configure(
                     menu["flow_id"], {"next_step_id": "edit_vehicle"},
@@ -340,4 +340,44 @@ def test_loaded_target_repair_updates_legacy_subentry_and_uses_update_listener(t
             assert entry.data["household_load_entity"] == "sensor.load"
         finally:
             await hass.async_stop(force=True)
+    asyncio.run(run())
+
+
+def test_settings_migration_retires_safety_bypass_and_keeps_device_and_automation_contracts(tmp_path):
+    from homeassistant.helpers import issue_registry as ir
+
+    async def run():
+        hass = HomeAssistant(str(tmp_path))
+        loader.async_setup(hass)
+        hass.config_entries = ConfigEntries(hass, {})
+        await hass.config_entries.async_initialize()
+        original = {
+            "pv_forecast_entity": "sensor.today",
+            "pv_forecast_secondary_entity": "sensor.tomorrow",
+            "ai_task_entity": "ai_task.explain",
+            "ev_charger_entity": "switch.charger",
+        }
+        custom = {
+            "ai_planning_provider": "ai_task.planner",
+            "decision_source": "ai",
+            "planning_interval_minutes": 15,
+            "default_ready_by": "06:45",
+            "ev_continuous_charging": False,
+        }
+        entry = make_entry(
+            {**original, "ai_advisor_service": "ai_task.generate_data"},
+            options={**custom, "bypass_safety_gates": True, "dry_run": False, "planner_enabled": True},
+        )
+        hass.config_entries._entries[entry.entry_id] = entry
+        try:
+            assert await async_migrate_entry(hass, entry)
+            assert entry.minor_version == ConfigFlow.MINOR_VERSION == 3
+            assert dict(entry.data) == original
+            assert dict(entry.options) == {**custom, "dry_run": True, "planner_enabled": True}
+            assert ir.async_get(hass).async_get_issue(DOMAIN, f"safety_bypass_retired_{entry.entry_id}")
+            assert await async_migrate_entry(hass, entry)
+            assert dict(entry.options) == {**custom, "dry_run": True, "planner_enabled": True}
+        finally:
+            await hass.async_stop(force=True)
+
     asyncio.run(run())

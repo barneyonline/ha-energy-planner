@@ -635,7 +635,7 @@ def test_run_preflight_scopes_unavailable_occupancy_to_hvac() -> None:
     assert response["safe_to_activate_now"] is True
 
 
-def test_run_preflight_combined_safety_bypass_waives_all_prechecks() -> None:
+def test_run_preflight_ignores_retired_safety_bypass() -> None:
     coordinator = _coordinator()
     coordinator.entry.options[CONF_BYPASS_SAFETY_GATES] = True
     coordinator.data.health = InputHealth.UNSAFE
@@ -648,11 +648,10 @@ def test_run_preflight_combined_safety_bypass_waives_all_prechecks() -> None:
 
     response = _run_preflight(coordinator)
 
-    assert response["safety_gates_bypassed"] is True
-    assert response["safe_to_activate_now"] is True
-    assert response["active_control_ready"] is True
-    assert all(check["blocking"] is False for check in response["checks"])
-    assert any(check["bypassed"] is True for check in response["checks"])
+    assert response["safety_gates_bypassed"] is False
+    assert response["safe_to_activate_now"] is False
+    assert response["active_control_ready"] is False
+    assert any(check["blocking"] for check in response["checks"])
 
 
 def test_run_preflight_requires_eight_usable_priced_hours() -> None:

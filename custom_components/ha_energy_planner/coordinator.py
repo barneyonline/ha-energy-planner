@@ -81,6 +81,7 @@ from .const import (
     CONF_AMBER_IMPORT_PRICE,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_SOC,
+    CONF_BYPASS_SAFETY_GATES,
     CONF_CARBON_INTENSITY_FORECAST,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
     CONF_CLIMATE_CONTROL_ENABLED,
@@ -695,7 +696,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     @property
     def options(self) -> dict[str, Any]:
         """Return merged options."""
-        return {**DEFAULT_OPTIONS, **dict(self.entry.options)}
+        return {**DEFAULT_OPTIONS, **dict(self.entry.options), CONF_BYPASS_SAFETY_GATES: False}
 
     @property
     def planner_options(self) -> dict[str, Any]:

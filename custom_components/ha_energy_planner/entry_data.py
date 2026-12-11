@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .const import (
+    CONF_AI_ADVISOR_SERVICE,
     CONF_EV_CHARGER,
     CONF_EV_CHARGER_START,
     CONF_EV_CHARGER_STOP,
@@ -21,6 +22,7 @@ from .vehicles import VEHICLE, VEHICLES
 
 _RETIRED_CONFIG_KEYS = frozenset(
     {
+        CONF_AI_ADVISOR_SERVICE,
         "haeo_config_entry_id",
         "haeo_entry_id",
         "haeo_optimize_service",

@@ -16,9 +16,12 @@ from .const import (
     ATTR_DURATION_MINUTES,
     ATTR_READY_BY,
     ATTR_REASON,
+    CONF_AI_ADVISOR_SERVICE,
     CONF_BASELINE_LOAD_FORECAST,
     CONF_BASELINE_LOAD_OBSERVED,
+    CONF_BYPASS_SAFETY_GATES,
     CONF_DEFAULT_READY_BY,
+    CONF_DRY_RUN,
     CONF_EV_CHARGE_RATE_KW,
     CONF_EV_FALLBACK_TARGET_SOC_PERCENT,
     CONF_EV_MAX_SOC_PERCENT,
@@ -128,7 +131,23 @@ async def async_migrate_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEnt
         grace = finite(options.get(CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES))
         if grace is not None and 0 < grace < 360:
             options[CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES] = 360
-    hass.config_entries.async_update_entry(entry, data=data, options=options, version=5, minor_version=2)
+    if getattr(entry, "minor_version", 1) < 3:
+        options.pop("ai_enabled", None)
+        data.pop(CONF_AI_ADVISOR_SERVICE, None)
+        if options.pop(CONF_BYPASS_SAFETY_GATES, False) is True:
+            options[CONF_DRY_RUN] = True
+            from homeassistant.helpers import issue_registry as ir
+
+            ir.async_create_issue(
+                hass, DOMAIN, f"safety_bypass_retired_{entry.entry_id}",
+                config_entry_id=entry.entry_id,
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="safety_bypass_retired",
+                translation_placeholders={"title": entry.title},
+            )
+    hass.config_entries.async_update_entry(entry, data=data, options=options, version=5, minor_version=3)
     async_clear_migration_issue(hass, entry.entry_id)
     return True
 

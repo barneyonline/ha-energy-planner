@@ -10,6 +10,7 @@ from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import Optional, Required, SectionConfig, section
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.field_visibility import ConditionOperator, is_field_visible
 from homeassistant.helpers.selector import (
     BooleanSelector,
     EntitySelector,
@@ -49,11 +50,9 @@ from .const import (
     CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
     CONF_BATTERY_SOC,
     CONF_BATTERY_USABLE_CAPACITY_KWH,
-    CONF_BYPASS_SAFETY_GATES,
     CONF_CARBON_INTENSITY_FORECAST,
     CONF_CLIMATE_AUTOMATIONS,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
-    CONF_CLIMATE_CONTROL_ENABLED,
     CONF_CLIMATE_MANUAL_OVERRIDE,
     CONF_CLIMATE_SCHEDULER_GUARD_TIMER,
     CONF_CLIMATE_TARGET_HIGH,
@@ -64,10 +63,7 @@ from .const import (
     CONF_DAIKIN_POWER,
     CONF_DECISION_SOURCE,
     CONF_DEFAULT_READY_BY,
-    CONF_DRY_RUN,
     CONF_ENPHASE_AI_PROFILE,
-    CONF_ENPHASE_CONTROL_ENABLED,
-    CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
     CONF_ENPHASE_FULL_BACKUP_PROFILE,
     CONF_ENPHASE_MIN_SAVINGS,
@@ -80,8 +76,6 @@ from .const import (
     CONF_EV_CONFIRMATION_RETRIES,
     CONF_EV_CONFIRMATION_TIMEOUT_SECONDS,
     CONF_EV_CONNECTED,
-    CONF_EV_CONTINUOUS_CHARGING,
-    CONF_EV_CONTROL_ENABLED,
     CONF_EV_DAYLIGHT_LOWEST_COST_CHARGING_ENABLED,
     CONF_EV_EARLIEST_START,
     CONF_EV_KEEP_CHARGER_ON,
@@ -140,7 +134,6 @@ from .const import (
     CONF_OCCUPIED_TEMP_TOLERANCE_PERCENT,
     CONF_PERSON_ENTITIES,
     CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED,
-    CONF_PLANNER_ENABLED,
     CONF_PLANNING_HORIZON_HOURS,
     CONF_PLANNING_INTERVAL_MINUTES,
     CONF_PRICE_FRESHNESS_MINUTES,
@@ -186,16 +179,6 @@ _PRIORITY_OBJECTIVES = (
     "solar_self_consumption",
     "carbon",
 )
-_PRIORITY_LABELS = {
-    "cost": "Cost",
-    "comfort": "Comfort",
-    "ev_readiness": "EV readiness",
-    "battery_reserve": "Battery reserve",
-    "solar_self_consumption": "Solar self-consumption",
-    "carbon": "Carbon",
-}
-_PRIORITY_FORM_FIELDS = tuple(f"planning_priority_{index}" for index in range(1, len(_PRIORITY_OBJECTIVES) + 1))
-
 _PRICE_SENSOR_UNITS = ("$/kWh", "AUD/kWh", "A$/kWh", "c/kWh", "¢/kWh", "cent/kWh", "cents/kWh")
 _POWER_SENSOR_UNITS = ("W", "kW", "MW")
 _FORECAST_SENSOR_UNITS = (*_POWER_SENSOR_UNITS, "Wh", "kWh", "MWh")
@@ -258,6 +241,12 @@ ENERGY_DATA_SCHEMA = vol.Schema(
         vol.Optional(CONF_BATTERY_SOC): _entity_selector(entity_filter=_sensor_filter(_PERCENT_SENSOR_UNITS)),
     }
 )
+
+_ENPHASE_PROFILE_DEFAULTS = {
+    CONF_ENPHASE_AI_PROFILE: DEFAULT_ENPHASE_AI_PROFILE,
+    CONF_ENPHASE_SELF_CONSUMPTION_PROFILE: DEFAULT_ENPHASE_SELF_CONSUMPTION_PROFILE,
+    CONF_ENPHASE_FULL_BACKUP_PROFILE: DEFAULT_ENPHASE_FULL_BACKUP_PROFILE,
+}
 
 ENPHASE_DATA_SCHEMA = vol.Schema(
     {
@@ -340,15 +329,9 @@ INPUT_STEP_PRESENCE = "presence_inputs"
 INPUT_STEP_ENPHASE = "enphase_inputs"
 INPUT_STEP_AI = "ai_inputs"
 INPUT_STEP_EV = "ev_inputs"
-
-_INPUT_SECTION_TYPES = {
-    INPUT_STEP_ENERGY: SUBENTRY_ENERGY,
-    INPUT_STEP_CLIMATE: SUBENTRY_CLIMATE,
-    INPUT_STEP_PRESENCE: SUBENTRY_PRESENCE,
-    INPUT_STEP_ENPHASE: SUBENTRY_ENPHASE,
-    INPUT_STEP_AI: SUBENTRY_AI,
-    INPUT_STEP_EV: SUBENTRY_EV,
-}
+PV_FORECAST_SOURCES = "pv_forecast_sources"
+PRECONDITION_TIMING = "preconditioning_timing"
+ZONE_CONTROL_MODE = "zone_control_mode"
 
 _HOUSEHOLD_ACTUATOR_KEYS = (
     CONF_DAIKIN_CLIMATE,
@@ -387,109 +370,6 @@ POLICY_STEP_AI_SAFETY = "ai_safety"
 POLICY_STEP_DATA_HEALTH = "data_health"
 POLICY_STEP_PRIORITIES = "priorities"
 
-# Options configure planner/device structure and operating constraints. Settings
-# with native entities are intentionally omitted so day-to-day control has one
-# Home Assistant surface that can also be automated.
-_ENTITY_MANAGED_OPTION_FIELDS = frozenset(
-    {
-        CONF_PLANNER_ENABLED,
-        CONF_DRY_RUN,
-        CONF_EV_CONTROL_ENABLED,
-        CONF_CLIMATE_CONTROL_ENABLED,
-        CONF_ENPHASE_CONTROL_ENABLED,
-        CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
-    }
-)
-
-_POLICY_SECTION_FIELDS = {
-    POLICY_STEP_SCHEDULE: (
-        CONF_PLANNING_HORIZON_HOURS,
-        CONF_PLANNING_INTERVAL_MINUTES,
-        CONF_DEFAULT_READY_BY,
-    ),
-    POLICY_STEP_EV_BATTERY_GRID: (
-        CONF_BATTERY_MIN_SOC_PERCENT,
-        CONF_BATTERY_USABLE_CAPACITY_KWH,
-        CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
-        CONF_BATTERY_MAX_CHARGE_KW,
-        CONF_BATTERY_MAX_DISCHARGE_KW,
-        CONF_EV_CHARGE_RATE_KW,
-        CONF_EV_SOC_PER_KWH,
-        *EV_DEFAULTS,
-        CONF_EV_EARLIEST_START,
-        CONF_EV_PRICE_LIMIT_ENABLED,
-        CONF_EV_MAX_IMPORT_PRICE,
-        CONF_EV_LOW_PRICE_CHARGING_ENABLED,
-        CONF_EV_LOW_PRICE_THRESHOLD,
-        CONF_EV_DAYLIGHT_LOWEST_COST_CHARGING_ENABLED,
-        CONF_EV_KEEP_CHARGER_ON,
-        CONF_EV_CONFIRMATION_TIMEOUT_SECONDS,
-        CONF_EV_CONFIRMATION_RETRIES,
-        CONF_GRID_IMPORT_LIMIT_KW,
-        CONF_GRID_EXPORT_LIMIT_KW,
-    ),
-    POLICY_STEP_CLIMATE: (
-        CONF_HVAC_POLICY,
-        CONF_HVAC_PRECONDITIONING_MODE,
-        CONF_HVAC_MIN_SAVING,
-        CONF_HVAC_OBSERVATION_CADENCE,
-        CONF_OCCUPIED_TEMP_TOLERANCE_PERCENT,
-        CONF_HVAC_SUPPRESSION_MIN_PRICE_DELTA,
-        CONF_HVAC_PRECONDITION_LEAD_MINUTES,
-        CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES,
-        CONF_HVAC_THERMAL_LEARNING_ENABLED,
-        CONF_HVAC_PRECONDITION_MIN_PRICE_DELTA,
-        CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY,
-        CONF_HVAC_SAFE_OFF_START,
-        CONF_HVAC_PRECONDITION_WHILE_AWAY,
-        CONF_HVAC_MIN_CYCLE_MINUTES,
-        CONF_MANUAL_HVAC_OVERRIDE_MINUTES,
-    ),
-    POLICY_STEP_ENPHASE: (
-        CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
-        CONF_ENPHASE_MIN_SAVINGS,
-    ),
-    POLICY_STEP_AI_SAFETY: (
-        CONF_PLANNER_ENABLED,
-        CONF_DRY_RUN,
-        CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED,
-        CONF_EV_CONTROL_ENABLED,
-        CONF_CLIMATE_CONTROL_ENABLED,
-        CONF_ENPHASE_CONTROL_ENABLED,
-        CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
-        CONF_AI_TIMEOUT_SECONDS,
-        CONF_DECISION_SOURCE,
-        CONF_AI_PLANNING_PROVIDER,
-        CONF_AI_PLANNING_MIN_INTERVAL,
-        CONF_AI_PLANNING_REFRESH_INTERVAL,
-        CONF_COMMAND_RATE_LIMIT_SECONDS,
-        CONF_MAX_DAILY_EV_ACTIONS,
-        CONF_MAX_DAILY_CLIMATE_ACTIONS,
-        CONF_MAX_DAILY_ENPHASE_ACTIONS,
-        CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
-    ),
-    POLICY_STEP_DATA_HEALTH: (
-        CONF_BYPASS_SAFETY_GATES,
-        CONF_PRICE_FRESHNESS_MINUTES,
-        CONF_FORECAST_FRESHNESS_MINUTES,
-        CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
-        CONF_LOAD_RECOVERY_MAX_AGE_MINUTES,
-        CONF_MATERIAL_CHANGE_THRESHOLD_PERCENT,
-        CONF_MIN_TARIFF_CONFIDENCE,
-        CONF_MIN_SOLAR_CONFIDENCE,
-        CONF_MIN_LOAD_CONFIDENCE,
-        CONF_MIN_CLIMATE_CONFIDENCE,
-        CONF_MIN_EV_CONFIDENCE,
-        CONF_MIN_ENPHASE_CONFIDENCE,
-    ),
-    POLICY_STEP_PRIORITIES: _PRIORITY_FORM_FIELDS,
-}
-
-_POLICY_SECTION_FIELDS = {
-    step_id: tuple(field for field in fields if field not in _ENTITY_MANAGED_OPTION_FIELDS)
-    for step_id, fields in _POLICY_SECTION_FIELDS.items()
-}
-
 _SETTINGS_SECTION_INPUT_TYPES = {
     INPUT_STEP_ENERGY: (SUBENTRY_ENERGY,),
     INPUT_STEP_CLIMATE: (SUBENTRY_CLIMATE, SUBENTRY_PRESENCE),
@@ -510,17 +390,51 @@ _SETTINGS_SECTION_OPTION_FIELDS = {
         CONF_BATTERY_MAX_DISCHARGE_KW,
         CONF_GRID_IMPORT_LIMIT_KW,
         CONF_GRID_EXPORT_LIMIT_KW,
-        *tuple(
-            field
-            for field in _POLICY_SECTION_FIELDS[POLICY_STEP_DATA_HEALTH]
-            if field != CONF_BYPASS_SAFETY_GATES
-        ),
+        CONF_PRICE_FRESHNESS_MINUTES,
+        CONF_FORECAST_FRESHNESS_MINUTES,
+        CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
+        CONF_LOAD_RECOVERY_MAX_AGE_MINUTES,
+        CONF_MATERIAL_CHANGE_THRESHOLD_PERCENT,
+        CONF_MIN_TARIFF_CONFIDENCE,
+        CONF_MIN_SOLAR_CONFIDENCE,
+        CONF_MIN_LOAD_CONFIDENCE,
+        CONF_MIN_CLIMATE_CONFIDENCE,
+        CONF_MIN_EV_CONFIDENCE,
+        CONF_MIN_ENPHASE_CONFIDENCE,
     ),
-    INPUT_STEP_CLIMATE: _POLICY_SECTION_FIELDS[POLICY_STEP_CLIMATE],
-    INPUT_STEP_ENPHASE: _POLICY_SECTION_FIELDS[POLICY_STEP_ENPHASE],
+    INPUT_STEP_CLIMATE: (
+        CONF_HVAC_POLICY,
+        CONF_HVAC_PRECONDITIONING_MODE,
+        CONF_HVAC_MIN_SAVING,
+        CONF_HVAC_OBSERVATION_CADENCE,
+        CONF_OCCUPIED_TEMP_TOLERANCE_PERCENT,
+        CONF_HVAC_SUPPRESSION_MIN_PRICE_DELTA,
+        PRECONDITION_TIMING,
+        CONF_HVAC_PRECONDITION_LEAD_MINUTES,
+        CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES,
+        ZONE_CONTROL_MODE,
+        CONF_HVAC_PRECONDITION_MIN_PRICE_DELTA,
+        CONF_HVAC_SAFE_OFF_START,
+        CONF_HVAC_PRECONDITION_WHILE_AWAY,
+        CONF_HVAC_MIN_CYCLE_MINUTES,
+        CONF_MANUAL_HVAC_OVERRIDE_MINUTES,
+    ),
+    INPUT_STEP_ENPHASE: (
+        CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
+        CONF_ENPHASE_MIN_SAVINGS,
+    ),
     INPUT_STEP_AI: (
-        CONF_BYPASS_SAFETY_GATES,
-        *_POLICY_SECTION_FIELDS[POLICY_STEP_AI_SAFETY],
+            CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED,
+        CONF_AI_TIMEOUT_SECONDS,
+        CONF_DECISION_SOURCE,
+        CONF_AI_PLANNING_PROVIDER,
+        CONF_AI_PLANNING_MIN_INTERVAL,
+        CONF_AI_PLANNING_REFRESH_INTERVAL,
+        CONF_COMMAND_RATE_LIMIT_SECONDS,
+        CONF_MAX_DAILY_EV_ACTIONS,
+        CONF_MAX_DAILY_CLIMATE_ACTIONS,
+        CONF_MAX_DAILY_ENPHASE_ACTIONS,
+        CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
     ),
     INPUT_STEP_EV: (
         CONF_DEFAULT_READY_BY,
@@ -528,10 +442,8 @@ _SETTINGS_SECTION_OPTION_FIELDS = {
         CONF_EV_SOC_PER_KWH,
         *(field for field in EV_DEFAULTS if field not in _EV_DEPARTURE_POLICY_FIELDS),
         CONF_EV_EARLIEST_START,
-        CONF_EV_PRICE_LIMIT_ENABLED,
         CONF_EV_MAX_IMPORT_PRICE,
         *_EV_DEPARTURE_POLICY_FIELDS,
-        CONF_EV_LOW_PRICE_CHARGING_ENABLED,
         CONF_EV_LOW_PRICE_THRESHOLD,
         CONF_EV_DAYLIGHT_LOWEST_COST_CHARGING_ENABLED,
         CONF_EV_KEEP_CHARGER_ON,
@@ -541,68 +453,125 @@ _SETTINGS_SECTION_OPTION_FIELDS = {
     POLICY_STEP_PRIORITIES: (
         CONF_PLANNING_HORIZON_HOURS,
         CONF_PLANNING_INTERVAL_MINUTES,
-        *_POLICY_SECTION_FIELDS[POLICY_STEP_PRIORITIES],
+        CONF_PRIORITY_WEIGHTS,
     ),
 }
 
-_SETTINGS_SECTION_ORDER = tuple(_SETTINGS_SECTION_INPUT_TYPES)
+# Existing non-default values remain editable during the compatibility period.
+_LEGACY_TUNING_FIELDS = frozenset({
+    CONF_PRICE_FRESHNESS_MINUTES,
+    CONF_FORECAST_FRESHNESS_MINUTES,
+    CONF_LOAD_RECOVERY_MAX_AGE_MINUTES,
+    CONF_MATERIAL_CHANGE_THRESHOLD_PERCENT,
+    CONF_MIN_TARIFF_CONFIDENCE,
+    CONF_MIN_SOLAR_CONFIDENCE,
+    CONF_MIN_LOAD_CONFIDENCE,
+    CONF_MIN_CLIMATE_CONFIDENCE,
+    CONF_MIN_EV_CONFIDENCE,
+    CONF_MIN_ENPHASE_CONFIDENCE,
+    CONF_PLANNING_HORIZON_HOURS,
+    CONF_PLANNING_INTERVAL_MINUTES,
+    CONF_HVAC_MIN_SAVING,
+    CONF_HVAC_OBSERVATION_CADENCE,
+    CONF_OCCUPIED_TEMP_TOLERANCE_PERCENT,
+    CONF_HVAC_SUPPRESSION_MIN_PRICE_DELTA,
+    CONF_HVAC_PRECONDITION_MIN_PRICE_DELTA,
+    CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
+    CONF_ENPHASE_MIN_SAVINGS,
+    CONF_AI_TIMEOUT_SECONDS,
+    CONF_AI_PLANNING_MIN_INTERVAL,
+    CONF_AI_PLANNING_REFRESH_INTERVAL,
+    CONF_EV_CONFIRMATION_TIMEOUT_SECONDS,
+    CONF_EV_CONFIRMATION_RETRIES,
+    "ev_readiness_buffer_minutes",
+    "ev_schedule_min_saving",
+    "ev_schedule_min_saving_percent",
+    "ev_min_dwell_minutes",
+})
 
-_EV_PRICE_LIMIT_ON: FieldCondition = {"field": CONF_EV_PRICE_LIMIT_ENABLED, "value": True}
-_EV_DEPARTURE_PRIORITY: list[FieldCondition] = [
-    _EV_PRICE_LIMIT_ON,
-    {"field": "ev_price_policy", "value": "departure_priority"},
+_ADVANCED_FIELDS = _LEGACY_TUNING_FIELDS | frozenset({
+    CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
+    CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
+    CONF_PRIORITY_WEIGHTS,
+    CONF_HVAC_POLICY,
+    CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES,
+    CONF_HVAC_MIN_CYCLE_MINUTES,
+    CONF_MANUAL_HVAC_OVERRIDE_MINUTES,
+    CONF_HVAC_POWER_SOURCE_TYPE,
+    CONF_HVAC_IRRADIANCE,
+    CONF_HVAC_IRRADIANCE_FORECAST,
+    CONF_HVAC_COP_TABLE,
+    CONF_ENPHASE_AI_PROFILE,
+    CONF_ENPHASE_SELF_CONSUMPTION_PROFILE,
+    CONF_ENPHASE_FULL_BACKUP_PROFILE,
+    CONF_COMMAND_RATE_LIMIT_SECONDS,
+    CONF_MAX_DAILY_EV_ACTIONS,
+    CONF_MAX_DAILY_CLIMATE_ACTIONS,
+    CONF_MAX_DAILY_ENPHASE_ACTIONS,
+    CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
+})
+
+_BATTERY_ONLY_FIELDS = (
+    CONF_BATTERY_MIN_SOC_PERCENT, CONF_BATTERY_USABLE_CAPACITY_KWH,
+    CONF_BATTERY_MAX_CHARGE_KW, CONF_BATTERY_MAX_DISCHARGE_KW,
+)
+_PRICE_TOGGLES = {
+    CONF_EV_MAX_IMPORT_PRICE: CONF_EV_PRICE_LIMIT_ENABLED,
+    CONF_EV_LOW_PRICE_THRESHOLD: CONF_EV_LOW_PRICE_CHARGING_ENABLED,
+}
+_PRICE_CAP: FieldCondition = {"field": CONF_EV_MAX_IMPORT_PRICE, "operator": ConditionOperator.EXISTS}
+_DEPARTURE_PRIORITY: list[FieldCondition] = [
+    _PRICE_CAP, {"field": "ev_price_policy", "value": "departure_priority"},
 ]
+_FORM_ONLY_OPTIONS = frozenset({PRECONDITION_TIMING, ZONE_CONTROL_MODE})
 _OPTION_VISIBILITY: dict[str, FieldCondition | list[FieldCondition]] = {
     CONF_AI_PLANNING_PROVIDER: {"field": CONF_DECISION_SOURCE, "value": "ai"},
-    CONF_AI_PLANNING_MIN_INTERVAL: {"field": CONF_DECISION_SOURCE, "value": "ai"},
-    CONF_AI_PLANNING_REFRESH_INTERVAL: {"field": CONF_DECISION_SOURCE, "value": "ai"},
-    CONF_EV_MAX_IMPORT_PRICE: _EV_PRICE_LIMIT_ON,
-    CONF_EV_LOW_PRICE_THRESHOLD: {"field": CONF_EV_LOW_PRICE_CHARGING_ENABLED, "value": True},
-    "ev_price_policy": _EV_PRICE_LIMIT_ON,
-    "ev_emergency_price": _EV_DEPARTURE_PRIORITY,
-    "ev_emergency_budget": _EV_DEPARTURE_PRIORITY,
+    "ev_price_policy": _PRICE_CAP,
+    "ev_emergency_price": _DEPARTURE_PRIORITY,
+    "ev_emergency_budget": _DEPARTURE_PRIORITY,
+    **{key: {"field": CONF_BATTERY_SOC, "operator": ConditionOperator.EXISTS}
+       for key in _BATTERY_ONLY_FIELDS},
+    **{key: {"field": "ev_power_limit_entity", "operator": ConditionOperator.EXISTS}
+       for key in ("ev_limit_min", "ev_limit_max", "ev_voltage", "ev_phases")},
+    CONF_HVAC_ARRIVAL: {"field": CONF_HVAC_PRECONDITION_WHILE_AWAY, "value": True},
+    CONF_HVAC_MAX_HUMIDITY: {"field": CONF_HVAC_HUMIDITY, "operator": ConditionOperator.EXISTS},
+    CONF_HVAC_PRECONDITION_LEAD_MINUTES: {
+        "field": PRECONDITION_TIMING, "operator": ConditionOperator.IN, "value": ["adaptive", "fixed"],
+    },
 }
 
 
-def _options_section_schema(options: dict[str, Any], fields: tuple[str, ...]) -> vol.Schema:
-    """Return an options schema for a policy section."""
-    merged = {**DEFAULT_OPTIONS, **options}
-    merged["ev_charging_strategy"] = strategy(merged)
-    priority_values = _priority_values_from_options(merged)
+def _options_section_schema(
+    options: dict[str, Any], data: dict[str, Any], fields: tuple[str, ...],
+) -> dict[Any, Any]:
+    """Build fields from persisted values without editing hidden settings."""
+    form_values = {**DEFAULT_OPTIONS, **options}
+    form_values["ev_charging_strategy"] = strategy(form_values)
+    lead = form_values[CONF_HVAC_PRECONDITION_LEAD_MINUTES]
+    form_values[PRECONDITION_TIMING] = (
+        "off" if lead == 0 else "adaptive" if form_values[CONF_HVAC_THERMAL_LEARNING_ENABLED] else "fixed"
+    )
+    form_values[ZONE_CONTROL_MODE] = (
+        "independent" if data.get(CONF_HVAC_ZONE_CONTROL)
+        else "synchronised" if form_values[CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY]
+        else "shared"
+    )
     schema: dict[Any, Any] = {}
     for field in fields:
-        if field == CONF_AI_PLANNING_PROVIDER:
-            provider = merged[field]
-            visible = _OPTION_VISIBILITY[field]
-            key = Optional(field, default=provider, visible=visible) if provider else Optional(field, visible=visible)
-            schema[key] = _entity_selector("ai_task")
-            continue
-        if field in _PRIORITY_FORM_FIELDS:
-            index = _PRIORITY_FORM_FIELDS.index(field)
-            schema[vol.Required(field, default=priority_values[index])] = _priority_selector()
-            continue
-        marker: vol.Required
-        if (visibility := _OPTION_VISIBILITY.get(field)) is not None:
-            marker = Required(field, default=merged[field], visible=visibility)
+        key: vol.Optional | vol.Required
+        visibility = _OPTION_VISIBILITY.get(field, True)
+        value = form_values[field]
+        if field in _PRICE_TOGGLES:
+            suggested = {"suggested_value": value} if form_values[_PRICE_TOGGLES[field]] else None
+            key = vol.Optional(field, description=suggested)
+        elif field == CONF_AI_PLANNING_PROVIDER:
+            key = Optional(field, visible=visibility)
+            if value and value != data.get(CONF_AI_TASK_ENTITY):
+                key.description = {"suggested_value": value}
         else:
-            marker = vol.Required(field, default=merged[field])
-        schema[marker] = _option_selector(field)
-    return vol.Schema(schema)
-
-
-def _priority_selector() -> SelectSelector:
-    """Return the planning objective selector."""
-    return SelectSelector(
-        SelectSelectorConfig(
-            options=[
-                SelectOptionDict(value=value, label=_PRIORITY_LABELS[value])
-                for value in _PRIORITY_OBJECTIVES
-            ],
-            mode=SelectSelectorMode.DROPDOWN,
-            custom_value=False,
-            sort=False,
-        )
-    )
+            key = Required(field, default=value, visible=visibility)
+        schema[key] = _option_selector(field)
+    return schema
 
 
 def _option_selector(field: str) -> Any:
@@ -621,6 +590,14 @@ def _option_selector(field: str) -> Any:
         low, high, step = limits.get(field, (0, 1000, 0.01))
         return NumberSelector(NumberSelectorConfig(min=low, max=high, step=step, mode=NumberSelectorMode.BOX))
     selectors: dict[str, Any] = {
+        CONF_AI_PLANNING_PROVIDER: _entity_selector("ai_task"),
+        CONF_PRIORITY_WEIGHTS: TextSelector(),
+        PRECONDITION_TIMING: SelectSelector(SelectSelectorConfig(
+            options=["off", "adaptive", "fixed"], translation_key=PRECONDITION_TIMING,
+        )),
+        ZONE_CONTROL_MODE: SelectSelector(SelectSelectorConfig(
+            options=["shared", "synchronised", "independent"], translation_key=ZONE_CONTROL_MODE,
+        )),
         CONF_PLANNING_HORIZON_HOURS: NumberSelector(
             NumberSelectorConfig(min=1, max=48, step=1, mode=NumberSelectorMode.BOX)
         ),
@@ -649,14 +626,11 @@ def _option_selector(field: str) -> Any:
         CONF_EV_SOC_PER_KWH: NumberSelector(
             NumberSelectorConfig(min=0.1, max=50, step=0.1, mode=NumberSelectorMode.BOX)
         ),
-        CONF_EV_CONTINUOUS_CHARGING: BooleanSelector(),
         CONF_EV_DAYLIGHT_LOWEST_COST_CHARGING_ENABLED: BooleanSelector(),
         CONF_EV_EARLIEST_START: TextSelector(TextSelectorConfig()),
-        CONF_EV_PRICE_LIMIT_ENABLED: BooleanSelector(),
         CONF_EV_MAX_IMPORT_PRICE: NumberSelector(
             NumberSelectorConfig(min=-10, max=10, step=0.01, mode=NumberSelectorMode.BOX)
         ),
-        CONF_EV_LOW_PRICE_CHARGING_ENABLED: BooleanSelector(),
         CONF_EV_LOW_PRICE_THRESHOLD: NumberSelector(
             NumberSelectorConfig(min=-10, max=10, step=0.01, mode=NumberSelectorMode.BOX)
         ),
@@ -685,7 +659,6 @@ def _option_selector(field: str) -> Any:
         CONF_HVAC_SUPPRESSION_MIN_PRICE_DELTA: NumberSelector(
             NumberSelectorConfig(min=0, max=5, step=0.01, mode=NumberSelectorMode.BOX)
         ),
-        CONF_HVAC_THERMAL_LEARNING_ENABLED: BooleanSelector(),
         CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES: NumberSelector(
             NumberSelectorConfig(min=0, max=HVAC_PRECONDITION_LEAD_LIMIT_MINUTES, step=5, mode=NumberSelectorMode.BOX)
         ),
@@ -695,7 +668,6 @@ def _option_selector(field: str) -> Any:
         CONF_HVAC_PRECONDITION_MIN_PRICE_DELTA: NumberSelector(
             NumberSelectorConfig(min=0, max=5, step=0.01, mode=NumberSelectorMode.BOX)
         ),
-        CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: BooleanSelector(),
         CONF_HVAC_SAFE_OFF_START: BooleanSelector(),
         CONF_HVAC_PRECONDITION_WHILE_AWAY: BooleanSelector(),
         CONF_HVAC_MIN_CYCLE_MINUTES: NumberSelector(
@@ -707,12 +679,7 @@ def _option_selector(field: str) -> Any:
         CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES: NumberSelector(
             NumberSelectorConfig(min=1, max=240, step=5, mode=NumberSelectorMode.BOX)
         ),
-        CONF_PLANNER_ENABLED: BooleanSelector(),
-        CONF_DRY_RUN: BooleanSelector(),
         CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED: BooleanSelector(),
-        CONF_EV_CONTROL_ENABLED: BooleanSelector(),
-        CONF_CLIMATE_CONTROL_ENABLED: BooleanSelector(),
-        CONF_ENPHASE_CONTROL_ENABLED: BooleanSelector(),
         CONF_AI_TIMEOUT_SECONDS: NumberSelector(
             NumberSelectorConfig(min=1, max=120, step=1, mode=NumberSelectorMode.BOX)
         ),
@@ -721,7 +688,6 @@ def _option_selector(field: str) -> Any:
         )),
         CONF_AI_PLANNING_MIN_INTERVAL: NumberSelector(NumberSelectorConfig(min=1, max=60, step=1)),
         CONF_AI_PLANNING_REFRESH_INTERVAL: NumberSelector(NumberSelectorConfig(min=1, max=120, step=1)),
-        CONF_BYPASS_SAFETY_GATES: BooleanSelector(),
         CONF_PRICE_FRESHNESS_MINUTES: NumberSelector(
             NumberSelectorConfig(min=1, max=240, step=1, mode=NumberSelectorMode.BOX)
         ),
@@ -770,7 +736,6 @@ def _option_selector(field: str) -> Any:
         CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS: NumberSelector(
             NumberSelectorConfig(min=0, max=100, step=1, mode=NumberSelectorMode.BOX)
         ),
-        CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: BooleanSelector(),
         CONF_MAX_DAILY_ENPHASE_ACTIONS: NumberSelector(
             NumberSelectorConfig(min=0, max=48, step=1, mode=NumberSelectorMode.BOX)
         ),
@@ -782,7 +747,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Energy Planner."""
 
     VERSION = 5
-    MINOR_VERSION = 2
+    MINOR_VERSION = 3
 
     @classmethod
     def async_get_supported_subentry_types(
@@ -874,7 +839,7 @@ class OptionsFlow(config_entries.OptionsFlow):
     def __init__(self, config_entry: EnergyPlannerConfigEntry) -> None:
         """Initialize options flow."""
         self._config_entry = config_entry
-        self._data = dict(getattr(config_entry, "data", {}))
+        self._data = {**getattr(config_entry, "data", {}), **combined_entry_data(config_entry)}
         self._options = dict(config_entry.options)
         self._vehicle_id: str | None = None
 
@@ -882,132 +847,256 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Choose central settings or vehicle profile management."""
-        return self.async_show_menu(
-            step_id="init", menu_options=[
-                "settings", "zone_temperatures", "zone_equipment", "add_vehicle", "edit_vehicle", "remove_vehicle",
-            ],
-        )
+        profiles = combined_entry_data(self._config_entry).get(VEHICLES)
+        menu = ["settings", "advanced"]
+        if self._data.get(CONF_CLIMATE_ZONES):
+            menu.append("rooms")
+        if profiles is None:
+            menu.append("dedicated_vehicle")
+        menu.append("add_vehicle")
+        if profiles:
+            menu.extend(("edit_vehicle", "remove_vehicle"))
+        return self.async_show_menu(step_id="init", menu_options=menu)
 
-    async def async_step_zone_temperatures(
+    async def async_step_rooms(
         self, user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
-        """Map one temperature sensor per configured zone without changing actuators."""
-        zones = _entity_values(self._data.get(CONF_CLIMATE_ZONES, []))
+        """Edit room evidence and optional verified independent-zone topology."""
+        from .zone_control import read_topology
+
+        zones = _entity_values(self._data.get(CONF_CLIMATE_ZONES))
         if not zones:
             return self.async_abort(reason="no_climate_zones")
-        mappings = {key: dict(value) for key, value in self._data.get(CONF_HVAC_ZONE_MAPPINGS, {}).items()}
-        errors: dict[str, str] = {}
-        fields: dict[Any, Any] = {}
+        control = self._data.get(CONF_HVAC_ZONE_CONTROL, {})
+        pairs = control.get("pairs", {})
+        mappings = self._data.get(CONF_HVAC_ZONE_MAPPINGS, {})
+        safe_open_sets = "safe_open_sets"
+        pairing = "thermostat"
+        temperature = "temperature"
+        offset = "cooling_equipment_offset_c"
+        fields: dict[Any, Any] = {vol.Optional(safe_open_sets): ObjectSelector()}
+        common = {
+            vol.Optional(temperature): _entity_selector(entity_filter=_sensor_filter(("°C", "°F"))),
+            vol.Optional("humidity"): _entity_selector("sensor"),
+            vol.Optional("presence"): _entity_selector(["binary_sensor", "input_boolean"]),
+            vol.Optional("low"): _entity_selector("input_number"),
+            vol.Optional("high"): _entity_selector("input_number"),
+            Optional("maximum_humidity", visible={"field": "humidity", "operator": ConditionOperator.EXISTS}):
+                NumberSelector(NumberSelectorConfig(min=1, max=100, step=1)),
+            vol.Optional(offset): NumberSelector(NumberSelectorConfig(
+                min=-2, max=0, step=0.5, mode=NumberSelectorMode.BOX,
+            )),
+        }
         for zone in zones:
-            fields[vol.Optional(zone)] = _entity_selector(entity_filter=_sensor_filter(("°C", "°F")))
-            if user_input is not None:
-                entity = user_input.get(zone)
-                if entity:
+            row = dict(mappings.get(zone, {}))
+            row_fields = dict(common)
+            if zone in pairs.values():
+                row.pop(offset, None)
+                row_fields.pop(vol.Optional(offset))
+            if zone.startswith("switch."):
+                row_fields[vol.Optional(pairing)] = _entity_selector("climate")
+                if zone in pairs:
+                    row[pairing] = pairs[zone]
+                    if offset in mappings.get(pairs[zone], {}):
+                        row.setdefault(offset, mappings[pairs[zone]][offset])
+            fields[vol.Required(zone)] = section(
+                self.add_suggested_values_to_schema(vol.Schema(row_fields), row),
+                SectionConfig(collapsed=True),
+            )
+        if safe_open_sets in control:
+            fields = self.add_suggested_values_to_schema(vol.Schema(fields), {
+                safe_open_sets: control[safe_open_sets],
+            }).schema
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            new_pairs = {
+                zone: row[pairing] for zone, row in user_input.items()
+                if zone in zones and zone.startswith("switch.") and row.get(pairing)
+            }
+            updated = dict(self._data)
+            updated[CONF_HVAC_ZONE_MAPPINGS] = {}
+            for zone in zones:
+                row = {key: value for key, value in user_input.get(zone, {}).items() if key != pairing}
+                if row:
+                    updated[CONF_HVAC_ZONE_MAPPINGS][zone] = row
+                if entity := row.get(temperature):
                     state = self.hass.states.get(entity)
                     if (not str(entity).startswith("sensor.") or state is None
                             or state.attributes.get("unit_of_measurement") not in {"°C", "°F", "C", "F"}):
                         errors[zone] = "invalid_unit"
-                    else:
-                        mappings.setdefault(zone, {})["temperature"] = entity
-                elif zone in mappings:
-                    mappings[zone].pop("temperature", None)
-                    if not mappings[zone]:
-                        del mappings[zone]
-        if user_input is not None and validate_climate_config({**self._data, CONF_HVAC_ZONE_MAPPINGS: mappings}):
-            errors["base"] = "invalid_climate_configuration"
-        if user_input is not None and not errors:
-            self._async_save_entry_data({**self._data, CONF_HVAC_ZONE_MAPPINGS: mappings})
-            return self.async_create_entry(title="", data=dict(self._options))
-        return self.async_show_form(
-            step_id="zone_temperatures",
-            data_schema=self.add_suggested_values_to_schema(vol.Schema(fields), {
-                zone: mapping["temperature"] for zone, mapping in mappings.items() if "temperature" in mapping
-            }), errors=errors,
-        )
+            if new_pairs or user_input.get(safe_open_sets):
+                for actuator, climate in new_pairs.items():
+                    store = updated[CONF_HVAC_ZONE_MAPPINGS]
+                    if offset in store.get(actuator, {}) and climate in store:
+                        store[climate].setdefault(offset, store[actuator][offset])
+                updated[CONF_HVAC_ZONE_CONTROL] = {
+                    "pairs": new_pairs, safe_open_sets: user_input.get(safe_open_sets),
+                }
+            else:
+                updated.pop(CONF_HVAC_ZONE_CONTROL, None)
+            if validate_climate_config(updated) or (
+                CONF_HVAC_ZONE_CONTROL in updated and updated[CONF_HVAC_ZONE_CONTROL] != control
+                and not read_topology(self.hass, updated)["supported"]
+            ):
+                errors["base"] = "invalid_climate_configuration"
+            if not errors:
+                options = dict(self._config_entry.options)
+                if CONF_HVAC_ZONE_CONTROL in updated:
+                    options[CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY] = False
+                self._async_save_entry_data(updated)
+                return self.async_create_entry(title="", data=options)
+        return self.async_show_form(step_id="rooms", data_schema=vol.Schema(fields), errors=errors)
 
-    async def async_step_zone_equipment(
+    async def async_step_dedicated_vehicle(
         self, user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
-        """Compensate equipment feedback separately from room comfort helpers."""
-        from .zone_control import topology
-        configured = _entity_values(self._data.get(CONF_CLIMATE_ZONES, []))
-        pairs = topology(self._data).get("pairs", {})
-        zones = [zone for zone in configured if zone not in pairs.values()]
-        if not zones:
-            return self.async_abort(reason="no_climate_zones")
-        mappings = {key: dict(value) for key, value in self._data.get(CONF_HVAC_ZONE_MAPPINGS, {}).items()}
+        """Edit the vehicle that uses a dedicated charger and preserve legacy adapters."""
+        if VEHICLES in combined_entry_data(self._config_entry):
+            return self.async_abort(reason="no_dedicated_vehicle")
+        keys = (CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC)
+        combined = combined_entry_data(self._config_entry)
+        options = {**DEFAULT_OPTIONS, **self._config_entry.options}
+        fields = _vehicle_settings_fields()
+        if combined.get(CONF_EV_SMART_CHARGING_READY_BY):
+            fields.pop(vol.Required(CONF_DEFAULT_READY_BY))
+        seed_fields = vol.Schema({vol.Optional(CONF_EV_SOC_PER_KWH): _option_selector(CONF_EV_SOC_PER_KWH)})
+        fields[vol.Optional("advanced")] = section(
+            self.add_suggested_values_to_schema(seed_fields, options), SectionConfig(collapsed=True),
+        )
         errors: dict[str, str] = {}
         if user_input is not None:
-            for zone in zones:
-                if zone in user_input:
-                    aliases = [entity for entity in (zone, pairs.get(zone)) if entity in mappings] or [zone]
-                    for entity in aliases:
-                        mappings.setdefault(entity, {})["cooling_equipment_offset_c"] = user_input[zone]
-            if validate_climate_config({**self._data, CONF_HVAC_ZONE_MAPPINGS: mappings}):
-                errors["base"] = "invalid_climate_configuration"
-            else:
-                self._async_save_entry_data({**self._data, CONF_HVAC_ZONE_MAPPINGS: mappings})
-                return self.async_create_entry(title="", data=dict(self._options))
-        fields = {vol.Optional(zone): NumberSelector(NumberSelectorConfig(
-            min=-2, max=0, step=0.5, mode=NumberSelectorMode.BOX,
-        )) for zone in zones}
+            mappings = {key: user_input[key] for key in keys if user_input.get(key)}
+            errors.update(_validate_config(self.hass, mappings))
+            if mappings:
+                for key in keys:
+                    if key not in mappings:
+                        errors[key] = "ev_planning_sensor_required"
+            ready_by = str(user_input.get(CONF_DEFAULT_READY_BY, options[CONF_DEFAULT_READY_BY]))
+            if not _ready_by_valid(ready_by):
+                errors[CONF_DEFAULT_READY_BY] = "invalid_ready_by"
+            if not errors:
+                async_migrate_subentries_to_entry_data(self.hass, self._config_entry)
+                updated = {key: value for key, value in self._config_entry.data.items() if key not in keys}
+                self._async_save_entry_data({**updated, **mappings})
+                options[CONF_DEFAULT_READY_BY] = ready_by
+                options.update(user_input.get("advanced", {}))
+                return self.async_create_entry(title="", data=options)
         return self.async_show_form(
-            step_id="zone_equipment",
-            data_schema=self.add_suggested_values_to_schema(vol.Schema(fields), {
-                zone: mappings.get(zone, {}).get("cooling_equipment_offset_c",
-                    mappings.get(pairs.get(zone), {}).get("cooling_equipment_offset_c", 0))
-                for zone in zones
-            }), errors=errors,
+            step_id="dedicated_vehicle",
+            data_schema=self.add_suggested_values_to_schema(vol.Schema(fields), {**combined, **options}),
+            errors=errors,
         )
 
     async def async_step_settings(
         self,
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
-        """Show every input and policy group on one sectioned settings page."""
+        """Show the installation settings and everyday preferences."""
+        return await self._async_settings_form("settings", user_input)
+
+    async def async_step_advanced(
+        self, user_input: dict[str, Any] | None = None,
+    ) -> config_entries.ConfigFlowResult:
+        """Edit optional equipment overrides and planner tuning."""
+        return await self._async_settings_form("advanced", user_input)
+
+    async def _async_settings_form(
+        self, step: str, user_input: dict[str, Any] | None,
+    ) -> config_entries.ConfigFlowResult:
+        advanced = step == "advanced"
         errors: dict[str, str] = {}
         if user_input is not None:
-            settings_schema = self._settings_schema()
+            settings_schema = self._settings_schema(advanced=advanced)
             allowed_fields = {
                 marker.schema: _schema_field_names(group.schema)
                 for marker, group in settings_schema.schema.items()
             }
-            updated_data = dict(self._data)
-            updated_options = {**DEFAULT_OPTIONS, **self._options}
-            for step_id in _SETTINGS_SECTION_ORDER:
-                if step_id not in user_input:
+            stored_data = {**getattr(self._config_entry, "data", {}), **combined_entry_data(self._config_entry)}
+            updated_data = dict(stored_data)
+            stored_options = dict(self._config_entry.options)
+            updated_options = {**DEFAULT_OPTIONS, **stored_options}
+            updated_options[CONF_PRIORITY_WEIGHTS] = ",".join(_priority_values_from_options(updated_options))
+            for step_id, input_types in _SETTINGS_SECTION_INPUT_TYPES.items():
+                if step_id not in user_input or step_id not in allowed_fields:
                     continue
                 submitted = {
                     key: value for key, value in user_input[step_id].items()
                     if key in allowed_fields[step_id]
                 }
-                updated_options.update(
-                    {
-                        key: value
-                        for key, value in submitted.items()
-                        if key in _SETTINGS_SECTION_OPTION_FIELDS[step_id]
-                    }
-                )
-                for input_type in _SETTINGS_SECTION_INPUT_TYPES[step_id]:
+                visible = {
+                    key for key in allowed_fields[step_id]
+                    if is_field_visible(_OPTION_VISIBILITY.get(key, True), submitted)
+                }
+                submitted = {key: value for key, value in submitted.items() if key in visible}
+                updated_options.update({
+                    key: value for key, value in submitted.items()
+                    if key in _SETTINGS_SECTION_OPTION_FIELDS[step_id] and key not in _FORM_ONLY_OPTIONS
+                })
+                if step_id == INPUT_STEP_EV and not advanced:
+                    if updated_options["ev_charging_strategy"] == strategy(stored_options):
+                        updated_options["ev_charging_strategy"] = stored_options.get("ev_charging_strategy", "legacy")
+                    for field, toggle in _PRICE_TOGGLES.items():
+                        updated_options[toggle] = field in submitted
+                if PRECONDITION_TIMING in submitted:
+                    timing = submitted[PRECONDITION_TIMING]
+                    if timing == "off":
+                        updated_options[CONF_HVAC_PRECONDITION_LEAD_MINUTES] = 0
+                    else:
+                        updated_options[CONF_HVAC_THERMAL_LEARNING_ENABLED] = timing == "adaptive"
+                        lead = updated_options[CONF_HVAC_PRECONDITION_LEAD_MINUTES] or DEFAULT_OPTIONS[
+                            CONF_HVAC_PRECONDITION_LEAD_MINUTES
+                        ]
+                        updated_options[CONF_HVAC_PRECONDITION_LEAD_MINUTES] = lead
+                        updated_options[CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES] = max(
+                            lead, updated_options[CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES],
+                        )
+                for input_type in input_types:
                     data_schema = PLANNER_SUBENTRY_SCHEMAS[input_type]
-                    section_fields = _schema_field_names(data_schema) & allowed_fields[step_id]
-                    if input_type == SUBENTRY_AI:
+                    section_fields = _schema_field_names(data_schema) & visible
+                    submitted_data = {key: value for key, value in submitted.items() if key in section_fields}
+                    if input_type == SUBENTRY_ENERGY and PV_FORECAST_SOURCES in allowed_fields[step_id]:
+                        sources = submitted.get(PV_FORECAST_SOURCES, [])
+                        if len(sources) > 2 or len(sources) != len(set(sources)):
+                            errors.setdefault("base", "invalid_pv_forecast_sources")
+                            continue
+                        section_fields.update((CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY))
+                        submitted_data.update(
+                            zip((CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY), sources, strict=False),
+                        )
+                    if input_type == SUBENTRY_ENPHASE and not advanced and (
+                        (profile := submitted_data.get(CONF_ENPHASE_PROFILE))
+                        and profile != stored_data.get(CONF_ENPHASE_PROFILE)
+                    ):
+                        state = self.hass.states.get(profile)
+                        offered = _entity_values(state.attributes.get("options")) if state is not None else []
+                        for role, default in _ENPHASE_PROFILE_DEFAULTS.items():
+                            normalized = _profile_label(default)
+                            matched = [value for value in offered if _profile_label(value) == normalized]
+                            if role not in updated_data and len(matched) == 1:
+                                submitted_data[role] = matched[0]
+                    if input_type == SUBENTRY_AI and not advanced:
                         section_fields.add(CONF_AI_ADVISOR_SERVICE)
-                    submitted_data = {
-                        key: value for key, value in submitted.items() if key in section_fields
-                    }
-                    if input_type == SUBENTRY_AI:
                         submitted_data = _normalize_ai_config(submitted_data)
+                    if input_type == SUBENTRY_CLIMATE and ZONE_CONTROL_MODE in submitted:
+                        zone_mode = submitted[ZONE_CONTROL_MODE]
+                        updated_options[CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY] = zone_mode == "synchronised"
+                        if zone_mode != "independent":
+                            section_fields.add(CONF_HVAC_ZONE_CONTROL)
+                        elif not updated_data.get(CONF_HVAC_ZONE_CONTROL):
+                            errors.setdefault("base", "configure_independent_rooms")
                     entity_fields = section_fields - {CONF_AI_ADVISOR_SERVICE}
                     mappings_changed = any(
-                        submitted_data.get(key) != self._data.get(key)
+                        submitted_data.get(key) != stored_data.get(key)
                         for key in entity_fields
                     )
                     section_errors = (
                         _validate_subentry_config(
                             self.hass,
                             self._config_entry,
-                            submitted_data,
+                            {**{
+                                key: stored_data[key] for key in _schema_field_names(data_schema) - section_fields
+                                if key in stored_data
+                            }, **submitted_data},
                             subentry_type=input_type,
                             options=updated_options,
                         )
@@ -1032,6 +1121,11 @@ class OptionsFlow(config_entries.OptionsFlow):
             if duplicate_errors:
                 errors.setdefault("base", next(iter(duplicate_errors.values())))
 
+            if INPUT_STEP_AI in user_input and not advanced and updated_options[CONF_DECISION_SOURCE] == "ai":
+                updated_options[CONF_AI_PLANNING_PROVIDER] = (
+                    user_input[INPUT_STEP_AI].get(CONF_AI_PLANNING_PROVIDER)
+                    or updated_data.get(CONF_AI_TASK_ENTITY, "")
+                )
             option_errors = _validate_options(updated_options)
             if updated_options.get(CONF_DECISION_SOURCE) == "ai":
                 provider = str(updated_options.get(CONF_AI_PLANNING_PROVIDER, ""))
@@ -1052,8 +1146,8 @@ class OptionsFlow(config_entries.OptionsFlow):
                 return self.async_create_entry(title="", data=self._options)
 
         return self.async_show_form(
-            step_id="settings",
-            data_schema=self._settings_schema(),
+            step_id=step,
+            data_schema=self._settings_schema(advanced=advanced),
             errors=errors,
             last_step=True,
         )
@@ -1186,9 +1280,7 @@ class OptionsFlow(config_entries.OptionsFlow):
             vol.Required("name"): TextSelector(),
             vol.Required(PORT): _entity_selector(["sensor", "binary_sensor"]),
             vol.Required(HOME): _entity_selector(["sensor", "binary_sensor", "device_tracker", "person"]),
-            vol.Required(CONF_EV_SOC): _entity_selector("sensor"),
-            vol.Required(CONF_EV_SMART_CHARGING_TARGET_SOC): _entity_selector("sensor"),
-            vol.Required(CONF_DEFAULT_READY_BY): TextSelector(),
+            **_vehicle_settings_fields(shared=True),
             vol.Optional(CONF_EV_CHARGE_RATE_KW): _option_selector(CONF_EV_CHARGE_RATE_KW),
             vol.Optional("advanced"): section(advanced_schema, SectionConfig(collapsed=True)),
         })
@@ -1198,44 +1290,55 @@ class OptionsFlow(config_entries.OptionsFlow):
             errors=errors,
         )
 
-    def _vehicle_managed_fields(self) -> frozenset[str]:
-        """Keep profile-owned settings out of both the hub form and its writes."""
-        if VEHICLES not in combined_entry_data(self._config_entry):
-            return frozenset()
-        return frozenset({
-            CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC,
-            CONF_EV_SOC_PER_KWH, CONF_DEFAULT_READY_BY,
-        })
-
-    def _settings_schema(self) -> vol.Schema:
-        """Return one form with collapsible sections for all settings."""
+    def _settings_schema(self, *, advanced: bool = False) -> vol.Schema:
+        """Build the normal or advanced view from the same setting definitions."""
         schema: dict[Any, Any] = {}
-        options = {**DEFAULT_OPTIONS, **self._options}
-        for step_id in _SETTINGS_SECTION_ORDER:
-            input_types = _SETTINGS_SECTION_INPUT_TYPES[step_id]
-            nested_fields: dict[Any, Any] = {}
-            schema_fields: set[str] = set()
+        for step_id, input_types in _SETTINGS_SECTION_INPUT_TYPES.items():
+            nested_fields = {}
+            current = {}
             for input_type in input_types:
-                data_schema = PLANNER_SUBENTRY_SCHEMAS[input_type]
-                nested_fields.update(_optional_settings_fields(data_schema))
-                schema_fields.update(_schema_field_names(data_schema))
-            option_fields = _SETTINGS_SECTION_OPTION_FIELDS[step_id]
-            nested_fields.update(_options_section_schema(options, option_fields).schema)
-            profile_fields = self._vehicle_managed_fields()
-            nested_fields = {
-                marker: value for marker, value in nested_fields.items()
-                if str(getattr(marker, "schema", marker)) not in profile_fields
-            }
-            current = {
-                key: value
-                for key, value in self._data.items()
-                if key in schema_fields
-            }
-            nested = self.add_suggested_values_to_schema(
-                vol.Schema(nested_fields),
-                _form_suggested_values(current),
+                for marker, selector in _optional_settings_fields(PLANNER_SUBENTRY_SCHEMAS[input_type]).items():
+                    field = marker.schema
+                    if (field in _ADVANCED_FIELDS) != advanced or field in {
+                        CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY, CONF_HVAC_ZONE_MAPPINGS, CONF_HVAC_ZONE_CONTROL,
+                    }:
+                        continue
+                    if field in _OPTION_VISIBILITY:
+                        marker = Optional(field, visible=_OPTION_VISIBILITY[field])
+                    nested_fields[marker] = selector
+                    if field in self._data:
+                        current[field] = self._data[field]
+            if step_id == INPUT_STEP_ENERGY and not advanced:
+                nested_fields[vol.Optional(PV_FORECAST_SOURCES)] = _entity_selector(
+                    entity_filter=_sensor_filter(_FORECAST_SENSOR_UNITS), multiple=True,
+                )
+                current[PV_FORECAST_SOURCES] = [
+                    self._data[key] for key in (CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY) if self._data.get(key)
+                ]
+            option_fields = tuple(
+                field for field in _SETTINGS_SECTION_OPTION_FIELDS[step_id]
+                if (field in _ADVANCED_FIELDS) == advanced
+                and (field not in _LEGACY_TUNING_FIELDS or self._options.get(field, DEFAULT_OPTIONS[field])
+                     != DEFAULT_OPTIONS[field])
             )
-            schema[vol.Required(step_id)] = section(nested, SectionConfig(collapsed=True))
+            if step_id == INPUT_STEP_ENPHASE and advanced and not self._data.get(CONF_ENPHASE_PROFILE):
+                continue
+            if step_id == INPUT_STEP_EV and (limit := self._data.get("ev_power_limit_entity")):
+                states = getattr(getattr(self, "hass", None), "states", None)
+                state = states.get(limit) if states is not None else None
+                if state is not None and state.attributes.get("unit_of_measurement") in {"W", "kW"}:
+                    option_fields = tuple(field for field in option_fields if field not in {"ev_voltage", "ev_phases"})
+            nested_fields.update(_options_section_schema(self._options, self._data, option_fields))
+            nested = vol.Schema({
+                marker: value for marker, value in nested_fields.items()
+                if marker.schema not in {CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC,
+                                         CONF_EV_SOC_PER_KWH, CONF_DEFAULT_READY_BY}
+            })
+            if nested.schema:
+                schema[vol.Required(step_id)] = section(
+                    self.add_suggested_values_to_schema(nested, _form_suggested_values(current)),
+                    SectionConfig(collapsed=True),
+                )
         return vol.Schema(schema)
 
     def _async_save_entry_data(self, data: dict[str, Any]) -> None:
@@ -1251,7 +1354,25 @@ class OptionsFlow(config_entries.OptionsFlow):
         config_entries_manager = getattr(hass, "config_entries", None)
         async_update_entry = getattr(config_entries_manager, "async_update_entry", None)
         if callable(async_update_entry):
+            if getattr(self._config_entry, "subentries", {}):
+                async_migrate_subentries_to_entry_data(self.hass, self._config_entry)
             async_update_entry(self._config_entry, data=self._data)
+
+
+def _profile_label(option: str) -> str:
+    """Match standard Enphase role names to native Select options."""
+    return option.casefold().replace("optimization", "optimisation").replace("_", " ").replace("-", " ")
+
+
+def _vehicle_settings_fields(*, shared: bool = False) -> dict[Any, Any]:
+    """Return the vehicle mappings and completion deadline for either charger mode."""
+    marker = vol.Required if shared else vol.Optional
+    return {
+        marker(CONF_EV_SOC): _entity_selector(entity_filter=_sensor_filter(_PERCENT_SENSOR_UNITS)),
+        marker(CONF_EV_SMART_CHARGING_TARGET_SOC): _entity_selector("sensor") if shared
+        else _entity_selector(entity_filter=_EV_TARGET_SOC_FILTER),
+        vol.Required(CONF_DEFAULT_READY_BY): TextSelector(),
+    }
 
 
 def _form_suggested_values(data: dict[str, Any]) -> dict[str, Any]:
@@ -1283,12 +1404,11 @@ def _normalize_ai_config(user_input: dict[str, Any]) -> dict[str, Any]:
     data = dict(user_input)
     task_entity = str(data.get(CONF_AI_TASK_ENTITY, "") or "").strip()
     data.pop("ai_agent_id", None)
+    data.pop(CONF_AI_ADVISOR_SERVICE, None)
     if task_entity:
         data[CONF_AI_TASK_ENTITY] = task_entity
-        data[CONF_AI_ADVISOR_SERVICE] = "ai_task.generate_data"
     else:
         data.pop(CONF_AI_TASK_ENTITY, None)
-        data[CONF_AI_ADVISOR_SERVICE] = ""
     return data
 
 
@@ -1297,9 +1417,7 @@ def _normalize_options_input(user_input: dict[str, Any]) -> dict[str, Any]:
     data = dict(user_input)
     data.pop(CONF_EV_MIN_SOC_PERCENT, None)
     data.pop(CONF_EV_MAX_SOC_PERCENT, None)
-    data[CONF_PRIORITY_WEIGHTS] = ",".join(_priority_values_from_form(data))
-    for field in _PRIORITY_FORM_FIELDS:
-        data.pop(field, None)
+    data[CONF_PRIORITY_WEIGHTS] = ",".join(_priority_values_from_options(data))
     return data
 
 
@@ -1322,7 +1440,8 @@ def _validate_options(user_input: dict[str, Any]) -> dict[str, str]:
     earliest_start = str(user_input[CONF_EV_EARLIEST_START])
     if earliest_start.lower() != "none" and not _ready_by_valid(earliest_start):
         errors[CONF_EV_EARLIEST_START] = "invalid_ready_by"
-    priority_values = _priority_values_from_form(user_input)
+    priority_order = user_input.get(CONF_PRIORITY_WEIGHTS, DEFAULT_OPTIONS[CONF_PRIORITY_WEIGHTS])
+    priority_values = _priority_values_from_string(str(priority_order))
     if not _priority_weights_valid(priority_values):
         errors["base"] = "invalid_priority_weights"
     try:
@@ -1435,24 +1554,14 @@ def _validate_subentry_config(
         {**DEFAULT_OPTIONS, **(dict(getattr(entry, "options", {})) if options is None else options)},
     ):
         errors.setdefault("base", "ev_keep_on_requires_persistent_control")
-    if (
-        subentry_type == SUBENTRY_EV
-        and any(user_input.values())
-        and VEHICLES not in combined_entry_data(entry)
-        and not (
-            user_input.get(CONF_EV_CONNECTED)
-            and user_input.get(CONF_EV_CHARGING)
-            and not user_input.get(CONF_EV_SOC)
-            and not user_input.get(CONF_EV_SMART_CHARGING_TARGET_SOC)
-        )
-    ):
-        for required_key in (
-            CONF_EV_SOC,
-            CONF_EV_CHARGING,
-            CONF_EV_SMART_CHARGING_TARGET_SOC,
-        ):
-            if not user_input.get(required_key):
-                errors.setdefault(required_key, "ev_planning_sensor_required")
+    if subentry_type == SUBENTRY_EV:
+        vehicle_fields = (CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC)
+        required = [CONF_EV_CHARGING] if any(user_input.values()) else []
+        if any(user_input.get(key) for key in vehicle_fields):
+            required.extend(vehicle_fields)
+        for key in required:
+            if not user_input.get(key):
+                errors.setdefault(key, "ev_planning_sensor_required")
     if subentry_type == SUBENTRY_EV and VEHICLES in combined_entry_data(entry):
         for required_key in (CONF_EV_CONNECTED, CONF_EV_CHARGING):
             if not user_input.get(required_key):
@@ -1667,13 +1776,6 @@ def _priority_values_from_options(options: dict[str, Any]) -> list[str]:
         str(options.get(CONF_PRIORITY_WEIGHTS, DEFAULT_OPTIONS[CONF_PRIORITY_WEIGHTS]))
     )
     return [*values, *[value for value in _PRIORITY_OBJECTIVES if value not in values]]
-
-
-def _priority_values_from_form(user_input: dict[str, Any]) -> list[str]:
-    """Return priority values from the options form or legacy stored input."""
-    if all(field in user_input for field in _PRIORITY_FORM_FIELDS):
-        return [str(user_input[field]).strip() for field in _PRIORITY_FORM_FIELDS]
-    return _priority_values_from_string(str(user_input.get(CONF_PRIORITY_WEIGHTS, "")))
 
 
 def _priority_values_from_string(value: str) -> list[str]:

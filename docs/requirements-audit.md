@@ -2503,3 +2503,9 @@ the revision and completing its existing CI reporting workflow.
   Full validation remains `scripts/docker-validate.sh`. See
   `docs/climate-decisions.md` for the operator policy and diagnostic semantics.
   Offline evidence is not deployment or physical-performance verification.
+
+
+## Settings and upgrade compatibility
+
+- The integration exposes everyday equipment and policy settings separately from advanced tuning. The OptionsFlow projects existing configuration into the PV, vehicle, room, priority and price editors. Tests exercise form serialization, upgrade handling and persisted edits.
+- The charging strategy editor reads the legacy EV strategy without changing the existing safety fingerprint. Version 5.3 of the config entry retires the saved AI Task service string and safety bypass. The normal upgrade leaves device mappings, custom planner values, ownership records and automation interfaces available. Entries with the bypass enabled return to Review and require normal preflight. See `tests/test_upgrade_runtime.py` and `tests/test_conditional_ev_options_runtime.py`.

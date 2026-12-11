@@ -4,7 +4,7 @@
 
 ### 🚧 Breaking changes
 
-- None
+- Removed the safety bypass. Upgrades that used it return to Review and require ordinary preflight before Automatic control can resume.
 
 ### ✨ New features
 
@@ -16,7 +16,8 @@
 
 ### 🔧 Improvements
 
-- None
+- Simplified Energy Planner settings with dedicated vehicle, climate room and advanced settings editors.
+- Combined the PV forecast source selection and made EV price limits optional values. Existing mappings, custom tuning, vehicle IDs, and automation actions carry forward.
 
 ### 🔄 Other changes
 

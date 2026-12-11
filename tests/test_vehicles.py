@@ -694,7 +694,7 @@ def test_charger_settings_preserve_vehicle_owned_values(monkeypatch: Any, vehicl
         )
         names = {marker.schema for marker in ev_section.schema.schema}
         owned = {CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC, CONF_DEFAULT_READY_BY, CONF_EV_SOC_PER_KWH}
-        assert bool(names & owned) is not vehicle_mode
+        assert not names & owned
         assert CONF_EV_CHARGE_RATE_KW in names
         submitted = {key: value for key, value in data.items() if key in names}
         submitted.update({CONF_EV_CHARGE_RATE_KW: 11})

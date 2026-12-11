@@ -110,7 +110,11 @@ Coverage thresholds retain exact elapsed durations when tariff timestamps differ
 
 Energy Planner is configured through the UI; a `ha_energy_planner:` entry in `configuration.yaml` is unsupported.
 
-The EV import price limit toggle reveals the maximum import price and price policy. Selecting **Departure priority** also reveals the emergency price and budget. The low-price charging threshold appears when low-price charging is enabled. Hidden settings retain their saved values and restore them when shown again.
+Leave **Maximum import price** or **Opportunistic charging price threshold** blank to disable that rule. Zero is a valid price. A maximum price reveals the price policy. **Departure priority** also reveals the emergency price and budget. Hidden departure settings retain their saved values.
+
+**Settings** contains the energy and equipment mappings and everyday planning preferences. Select up to two PV forecast sources in order, with **Forecast Today** first and **Forecast Tomorrow** second for Solcast. **Dedicated vehicle** holds the SOC, target SOC and ready-by time for a dedicated charger. Shared chargers use their tracked vehicle profiles. The **Set EV ready by** action writes to the same deadline.
+
+**Advanced settings** contains planner timing, data freshness and confidence, cost thresholds, device action budgets, and equipment overrides. Existing custom values carry forward. **Automatic control** runs preflight and arms eligible equipment. A planner that previously used the safety bypass returns to Review on upgrade. The Mode and Recovery sensors show remaining blockers and outstanding restoration.
 
 ## Compatibility
 

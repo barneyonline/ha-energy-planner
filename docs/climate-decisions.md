@@ -340,7 +340,7 @@ sensor. It does not infer travel or store locations. Arrival preconditioning sti
 requires **Precondition while away**. Expired or cancelled arrivals invalidate
 arrival-specific acquisition.
 
-Room measurements are an object keyed by an existing configured zone entity:
+Choose **Climate rooms and airflow** to edit room measurements for existing zone entities. The saved mapping uses the zone entity as its key:
 
 ```yaml
 climate.living:
@@ -495,7 +495,7 @@ ownership recovery is resolved.
 ## Independent zone completion
 
 This optional control supports two to eight independently switchable zones on one
-registered controller. Configure `hvac_zone_control` in Climate settings only
+registered controller. Configure switch-to-thermostat pairs and safe open sets under **Climate rooms and airflow** only
 after verifying the physical actuator/thermostat pairs and minimum airflow with
 the manufacturer or installer. Home Assistant's entity registry must put the head,
 switches and thermostats on the same device, integration platform and config

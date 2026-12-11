@@ -274,6 +274,19 @@ def test_offset_configuration_is_bounded_and_does_not_infer_safe_airflow(bad):
     assert validate_climate_config(config)
 
 
+def _room_settings(config):
+    control = config["hvac_zone_control"]
+    result = {"safe_open_sets": control["safe_open_sets"]}
+    for zone in config["climate_zone_entities"]:
+        fields = dict(config["hvac_zone_mappings"].get(zone, {}))
+        if zone in control["pairs"]:
+            fields["thermostat"] = control["pairs"][zone]
+        if zone in control["pairs"].values():
+            fields.pop("cooling_equipment_offset_c", None)
+        result[zone] = fields
+    return result
+
+
 def test_offset_options_update_both_aliases_preserving_sources_and_household_helpers():
     _, config = compensated()
     config["hvac_zone_mappings"][MAIN_CLIMATE] = {"temperature": "sensor.living", "humidity": "sensor.rh"}
@@ -281,23 +294,29 @@ def test_offset_options_update_both_aliases_preserving_sources_and_household_hel
     entry = SimpleNamespace(data=config, options={})
     updates = []
     flow = OptionsFlow(entry)
-    flow.hass = SimpleNamespace(config_entries=SimpleNamespace(
-        async_update_entry=lambda entry, **kwargs: updates.append(kwargs)))
-    assert asyncio.run(flow.async_step_zone_equipment())["step_id"] == "zone_equipment"
-    assert asyncio.run(flow.async_step_zone_equipment({MAIN: -2, BED: 0}))["type"] == "create_entry"
+    flow.hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(attributes={"unit_of_measurement": "°C"})),
+        config_entries=SimpleNamespace(async_update_entry=lambda entry, **kwargs: updates.append(kwargs)),
+    )
+    assert asyncio.run(flow.async_step_rooms())["step_id"] == "rooms"
+    submitted = _room_settings(config)
+    submitted[MAIN]["cooling_equipment_offset_c"] = -2
+    submitted[BED]["cooling_equipment_offset_c"] = 0
+    assert asyncio.run(flow.async_step_rooms(submitted))["type"] == "create_entry"
     saved = updates[-1]["data"]
     assert saved["hvac_zone_mappings"][MAIN_CLIMATE] == {
         "temperature": "sensor.living", "humidity": "sensor.rh", "cooling_equipment_offset_c": -2}
     assert saved["hvac_zone_mappings"][MAIN]["cooling_equipment_offset_c"] == -2
     assert saved["climate_target_low_entity"] == config["climate_target_low_entity"]
-    assert asyncio.run(flow.async_step_zone_equipment({MAIN: -3}))["errors"]
+    submitted[MAIN]["cooling_equipment_offset_c"] = -3
+    assert asyncio.run(flow.async_step_rooms(submitted))["errors"]
     config["hvac_zone_mappings"][MAIN]["cooling_equipment_offset_c"] = -2
     config["hvac_zone_mappings"][MAIN_CLIMATE]["cooling_equipment_offset_c"] = 0
     assert validate_climate_config(config)
     config.pop("hvac_zone_control")
     assert validate_climate_config(config)
     flow._data = {}
-    assert asyncio.run(flow.async_step_zone_equipment())["reason"] == "no_climate_zones"
+    assert asyncio.run(flow.async_step_rooms())["reason"] == "no_climate_zones"
 
 
 def observe(c, hass, minutes, *, decrement=.1):
@@ -559,14 +578,18 @@ def test_equipment_form_preserves_effective_offset_from_either_paired_alias(stor
     assert not validate_climate_config(config)
     updates = []
     flow = OptionsFlow(SimpleNamespace(data=config, options={}))
-    flow.hass = SimpleNamespace(config_entries=SimpleNamespace(
-        async_update_entry=lambda entry, **kwargs: updates.append(kwargs)))
-    form = asyncio.run(flow.async_step_zone_equipment())
-    marker = next(key for key in form["data_schema"].schema if key.schema == MAIN)
+    flow.hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(attributes={"unit_of_measurement": "°C"})),
+        config_entries=SimpleNamespace(async_update_entry=lambda entry, **kwargs: updates.append(kwargs)),
+    )
+    form = asyncio.run(flow.async_step_rooms())
+    room = next(group for key, group in form["data_schema"].schema.items() if key.schema == MAIN)
+    marker = next(key for key in room.schema.schema if key.schema == "cooling_equipment_offset_c")
     shown = marker.description["suggested_value"]
     assert shown == -2
-    # Accepting the displayed setting while editing another zone must preserve it.
-    assert asyncio.run(flow.async_step_zone_equipment({MAIN: shown, BED: 0}))["type"] == "create_entry"
+    submitted = _room_settings(config)
+    submitted[MAIN]["cooling_equipment_offset_c"] = shown
+    assert asyncio.run(flow.async_step_rooms(submitted))["type"] == "create_entry"
     saved = updates[-1]["data"]["hvac_zone_mappings"]
     assert saved[MAIN]["cooling_equipment_offset_c"] == saved[MAIN_CLIMATE]["cooling_equipment_offset_c"] == -2
 
