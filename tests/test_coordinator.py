@@ -9,7 +9,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from enum import IntEnum
 from pathlib import Path
 from types import SimpleNamespace
@@ -4950,14 +4950,22 @@ def test_material_change_detects_changed_tail_outside_fingerprint_row_cap() -> N
     assert coordinator_module._material_attributes_changed(old, new)
 
 
-@pytest.mark.parametrize("layout", ["long_list", "long_time_map", "nested_list"])
-def test_refresh_does_not_reuse_plan_with_incomplete_tariff_fingerprint(monkeypatch, layout):
+@pytest.mark.parametrize("layout", ["long_list", "long_time_map", "nested_list", "too_deep", "invalid_offset"])
+def test_tariff_fingerprint_tracks_the_supported_nesting_and_bounds(monkeypatch, layout):
     from custom_components.ha_energy_planner.forecasts import MAX_FORECAST_SOURCE_ROWS
 
     now = datetime(2026, 6, 27, tzinfo=UTC)
     current = {"valid_at": now.isoformat(), "price": 0.2}
-    if layout == "nested_list":
-        forecast = {"data": {"data": {"data": {"data": [current]}}}}
+    if layout in {"nested_list", "too_deep", "invalid_offset"}:
+        forecast: Any = [current]
+        if layout == "invalid_offset":
+            class BrokenOffset(tzinfo):
+                def utcoffset(self, dt: datetime | None) -> timedelta:
+                    raise ValueError("Invalid provider UTC offset")
+
+            forecast = [{"value": {"start_time": now.replace(tzinfo=BrokenOffset())}}]
+        for _ in range(7 if layout == "too_deep" else 4):
+            forecast = {"data": forecast}
     else:
         history_times = [
             (now - timedelta(minutes=30 * offset)).isoformat()
@@ -4969,7 +4977,11 @@ def test_refresh_does_not_reuse_plan_with_incomplete_tariff_fingerprint(monkeypa
             forecast = {**dict.fromkeys(history_times, 0.1), now.isoformat(): current}
 
     entity = "sensor.import_tariff"
-    provider_state = FakeState("0.2", {"forecast": forecast}, now)
+    attributes = {"forecast": forecast}
+    if layout in {"too_deep", "invalid_offset"}:
+        # Valid native rows take precedence over the malformed convenience forecast.
+        attributes["detailedForecast"] = [current]
+    provider_state = FakeState("0.2", attributes, now)
     owner = _coordinator_for_runtime_services(
         entry_data={CONF_AMBER_IMPORT_PRICE: entity}, hass=FakeHass({entity: provider_state}),
     )
@@ -4980,7 +4992,8 @@ def test_refresh_does_not_reuse_plan_with_incomplete_tariff_fingerprint(monkeypa
     async def refresh_twice():
         owner.data = await owner._async_update_data()
         assert owner._last_decision_context.slots[0].import_price == pytest.approx(0.2)
-        assert owner._last_decision_fingerprint is None
+        fingerprint = owner._last_decision_fingerprint
+        assert (fingerprint is not None) == (layout == "nested_list")
 
         # The provider changes a live row without issuing a new State event.
         current["price"] = 0.6
@@ -4988,6 +5001,8 @@ def test_refresh_does_not_reuse_plan_with_incomplete_tariff_fingerprint(monkeypa
         owner.data = await owner._async_update_data()
         assert owner._last_decision_context.slots[0].import_price == pytest.approx(0.6)
         assert owner._refresh_counters["computed"] == 2
+        if layout == "nested_list":
+            assert owner._last_decision_fingerprint != fingerprint
 
     asyncio.run(refresh_twice())
 

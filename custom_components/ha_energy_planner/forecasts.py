@@ -30,7 +30,7 @@ _FORECAST_CONTAINER_KEYS = (
 _MAX_FORECAST_CONTAINER_DEPTH = 4
 # The deepest supported container can hold a row with one mapping of nested
 # fields. Its scalar fields are eight levels below the root attributes.
-_MAX_TARIFF_FIELD_DEPTH = _MAX_FORECAST_CONTAINER_DEPTH + 4
+MAX_TARIFF_FIELD_DEPTH = _MAX_FORECAST_CONTAINER_DEPTH + 4
 _TIME_KEYS = ("valid_at", "datetime", "start_time", "period_start", "from", "time", "date", "nem_time")
 FORECAST_ROW_CONTAINER_KEYS = ("value", "values", "forecast", "data", "prediction")
 FORECAST_HEALTHY_HOURS = 12.0
@@ -197,7 +197,7 @@ def _capture_tariff_value(value: Any, depth: int) -> Any:
         return value
     if value_type not in (dict, list, tuple, datetime):
         value_type = _tariff_value_type(value)
-    if depth == _MAX_TARIFF_FIELD_DEPTH and value_type in (dict, list, tuple):
+    if depth == MAX_TARIFF_FIELD_DEPTH and value_type in (dict, list, tuple):
         return value_type()
     if value_type is dict:
         return {
@@ -239,7 +239,7 @@ def _copy_tariff_mapping(attributes: Mapping[str, Any], depth: int, budget: Tari
 
 
 def _copy_tariff_value(value: Any, depth: int, budget: TariffSnapshotBudget) -> Any:
-    if depth > _MAX_TARIFF_FIELD_DEPTH or not budget.consume(value):
+    if depth > MAX_TARIFF_FIELD_DEPTH or not budget.consume(value):
         raise ValueError("Tariff payload exceeds the cache budget")
     value_type = type(value)
     if value_type is dict:
@@ -252,7 +252,10 @@ def _copy_tariff_value(value: Any, depth: int, budget: TariffSnapshotBudget) -> 
         return tuple(_copy_tariff_value(item, depth + 1, budget) for item in value)
     if value_type is datetime:
         # Capture its current offset independently of the source timezone object.
-        offset = value.utcoffset()
+        try:
+            offset = value.utcoffset()
+        except Exception as error:
+            raise ValueError("Tariff snapshot contains an unusable UTC offset") from error
         return value.replace(tzinfo=None if offset is None else timezone(offset))
     if value is None or value_type in (str, bool, int, float):
         return value
@@ -322,7 +325,7 @@ def _tariff_values_match(
             return bool(current == captured)
         except Exception:  # Provider equality and offset hooks can reject malformed values.
             return False
-    if depth >= _MAX_TARIFF_FIELD_DEPTH:
+    if depth >= MAX_TARIFF_FIELD_DEPTH:
         return True
     if compared is not None:
         pair = (id(current), id(captured))

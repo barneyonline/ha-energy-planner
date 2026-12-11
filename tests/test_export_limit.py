@@ -6,7 +6,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -97,6 +97,13 @@ def amber_price_state(prices=(-0.1, 0.0, 0.2), *, start=None):
         item["duration"] = 30
         item["start_time"] = (datetime.fromisoformat(item["start_time"]) + timedelta(seconds=1)).isoformat()
     state.attributes["detailedForecast"] = items
+    return state
+
+
+def _export_tariff_fixture_state(fixture: dict[str, Any]) -> SimpleNamespace:
+    """Convert the serialized Home Assistant state to the tariff reader's shape."""
+    state = SimpleNamespace(**fixture["state"])
+    state.last_updated = datetime.fromisoformat(state.last_updated)
     return state
 
 
@@ -528,9 +535,31 @@ def test_explicit_cadence_gaps_and_dst():
 def test_export_tariff_rejects_invalid_live_schema(path):
     fixture = json.loads(path.read_text())
     now = datetime.fromisoformat(fixture["now"])
-    state = SimpleNamespace(**fixture["state"])
-    state.last_updated = datetime.fromisoformat(state.last_updated)
+    state = _export_tariff_fixture_state(fixture)
     assert tariff_blocks(state, now, OPTIONS) == (fixture["expected"], fixture["expected_issue"])
+
+
+@pytest.mark.parametrize("timestamp_location", ["issued_at", "unused_forecast"])
+def test_export_preflight_handles_unusable_provider_timezone(timestamp_location):
+    from custom_components.ha_energy_planner.export_limit_policy import ExportTariffCache
+
+    class BrokenOffset(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            raise RuntimeError("Provider UTC offset unavailable")
+
+    state = amber_price_state()
+    bad_timestamp = NOW.replace(tzinfo=BrokenOffset())
+    cache = ExportTariffCache()
+    expected_blocks, expected_issue = cache.blocks(state, NOW, OPTIONS)
+    assert expected_blocks and expected_issue is None
+
+    if timestamp_location == "issued_at":
+        state.attributes["issued_at"] = bad_timestamp
+        assert cache.blocks(state, NOW, OPTIONS) == ([], "export_tariff_stale")
+    else:
+        state.attributes["forecast"] = [{"start_time": bad_timestamp, "value": 0.1}]
+        assert cache.blocks(state, NOW, OPTIONS) == (expected_blocks, None)
+    assert cache._snapshot is None
 
 
 @pytest.mark.parametrize("ignored", ["invalid", "sNaN", None, 0, "-1e999999999999999999999"])
@@ -624,16 +653,12 @@ def test_explicit_invalid_gateway_metadata_blocks_an_unowned_control(setup, iden
 
 @pytest.mark.parametrize("invalid_endpoint", ["implicit_start", "declared_end"])
 def test_export_tariff_outside_utc_range_does_not_abort_input_collection(setup, invalid_endpoint):
-    import json
-    from pathlib import Path
-
     from custom_components.ha_energy_planner.const import CONF_AMBER_IMPORT_PRICE, CONF_PV_FORECAST
     from custom_components.ha_energy_planner.inputs import InputManager
 
     fixture_path = Path(__file__).parent / "fixtures/live_schema/export_tariff_start_utc_out_of_range.json"
     fixture = json.loads(fixture_path.read_text())
-    state = SimpleNamespace(**fixture["state"])
-    state.last_updated = datetime.fromisoformat(state.last_updated)
+    state = _export_tariff_fixture_state(fixture)
     if invalid_endpoint == "declared_end":
         row = state.attributes["forecasts"][0]
         row.update(start_time=NOW.replace(minute=0).isoformat(), end_time=row["start_time"], duration=30)
@@ -2037,29 +2062,52 @@ def test_production_evidence_rejects_gateway_replacement_published_after_plan_cr
     asyncio.run(run())
 
 
+def _export_startup_recovery_owner(setup, monkeypatch, options):
+    """Exercise the real refresh and recovery flow with a fake export context."""
+    from test_coordinator import _coordinator_for_runtime_services
+
+    from custom_components.ha_energy_planner import coordinator as module
+
+    owner = _coordinator_for_runtime_services(
+        entry_data=DATA, options=options, hass=setup.hass, store_data={"production": {"armed": False}},
+    )
+    owner._startup_auto_recovery_authorized = True
+    owner._startup_auto_recovery_validation_active = False
+    owner._tearing_down = False
+    owner.executor._ownership_from_store = lambda: None
+    owner._schedule_next_boundary_refresh = Mock()
+    setup.hass.async_create_task = asyncio.create_task
+    setup.hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro)
+    setup.hass.async_add_executor_job = lambda func, *args: asyncio.to_thread(func, *args)
+    owner._schedule_export_boundary = Mock()
+    owner._schedule_debounced_refresh = Mock()
+    owner._schedule_plan_execution = Mock()
+
+    async def refresh():
+        owner.data = await owner._async_update_data()
+
+    owner.async_refresh = refresh
+    monkeypatch.setattr(module, "InputManager", lambda *args, **kwargs: SimpleNamespace(
+        current_forecast_observations=lambda: {},
+        async_build_context=AsyncMock(side_effect=lambda overrides: context(
+            runtime.evidence(setup.hass, DATA, options, setup.clock["now"]), setup.clock["now"],
+        )),
+        retained_hvac_tariff_slots=lambda ctx: None, thermal_sample=lambda built: {},
+        forecast_training_slots=[], forecast_calibration={}, load_forecast_details={},
+    ))
+    return owner
+
+
 @pytest.mark.parametrize("scenario", [
     "settled", "in_flight", "changed_feedback", "retry_past_grace",
     "retry_past_grace_repeat", "retry_past_grace_tariff_change", "retry_past_grace_external",
 ])
 def test_export_only_startup_validation_and_activation_wait_for_reconciliation(setup, monkeypatch, scenario, request):
-
-    from test_coordinator import _coordinator_for_runtime_services
-
-    from custom_components.ha_energy_planner import coordinator as module
     from custom_components.ha_energy_planner import startup_recovery
 
     async def run():
         opts = {**OPTIONS, CONF_DRY_RUN: False, "ai_enabled": False}
-        owner = _coordinator_for_runtime_services(entry_data=DATA, options=opts, hass=setup.hass)
-        owner.store.data["production"] = {"armed": False}
-        owner._startup_auto_recovery_authorized = True
-        owner._startup_auto_recovery_validation_active = False
-        setup.hass.async_create_task = asyncio.create_task
-        setup.hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro)
-        setup.hass.async_add_executor_job = lambda func, *args: asyncio.to_thread(func, *args)
-        owner._schedule_export_boundary = Mock()
-        owner._schedule_debounced_refresh = Mock()
-        owner._schedule_plan_execution = Mock()
+        owner = _export_startup_recovery_owner(setup, monkeypatch, opts)
         checks = []
         first_flush = asyncio.Event()
         release_first_flush = asyncio.Event()
@@ -2079,18 +2127,6 @@ def test_export_only_startup_validation_and_activation_wait_for_reconciliation(s
 
         owner.store.async_flush = flush
 
-        async def refresh():
-            owner.data = await owner._async_update_data()
-
-        owner.async_refresh = refresh
-        monkeypatch.setattr(module, "InputManager", lambda *args, **kwargs: SimpleNamespace(
-            current_forecast_observations=lambda: {},
-            async_build_context=AsyncMock(side_effect=lambda overrides: context(
-                runtime.evidence(setup.hass, DATA, opts, setup.clock["now"]), setup.clock["now"],
-            )),
-            retained_hvac_tariff_slots=lambda ctx: None, thermal_sample=lambda built: {},
-            forecast_training_slots=[], forecast_calibration={}, load_forecast_details={},
-        ))
         if scenario.startswith("retry_past_grace"):
             fixture = request.getfixturevalue("retry_owner")
             opts[CONF_COMMAND_RATE_LIMIT_SECONDS] = 3600
@@ -2193,6 +2229,94 @@ def test_export_only_startup_validation_and_activation_wait_for_reconciliation(s
         assert owner.data.control_area_health[EXPORT_ASSET]["ready"]
         assert owner.active_control
         assert not setup.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("nested_tariff", "reply_version"), [
+    pytest.param(False, 1, id="direct"),
+    pytest.param(True, 1, id="nested"),
+    pytest.param(True, 2, id="malformed-reply"),
+])
+def test_ai_startup_recovers_when_export_limit_becomes_eligible(setup, monkeypatch, nested_tariff, reply_version):
+    from homeassistant.components import ai_task
+    from homeassistant.core import CoreState
+
+    from custom_components.ha_energy_planner import startup_recovery
+    from custom_components.ha_energy_planner.export_limit_cooldown import MIN_CHANGE_SECONDS
+    from custom_components.ha_energy_planner.sensor import _mode_state, _next_actions_attrs
+
+    async def run():
+        provider = "ai_task.schedule"
+        opts = {
+            **OPTIONS, CONF_DRY_RUN: False, CONF_DECISION_SOURCE: "ai", CONF_AI_PLANNING_PROVIDER: provider,
+        }
+        setup.hass.state = CoreState.running
+        setup.states[provider] = State(provider, "ready")
+        setup.states[ENTITY] = limit_state(0)
+        if nested_tariff:
+            path = Path(__file__).parent / "fixtures/live_schema/export_tariff_nested_supported_depth.json"
+            fixture = json.loads(path.read_text())
+            tariff = _export_tariff_fixture_state(fixture)
+        else:
+            tariff = amber_price_state((0.1, 0.1, 0.1))
+        setup.states["sensor.export_price"] = tariff
+        timing = await setup.control.prepare_cooldown(NOW)
+        identity = runtime.target_identity(setup.hass, ENTITY)
+        assert identity is not None and timing is not None
+        await setup.control.save_timing(identity, {**timing, "confirmed_at": NOW.timestamp()})
+        owner = _export_startup_recovery_owner(setup, monkeypatch, opts)
+        owner.store.data["command_rate_limits"] = deepcopy(setup.store.data["command_rate_limits"])
+        owner.store.data["production"]["startup_auto_recovery"] = {"status": "waiting_for_safe"}
+        generate = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", {
+            "version": reply_version, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
+        }))
+        monkeypatch.setattr(ai_task, "async_generate_data", generate)
+        cooldown_end = NOW + timedelta(seconds=MIN_CHANGE_SECONDS)
+
+        async def wait_for_retry(coordinator, seconds):
+            assert coordinator is owner
+            assert _mode_state(owner) == "recovery"
+            assert not owner.active_control
+            assert not setup.calls
+            if setup.clock["now"] >= cooldown_end:
+                assert reply_version == 2
+                assert owner.ai_planning.status == "ai_invalid_version"
+                # End simulated monitoring after observing the rejected reply.
+                owner._startup_auto_recovery_authorized = False
+                return
+            generate.assert_not_awaited()
+            advance_clock(setup, seconds)
+
+        monkeypatch.setattr(startup_recovery, "_wait_for_load_recovery", wait_for_retry)
+        await owner._async_retry_startup_safe_recovery()
+
+        assert setup.clock["now"] == cooldown_end
+        generate.assert_awaited_once()
+        assert generate.await_args.kwargs["entity_id"] == provider
+        prompt = json.loads(generate.await_args.kwargs["instructions"].splitlines()[-1])
+        assert prompt["allowed_operations"] == {"export_limit": "export"}
+        if reply_version == 1:
+            assert _mode_state(owner) == "active"
+            assert _next_actions_attrs(owner)["ai_schedule_status"] == "ai_accepted"
+            assert owner._ai_plan_current(owner.data)
+        else:
+            assert _mode_state(owner) == "recovery"
+            assert not owner.active_control
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+def test_ai_next_actions_reports_planner_is_disabled(setup, monkeypatch):
+    from custom_components.ha_energy_planner.sensor import _next_actions_attrs
+
+    async def run():
+        opts = {**OPTIONS, CONF_PLANNER_ENABLED: False, CONF_DECISION_SOURCE: "ai"}
+        owner = _export_startup_recovery_owner(setup, monkeypatch, opts)
+        await owner.async_refresh()
+
+        assert _next_actions_attrs(owner)["ai_schedule_status"] == "ai_disabled"
 
     asyncio.run(run())
 

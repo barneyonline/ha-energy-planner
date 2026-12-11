@@ -103,9 +103,10 @@ def confirmed_feedback(state: Any, now: datetime) -> tuple[dict[str, Any], str |
 def aware_time(value: Any) -> datetime | None:
     """Reject ambiguous local timestamps, retaining absolute UTC instants."""
     result = value if isinstance(value, datetime) else _parse_datetime_or_none(value)
-    if result is None or result.tzinfo is None:
+    try:
+        return _utc_forecast_time(result) if result is not None and result.tzinfo is not None else None
+    except Exception:  # noqa: BLE001 - provider timezone hooks can fail during UTC conversion.
         return None
-    return _utc_forecast_time(result)
 
 
 def block_time(value: Any) -> datetime:

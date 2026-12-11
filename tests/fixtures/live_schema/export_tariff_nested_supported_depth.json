@@ -1,0 +1,54 @@
+{
+  "name": "export_tariff_nested_supported_depth",
+  "kind": "export_tariff",
+  "now": "2026-10-01T00:10:00+00:00",
+  "state": {
+    "state": "0.1",
+    "last_updated": "2026-10-01T00:10:00+00:00",
+    "attributes": {
+      "unit_of_measurement": "$/kWh",
+      "detailedForecast": {
+        "data": {
+          "data": {
+            "data": {
+              "data": [
+                {
+                  "value": {
+                    "start_time": "2026-10-01T00:00:01+00:00",
+                    "end_time": "2026-10-01T00:30:00+00:00",
+                    "duration": 30,
+                    "per_kwh": 0.1
+                  }
+                },
+                {
+                  "value": {
+                    "start_time": "2026-10-01T00:30:01+00:00",
+                    "end_time": "2026-10-01T01:00:00+00:00",
+                    "duration": 30,
+                    "per_kwh": 0.1
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "expected": [
+    {
+      "start": "2026-10-01T00:00:00+00:00",
+      "end": "2026-10-01T00:30:00+00:00",
+      "price": 0.1,
+      "watts": null,
+      "confidence": 1.0
+    },
+    {
+      "start": "2026-10-01T00:30:00+00:00",
+      "end": "2026-10-01T01:00:00+00:00",
+      "price": 0.1,
+      "watts": null,
+      "confidence": 1.0
+    }
+  ]
+}
