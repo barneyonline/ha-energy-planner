@@ -103,8 +103,6 @@
       "invalid_unit": "Entity unit is not compatible with this field.",
       "observation_must_differ_from_forecast": "Select a measured power sensor, not the forecast sensor.",
       "forecast_sources_must_differ": "Select a different sensor for the second PV forecast.",
-      "invalid_service_name": "Service name must use domain.service format.",
-      "service_not_found": "Service was not found in Home Assistant.",
       "instance_name_required": "Enter a planner name.",
       "instance_name_in_use": "Choose a unique planner name.",
       "household_actuator_in_use": "This actuator is already controlled by another Energy Planner entry.",

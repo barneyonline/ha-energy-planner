@@ -1741,21 +1741,9 @@ def test_validate_config_accepts_zone_climate_entity() -> None:
     assert CONF_CLIMATE_ZONES not in errors
 
 
-def test_validate_config_rejects_empty_ai_service_parts() -> None:
-    assert (
-        _validate_config(
-            _valid_hass(),
-            _valid_input({CONF_AI_ADVISOR_SERVICE: ".generate_data"}),
-        )[CONF_AI_ADVISOR_SERVICE]
-        == "invalid_service_name"
-    )
-    assert (
-        _validate_config(
-            _valid_hass(),
-            _valid_input({CONF_AI_ADVISOR_SERVICE: "ai_task."}),
-        )[CONF_AI_ADVISOR_SERVICE]
-        == "invalid_service_name"
-    )
+def test_legacy_ai_service_does_not_block_configuration() -> None:
+    data = _valid_input({CONF_AI_ADVISOR_SERVICE: "obsolete.service"})
+    assert _validate_config(_valid_hass(), data) == {}
 
 
 def test_validate_config_rejects_invalid_or_missing_entities() -> None:
@@ -1867,12 +1855,6 @@ def test_options_flow_validates_ev_mapping_with_submitted_keep_on(enable_keep_on
     assert {key: value for key, value in saved.items() if key.startswith("ev_")} == {
         **sensors, **switch
     }
-
-
-@pytest.mark.parametrize("service_name, expected", [("missing_separator", "invalid_service_name"),
-                                                     ("ai_task.missing", "service_not_found")])
-def test_validate_service_rejects_malformed_or_missing_service(service_name: str, expected: str) -> None:
-    assert config_flow_module._validate_service(_valid_hass(), service_name) == expected
 
 
 def test_ev_policy_rejects_invalid_thresholds_and_unfunded_emergency():

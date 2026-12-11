@@ -296,10 +296,6 @@ def build_preflight_report(
             ),
         },
     ]
-    if evidence.safety_gates_bypassed:
-        for check in checks:
-            check["bypassed"] = not bool(check["ok"])
-            check["blocking"] = False
     return {
         "ok": evidence.active_control_ready,
         "active_control_ready": evidence.active_control_ready,

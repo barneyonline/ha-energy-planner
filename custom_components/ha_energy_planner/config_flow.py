@@ -1503,13 +1503,6 @@ def _validate_config(hass: HomeAssistant, user_input: dict[str, Any]) -> dict[st
         CONF_PV_FORECAST_SECONDARY
     ):
         errors[CONF_PV_OBSERVED] = "observation_must_differ_from_forecast"
-    for key in (CONF_AI_ADVISOR_SERVICE,):
-        value = user_input.get(key)
-        if not value:
-            continue
-        service_error = _validate_service(hass, str(value))
-        if service_error:
-            errors[key] = service_error
     for key, expected_domains in _ENTITY_DOMAIN_RULES.items():
         if key in errors:
             continue
@@ -1702,18 +1695,6 @@ _ENTITY_DOMAIN_RULES = {
     CONF_AI_TASK_ENTITY: {"ai_task"},
     CONF_WEATHER: {"weather"},
 }
-
-
-def _validate_service(hass: HomeAssistant, service_name: str) -> str | None:
-    if "." not in service_name:
-        return "invalid_service_name"
-    domain, service = service_name.split(".", 1)
-    if not domain or not service:
-        return "invalid_service_name"
-    has_service = getattr(hass.services, "has_service", None)
-    if callable(has_service) and not has_service(domain, service):
-        return "service_not_found"
-    return None
 
 
 def _validate_entity(hass: HomeAssistant, entity_id: str, expected_domains: set[str]) -> str | None:
