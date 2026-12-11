@@ -439,10 +439,11 @@ class PlannerStore:
         """Persist the conservative active EV grid reservation."""
         await self._async_set_if_changed("ev_grid_reservation", reservation)
 
-    async def async_publish_ev_release(
+    async def async_publish_control_update(
         self, stage: Callable[[], dict[str, Any]], is_current: Callable[[], bool],
+        *, require_durable: bool = False,
     ) -> bool:
-        """Keep restart recovery authoritative until a stopped EV release is admitted."""
+        """Keep the previous durable control state until the staged update is admitted."""
         async with self._save_lock:
             if not is_current():
                 return False
@@ -453,21 +454,30 @@ class PlannerStore:
                 return True
             proposal = to_jsonable(changes)
 
-            def recoverable_release_is_current() -> bool:
-                return is_current() and all(self.data.get(key) is baseline.get(key) for key in changes)
+            def prior_values_are_current() -> bool:
+                return all(self.data.get(key) is baseline.get(key) for key in changes)
 
             await self._store.async_save({**baseline, _PENDING_EV_RELEASE: proposal})
             self._saved_generation = generation
-            if not recoverable_release_is_current():
+            if not is_current() or not prior_values_are_current():
                 return False
             promotion_generation = self._mutation_generation
-            # Keep the runtime reservation and ownership visible while the canonical write is in flight.
+            # Keep the previous control state visible while the canonical write is in flight.
             # If evidence changes or acknowledgement fails, restore the current conservative view.
             admitted = False
             try:
                 recovery = {key: baseline.get(key) for key in changes}
                 await self._store.async_save({**self.data, **proposal, _PENDING_EV_RELEASE_RECOVERY: recovery})
-                admitted = recoverable_release_is_current()
+                if is_current() and prior_values_are_current():
+                    if require_durable:
+                        # This final check authorizes the atomic commit. Later plan
+                        # retirement cannot revoke an already agreed local deadline.
+                        promotion_generation = self._mutation_generation
+                        await self._store.async_save({**self.data, **proposal})
+                        # Any newer ownership mutation supersedes this transaction.
+                        admitted = prior_values_are_current()
+                    else:
+                        admitted = True
             finally:
                 if not admitted:
                     self._mutation_generation += 1
@@ -476,13 +486,16 @@ class PlannerStore:
                     self._saved_generation = recovery_generation
             if not admitted:
                 return False
+            latest = self._mutation_generation == promotion_generation
             self.data.update(proposal)
-            # The next ordinary flush retires the restart fallback after admission.
-            self._saved_generation = promotion_generation
             self._mutation_generation += 1
+            # Legacy EV release hands the journal to the next ordinary flush.
+            self._saved_generation = self._mutation_generation if require_durable and latest else promotion_generation
             if "ownership" in proposal:
                 self._notify_ownership_listeners()
             return True
+
+    async_publish_ev_release = async_publish_control_update
 
     async def async_save_command_rate_limits(self, limits: dict[str, Any]) -> None:
         """Persist command rate-limit timestamps."""
@@ -852,6 +865,8 @@ def _audit_entry(outcome: ActionOutcome | dict[str, Any]) -> dict[str, Any]:
         audit["command_sent"] = entry["command_sent"]
     if isinstance(entry.get("ev_start_dispatched_at"), str):
         audit["ev_start_dispatched_at"] = entry["ev_start_dispatched_at"]
+    if entry.get("decision_source") == "ai":
+        audit["decision_source"] = "ai"
     if issues := outcome_capability_issues(entry):
         audit["capability_issues"] = issues
     if isinstance(entry.get("desired_state"), dict):
@@ -874,6 +889,7 @@ def _same_audit_outcome(previous: object, current: object) -> bool:
     keys = (
         "asset",
         "kind",
+        "decision_source",
         "desired_state",
         "result",
         "reason",

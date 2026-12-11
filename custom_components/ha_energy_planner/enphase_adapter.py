@@ -103,6 +103,11 @@ class EnphaseProfileAdapter:
             # must prevent both the requested command and compensation.
             if (reason := await self.before_dispatch(current_profile)) is not None:
                 return self._result(False, reason, pre_state, current_profile, False)
+            live = self._state(profile_entity)
+            if live is None:
+                return self._result(False, "enphase_profile_entity_unavailable", pre_state, current_profile, False)
+            if live.state != current_profile:
+                return self._result(False, "external_enphase_profile_conflict", pre_state, current_profile, False)
         try:
             await async_call_device_service(self.hass, domain, service, service_data, blocking=True)
         except DeviceTargetUnavailable:

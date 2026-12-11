@@ -350,6 +350,49 @@ class InputManager:
             matched_fingerprint_entity_ids.update(matched_ids)
         return True
 
+    def ai_evidence_deadline(self, context: DecisionContext, targets: dict[str, str]) -> datetime | None:
+        """Bound AI authority by the freshness of evidence used for offered areas."""
+        now = context.created_at
+        deadlines: list[datetime] = []
+        price_age = timedelta(minutes=int(self.options[CONF_PRICE_FRESHNESS_MINUTES]))
+        forecast_age = timedelta(minutes=int(self.options[CONF_FORECAST_FRESHNESS_MINUTES]))
+        if "export_limit" in targets:
+            entity_id = self.entry_data.get(CONF_AMBER_EXPORT_PRICE)
+            if entity_id and (captured := self._tariff_inputs.get(entity_id)) is not None:
+                state, snapshot = captured
+                if state is not None and snapshot is not None:
+                    issued = export_tariff_issued_at(snapshot.attributes, state.last_updated)
+                    if issued is not None:
+                        deadlines.append(issued + price_age)
+        if set(targets) - {"export_limit"}:
+            for key in (CONF_AMBER_IMPORT_PRICE, CONF_AMBER_EXPORT_PRICE):
+                entity_id = self.entry_data.get(key)
+                if entity_id and (captured := self._tariff_inputs.get(entity_id)) and captured[0] is not None:
+                    deadlines.append(captured[0].last_updated + price_age)
+            for key in (CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY, CONF_HOUSEHOLD_LOAD):
+                if (state := self._state(self.entry_data.get(key))) is not None and self._valid_state(state):
+                    # Timestamped PV can remain usable through its own forecast coverage.
+                    # Optional stale sources and sources already replaced by fallback are independent.
+                    deadline = state.last_updated + forecast_age
+                    if deadline >= now:
+                        deadlines.append(deadline)
+            if self.load_forecast_details.get("fallback_applied"):
+                if (remaining := self.load_forecast_details.get("fallback_remaining_seconds")) is not None:
+                    deadlines.append(now + timedelta(seconds=remaining))
+        if {"heat", "cool"} & targets.keys():
+            if (expires := context.weather_evidence.get("grace_expires_at")):
+                if (weather_deadline := dt_util.parse_datetime(str(expires))) is not None and weather_deadline.tzinfo:
+                    deadlines.append(weather_deadline)
+        return min(deadlines, default=None)
+
+    def sampled_household_power_kw(self) -> float | None:
+        """Return the same raw load sample used to build this refresh."""
+        state = self._state(self.entry_data.get(CONF_HOUSEHOLD_LOAD))
+        if not self._valid_state(state):
+            return None
+        unit = _attribute_value(state.attributes or {}, "unit_of_measurement", "unit")
+        return normalize_power_kw(state.state, str(unit or ""))
+
     def _tariff_update_times_agree(
         self, snapshot: _TariffInput, previous: datetime, current: datetime, *, now: datetime,
     ) -> bool:

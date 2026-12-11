@@ -1,0 +1,33 @@
+# AI decision mode
+
+Select **AI** under **Decision source** and choose an **AI planning provider** in the integration settings. The provider is a Home Assistant AI Task entity. Deterministic planning is the default, including on upgrade. **Explain** remains an independent, on-demand feature with its own provider setting.
+
+In Review, the calendar shows the proposed schedule and Next actions shows whether it passed validation. Automatic uses the existing area controls and arming workflow. Changing the decision source or selected provider keeps approval for the current equipment and retires the old plan. New actions wait for a valid schedule from the selected source.
+
+## What the provider receives
+
+Energy Planner sends the selected provider the relevant tariff, solar, load, and weather forecast intervals, and the readings and targets needed by enabled devices. Climate planning uses derived comfort state and generic zone information. Vehicle and device labels are generic. Entity names, names of people, locations, credentials, and raw history stay local. Scheduled requests use Home Assistant's AI Task helper directly so raw prompts stay off the service-call event bus. A remotely hosted provider may process the request outside Home Assistant and apply its own logging policy.
+
+With steady inputs, the default request interval is fifteen minutes. A material input change or **Replan** can request an earlier call after the five-minute minimum. Both intervals are configurable. The integration sends one request at a time and combines changes while a request runs. Turning planning off or losing every usable control area stops new background requests.
+
+The selected AI Task entity must support structured data generation. Each request is limited to 192 KiB of encoded instructions and the configured AI timeout, which defaults to 20 seconds. A response can contain up to 32 actions and one supported rationale, or explicitly report no action. Actions use timezone-aware start and end times within the available forecast horizon. Windows for the same device cannot overlap. The provider can request EV charging, heating or cooling with a target in Celsius, the configured battery arbitrage profile, and zero or unrestricted export. Local limits can further restrict each setting.
+
+## When a schedule can operate equipment
+
+The model selects supported EV, climate, Enphase Profile, and Export Limit actions and their windows. Energy Planner independently prices the proposal, projects combined demand, checks its constraints, and rechecks live evidence before dispatch. Supported Enphase Export Limit settings and tariff rules still apply. A proposal with an invalid action or conflict is rejected as a whole.
+
+Each window needs enough time for its equipment hold and release. Export Limit also reserves time for gateway confirmation and the configured cooldown. Removing an export cap requires sufficient forecast evidence to verify the unrestricted flow. Whole-site cost is unavailable when an active battery profile's behavior cannot be modeled.
+
+A valid schedule can issue a due action during a routine pending refresh. An input change that supersedes the schedule, a rejected response, a failed provider, or schedule expiry suspends new discretionary actions. A fresh validated AI schedule resumes Automatic when the existing approval and live checks still permit it. After restart, new discretionary actions require a fresh plan and the normal startup gates.
+
+Stops, releases, and restoration for equipment under Planner control have a local deadline committed before dispatch. They remain available when the model is unavailable. A new schedule can extend a verified window with the same device settings. A no-action result cancels queued actions and leaves committed closeout work in place. Manual overrides and equipment protections retain priority.
+
+Next actions and diagnostics show the decision source, schedule status, a bounded rationale, and projected EV readiness and climate comfort where evidence is available. The calendar distinguishes planned windows from confirmed activity.
+
+See the [offline comparison with deterministic planning](ai-decision-comparison.md) for the projected cost, comfort, EV readiness and action counts across four fixture scenarios.
+
+## Troubleshooting Review and Recovery
+
+- If Next actions shows an unavailable provider or an invalid response, verify that the selected AI planning provider is available in Home Assistant and supports structured AI Task generation. Restore or replace the provider and use **Replan** in Review. The minimum request interval still applies. An accepted no-action result means the provider supplied a valid empty schedule.
+- After changing the source or provider, check the selected decision source and schedule authority in Next actions. Wait for a newly accepted schedule from the selected source before judging the calendar or expecting Automatic to issue a new action. If authority expires repeatedly, inspect the input health and forecast coverage for stale or missing readings.
+- If Automatic stays in Review or Recovery after a valid schedule arrives, check the **Mode** and **Recovery** sensors for the current blocking input, ownership recovery, or production approval. Follow the regular arming workflow if approval is required. If Recovery reports an unconfirmed closeout, check the device's actual state and the configured feedback entity before handing it back to Automatic.

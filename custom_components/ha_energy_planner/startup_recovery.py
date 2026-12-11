@@ -15,6 +15,7 @@ from homeassistant.util import dt as dt_util
 
 from .climate_inputs import hvac_feedback_is_observed
 from .const import (
+    CONF_DECISION_SOURCE,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
     CONF_ENPHASE_PROFILE,
@@ -781,6 +782,8 @@ async def _async_reactivate_after_startup_recovery(
         return False, "startup_recovery_cancelled"
     report = build_preflight_report(self.hass, self)
     final_ready, reason = _startup_auto_recovery_validation_ready(report, self.entry_data)
+    if not _startup_ai_schedule_current(self):
+        return False, "validation_ai_schedule_unavailable"
     if not final_ready or not report.get("safe_to_activate_now"):
         return False, reason if not final_ready else "final_preflight_failed"
 
@@ -810,6 +813,8 @@ async def _async_reactivate_after_startup_recovery(
 
     final_report = build_preflight_report(self.hass, self)
     final_ready, reason = _startup_auto_recovery_validation_ready(final_report, self.entry_data)
+    if not _startup_ai_schedule_current(self):
+        final_ready, reason = False, "validation_ai_schedule_unavailable"
     if not final_ready or not final_report.get("active_control_ready"):
         await self.async_disarm_production_control("startup_auto_recovery_replan_unsafe")
         try:
@@ -846,6 +851,9 @@ async def _async_run_startup_auto_recovery_validation(self: EnergyPlannerCoordin
         # plan instead of returning after the coordinator debounce accepts
         # a refresh request.
         await self.async_refresh()
+        if (runtime := self.__dict__.get("ai_planning")) is not None and await runtime.async_wait_for_response():
+            self._mark_forced_refresh("startup_ai_schedule_validation")
+            await self.async_refresh()
     except Exception:  # noqa: BLE001 - one failed validation resets the sequence.
         _LOGGER.exception("Startup automatic-control validation refresh failed")
         return False, "validation_refresh_failed"
@@ -857,9 +865,19 @@ async def _async_run_startup_auto_recovery_validation(self: EnergyPlannerCoordin
         return False, "validation_plan_not_committed"
     if validation.get("safe") is not True or validation.get("violations"):
         return False, "validation_plan_unsafe"
+    if not _startup_ai_schedule_current(self):
+        return False, "validation_ai_schedule_unavailable"
     report = build_preflight_report(self.hass, self)
     ready, reason = _startup_auto_recovery_validation_ready(report, self.entry_data)
     return (True, "validation_succeeded") if ready else (False, reason)
+
+
+def _startup_ai_schedule_current(coordinator: EnergyPlannerCoordinator) -> bool:
+    """Require the validated decision to retain authority throughout startup."""
+    if getattr(coordinator, "options", {}).get(CONF_DECISION_SOURCE) != "ai":
+        return True
+    plan = getattr(coordinator, "data", None)
+    return plan is not None and coordinator._ai_plan_current(plan)
 
 
 def _record_startup_auto_recovery_validation_candidate(

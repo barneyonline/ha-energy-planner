@@ -58,6 +58,7 @@ from .plan_presentation import (
     bounded_json,
     built_in_load_forecast_attrs,
     decision_data_quality_attrs,
+    decision_source_attrs,
     display_state,
     export_limit_status,
     latest_forecast_snapshot,
@@ -193,6 +194,11 @@ class NextActionsSensor(PlannerSensor):
         "load_forecast",
         "actions",
         "ai_explanation",
+        "decision_source",
+        "ai_schedule_status",
+        "ai_schedule_rationale",
+        "ai_schedule_valid_until",
+        "ai_schedule_refresh_pending",
         "export_limit",
         "climate_capability",
         "weather_forecast",
@@ -808,6 +814,7 @@ def _next_actions_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]
         "action_count": len(enabled_actions),
         "actions": actions,
         "ai_explanation": _ai_advice_attrs(coordinator),
+        **decision_source_attrs(plan, coordinator),
     })
     if coordinator.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY):
         result["export_limit"] = export_limit_status(coordinator)

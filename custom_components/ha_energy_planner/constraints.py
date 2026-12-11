@@ -83,11 +83,16 @@ class ConstraintValidator:
     def _evaluate_grid_limits(self, context: DecisionContext) -> list[ConstraintViolation]:
         violations: list[ConstraintViolation] = []
         import_limit_kw = float(self.options[CONF_GRID_IMPORT_LIMIT_KW])
+        ev_evidence = getattr(context, "ev_evidence", {})
+        import_limit_kw = min(import_limit_kw, float(ev_evidence.get("ai_grid_limit_kw", import_limit_kw)))
+        other_ev_kw = float(ev_evidence.get("ai_other_ev_kw", 0))
         export_limit_kw = float(self.options[CONF_GRID_EXPORT_LIMIT_KW])
         import_exceeded = False
         export_exceeded = False
         for slot in context.slots:
             import_kw, export_kw = _projected_grid_flows_kw(slot)
+            if import_kw is not None and other_ev_kw:
+                import_kw += other_ev_kw
             if not import_exceeded and import_kw is not None and import_kw > import_limit_kw:
                 violations.append(
                     _violation(
@@ -567,4 +572,9 @@ def _projected_grid_flows_kw(slot: Any) -> tuple[float | None, float | None]:
         - float(lower_pv_kw if lower_pv_kw is not None else expected_pv_kw)
     )
     expected_net_kw = float(expected_load_kw) + flexible_load_kw - float(expected_pv_kw)
-    return max(conservative_import_kw, 0.0), max(-expected_net_kw, 0.0)
+    # Planned battery behavior improves the estimate. It cannot be required to
+    # absorb surplus or offset demand for admitting another device acquisition.
+    export_kw = max(-expected_net_kw, 0.0)
+    if (confirmed_cap := getattr(slot, "confirmed_export_cap_kw", None)) is not None:
+        export_kw = min(export_kw, confirmed_cap)
+    return max(conservative_import_kw, 0.0), export_kw

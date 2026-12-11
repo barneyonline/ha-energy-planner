@@ -8,7 +8,7 @@
 
 ### ✨ New features
 
-- None
+- Added an opt-in AI decision source that proposes a joint energy schedule through Home Assistant AI Task.
 
 ### 🐛 Bug fixes
 

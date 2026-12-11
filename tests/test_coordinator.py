@@ -5627,6 +5627,7 @@ def test_update_data_locked_records_dry_run_comparison(
     monkeypatch: object, mapped_power: bool, cycle_entity: str | None,
 ) -> None:
     now = datetime(2026, 6, 27, tzinfo=UTC)
+    capture_load = Mock(return_value=1.0)
     context = SimpleNamespace(
         created_at=now,
         plan_id="plan-dry",
@@ -5705,6 +5706,7 @@ def test_update_data_locked_records_dry_run_comparison(
             thermal_sample=lambda built_context: {},
             forecast_training_slots=[],
             forecast_calibration={},
+            sampled_household_power_kw=capture_load,
         ),
     )
     monkeypatch.setattr(
@@ -5800,6 +5802,107 @@ def test_update_data_locked_records_dry_run_comparison(
     active_result = asyncio.run(refresh_and_train())
     assert active_result.status != "unsafe"
     assert active_result.mode == PlannerMode.ACTIVE_DEGRADED
+
+    if mapped_power or cycle_entity != "climate.daikin":
+        return
+
+    from custom_components.ha_energy_planner.ai_schedule import Schedule, ScheduleError
+
+    # Drive the normal refresh and Store publication path for each provider
+    # state. Keep device services outside this test.
+    context.export_limit = {}
+    context.ev_vehicle_id = None
+    context.ev_session_generation = None
+    context.current_battery_soc_percent = 64
+    context.current_enphase_profile = "Self Consumption"
+    context.forecast_confidence = 1.0
+    context.forecast_confidence_by_source = {}
+    coordinator.executor._ownership_from_store = lambda: None
+    coordinator.executor.ai_grid_capacity = lambda: (0.0, 0.0, 10.0)
+    coordinator._schedule_next_boundary_refresh = lambda **_: None
+    coordinator.entry.options.update({
+        "planner_enabled": True, "dry_run": True, "decision_source": "ai",
+        "ai_planning_provider": "ai_task.test", "enphase_control_enabled": True,
+    })
+    response = SimpleNamespace(revision=3, schedule=Schedule((), "no_opportunity"), expires=now + timedelta(hours=1))
+    runtime = SimpleNamespace(
+        pending=True, status="ai_waiting", provider="ai_task.test", decision=None,
+        reject=Mock(), accepted=Mock(), reset=Mock(),
+        valid=lambda revision, _, **__: runtime.decision is not None and runtime.decision.revision == revision,
+        consider=lambda *_, **__: runtime.decision,
+    )
+    coordinator.__dict__["ai_planning"] = runtime
+    available = False
+    targets = {"charge_ev": "vehicle"}
+    monkeypatch.setattr(coordinator_module, "provider_available", lambda *_: available)
+    monkeypatch.setattr(coordinator_module, "permitted_targets", lambda *_: targets)
+    monkeypatch.setattr(coordinator_module, "ev_power_kw", lambda *_: 7.0)
+    FakeConstraintValidator.violations = []
+    FakePlanner.mode = PlannerMode.DRY_RUN
+    fault = None
+    superseded = False
+
+    def ai_projection(planner, built_context, schedule, *, status, revision=None, **kwargs):
+        if schedule is not None and fault is not None:
+            if superseded:
+                runtime.decision = None
+            raise fault
+        plan = _plan(built_context.plan_id)
+        plan.mode = PlannerMode.DRY_RUN
+        plan.created_at = built_context.created_at
+        plan.decision_audit.update(source="ai", ai_status=status, ai_revision=revision)
+        return plan, built_context
+
+    monkeypatch.setattr("custom_components.ha_energy_planner.coordinator.project_ai_schedule", ai_projection)
+    unavailable = asyncio.run(refresh_and_train())
+    assert unavailable.decision_audit["ai_revision"] is None
+    runtime.reset.assert_called_once_with("ai_provider_unavailable")
+    assert context.ev_evidence["ai_load_at_capture_kw"] == 1.0
+    assert context.ev_evidence["ai_grid_limit_kw"] == 10.0
+    assert context.ev_evidence["ai_soc_per_kwh"] > 0
+
+    available = True
+    pending = asyncio.run(refresh_and_train())
+    assert pending.decision_audit["ai_status"] == "ai_pending"
+    assert pending.decision_audit["ai_refresh_pending"] is True
+
+    runtime.pending = False
+    runtime.status = "ai_response_ready"
+    runtime.decision = response
+    accepted = asyncio.run(refresh_and_train())
+    assert accepted.decision_audit["ai_revision"] == 3
+    assert accepted.decision_audit["ai_valid_until"] == response.expires.isoformat()
+    runtime.accepted.assert_called_once_with(3)
+
+    for problem, reason in ((ScheduleError("ai_bad_action"), "ai_bad_action"), (OSError(), "ai_projection_failed")):
+        fault = problem
+        rejected = asyncio.run(refresh_and_train())
+        assert rejected.decision_audit["ai_status"] == reason
+        assert rejected.decision_audit["ai_revision"] is None
+        runtime.reject.assert_called_with(reason)
+
+    superseded = True
+    runtime.reject.reset_mock()
+    asyncio.run(refresh_and_train())
+    runtime.reject.assert_not_called()
+
+    # Without an eligible area or optional source evidence, no EV metrics
+    # should be supplied to an AI request.
+    targets = {}
+    capture_load = None
+    del coordinator.executor.ai_grid_capacity
+    context.ev_evidence = {}
+    runtime.consider = Mock(return_value=None)
+    no_targets = asyncio.run(refresh_and_train())
+    assert no_targets.decision_audit["ai_revision"] is None
+    runtime.consider.assert_called_once()
+    assert runtime.consider.call_args.args[3] == {}
+    sampled = runtime.consider.call_args.args[1].ev_evidence
+    assert {"ai_soc_per_kwh", "ai_load_at_capture_kw", "ai_grid_limit_kw"}.isdisjoint(sampled)
+
+    coordinator.entry.options["decision_source"] = "deterministic"
+    asyncio.run(refresh_and_train())
+    runtime.reset.assert_called_with("ai_disabled")
 
 
 def test_snapshot_actions_are_bounded_and_auditable() -> None:
@@ -14551,3 +14654,338 @@ def test_calendar_feedback_uses_newest_plan_while_commit_flush_is_pending(monkey
         assert coordinator.data is (None if first_plan else previous)
 
     asyncio.run(run())
+
+
+def test_ai_effective_control_requires_a_current_published_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _coordinator_for_runtime_services(
+        options={"decision_source": "ai", CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False},
+        store_data={"production": {"armed": True}},
+    )
+    preflight = Mock(return_value={"active_control_ready": True})
+    monkeypatch.setattr(coordinator_module, "build_preflight_report", preflight)
+    assert not owner.effective_control
+    owner.data = _plan("obsolete")
+    assert not owner.effective_control
+    preflight.assert_not_called()
+
+
+def test_ai_state_listener_rebinds_and_reacts_to_provider_availability(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider_id = "ai_task.schedule"
+    watched = []
+    monkeypatch.setattr(coordinator_module, "async_call_later", lambda *_: lambda: None)
+    monkeypatch.setattr(coordinator_module, "async_track_state_change_event", lambda _, ids, callback: (
+        watched.append((ids, callback)) or (lambda: None)
+    ))
+    owner = _coordinator_for_runtime_services(
+        entry_data={CONF_HOUSEHOLD_LOAD: "sensor.house", "daikin_power_entity": "sensor.climate_power"},
+        options={"decision_source": "ai", "ai_planning_provider": provider_id},
+    )
+    old = owner.ai_planning
+    old.stop()
+    owner._schedule_debounced_refresh = Mock()
+    owner.async_start_listeners()
+    assert owner.ai_planning is not old
+    ids, listener = next((ids, listener) for ids, listener in watched if provider_id in ids)
+    assert {provider_id, "sensor.house", "sensor.climate_power"} <= set(ids)
+    listener(FakeEvent(provider_id, "unknown", "idle"))
+    owner._schedule_debounced_refresh.assert_not_called()
+    listener(FakeEvent(provider_id, "idle", "unavailable"))
+    assert owner.ai_planning.status == "ai_provider_unavailable"
+    listener(FakeEvent(provider_id, "unavailable", "idle"))
+    assert owner._schedule_debounced_refresh.call_count == 2
+    owner._schedule_debounced_refresh.assert_called_with("ai_provider_availability", debounce_seconds=0)
+
+
+def test_ai_material_change_checks_the_last_admitted_load_anchor(monkeypatch: pytest.MonkeyPatch) -> None:
+    callbacks = []
+    monkeypatch.setattr(coordinator_module, "async_call_later", lambda *_: lambda: None)
+    monkeypatch.setattr(coordinator_module, "async_track_state_change_event", lambda _, ids, callback: (
+        callbacks.append(callback) or (lambda: None)
+    ))
+    owner = _coordinator_for_runtime_services(
+        entry_data={CONF_HOUSEHOLD_LOAD: "sensor.house"},
+        options={"decision_source": "ai", "material_change_threshold_percent": 10},
+    )
+    owner._schedule_debounced_refresh = Mock()
+    owner._ai_material_values = {"sensor.house": 100.0}
+    owner.async_start_listeners()
+    callbacks[-1](FakeEvent("sensor.house", "104", "108"))
+    owner._schedule_debounced_refresh.assert_not_called()
+    callbacks[-1](FakeEvent("sensor.house", "108", "112"))
+    owner._schedule_debounced_refresh.assert_called_once_with("state_change")
+    assert "sensor.house" not in owner._ai_material_values
+
+
+def test_ai_refresh_callbacks_invalidate_only_when_evidence_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _coordinator_for_runtime_services(options={"decision_source": "ai"})
+    owner._tearing_down = False
+    runtime = owner.ai_planning
+    observed = []
+    monkeypatch.setattr(coordinator_module, "async_call_later", lambda _, delay, cb: (
+        observed.append((delay, cb)) or (lambda: None)
+    ))
+    generation = owner._refresh_generation
+    runtime.status = "ai_response_ready"
+    owner._ai_result_ready()
+    assert owner._refresh_generation == generation
+    assert owner._force_next_refresh
+    assert observed[-1][0] == 0
+    runtime.status = "ai_provider_failed"
+    owner._ai_result_ready()
+    assert owner._refresh_generation == generation + 1
+
+    owner._startup_auto_recovery_validation_active = True
+    owner._ai_result_ready()
+    assert owner._refresh_generation == generation + 1
+    owner._startup_auto_recovery_validation_active = False
+    owner._schedule_debounced_refresh("state_change")
+    assert runtime.status == "ai_inputs_changed"
+    asyncio.run(owner.async_request_replan())
+    assert owner._refresh_generation == generation + 2
+    assert owner._pending_refresh_trigger == "manual_replan"
+    assert owner.refresh_requested == 1
+    owner._schedule_debounced_refresh("interval_boundary", invalidate=False)
+    assert owner._refresh_generation == generation + 2
+
+
+@pytest.mark.parametrize("context_available", [False, True])
+def test_ai_owned_end_timer_closes_control_without_refresh(
+    monkeypatch: pytest.MonkeyPatch, context_available: bool,
+) -> None:
+    async def run() -> None:
+        from test_executor import _context
+
+        now = datetime(2026, 11, 4, 8, tzinfo=UTC)
+        deadline = now + timedelta(seconds=4)
+        clock = [now]
+        monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: clock[0])
+        timers = []
+        monkeypatch.setattr(coordinator_module, "async_call_later", lambda _, delay, cb: (
+            timers.append((delay, cb)) or (lambda: None)
+        ))
+        close = AsyncMock()
+        monkeypatch.setattr(coordinator_module, "async_finish_ends", close)
+        owner = _coordinator_for_runtime_services(
+            options={"decision_source": "ai"},
+            store_data={"ownership": {"ai_control_ends": {"ev": {"end": deadline.isoformat()}}}},
+        )
+        owner._tearing_down = False
+        owner._schedule_debounced_refresh = Mock()
+        owner.async_update_listeners = Mock()
+        owner._async_reconcile_vehicle_ownership = AsyncMock()
+        owner._listener_tasks = set()
+        owner.hass.async_create_task = asyncio.create_task
+        owner._last_decision_context = _context(now) if context_available else None
+        owner._schedule_next_boundary_refresh()
+        assert timers[-1][0] == 4
+        clock[0] = deadline
+        timers[-1][1](deadline)
+        await asyncio.gather(*owner._listener_tasks)
+        owner._schedule_debounced_refresh.assert_called_once_with(
+            "interval_boundary", debounce_seconds=0, invalidate=False,
+        )
+        closed_context = close.await_args.args[2]
+        if context_available:
+            assert closed_context.active_overrides == owner.overrides
+        else:
+            assert closed_context is None
+        owner._tearing_down = True
+        await owner._async_close_due_ai_controls()
+        close.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_ai_provider_wake_and_future_action_can_precede_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 11, 4, 8, tzinfo=UTC)
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    delays = []
+    monkeypatch.setattr(coordinator_module, "async_call_later", lambda _, delay, cb: (
+        delays.append(delay) or (lambda: None)
+    ))
+    owner = _coordinator_for_runtime_services(options={"decision_source": "ai"})
+    wake = Mock(return_value=now + timedelta(seconds=12))
+    owner.ai_planning = SimpleNamespace(wake_at=wake)
+    owner._schedule_next_boundary_refresh()
+    plan = _plan("upcoming")
+    plan.decision_audit = {"source": "ai"}
+    plan.actions = [replace(
+        _coordinated_action(plan, "start", ActionAsset.EV, ActionKind.EV_SCHEDULE),
+        execute_not_before=now + timedelta(seconds=6),
+    )]
+    wake.return_value = None
+    owner._schedule_next_boundary_refresh(plan=plan)
+    assert delays == [12.0, 6.0]
+
+
+@pytest.mark.parametrize("provider_in_flight", [False, True])
+def test_ai_shutdown_detaches_provider_wait_from_device_drain(provider_in_flight: bool) -> None:
+    from custom_components.ha_energy_planner import task_lifecycle
+
+    async def run() -> None:
+        owner = _coordinator_for_runtime_services(options={"decision_source": "ai"})
+        owner.hass.async_create_task = asyncio.create_task
+        owner._listener_tasks = set()
+        provider_task = None
+        runtime = owner.ai_planning
+        if provider_in_flight:
+            provider_task = asyncio.create_task(asyncio.Event().wait())
+            runtime._task = provider_task
+            owner._listener_tasks.add(provider_task)
+        task_lifecycle._begin_shutdown(owner)
+        assert runtime.closed
+        assert runtime.status == "ai_disabled"
+        assert not owner._listener_tasks
+        if provider_task is not None:
+            with pytest.raises(asyncio.CancelledError):
+                await provider_task
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("retired_after_arm", [False, True])
+def test_ai_startup_refuses_missing_or_retired_schedule(
+    monkeypatch: pytest.MonkeyPatch, retired_after_arm: bool,
+) -> None:
+    owner = _startup_recovery_test_coordinator()
+    owner.entry.options["decision_source"] = "ai"
+    owner.data = _plan("startup")
+    owner._ai_plan_current = Mock(side_effect=[True, False] if retired_after_arm else [False])
+    owner.async_restore_safe_state = AsyncMock(return_value=SimpleNamespace(result=OutcomeResult.RESTORED))
+    owner._async_compensate_ev_auto_start = AsyncMock()
+    owner.async_arm_production_control = AsyncMock()
+    owner.async_disarm_production_control = AsyncMock()
+    owner._async_refresh_with_export_preflight = AsyncMock()
+    monkeypatch.setattr(startup_recovery_module, "build_preflight_report", lambda *_: _startup_recovery_report(owner))
+    assert asyncio.run(owner._async_reactivate_after_startup_recovery(3)) == (
+        False, "validation_ai_schedule_unavailable",
+    )
+    if retired_after_arm:
+        owner.async_arm_production_control.assert_awaited_once()
+        owner.async_disarm_production_control.assert_awaited_once_with("startup_auto_recovery_replan_unsafe")
+        assert owner.async_restore_safe_state.await_count == 2
+    else:
+        owner.async_arm_production_control.assert_not_awaited()
+
+
+def test_ai_startup_waits_for_provider_then_validates_a_second_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _startup_recovery_test_coordinator()
+    wait = AsyncMock(return_value=True)
+    owner.ai_planning = SimpleNamespace(async_wait_for_response=wait)
+    refresh_reasons = []
+
+    async def refresh() -> None:
+        assert owner._startup_auto_recovery_validation_active
+        refresh_reasons.append(owner._pending_refresh_trigger)
+        owner._last_startup_auto_recovery_validation = {"committed": True, "safe": True}
+
+    owner.async_refresh = refresh
+    monkeypatch.setattr(startup_recovery_module, "build_preflight_report", lambda *_: _startup_recovery_report(owner))
+    assert asyncio.run(owner._async_run_startup_auto_recovery_validation()) == (True, "validation_succeeded")
+    wait.assert_awaited_once()
+    assert refresh_reasons == ["startup_auto_recovery_validation", "startup_ai_schedule_validation"]
+
+
+@pytest.mark.parametrize("has_subscription", [False, True])
+def test_ai_options_switch_closes_inherited_control_and_refreshes_inputs(
+    monkeypatch: pytest.MonkeyPatch, has_subscription: bool,
+) -> None:
+    owner = _coordinator_for_runtime_services(
+        options={CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False}, store_data={"production": {"armed": True}},
+    )
+    owner._last_decision_context = None
+    owner._schedule_export_retry = Mock()
+    reserve = AsyncMock()
+    close = AsyncMock()
+    monkeypatch.setattr(coordinator_module, "async_schedule_inherited_release", reserve)
+    monkeypatch.setattr(coordinator_module, "async_finish_ends", close)
+    if has_subscription:
+        owner._refresh_input_subscription = Mock()
+    owner.entry.options.update(decision_source="ai", ai_planning_provider="ai_task.schedule")
+    asyncio.run(owner.async_handle_options_update())
+    assert reserve.await_args.args[0] is owner.executor
+    assert close.await_args.args[0] is owner.executor
+    assert owner.store.data["production"]["armed"] is True
+    assert owner.refresh_requested == 1
+    if has_subscription:
+        owner._refresh_input_subscription.assert_called_once_with()
+
+
+def test_ai_selection_change_detected_before_lock_still_requests_replan() -> None:
+    async def run() -> None:
+        owner = _coordinator_for_runtime_services(options={"decision_source": "deterministic"})
+        owner.entry.options.update(decision_source="ai", ai_planning_provider="ai_task.schedule")
+        owner.async_request_replan = AsyncMock()
+        async with owner._options_update_lock:
+            changed = asyncio.create_task(owner.async_handle_options_update())
+            await asyncio.sleep(0)
+            assert owner._refresh_generation == 1
+            owner._last_handled_options = dict(owner.entry.options)
+        await changed
+        owner.async_request_replan.assert_awaited_once_with()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_ai_export_action_becomes_retry_authority_only_after_plan_commit(save_fails: bool) -> None:
+    owner = _coordinator_for_runtime_services(options={"decision_source": "ai"})
+    owner._ai_plan_current = Mock(return_value=True)
+    owner.ai_planning = SimpleNamespace(accepted=Mock(), reject=Mock())
+    owner._schedule_next_boundary_refresh = Mock()
+    plan = _plan("export")
+    plan.decision_audit = {"source": "ai", "ai_revision": 2}
+    plan.actions = [_coordinated_action(plan, "export", ActionAsset.ENPHASE_EXPORT_LIMIT, ActionKind.SET_EXPORT_LIMIT)]
+
+    async def commit() -> EnergyPlan | None:
+        return await owner._async_commit_plan_if_current(0, plan, object(), owner.options, execute=False)
+
+    if save_fails:
+        owner.store.async_publish_plan = AsyncMock(side_effect=OSError("write failed"))
+        with pytest.raises(OSError, match="write failed"):
+            asyncio.run(commit())
+        owner.ai_planning.reject.assert_called_once_with("ai_plan_save_failed")
+        owner.ai_planning.accepted.assert_not_called()
+        assert getattr(owner, "_ai_export_admission", None) is None
+    else:
+        assert asyncio.run(commit()) is plan
+        owner.ai_planning.accepted.assert_called_once_with(2)
+        assert owner._ai_export_admission.plan is plan
+
+
+@pytest.mark.parametrize("has_context", [False, True])
+def test_ai_execution_rechecks_owned_end_and_reschedules_after_evaluation(
+    monkeypatch: pytest.MonkeyPatch, has_context: bool,
+) -> None:
+    from test_executor import _context
+
+    plan = _plan("local-closeout")
+    context = _context(plan.created_at) if has_context else None
+    owner = _coordinator_for_runtime_services(
+        store_data={"ownership": {"ai_control_ends": {"ev": {"end": plan.created_at.isoformat()}}}},
+    )
+    owner._schedule_next_boundary_refresh = Mock()
+    owner._schedule_export_retry = Mock()
+    close = AsyncMock()
+    monkeypatch.setattr(coordinator_module, "async_finish_ends", close)
+    result = asyncio.run(owner._async_execute_plan_if_current(0, plan, context, owner.options))
+    assert result is True
+    close.assert_awaited_once()
+    assert (close.await_args.args[2] is not None) is has_context
+    owner._schedule_next_boundary_refresh.assert_called_once_with(plan=plan)
+
+
+def test_ai_tariff_fingerprint_accepts_a_new_report_with_same_payload() -> None:
+    now = datetime(2026, 11, 4, 8, tzinfo=UTC)
+    tariff = "sensor.tariff"
+    hass = FakeHass({tariff: FakeState("0.20", {}, last_updated=now)})
+    fingerprints = {}
+    options = {"decision_source": "ai"}
+    _decision_input_fingerprint(
+        hass, {CONF_AMBER_IMPORT_PRICE: tariff}, options, [], now=now,
+        tariff_fingerprints=fingerprints, include_time_bucket=False,
+    )
+    hass.states.values[tariff] = FakeState("0.20", {}, last_updated=now + timedelta(seconds=1))
+    assert coordinator_module._tariff_fingerprints_current(
+        hass, fingerprints, now=now + timedelta(seconds=1), options=options, export_entity=None,
+    )

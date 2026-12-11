@@ -14,10 +14,12 @@ import pytest
 from custom_components.ha_energy_planner import calendar as calendar_module
 from custom_components.ha_energy_planner.calendar import EnergyPlannerCalendar
 from custom_components.ha_energy_planner.const import (
+    AI_END,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_DAIKIN_CLIMATE,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
+    CONF_ENPHASE_PROFILE,
     CONF_EV_CHARGING,
     CONF_EV_CONTROL_ENABLED,
 )
@@ -511,6 +513,112 @@ def test_ev_calendar_includes_factual_readiness_and_physical_power():
     description = calendar_module._ev_charging_events(action, 5)[0].description
     assert "not established" in description
     assert "Wait: no schedule validated" in description
+
+
+def test_owned_ai_ev_window_stays_confirmed_after_plan_replacement(monkeypatch) -> None:
+    now = datetime(2026, 12, 11, tzinfo=UTC)
+    start, end = now - timedelta(minutes=5), now + timedelta(minutes=20)
+    coordinator = _coordinator(_plan([]))
+    coordinator.entry_data = {CONF_EV_CHARGING: "binary_sensor.charging"}
+    coordinator.hass.states = {"binary_sensor.charging": SimpleNamespace(state="on", last_changed=start)}
+    coordinator.store.data["ownership"] = {"ai_control_ends": {
+        "ev": {"reserved_at": (start - timedelta(seconds=1)).isoformat(), "end": end.isoformat()},
+    }}
+    monkeypatch.setattr(calendar_module.dt_util, "utcnow", lambda: now)
+    (record,) = calendar_module.calendar_event_records(coordinator, confirmed_only=True)
+    assert record["confirmed_start"] == start.isoformat()
+    assert record["end"] == end.isoformat()
+
+
+def test_calendar_does_not_confirm_an_ai_extension_before_durable_update(monkeypatch) -> None:
+    now = datetime(2026, 12, 11, tzinfo=UTC)
+    start, committed_end, proposed_end = (now + timedelta(minutes=offset) for offset in (-5, 20, 35))
+    proposal = _action("plan-ai-ev-extension", now, now + timedelta(minutes=5))
+    proposal.desired_state[AI_END] = proposed_end.isoformat()
+    coordinator = _coordinator(_plan([proposal]))
+    coordinator.entry_data = {CONF_EV_CHARGING: "binary_sensor.charging"}
+    coordinator.hass.states = {"binary_sensor.charging": SimpleNamespace(state="on", last_changed=start)}
+    coordinator.store.data["ownership"] = {"ai_control_ends": {
+        "ev": {"reserved_at": start.isoformat(), "end": committed_end.isoformat()},
+    }}
+    monkeypatch.setattr(calendar_module.dt_util, "utcnow", lambda: now)
+    confirmed, planned = calendar_module.calendar_event_records(coordinator)
+    assert confirmed["end"] == committed_end.isoformat()
+    assert confirmed["confirmed_start"] == start.isoformat()
+    assert planned["end"] == proposed_end.isoformat()
+    assert "confirmed_start" not in planned
+
+
+def test_ai_calendar_attempt_requires_receipt_of_a_sent_command() -> None:
+    coordinator = _coordinator(_plan([]))
+    now = datetime(2026, 12, 11, tzinfo=UTC)
+    receipt = {"action_id": "opaque-command", "asset": "daikin", "result": "failed",
+               "attempted_at": now.isoformat(), "command_sent": True, "decision_source": "ai"}
+    coordinator.store.data["execution_audit"] = [
+        {**receipt, "command_sent": False},
+        {**receipt, "action_id": "plan-ai-daikin-now", "decision_source": "deterministic"},
+        {**receipt, "asset": "unrecognized_asset"},
+        receipt,
+    ]
+    (record,) = calendar_module._ai_attempt_records(coordinator)
+    assert record["summary"] == "Climate: Command attempted"
+    assert record["start"] == now.isoformat()
+
+
+@pytest.mark.parametrize("feedback", ["active", "predates_reservation", "unmatched"])
+@pytest.mark.parametrize("asset", [ActionAsset.DAIKIN, ActionAsset.ENPHASE])
+def test_calendar_reports_owned_climate_and_battery_from_matching_feedback(monkeypatch, asset, feedback) -> None:
+    now = datetime(2026, 12, 11, tzinfo=UTC)
+    start, end = now - timedelta(minutes=5), now + timedelta(minutes=20)
+    reserved = now if feedback == "predates_reservation" else start
+    coordinator = _coordinator(_plan([]))
+    if asset == ActionAsset.DAIKIN:
+        entity_id = "climate.hvac"
+        coordinator.entry_data = {CONF_DAIKIN_CLIMATE: entity_id}
+        state = "heat" if feedback != "unmatched" else "off"
+        owner = {"hvac_control": {"phase_started_at": start.isoformat(), "main_state_committed": True}}
+        intent = {"intent": {"hvac_mode": "heat"}}
+        summary = "Climate: Conditioning (confirmed)"
+    else:
+        entity_id = "select.profile"
+        coordinator.entry_data = {CONF_ENPHASE_PROFILE: entity_id}
+        state = "Full Backup" if feedback != "unmatched" else "Self Consumption"
+        owner = {}
+        intent = {"confirmed": True, "entity_id": entity_id, "profile": "Full Backup"}
+        summary = "Enphase: Profile active (confirmed)"
+    coordinator.hass.states = {entity_id: SimpleNamespace(state=state, last_changed=start, attributes={})}
+    coordinator.store.data["ownership"] = {**owner, "ai_control_ends": {asset: {
+        **intent, "end": end.isoformat(), "reserved_at": reserved.isoformat(),
+    }}}
+    monkeypatch.setattr(calendar_module.dt_util, "utcnow", lambda: now)
+    records = calendar_module.calendar_event_records(coordinator, confirmed_only=True)
+    if feedback == "active":
+        (record,) = records
+        assert record["summary"] == summary
+        assert record["confirmed_start"] == start.isoformat()
+        assert record["end"] == end.isoformat()
+    else:
+        assert not records
+
+
+def test_calendar_keeps_only_one_confirmed_ev_event_and_a_distinct_battery_plan(monkeypatch) -> None:
+    now = datetime(2026, 12, 11, tzinfo=UTC)
+    start, end = now - timedelta(minutes=5), now + timedelta(minutes=20)
+    ev = _action("ev", start, now)
+    ev.desired_state[AI_END] = end.isoformat()
+    battery = replace(_action("battery", now, now + timedelta(minutes=5)), asset=ActionAsset.ENPHASE,
+                      kind=ActionKind.SET_PROFILE, desired_state={"profile": "Full Backup", AI_END: end.isoformat()})
+    coordinator = _coordinator(_plan([ev, battery]))
+    coordinator.entry_data = {CONF_EV_CHARGING: "binary_sensor.charging"}
+    coordinator.hass.states = {"binary_sensor.charging": SimpleNamespace(state="on", last_changed=start)}
+    coordinator.store.data["ownership"] = {"ai_control_ends": {"ev": {
+        "reserved_at": start.isoformat(), "end": end.isoformat(),
+    }}}
+    monkeypatch.setattr(calendar_module.dt_util, "utcnow", lambda: now)
+    charging, profile = calendar_module.calendar_event_records(coordinator)
+    assert charging["confirmed_start"] == start.isoformat()
+    assert profile["uid"] == "battery-window"
+    assert "confirmed_start" not in profile
 
 
 def test_fragmented_ev_calendar_bounds_presentation_work_without_stale_metadata(monkeypatch) -> None:

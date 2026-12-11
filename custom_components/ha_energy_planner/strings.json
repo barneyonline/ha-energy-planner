@@ -36,6 +36,9 @@
       "climate_scheduler_guard_pair_required": "Configure both the Scheduler Change Helper and Scheduler Guard Timer, or leave both empty.",
       "zone_only_preconditioning_requires_climate_zone": "Synchronise configured zone temperatures requires at least one climate entity under Climate Zones.",
       "invalid_climate_configuration": "Check the climate mappings, humidity range and ordered positive COP values.",
+      "invalid_decision_source": "Select Deterministic or AI for the decision source.",
+      "ai_planning_provider_required": "Select an available Home Assistant AI Task entity for AI planning.",
+      "invalid_ai_planning_cadence": "Set whole-minute intervals and a refresh interval at least as long as the minimum.",
       "invalid_ev_policy": "Enter valid EV limits; departure priority requires an emergency ceiling above the normal ceiling and a positive extra-spending budget.",
       "retry_not_ready": "Migration is already running or is not ready for repair. Wait for setup to finish, then try again.",
       "invalid_export_limit_entity": "Select the Export Limit Select entity supplied by the Enphase integration. Previously mapped Export Limit sensors are also supported."
@@ -270,6 +273,10 @@
             "name": "Safety and troubleshooting",
             "description": "Configure the optional AI troubleshooting provider and production-control safeguards.",
             "data": {
+              "decision_source": "Decision source",
+              "ai_planning_provider": "AI planning provider",
+              "ai_planning_min_interval": "Minimum minutes between AI planning requests",
+              "ai_planning_refresh_interval": "Minutes between AI requests with steady inputs",
               "ai_task_entity": "AI task provider",
               "planner_enabled": "Enable planner control",
               "dry_run": "Dry run only",
@@ -277,7 +284,7 @@
               "ev_control_enabled": "Enable EV control",
               "climate_control_enabled": "Enable climate control",
               "enphase_control_enabled": "Enable Enphase Profile control",
-              "ai_timeout_seconds": "AI troubleshooting timeout",
+              "ai_timeout_seconds": "AI request timeout",
               "command_rate_limit_seconds": "Device command cooldown",
               "max_daily_ev_actions": "Maximum daily EV actions",
               "max_daily_climate_actions": "Maximum daily climate actions",
@@ -286,6 +293,10 @@
               "max_daily_export_limit_actions": "Maximum daily Export Limit actions"
             },
             "data_description": {
+              "decision_source": "AI sends forecasts, energy readings, equipment and comfort targets to the selected AI Task provider automatically in Review or Automatic. Deterministic planning runs locally.",
+              "ai_planning_provider": "Select the AI Task entity that will author schedules. Its provider may process the shared data remotely.",
+              "ai_planning_min_interval": "Limit how often changed inputs or Replan can request an AI schedule.",
+              "ai_planning_refresh_interval": "Refresh an AI schedule during steady conditions. Set this at or above the minimum request interval.",
               "ai_task_entity": "Select an AI Task entity for on-demand plan explanation and troubleshooting. Energy Planner accepts only complete actions tied to current planner evidence.",
               "planner_enabled": "Turns on planner-owned device control. Leave off until preflight and dry-run behavior are reviewed.",
               "dry_run": "When enabled, the planner records decisions without calling device-control services.",
@@ -293,7 +304,7 @@
               "ev_control_enabled": "Allows active-mode EV start, stop, and schedule commands after production is armed.",
               "climate_control_enabled": "Allows active-mode climate commands after production is armed.",
               "enphase_control_enabled": "Allows active-mode Enphase profile changes after production is armed. Leave off to preserve the current profile when using Export Limit control only.",
-              "ai_timeout_seconds": "Maximum time to wait after pressing Explain.",
+              "ai_timeout_seconds": "Maximum time to wait for Explain or a scheduled AI reply.",
               "command_rate_limit_seconds": "Cooldown between repeated commands to the same device target.",
               "max_daily_ev_actions": "Maximum EV control attempts allowed in a rolling 24-hour window. Set to 0 for no cap.",
               "max_daily_climate_actions": "Maximum climate control attempts allowed in a rolling 24-hour window. Set to 0 for no cap.",
@@ -522,6 +533,9 @@
       "climate_scheduler_guard_pair_required": "Configure both the Scheduler Change Helper and Scheduler Guard Timer, or leave both empty.",
       "zone_only_preconditioning_requires_climate_zone": "Synchronise configured zone temperatures requires at least one climate entity under Climate Zones.",
       "invalid_climate_configuration": "Check the climate mappings, humidity range and ordered positive COP values.",
+      "invalid_decision_source": "Select Deterministic or AI for the decision source.",
+      "ai_planning_provider_required": "Select an available Home Assistant AI Task entity for AI planning.",
+      "invalid_ai_planning_cadence": "Set whole-minute intervals and a refresh interval at least as long as the minimum.",
       "invalid_ev_policy": "Enter valid EV limits; departure priority requires an emergency ceiling above the normal ceiling and a positive extra-spending budget.",
       "vehicle_name_in_use": "Choose a unique vehicle name other than Auto or Manual.",
       "entity_not_found": "Choose an existing entity of the supported type.",
@@ -750,6 +764,12 @@
     }
   },
   "selector": {
+    "decision_source": {
+      "options": {
+        "deterministic": "Deterministic",
+        "ai": "AI"
+      }
+    },
     "hvac_preconditioning_mode": {
       "options": {
         "automatic": "Automatic",

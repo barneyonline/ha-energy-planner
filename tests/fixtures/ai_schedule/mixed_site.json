@@ -1,0 +1,27 @@
+{
+  "horizon_minutes": 140,
+  "options": {
+    "climate_control_enabled": true,
+    "enphase_control_enabled": true,
+    "enphase_export_limit_control_enabled": true,
+    "hvac_minimum_saving": 0.05
+  },
+  "forecast": [
+    {"start_minute": 0, "import_price": 0.6, "export_price": 0.1, "solar_kw": 0, "household_kw": 1},
+    {"start_minute": 45, "import_price": 0.25, "export_price": 0.4, "solar_kw": 4, "household_kw": 1},
+    {"start_minute": 100, "import_price": 0.25, "export_price": -0.07, "solar_kw": 4, "household_kw": 1}
+  ],
+  "owned_baseline": {"battery": "Full Backup", "ev_soc_percent": 40, "temperature_c": 21},
+  "model_response": {
+    "version": 1,
+    "outcome": "schedule",
+    "rationale": "lower_cost",
+    "actions": [
+      {"operation": "heat", "target": "climate", "temperature_c": 20, "start_minute": 0, "end_minute": 25},
+      {"operation": "charge_ev", "target": "vehicle", "start_minute": 25, "end_minute": 50},
+      {"operation": "battery_profile", "target": "battery", "setting": "arbitrage",
+       "start_minute": 50, "end_minute": 85},
+      {"operation": "export_limit", "target": "export", "setting": "zero", "start_minute": 100, "end_minute": 125}
+    ]
+  }
+}

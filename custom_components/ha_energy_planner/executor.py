@@ -20,10 +20,24 @@ from homeassistant.util import dt as dt_util
 from .action_limits import EXPORT_ACTION_CAP_REACHED, action_budget, budget_history
 from .adapter_helpers import available_state, preserve_cancellation
 from .adapter_helpers import profile_control_service as _profile_control_service_for_target
-from .climate_inputs import hvac_feedback_is_observed
+from .ai_ownership import acquisition_rejection as ai_acquisition_rejection
+from .ai_ownership import (
+    async_confirm_enphase_end,
+    async_continue_end,
+    async_discard_unsent_end,
+    async_reserve_end,
+    enphase_end_record,
+)
+from .ai_ownership import has_end as has_ai_end
+from .ai_ownership import minimum_window as ai_minimum_window
+from .climate_inputs import hvac_feedback_is_observed, temperature_targets_match
 from .climate_runtime import command_rejection
 from .command_models import ControlAction, ManualControlAction
 from .const import (
+    AI_CONTINUATION,
+    AI_END,
+    CONF_BATTERY_MIN_SOC_PERCENT,
+    CONF_BATTERY_SOC,
     CONF_BYPASS_SAFETY_GATES,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
     CONF_CLIMATE_CONTROL_ENABLED,
@@ -31,10 +45,12 @@ from .const import (
     CONF_CLIMATE_SCHEDULER_GUARD_TIMER,
     CONF_COMMAND_RATE_LIMIT_SECONDS,
     CONF_DAIKIN_CLIMATE,
+    CONF_DAIKIN_POWER,
     CONF_DRY_RUN,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
+    CONF_ENPHASE_PROFILE,
     CONF_EV_CHARGE_RATE_KW,
     CONF_EV_CHARGER,
     CONF_EV_CHARGING,
@@ -43,7 +59,10 @@ from .const import (
     CONF_EV_CONNECTED,
     CONF_EV_CONTROL_ENABLED,
     CONF_EV_SMART_CHARGING,
+    CONF_EV_SMART_CHARGING_TARGET_SOC,
+    CONF_EV_SOC,
     CONF_GRID_IMPORT_LIMIT_KW,
+    CONF_HOUSEHOLD_LOAD,
     CONF_MAX_DAILY_CLIMATE_ACTIONS,
     CONF_MAX_DAILY_ENPHASE_ACTIONS,
     CONF_MAX_DAILY_EV_ACTIONS,
@@ -51,6 +70,7 @@ from .const import (
     CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED,
     CONF_PLANNER_ENABLED,
     CONF_PLANNING_INTERVAL_MINUTES,
+    CONF_PV_OBSERVED,
     DOMAIN,
     EV_RESERVATION_EXTERNAL_BASELINE,
     EV_RESERVATION_EXTERNAL_POWER_OPTIONS,
@@ -71,19 +91,32 @@ from .constraints import ConstraintValidator, _projected_grid_flows_kw
 from .discovery import CapabilityDiscovery
 from .enphase_adapter import EnphaseCommandResult, EnphaseProfileAdapter
 from .enphase_control import EnphaseControlTransaction
-from .enphase_export_limit import ExportLimitControl, RetryApply, preserve_retry_on_reload
+from .enphase_export_limit import (
+    ExportLimitControl,
+    RetryApply,
+    expected_setting_matches,
+    owned_feedback_issue,
+    preserve_retry_on_reload,
+)
 from .enphase_export_limit import evidence as export_limit_evidence
 from .enphase_export_limit import target_identity as export_target_identity
-from .ev import ev_charger_control_entity, ev_charging_state_for_stop, ev_charging_state_proves_safe
+from .ev import (
+    ev_charger_control_entity,
+    ev_charging_state_for_stop,
+    ev_charging_state_proves_active,
+    ev_charging_state_proves_safe,
+)
 from .ev_adapter import EVChargerAdapter, EVCommandResult
 from .ev_control import (
     _ev_action_wants_power,
     _positive_float,
     ev_grid_headroom_reason,
     ev_requested_load_kw,
+    other_ev_capacity,
     reserve_ev_grid_capacity,
 )
 from .ev_policy import EV_CONTROL_STILL_ON, finite, power_capability, power_limit_options
+from .ev_resilience import load_sample_timestamp, stale_load_source_since
 from .ev_runtime import (
     EV_CAP_FEEDBACK_CLOCK_INVALID,
     EV_RETIRED_CAP_KW,
@@ -120,11 +153,13 @@ from .hvac_control import (
     pending_hvac_confirmation,
 )
 from .hvac_cycle import HvacModeFeedback, cycle_active, reconcile_cycle, record_cycle
+from .load_forecast import normalize_power_kw
 from .models import (
     ActionAsset,
     ActionKind,
     ActionOutcome,
     DecisionContext,
+    DecisionSlot,
     EnergyPlan,
     InputHealth,
     OutcomeResult,
@@ -134,6 +169,7 @@ from .models import (
 from .notifications import cancel_deferred_persistent_notification, defer_persistent_notification
 from .ownership import OwnershipState
 from .planner import asset_meets_confidence_threshold
+from .planning_grid import slot_end
 from .preflight import production_evidence_fingerprint
 from .safety import (
     DRY_RUN_READY_CYCLES_REQUIRED,
@@ -143,6 +179,7 @@ from .safety import (
 )
 from .storage import PlannerStore
 from .vehicles import connection, state_value
+from .zone_control import live_rejection as live_zone_control_rejection
 from .zone_control import superseded_entities
 
 _LOGGER = logging.getLogger(__name__)
@@ -1062,14 +1099,19 @@ class Executor:
 
         def action_dispatch_rejection(candidate: PlanAction) -> str | None:
             current = dt_util.utcnow()
-            if not candidate.execute_not_before <= current <= candidate.execute_not_after:
+            if not _inside_execution_window(candidate, current):
                 return "action_outside_execution_window"
-            return plan_dispatch_rejection() or self._control_rejection_reason(candidate, current)
+            return (plan_dispatch_rejection() or ai_acquisition_rejection(candidate, current, self.options)
+                    or self._ai_live_safety_rejection(candidate)
+                    or self._control_rejection_reason(candidate, current))
 
         command_guard = self.ev_command_guard()
         if not command_guard():
             plan = replace(plan, actions=[a for a in plan.actions if a.asset != ActionAsset.EV])
         action = plan.next_action
+        if (plan.decision_audit.get("source") == "ai"
+                or action is not None and AI_END in action.desired_state):
+            context = self._ai_context_at(context, dt_util.utcnow())
         safety_stop = self._owned_ev_safety_stop(plan, context)
         if safety_stop is not None and self._ev_safety_stop_attempted_plan_id != plan.plan_id:
             self._ev_safety_stop_attempted_plan_id = plan.plan_id
@@ -1132,7 +1174,7 @@ class Executor:
             action = replace(action, kind=ActionKind.EV_STOP, desired_state=desired)
         safety_ev_stop = _ev_action_is_safety_stop(action)
         owned_safety_stop = _ev_action_is_owned_safety_stop(action)
-        if not owned_safety_stop and (now < action.execute_not_before or now > action.execute_not_after):
+        if not owned_safety_stop and not _inside_execution_window(action, now):
             return None
         if action.asset == ActionAsset.DAIKIN and action.kind == ActionKind.RELEASE_HVAC:
             if action.desired_state.get(HVAC_DRY_RELEASE_DURING_OFF_START) is True and self._dry_off_start_finished():
@@ -1165,6 +1207,25 @@ class Executor:
                 )
             )
             return None
+        if AI_CONTINUATION in action.desired_state and not safety_ev_stop:
+            def continuing_is_safe() -> bool:
+                at = dt_util.utcnow()
+                return bool(
+                    plan_is_current is not None and plan_is_current()
+                    and at < action.execute_not_after
+                    and self._ai_live_safety_rejection(action) is None
+                    and self._control_rejection_reason(action, at) is None
+                    and (action.asset != ActionAsset.DAIKIN or self._ai_hvac_grid_available(context, at))
+                    and (action.asset != ActionAsset.EV or self._ev_start_headroom_available(action, context))
+                )
+
+            kept = await async_continue_end(self, action, now=dt_util.utcnow, current=continuing_is_safe)
+            await self.store.async_add_outcome(self._action_outcome(
+                action, now, result=OutcomeResult.SKIPPED if kept else OutcomeResult.REJECTED,
+                reason="ai_control_continued" if kept else "ai_control_continuation_unverified",
+                pre_state={}, post_state={}, plan_id=plan.plan_id, command_sent=False,
+            ))
+            return action
         if action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT:
             await self.async_execute_export_limit(
                 action, now, plan_id=plan.plan_id, dispatch_guard=plan_dispatch_rejection,
@@ -1304,6 +1365,12 @@ class Executor:
             return None
         if reason is None and safety_ev_stop and not owned_safety_stop:
             reason = action_dispatch_rejection(action)
+        if reason is None and not owned_safety_stop and (
+            AI_END in action.desired_state or has_ai_end(self.store.data.get("ownership", {}), action.asset)
+        ):
+            reason = action_dispatch_rejection(action)
+            if reason is None and not await async_reserve_end(self, action, now):
+                reason = "ai_control_window_reserved"
         if reason is None and action.asset == ActionAsset.EV and self.hass is not None:
             hass = self.hass
             wants_power = _ev_action_wants_power(action)
@@ -1317,19 +1384,33 @@ class Executor:
                     charger = ev_charger_control_entity(ev_entry_data)
                     if charger and getattr(hass.states.get(charger), "state", None) == "off":
                         ev_start_rejection = "ev_continuation_requires_start_comparison"
+                if ev_start_rejection is None and AI_END in action.desired_state:
+                    at = dt_util.utcnow()
+                    latest = self._ai_context_at(context, at)
+                    price = latest.slots[0].import_price if latest is not None and latest.slots else None
+                    if price_stop_required(
+                        self.options, settle_spending(self.store.data.get("ev_telemetry", {}), at),
+                        price, ai_lease_at=at,
+                    ):
+                        ev_start_rejection = "ai_ev_price_authority_missing"
                 return ev_start_rejection is None and self._ev_start_headroom_available(action, context)
 
-            start_guard = start_authorized if wants_power and plan_is_current is not None else None
+            start_guard = start_authorized if wants_power and (
+                plan_is_current is not None or AI_END in action.desired_state
+            ) else None
             telemetry = settle_spending(self.store.data.get("ev_telemetry", {}), now)
             telemetry.setdefault("version", 1)
             lease_deadline, cost_rate, lease_reason = (None, 0.0, None)
             if wants_power:
+                if AI_END in action.desired_state:
+                    context = self._ai_context_at(context, dt_util.utcnow())
                 lease_deadline, cost_rate, lease_reason = allocation_deadline(
                     action, self.options, telemetry, now,
                     context.slots[0].import_price if context is not None and context.slots else None)
                 if lease_deadline is not None and not callable(self.ev_allocation_deadline_callback):
                     lease_reason = "ev_allocation_timer_unavailable"
                 if lease_reason is not None:
+                    await async_discard_unsent_end(self, action, now)
                     await self.store.async_add_outcome(self._action_outcome(
                         action, now, result=OutcomeResult.REJECTED, reason=lease_reason,
                         pre_state={}, post_state={}, plan_id=plan.plan_id))
@@ -1342,6 +1423,7 @@ class Executor:
                     self.ev_allocation_deadline_callback(lease_deadline)
             reservation_reason, previous_reservation = self._reserve_ev_grid_capacity(action, context, now)
             if reservation_reason is not None:
+                await async_discard_unsent_end(self, action, now)
                 await self.store.async_add_outcome(
                     self._action_outcome(
                         action,
@@ -1473,6 +1555,8 @@ class Executor:
                         previous_spending=None if stopped else previous_spending,
                     )
                     guarded_rollback = True
+                    if not ev_result.command_sent:
+                        await async_discard_unsent_end(self, action, now)
                 if stopped:
                     await self._async_end_ev_exposure(safe_stop_confirmed=True)
                 if not ev_result.command_sent and (
@@ -1641,6 +1725,7 @@ class Executor:
             return None
         if reason is None and action.asset == ActionAsset.DAIKIN and self.hass is not None:
             if not self.hvac_command_guard():
+                await async_discard_unsent_end(self, action, now)
                 return None
             hass = self.hass
             existing_ownership = dict(self.store.data.get("ownership", {}))
@@ -1657,6 +1742,7 @@ class Executor:
                 # A new acquisition must not overwrite unresolved command or
                 # restoration evidence from the previous attempt.
                 await self.async_release_hvac_control(recovery_reason, plan_id=plan.plan_id)
+                await async_discard_unsent_end(self, action, now)
                 return None
             adapter = DaikinHVACAdapter(hass, self.entry_data)
             zone_context = getattr(adapter, "set_zone_control_context", None)
@@ -1683,13 +1769,17 @@ class Executor:
                         or pending_hvac_desired_state.get(_PENDING_HVAC_MANUAL_ZONE_IDS_KEY)):
                     return "manual_hvac_override_detected"
                 current = dt_util.utcnow()
-                if not action.execute_not_before <= current <= action.execute_not_after:
+                if not _inside_execution_window(action, current):
                     return "hvac_action_outside_execution_window"
                 helper_entity = self.entry_data.get(CONF_CLIMATE_MANUAL_OVERRIDE)
                 helper = self.hass.states.get(helper_entity) if self.hass and helper_entity else None
                 if helper is not None and helper.state == "on":
                     return "manual_hvac_override_active"
-                return plan_dispatch_rejection() or self._control_rejection_reason(action, current)
+                if AI_END in action.desired_state and not self._ai_hvac_grid_available(context, current):
+                    return "ai_hvac_grid_projection_stale"
+                return (plan_dispatch_rejection() or ai_acquisition_rejection(action, current, self.options)
+                        or self._ai_live_safety_rejection(action)
+                        or self._control_rejection_reason(action, current))
 
             def first_command_rejection() -> str | None:
                 nonlocal acquisition_rejection
@@ -1811,7 +1901,7 @@ class Executor:
                     adapter,
                     pending_hvac_desired_state,
                 )
-                if plan_is_current is not None:
+                if plan_is_current is not None or AI_END in action.desired_state:
                     adapter.set_acquisition_guard(first_command_rejection)
                 try:
                     if preparation_reason is not None:
@@ -1893,11 +1983,15 @@ class Executor:
                     pre_state=hvac_result.pre_state,
                     post_state=hvac_result.post_state,
                     plan_id=plan.plan_id,
-                    command_sent=hvac_result.command_sent if admission_refused or live_capability_issues else None,
+                    command_sent=(
+                        hvac_result.command_sent
+                        if AI_END in action.desired_state or admission_refused or live_capability_issues else None
+                    ),
                     capability_issues=live_capability_issues,
                 )
             )
             if rejected_before_dispatch:
+                await async_discard_unsent_end(self, action, now)
                 await self._async_flush_provisional_state()
             return None
         if reason is None and action.asset == ActionAsset.ENPHASE and self.hass is not None:
@@ -1912,6 +2006,10 @@ class Executor:
             enphase_result = await EnphaseControlTransaction(
                 self.store, EnphaseProfileAdapter(self.hass, self.entry_data), now
             ).async_execute(action, dispatch_guard=recheck_enphase_dispatch)
+            if not enphase_result.command_sent or enphase_result.rollback_succeeded is True:
+                await async_discard_unsent_end(self, action, now)
+            elif enphase_result.applied:
+                await async_confirm_enphase_end(self, action, now)
             if enphase_result.command_sent:
                 await self._async_record_command_attempt(action, now)
             if enphase_dispatch_rejected:
@@ -1930,7 +2028,10 @@ class Executor:
                     pre_state=enphase_result.pre_state,
                     post_state=enphase_result.post_state,
                     plan_id=plan.plan_id,
-                    command_sent=False if enphase_dispatch_rejected else None,
+                    command_sent=(
+                        enphase_result.command_sent if AI_END in action.desired_state
+                        else False if enphase_dispatch_rejected else None
+                    ),
                 )
             )
             return None
@@ -2015,9 +2116,12 @@ class Executor:
             and context.current_ev_soc_percent >= context.ev_target_soc_percent
         )
         if context is not None and not charge_now:
+            now = dt_util.utcnow()
+            ai_owned = has_ai_end(ownership, ActionAsset.EV) if isinstance(ownership, dict) else False
             ev_input_issue = ev_input_issue or price_stop_required(
-                self.options, settle_spending(self.store.data.get("ev_telemetry", {}), dt_util.utcnow()),
-                context.slots[0].import_price if context.slots else None)
+                self.options, settle_spending(self.store.data.get("ev_telemetry", {}), now),
+                context.slots[0].import_price if context.slots else None, ai_lease_at=now if ai_owned else None,
+            )
         ev_confidence_ineligible = bool(
             context is not None
             and not asset_meets_confidence_threshold(
@@ -2664,7 +2768,30 @@ class Executor:
                     enphase_adapter = EnphaseProfileAdapter(self.hass, self.entry_data)
                     saved_enphase_profile = ownership.get("enphase_profile")
                     restore_profile = getattr(enphase_adapter, "async_restore_profile", None)
-                    if isinstance(saved_enphase_profile, str) and callable(restore_profile):
+                    record = enphase_end_record(ownership)
+                    if record is not None and isinstance(saved_enphase_profile, str):
+                        target = self.entry_data.get(CONF_ENPHASE_PROFILE)
+                        feedback = available_state(self.hass, target)
+                        service = _profile_control_service_for_target(self.entry_data, target)
+                        settled_baseline = False
+                        if (feedback is not None and feedback.state == saved_enphase_profile
+                                and (reserved := timestamp(record.get("reserved_at"))) is not None):
+                            settled_baseline = feedback.last_reported >= reserved + ai_minimum_window(
+                                ActionAsset.ENPHASE, self.options,
+                            )
+                        if (feedback is None or target != record.get("entity_id") or service != record.get("service")
+                                or (feedback.state != record.get("profile") and record.get("confirmed") is not True
+                                    and not settled_baseline)):
+                            enphase_result = EnphaseCommandResult(
+                                False, "enphase_owned_profile_unverified", {}, {}, None, False,
+                            )
+                        elif feedback.state != record.get("profile"):
+                            enphase_result = EnphaseCommandResult(
+                                True, "enphase_profile_superseded", {}, {}, None, False,
+                            )
+                        else:
+                            enphase_result = await enphase_adapter.async_restore_profile(saved_enphase_profile)
+                    elif isinstance(saved_enphase_profile, str) and callable(restore_profile):
                         enphase_result = await restore_profile(saved_enphase_profile)
                     else:
                         enphase_result = await enphase_adapter.async_restore_ai()
@@ -2678,6 +2805,14 @@ class Executor:
                     if enphase_result.applied:
                         remaining_ownership.pop("enphase_profile", None)
                         remaining_ownership.pop("enphase_profile_changed_at", None)
+                        if record is not None and enphase_result.command_sent:
+                            await self.store.async_add_outcome(ActionOutcome(
+                                action_id=f"enphase-ai-restore-{now.isoformat()}", attempted_at=now,
+                                result=OutcomeResult.RESTORED, reason="ai_profile_restored",
+                                pre_state=enphase_result.pre_state, post_state=enphase_result.post_state,
+                                plan_id="ai_closeout", asset=str(ActionAsset.ENPHASE),
+                                kind=str(ActionKind.RESTORE_AI), command_sent=True,
+                            ))
                     elif enphase_owned or (
                         "not_configured" not in enphase_result.reason
                         and not (
@@ -2818,6 +2953,12 @@ class Executor:
         )
         await self.store.async_add_outcome(outcome)
         notification_scope = None if assets is None else next(iter(assets))
+        if (reason == "ai_control_window_ended" and outcome.result == OutcomeResult.RESTORED
+                and notification_scope in {"ev", "daikin"} and results):
+            await self.store.async_add_outcome(replace(
+                outcome, action_id=f"{notification_scope}-ai-closeout-{now.isoformat()}",
+                plan_id="ai_closeout", asset=notification_scope, kind="restore_ai_control",
+            ))
         await self._async_notify_restore(
             outcome, scope=notification_scope,
             restored_assets=attempted_assets - failed_assets - pending_assets,
@@ -2999,6 +3140,7 @@ class Executor:
             command_sent=command_sent,
             capability_issues=list(capability_issues),
             ev_start_dispatched_at=ev_start_dispatched_at,
+            decision_source="ai" if AI_END in action.desired_state else None,
         )
 
     async def async_execute_export_limit(
@@ -3009,6 +3151,17 @@ class Executor:
         """Run a tariff transition through the same production and dispatch gates."""
         reason = self._export_limit_rejection_reason(action, now)
         result, sent = OutcomeResult.REJECTED, False
+        lease_reserved = False
+        if reason is None and (
+            AI_END in action.desired_state or has_ai_end(self.store.data.get("ownership", {}), action.asset)
+        ):
+            reason = ai_acquisition_rejection(action, now, self.options)
+            if reason is None and dispatch_guard is not None:
+                reason = dispatch_guard()
+            if reason is None:
+                lease_reserved = await async_reserve_end(self, action, now, retry=retry is not None)
+                if not lease_reserved:
+                    reason = "ai_control_window_reserved"
         if reason is None:
             assert self.hass is not None
             mapped_target = self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY)
@@ -3016,14 +3169,22 @@ class Executor:
             def recheck() -> str | None:
                 if self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY) != mapped_target:
                     return "export_limit_target_changed"
-                return (dispatch_guard() if dispatch_guard else None) or self._export_limit_rejection_reason(
-                    action, dt_util.utcnow(),
+                current = dt_util.utcnow()
+                if (AI_END in action.desired_state
+                        and not action.execute_not_before <= current < action.execute_not_after):
+                    return "action_outside_execution_window"
+                return (
+                    (dispatch_guard() if dispatch_guard else None)
+                    or ai_acquisition_rejection(action, current, self.options)
+                    or self._export_limit_rejection_reason(action, current)
                 )
 
             result, reason, sent = await ExportLimitControl(
                 self.hass, self.store, self.entry_data, recheck, options=self.options,
                 read_cooldown_options=self.export_cooldown_options,
             ).execute(action, now, retry=retry, retry_apply=retry_apply)
+        if lease_reserved and not sent:
+            await async_discard_unsent_end(self, action, now)
         if sent:
             await self._async_record_command_attempt(action, now)
         if result != OutcomeResult.PENDING and not (sent and result == OutcomeResult.FAILED):
@@ -3662,6 +3823,12 @@ class Executor:
 
     def _ev_start_headroom_available(self, action: ControlAction, context: DecisionContext | None) -> bool:
         """Require a current reservation covering the requested load and shared headroom."""
+        if AI_END in action.desired_state and context is not None:
+            now = dt_util.utcnow()
+            context = self._ai_context_at(context, now)
+            if context is None or not context.slots or (slot := self._ai_live_load_slot(context)) is None:
+                return False
+            context = replace(context, slots=[slot])
         reservations = self._ev_grid_reservations()
         if reservations is None or not self.entry_id or context is None or not context.slots:
             return False
@@ -3675,6 +3842,167 @@ class Executor:
             reservations, self.entry_id, context, reserved_load,
             _positive_float(self.options.get(CONF_GRID_IMPORT_LIMIT_KW)),
         ) is None
+
+    def ai_grid_capacity(self) -> tuple[float, float, float]:
+        """Capture reserved EV loads for planning on the event loop."""
+        reservations = self._ev_grid_reservations() or {}
+        entry_id = self.entry_id or ""
+        own = _positive_float(reservations.get(entry_id, {}).get("load_kw"))
+        other, limit = other_ev_capacity(reservations, entry_id, float(self.options[CONF_GRID_IMPORT_LIMIT_KW]))
+        return own, other, limit
+
+    def _ai_live_safety_rejection(self, action: PlanAction) -> str | None:
+        """Recheck thresholds that can be crossed by a small sensor change."""
+        if AI_END not in action.desired_state or self.hass is None:
+            return None
+        if battery := self.entry_data.get(CONF_BATTERY_SOC):
+            state = available_state(self.hass, battery)
+            soc = finite(state.state) if state is not None else None
+            if soc is None or soc < float(self.options[CONF_BATTERY_MIN_SOC_PERCENT]):
+                return "ai_battery_reserve_unverified"
+        if action.asset == ActionAsset.EV and (vehicle := self.entry_data.get(CONF_EV_SOC)):
+            state = available_state(self.hass, vehicle)
+            soc = finite(state.state) if state is not None else None
+            target = finite(action.desired_state.get("target_soc_percent"))
+            if live_target := available_state(self.hass, self.entry_data.get(CONF_EV_SMART_CHARGING_TARGET_SOC)):
+                live = finite(live_target.state)
+                if live is not None and target is not None:
+                    target = min(live, target)
+            if soc is None or target is None or soc >= target:
+                return "ai_ev_target_reached_or_invalid"
+        return None
+
+    def ai_continuation_verified(
+        self, action: PlanAction, ownership: dict[str, Any], record: dict[str, Any], now: datetime,
+    ) -> bool:
+        """Confirm the same equipment is still in the locally owned state."""
+        if self.hass is None:
+            return False
+        desired = action.desired_state
+        if action.asset == ActionAsset.ENPHASE:
+            entity = self.entry_data.get(CONF_ENPHASE_PROFILE)
+            state = available_state(self.hass, entity)
+            return (record.get("confirmed") is True and entity == record.get("entity_id")
+                    and _profile_control_service_for_target(self.entry_data, entity) == record.get("service")
+                    and state is not None and state.state == desired.get("profile"))
+        if action.asset == ActionAsset.EV:
+            live = available_state(self.hass, self.entry_data.get(CONF_EV_CHARGING))
+            spending = self.store.data.get("ev_telemetry", {})
+            premium = timestamp(spending.get("lease_until"))
+            # An extension cannot extend the separately budgeted price lease.
+            end = timestamp(desired.get(AI_END))
+            if power_entity := self.entry_data.get("ev_power_limit_entity"):
+                cap = desired.get("power_limit")
+                state = available_state(self.hass, power_entity)
+                if (not isinstance(cap, dict) or state is None or cap.get("entity_id") != power_entity
+                        or state.attributes.get("unit_of_measurement") != cap.get("unit")
+                        or finite(state.state) is None or finite(state.state) != finite(cap.get("value"))):
+                    return False
+            return (live is not None and ev_charging_state_proves_active(live.state)
+                    and ownership.get(_EV_COMMAND_ENTITY_OWNERSHIP_KEY)
+                    == _ev_command_entity_for_action(action, self.entry_data)
+                    and (premium is None or (end is not None and premium >= end)))
+        if action.asset == ActionAsset.DAIKIN:
+            control = ownership.get("hvac_control", {})
+            target = self.entry_data.get(CONF_DAIKIN_CLIMATE)
+            state = available_state(self.hass, target)
+            return (control.get("main_state_committed") is True and not control.get("required_evidence_lost")
+                    and self._owned_hvac_entry_data().get(CONF_DAIKIN_CLIMATE) == target
+                    and state is not None and state.state == desired.get("hvac_mode")
+                    and hvac_feedback_is_observed(state)
+                    and temperature_targets_match(
+                        state.attributes.get("temperature"), desired.get("target_temperature"),
+                    )
+                    and self._ai_zone_settings_match(desired)
+                    and live_zone_control_rejection(self.hass, self.entry_data, self.options, desired, control, now)
+                    is None)
+        export = ownership.get(EXPORT_ASSET, {})
+        evidence = export_limit_evidence(self.hass, self.entry_data, self.options, now)
+        observed = evidence["feedback"]
+        return bool(
+            export.get("baseline") and export.get("expected")
+            and not export.get("pending") and not export.get("restoring")
+            and evidence.get("ready") and owned_feedback_issue(export, observed, evidence.get("feedback_issue")) is None
+            and expected_setting_matches(export, observed) and evidence["blocks"][0] == desired.get("tariff_block")
+        )
+
+    def _ai_zone_settings_match(self, desired: dict[str, Any]) -> bool:
+        """Check every retained zone actuator and its target against live state."""
+        assert self.hass is not None
+        zones = desired.get("zone_intent", {})
+        for entity, setting in zones.get("power", {}).items():
+            state = available_state(self.hass, entity)
+            if state is None or not hvac_feedback_is_observed(state):
+                return False
+            active = state.state in {"on", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"}
+            if (setting == "on" and not active) or (setting == "off" and state.state != "off"):
+                return False
+        return all(
+            (state := available_state(self.hass, entity)) is not None
+            and hvac_feedback_is_observed(state)
+            and temperature_targets_match(state.attributes.get("temperature"), target)
+            for entity, target in zones.get("targets", {}).items()
+        )
+
+    def _ai_hvac_grid_available(self, context: DecisionContext | None, now: datetime) -> bool:
+        """Recheck shared charger commitments immediately before HVAC acquisition."""
+        context = self._ai_context_at(context, now)
+        if context is None or not context.slots or (slot := self._ai_live_load_slot(context)) is None:
+            return False
+        own, other, limit = self.ai_grid_capacity()
+        reserved = replace(slot, projected_ev_load_kw=max(own, slot.projected_ev_load_kw))
+        imported, _ = _projected_grid_flows_kw(reserved)
+        return imported is not None and imported + other <= limit
+
+    def _ai_context_at(self, context: DecisionContext | None, at: datetime) -> DecisionContext | None:
+        """Start dispatch evidence at the half-open interval covering the actual clock."""
+        if context is None:
+            return None
+        minutes = int(self.options[CONF_PLANNING_INTERVAL_MINUTES])
+        for index, sample in enumerate(context.slots):
+            if sample.valid_at <= at < slot_end(sample, minutes):
+                return context if index == 0 else replace(context, slots=context.slots[index:])
+        return replace(context, slots=[])
+
+    def _ai_live_load_slot(self, context: DecisionContext) -> DecisionSlot | None:
+        """Retain forecast margins and add any increase in measured household draw."""
+        slot = context.slots[0]
+        entity = self.entry_data.get(CONF_HOUSEHOLD_LOAD)
+        if not entity:
+            return slot
+        if self.hass is None or (state := available_state(self.hass, entity)) is None:
+            return None
+        unit = state.attributes.get("unit_of_measurement") or state.attributes.get("unit")
+        current = normalize_power_kw(state.state, str(unit or ""))
+        captured = finite(context.ev_evidence.get("ai_load_at_capture_kw"))
+        if current is None or captured is None or slot.baseline_load_forecast_kw is None:
+            return None
+        now = dt_util.utcnow()
+        gross_at = load_sample_timestamp(state)
+        if gross_at is None or gross_at > now or stale_load_source_since(state, now, self.options) is not None:
+            return None
+        hvac = self._ai_already_metered_power(self.entry_data.get(CONF_DAIKIN_POWER), gross_at, now)
+        ev = self._ai_already_metered_power(self.entry_data.get("ev_power_entity"), gross_at, now)
+        live_base = current - min(hvac, slot.projected_hvac_load_kw) - min(ev, slot.projected_ev_load_kw)
+        upper = max(slot.baseline_load_forecast_upper_kw or 0, slot.baseline_load_forecast_kw)
+        pv_lower = slot.pv_forecast_lower_kw
+        if pv_entity := self.entry_data.get(CONF_PV_OBSERVED):
+            pv = measured(self.hass.states.get(pv_entity), now, "power") or 0
+            pv_lower = min(pv, slot.pv_forecast_kw or 0, pv_lower if pv_lower is not None else pv)
+        return replace(
+            slot, baseline_load_forecast_upper_kw=max(upper + max(current - captured, 0), live_base),
+            pv_forecast_lower_kw=pv_lower,
+        )
+
+    def _ai_already_metered_power(self, entity: str | None, gross_at: datetime, now: datetime) -> float:
+        """Deduct only equipment measurements sampled with the household load."""
+        if self.hass is None or not entity:
+            return 0.0
+        state = self.hass.states.get(entity)
+        stamp = reported_at(state)
+        if stamp != gross_at:
+            return 0.0
+        return measured(state, now, "power") or 0.0
 
     def _confirmed_ev_stop_limits(self, stopped_at: datetime) -> dict[str, Any] | None:
         limits = dict(self.store.data.get("command_rate_limits", {}))
@@ -5637,15 +5965,15 @@ def _command_rate_limit_key(action: ControlAction) -> str:
     return f"{action.asset}:{action.kind}"
 
 
-def _service_target_for_action(action: ControlAction, entry_data: dict[str, Any]) -> str | None:
-    """Return the configured Home Assistant target an action would touch."""
-    from .const import (
-        CONF_DAIKIN_CLIMATE,
-    CONF_ENPHASE_PROFILE,
-        CONF_EV_CHARGER,
-        CONF_EV_SMART_CHARGING,
+def _inside_execution_window(action: PlanAction, now: datetime) -> bool:
+    """AI windows are half-open, preserving existing deterministic timing."""
+    return action.execute_not_before <= now <= action.execute_not_after and (
+        AI_END not in action.desired_state or now < action.execute_not_after
     )
 
+
+def _service_target_for_action(action: ControlAction, entry_data: dict[str, Any]) -> str | None:
+    """Return the configured Home Assistant target an action would touch."""
     if action.asset == ActionAsset.EV:
         return entry_data.get(CONF_EV_CHARGER) or entry_data.get(CONF_EV_SMART_CHARGING)
     if action.asset == ActionAsset.DAIKIN:

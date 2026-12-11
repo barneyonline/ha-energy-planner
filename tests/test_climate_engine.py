@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from custom_components.ha_energy_planner import climate_optimizer
 from custom_components.ha_energy_planner.climate_economics import site_cost
 from custom_components.ha_energy_planner.climate_inputs import (
     climate_identity,
@@ -33,7 +34,7 @@ from custom_components.ha_energy_planner.climate_learning import (
 from custom_components.ha_energy_planner.climate_models import ClimateTrajectory, SiteCost
 from custom_components.ha_energy_planner.climate_optimizer import comfort_valid, optimise, revalidate_schedule, simulate
 from custom_components.ha_energy_planner.climate_runtime import economic_actions, update_readiness
-from custom_components.ha_energy_planner.const import DEFAULT_OPTIONS
+from custom_components.ha_energy_planner.const import CONF_BATTERY_USABLE_CAPACITY_KWH, DEFAULT_OPTIONS
 from custom_components.ha_energy_planner.models import (
     ActionAsset,
     ActionKind,
@@ -91,6 +92,41 @@ def row(at=NOW, **values):
         "power_source_type": "measured",
         **values,
     }
+
+
+def test_site_cost_requires_usable_battery_capacity_when_soc_is_known():
+    ctx = context(2)
+    ctx.current_battery_soc_percent = 50
+    assert site_cost(ctx, (1, 1), {**DEFAULT_OPTIONS, CONF_BATTERY_USABLE_CAPACITY_KWH: 0}) is None
+
+
+@pytest.mark.parametrize("case", ["accepted", "unsupported_target", "unmodeled_slot", "missing_tariff", "no_saving"])
+def test_fixed_window_admission_from_standby_checks_evidence_and_savings(monkeypatch, case):
+    ctx = context(2)
+    ctx.current_hvac_mode = "off"
+    model = {"validation": {"heat": {"blockers": [], "energy_error": 0}}}
+    if case == "missing_tariff":
+        ctx.slots[0].import_price = None
+    baseline = ClimateTrajectory((21, 21), (5, 5))
+    candidate = ClimateTrajectory((21, 21), (4, 4) if case == "no_saving" else (1, 1))
+    modes = []
+
+    def simulate_window(*_, mode, fixed_windows=None, conservative=False, **_kwargs):
+        modes.append(mode)
+        if not fixed_windows:
+            return baseline
+        if case == "unmodeled_slot" and conservative:
+            return None
+        return candidate
+
+    monkeypatch.setattr(climate_optimizer, "simulate", simulate_window)
+    window = {0: ("heat", 21.25 if case == "unsupported_target" else 21)}
+    result = climate_optimizer.revalidate_fixed_windows(ctx, DEFAULT_OPTIONS, model, window)
+    if case == "accepted":
+        assert result == (candidate, baseline, pytest.approx(1 / 3))
+    else:
+        assert result is None
+    assert modes == ([] if case == "unsupported_target" else ["heat"] * 4)
 
 
 def physical_rows(mode="heat", days=2):
@@ -466,6 +502,22 @@ def test_real_candidate_search_saves_money_and_restores_thermal_state():
     assert decision["currency"] == "AUD"
     assert decision["baseline"]["cost"] > decision["candidate"]["cost"]
     assert revalidate_schedule(ctx, DEFAULT_OPTIONS, model, decision) is not None
+
+
+def test_explicit_climate_windows_resume_normal_power_at_each_exact_end():
+    ctx = context(6)
+    model = simulation_model()
+    # Keep the modeled room comfortable while testing exact command boundaries.
+    for fit in model["physical"].values():
+        fit["coefficients"] = [0, 0]
+    baseline = simulate(ctx, model, DEFAULT_OPTIONS, mode="heat")
+    candidate = simulate(
+        ctx, model, DEFAULT_OPTIONS, mode="heat", fixed_windows={0: ("heat", 20), 3: ("heat", 20)},
+    )
+    assert baseline is not None and candidate is not None
+    assert candidate.powers_kw[0] == candidate.powers_kw[3] == 0
+    for index in (1, 2, 4, 5):
+        assert candidate.powers_kw[index] == baseline.powers_kw[index]
 
 
 def test_real_economic_actions_keep_one_lifecycle_and_one_monetary_benefit():

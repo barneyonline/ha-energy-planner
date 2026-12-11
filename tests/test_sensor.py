@@ -1269,6 +1269,35 @@ def _plan(
     )
 
 
+@pytest.mark.parametrize(("selected", "source", "live", "time_offset", "authority"), [
+    ("ai", "ai", True, 1, "valid"),
+    ("ai", "ai", False, -1, "expired"),
+    ("ai", "ai", False, 1, "unavailable"),
+    ("deterministic", "ai", False, 1, "source_changed"),
+    ("ai", "deterministic", True, 1, "source_changed"),
+])
+def test_next_actions_reports_selected_source_and_live_ai_authority(
+    monkeypatch, selected, source, live, time_offset, authority,
+) -> None:
+    plan = _plan()
+    plan.decision_audit.update(
+        source=source, ai_status="ai_accepted", ai_refresh_pending=True,
+        ai_valid_until=(plan.created_at + timedelta(minutes=time_offset)).isoformat(),
+    )
+    monkeypatch.setattr(presentation_module.dt_util, "utcnow", lambda: plan.created_at)
+    coordinator = _coordinator(plan, options={"decision_source": selected})
+    coordinator._ai_plan_current = lambda candidate: candidate is plan and live
+
+    attrs = sensor_module._next_actions_attrs(coordinator)
+
+    assert attrs["decision_source"] == source
+    assert attrs["selected_decision_source"] == selected
+    assert attrs["ai_schedule_authority"] == authority
+    if source == "ai":
+        assert attrs["ai_schedule_status"] == "ai_accepted"
+        assert attrs["ai_schedule_refresh_pending"] is True
+
+
 def test_next_actions_ai_explanation_exposes_latest_accepted_response() -> None:
     coordinator = _coordinator(
         _plan(),

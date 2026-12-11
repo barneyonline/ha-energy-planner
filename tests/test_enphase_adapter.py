@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from custom_components.ha_energy_planner.const import (
     CONF_ENPHASE_AI_PROFILE,
     CONF_ENPHASE_PROFILE,
@@ -94,6 +96,40 @@ def test_enphase_profile_change_requires_observed_confirmation() -> None:
     assert hass.services.calls == [
         ("select", "select_option", {"entity_id": "select.enphase_profile", "option": "Full Backup"}),
     ]
+
+
+@pytest.mark.parametrize("failure", ["operator_changed_profile", "target_became_unavailable"])
+def test_enphase_guards_the_command_after_capturing_baseline(failure) -> None:
+    entity = "select.enphase_profile"
+    baseline = "AI Optimisation"
+    hass = FakeHass({entity: baseline})
+    adapter = EnphaseProfileAdapter(hass, _entry_data())
+    read = hass.states.get
+
+    async def persist_original(profile: str) -> None:
+        assert profile == baseline
+        if failure == "operator_changed_profile":
+            hass.states.values[entity] = "Self Consumption"
+        else:
+            # The adapter's first post-save read sees the old state. The
+            # availability check at the service boundary then sees the outage.
+            def read_then_remove(entity_id):
+                state = read(entity_id)
+                hass.states.values.pop(entity_id, None)
+                return state
+
+            hass.states.get = read_then_remove
+
+    adapter.before_dispatch = persist_original
+    result = asyncio.run(adapter.async_execute(_action(ActionKind.SET_PROFILE, {"profile": "Full Backup"})))
+    assert result.reason == (
+        "external_enphase_profile_conflict" if failure == "operator_changed_profile"
+        else "enphase_profile_entity_unavailable"
+    )
+    assert result.saved_profile == baseline
+    assert not result.applied
+    assert not result.command_sent
+    assert not hass.services.calls
 
 
 def test_enphase_profile_change_honors_legacy_configured_service() -> None:

@@ -893,6 +893,24 @@ use throughout; the Docker and pull-request gates enforce that result.
   exercises a response-capable local AI advisor service through Home Assistant
   Core, waits for Explain's background task before replanning, and verifies
   accepted bounded advice and forecast metadata in Store after shutdown.
+- The opt-in AI decision source uses a separately selected AI Task entity and a
+  bounded schedule contract. `ai_schedule.py` builds the allowlisted input and
+  validates the structured reply. `ai_projection.py` independently projects
+  explicit actions through the same weather, device, and grid evidence used for
+  local control. `ai_runtime.py` schedules single requests and tracks decision
+  expiry. `ai_ownership.py` records end conditions before dispatch and retains
+  local release when the provider is unavailable. The coordinator and executor
+  fence pending work during provider or source changes while preserving existing
+  approval. `tests/test_ai_schedule.py` covers the Core AI Task helper with a fake
+  provider, malformed responses, shared load, pending refresh, evidence expiry,
+  export closeout timing, and durable release. The Docker smoke exercises the
+  native AI Task helper through a fake entity and verifies a published EV intent.
+  `tests/fixtures/ai_schedule/mixed_site.json` replays all four control areas
+  on shared forecast inputs and checks rejection when retained charger load
+  exceeds the household limit. `tests/test_ai_comparison.py` checks the
+  results recorded in the [offline comparison](ai-decision-comparison.md) for
+  favorable tariffs, poor tariff data, provider outage, and explicit no action.
+  See [AI decision mode](ai-decision-mode.md).
 - Replay fixtures cover stale inputs, battery floor rejection, EV infeasible
   ready-by evidence, negative-price EV scheduling, HVAC occupancy/manual
   override rules, bounded helper overrides, opt-in away preconditioning, and

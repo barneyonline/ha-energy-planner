@@ -1,0 +1,76 @@
+"""Build the same mixed-site replay inputs for AI schedule and comparison tests."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from custom_components.ha_energy_planner.const import (
+    CONF_DRY_RUN,
+    CONF_EV_CONTROL_ENABLED,
+    CONF_PLANNER_ENABLED,
+    DEFAULT_OPTIONS,
+)
+from custom_components.ha_energy_planner.models import DecisionContext, DecisionSlot, InputHealth, OccupancyState
+
+_FIXTURE = Path(__file__).parent / "fixtures" / "ai_schedule" / "mixed_site.json"
+
+
+def mixed_site_snapshot(start: datetime) -> tuple[DecisionContext, dict[str, Any], dict[str, Any], datetime]:
+    """Read the sanitized fixture and return the site, options, response, and horizon end."""
+    fixture = json.loads(_FIXTURE.read_text(encoding="utf-8"))
+    horizon = fixture["horizon_minutes"]
+    baseline = fixture["owned_baseline"]
+
+    def at(minutes: int) -> datetime:
+        return start + timedelta(minutes=minutes)
+
+    slots = []
+    for minute in range(0, horizon, 5):
+        row = next(row for row in reversed(fixture["forecast"]) if row["start_minute"] <= minute)
+        slots.append(DecisionSlot(
+            at(minute), row["import_price"], row["export_price"], row["solar_kw"], row["household_kw"],
+            outdoor_temperature_forecast_c=10,
+        ))
+    export_start = fixture["forecast"][-1]["start_minute"]
+    context = DecisionContext(
+        created_at=start, plan_id="mixed-site", slots=slots, current_battery_soc_percent=35,
+        current_ev_soc_percent=baseline["ev_soc_percent"], ev_target_soc_percent=80,
+        ev_ready_by="07:00", ev_connected=True, ev_charging=False, ev_vehicle_id="private-vehicle-id",
+        occupancy_state=OccupancyState.OCCUPIED, input_health=InputHealth.HEALTHY,
+        current_enphase_profile=baseline["battery"], enphase_full_backup_profile=baseline["battery"],
+        enphase_self_consumption_profile="Self Consumption", current_hvac_mode="heat",
+        current_hvac_temperature_c=baseline["temperature_c"],
+        occupied_temperature_low_c=19, occupied_temperature_high_c=24,
+        climate_inputs={"load_excludes_hvac": True, "target": 21, "battery_configured": True},
+        climate_engine={"model": {
+            "normal": [
+                {"at": (at(minute) - timedelta(weeks=week)).isoformat(),
+                 "temperature": 21, "outdoor": 10, "power_kw": 1, "low": 19, "high": 24,
+                 "occupied": "occupied", "mode": "heat", "target": 21, "provenance": "normal"}
+                for week in range(1, 5) for minute in range(0, horizon, 15)
+            ],
+            "physical": {
+                mode: {"coefficients": [0, 0], "outdoor_low": 0, "outdoor_high": 40,
+                       "enhanced": False, "active_power": 1}
+                for mode in ("heat", "off")
+            },
+            "validation": {"heat": {"blockers": [], "temperature_p90": 0, "energy_error": 0}},
+        }},
+        export_limit={
+            "ready": True, "feedback_ready": True, "feedback": {"watts": None},
+            "blocks": [{"start": at(export_start).isoformat(), "end": at(horizon).isoformat(), "watts": 0,
+                        "price": fixture["forecast"][-1]["export_price"], "confidence": 1}],
+        },
+    )
+    options = {
+        **DEFAULT_OPTIONS, **fixture["options"], CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: True,
+        CONF_EV_CONTROL_ENABLED: True,
+    }
+    response = fixture["model_response"]
+    for action in response["actions"]:
+        action["start"] = at(action.pop("start_minute")).isoformat()
+        action["end"] = at(action.pop("end_minute")).isoformat()
+    return context, options, response, at(horizon)

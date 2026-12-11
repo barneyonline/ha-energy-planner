@@ -115,10 +115,15 @@ class DryRunPlanner:
             for slot in context.slots:
                 slot.projected_ev_load_kw = max(slot.projected_ev_load_kw, float(self.options[CONF_EV_CHARGE_RATE_KW]))
         mode = self._mode(context)
-        confidence = self._confidence(context)
         actions = self._actions(context, mode)
         if mode != PlannerMode.DISABLED and self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True:
             actions.extend(build_actions(context))
+        return self.render_plan(context, actions)
+
+    def render_plan(self, context: DecisionContext, actions: list[PlanAction]) -> EnergyPlan:
+        """Build the shared plan views from actions and already projected inputs."""
+        mode = self._mode(context)
+        confidence = self._confidence(context)
         preview = self._preview(context)
         estimated_cost = self._estimate_cost(context)
         estimated_cost_horizon = self._estimated_cost_horizon_hours(context)
@@ -130,14 +135,14 @@ class DryRunPlanner:
             current_label = ("Unconfirmed" if ownership.get("pause") == EXPORT_LIMIT_UNCONFIRMED
                              or observed.get("state") == "unconfirmed" else "Pending"
                              if observed.get("pending") or ownership.get("pending") else confirmed_label)
-            blocks = context.export_limit.get("blocks", [])
+            blocks = context.export_limit.get("scheduled_blocks", context.export_limit.get("blocks", []))
             device_plans[EXPORT_ASSET] = {**context.export_limit,
                 "current_state_label": current_label, "confirmed_setting": confirmed_label,
                 "next_planned_state_label": ("Enabled — 0 W" if blocks[-1]["watts"] == 0 else "Disabled")
                 if blocks else "Hold confirmed setting", "timeline": [
                 {**block, "state": "Enabled — 0 W" if block["watts"] == 0 else "Disabled",
                  "reason": "Negative export price" if block["watts"] == 0 else "Nonnegative export price"}
-                for block in context.export_limit.get("blocks", [])]}
+                for block in blocks]}
         if context.climate_decision:
             device_plans.setdefault("climate", {}).update({"economics": context.climate_decision})
         confidence_breakdown = _confidence_breakdown(context, actions)
@@ -211,6 +216,9 @@ class DryRunPlanner:
                 "carbon_intensity_g_per_kwh": slot.carbon_intensity_g_per_kwh,
                 "outdoor_temperature_forecast_c": slot.outdoor_temperature_forecast_c,
                 "battery_floor_percent": battery_floor,
+                **({"projected_battery_soc_percent": round(slot.projected_battery_soc_percent, 2),
+                    "projected_battery_kw": round(slot.projected_battery_kw, 3)}
+                   if slot.projected_battery_soc_percent is not None else {}),
                 **(curtailment_preview(context, slot) if context.export_limit else {}),
                 "occupied": context.occupancy_state,
             }
@@ -799,13 +807,14 @@ class DryRunPlanner:
             return None
         total = 0.0
         has_data = False
+        other_ev_kw = float(context.ev_evidence.get("ai_other_ev_kw", 0))
         interval_minutes = int(self.options[CONF_PLANNING_INTERVAL_MINUTES])
         for slot in context.slots:
             interval_hours = slot_hours(slot, interval_minutes)
             if slot.import_price is None or slot.baseline_load_forecast_kw is None:
                 continue
             load_kw = slot.baseline_load_forecast_kw + slot.projected_ev_load_kw + slot.projected_hvac_load_kw
-            net_kw = load_kw - (slot.pv_forecast_kw or 0.0)
+            net_kw = load_kw + other_ev_kw - (slot.pv_forecast_kw or 0.0) + slot.projected_battery_kw
             if net_kw >= 0:
                 total += net_kw * interval_hours * slot.import_price
             elif slot.export_price is not None:

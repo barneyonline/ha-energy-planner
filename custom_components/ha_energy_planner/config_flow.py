@@ -8,7 +8,7 @@ from uuid import uuid4
 import probatio as vol
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import Required, SectionConfig, section
+from homeassistant.data_entry_flow import Optional, Required, SectionConfig, section
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.selector import (
     BooleanSelector,
@@ -34,6 +34,9 @@ if TYPE_CHECKING:
 from .climate_inputs import validate_climate_config
 from .const import (
     CONF_AI_ADVISOR_SERVICE,
+    CONF_AI_PLANNING_MIN_INTERVAL,
+    CONF_AI_PLANNING_PROVIDER,
+    CONF_AI_PLANNING_REFRESH_INTERVAL,
     CONF_AI_TASK_ENTITY,
     CONF_AI_TIMEOUT_SECONDS,
     CONF_AMBER_EXPORT_PRICE,
@@ -59,6 +62,7 @@ from .const import (
     CONF_COMMAND_RATE_LIMIT_SECONDS,
     CONF_DAIKIN_CLIMATE,
     CONF_DAIKIN_POWER,
+    CONF_DECISION_SOURCE,
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
     CONF_ENPHASE_AI_PROFILE,
@@ -454,6 +458,10 @@ _POLICY_SECTION_FIELDS = {
         CONF_ENPHASE_CONTROL_ENABLED,
         CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
         CONF_AI_TIMEOUT_SECONDS,
+        CONF_DECISION_SOURCE,
+        CONF_AI_PLANNING_PROVIDER,
+        CONF_AI_PLANNING_MIN_INTERVAL,
+        CONF_AI_PLANNING_REFRESH_INTERVAL,
         CONF_COMMAND_RATE_LIMIT_SECONDS,
         CONF_MAX_DAILY_EV_ACTIONS,
         CONF_MAX_DAILY_CLIMATE_ACTIONS,
@@ -545,6 +553,9 @@ _EV_DEPARTURE_PRIORITY: list[FieldCondition] = [
     {"field": "ev_price_policy", "value": "departure_priority"},
 ]
 _OPTION_VISIBILITY: dict[str, FieldCondition | list[FieldCondition]] = {
+    CONF_AI_PLANNING_PROVIDER: {"field": CONF_DECISION_SOURCE, "value": "ai"},
+    CONF_AI_PLANNING_MIN_INTERVAL: {"field": CONF_DECISION_SOURCE, "value": "ai"},
+    CONF_AI_PLANNING_REFRESH_INTERVAL: {"field": CONF_DECISION_SOURCE, "value": "ai"},
     CONF_EV_MAX_IMPORT_PRICE: _EV_PRICE_LIMIT_ON,
     CONF_EV_LOW_PRICE_THRESHOLD: {"field": CONF_EV_LOW_PRICE_CHARGING_ENABLED, "value": True},
     "ev_price_policy": _EV_PRICE_LIMIT_ON,
@@ -560,6 +571,12 @@ def _options_section_schema(options: dict[str, Any], fields: tuple[str, ...]) ->
     priority_values = _priority_values_from_options(merged)
     schema: dict[Any, Any] = {}
     for field in fields:
+        if field == CONF_AI_PLANNING_PROVIDER:
+            provider = merged[field]
+            visible = _OPTION_VISIBILITY[field]
+            key = Optional(field, default=provider, visible=visible) if provider else Optional(field, visible=visible)
+            schema[key] = _entity_selector("ai_task")
+            continue
         if field in _PRIORITY_FORM_FIELDS:
             index = _PRIORITY_FORM_FIELDS.index(field)
             schema[vol.Required(field, default=priority_values[index])] = _priority_selector()
@@ -699,6 +716,11 @@ def _option_selector(field: str) -> Any:
         CONF_AI_TIMEOUT_SECONDS: NumberSelector(
             NumberSelectorConfig(min=1, max=120, step=1, mode=NumberSelectorMode.BOX)
         ),
+        CONF_DECISION_SOURCE: SelectSelector(SelectSelectorConfig(
+            options=["deterministic", "ai"], translation_key="decision_source",
+        )),
+        CONF_AI_PLANNING_MIN_INTERVAL: NumberSelector(NumberSelectorConfig(min=1, max=60, step=1)),
+        CONF_AI_PLANNING_REFRESH_INTERVAL: NumberSelector(NumberSelectorConfig(min=1, max=120, step=1)),
         CONF_BYPASS_SAFETY_GATES: BooleanSelector(),
         CONF_PRICE_FRESHNESS_MINUTES: NumberSelector(
             NumberSelectorConfig(min=1, max=240, step=1, mode=NumberSelectorMode.BOX)
@@ -1011,6 +1033,10 @@ class OptionsFlow(config_entries.OptionsFlow):
                 errors.setdefault("base", next(iter(duplicate_errors.values())))
 
             option_errors = _validate_options(updated_options)
+            if updated_options.get(CONF_DECISION_SOURCE) == "ai":
+                provider = str(updated_options.get(CONF_AI_PLANNING_PROVIDER, ""))
+                if _validate_entity(self.hass, provider, {"ai_task"}) is not None:
+                    option_errors[CONF_AI_PLANNING_PROVIDER] = "ai_planning_provider_required"
             if not _ev_keep_on_control_compatible(updated_data, updated_options):
                 option_errors[CONF_EV_KEEP_CHARGER_ON] = "ev_keep_on_requires_persistent_control"
             if not _zone_only_preconditioning_compatible(updated_data, updated_options):
@@ -1280,6 +1306,13 @@ def _normalize_options_input(user_input: dict[str, Any]) -> dict[str, Any]:
 def _validate_options(user_input: dict[str, Any]) -> dict[str, str]:
     """Validate policy options that selectors alone cannot prove."""
     errors: dict[str, str] = {}
+    if user_input.get(CONF_DECISION_SOURCE, "deterministic") not in {"deterministic", "ai"}:
+        errors[CONF_DECISION_SOURCE] = "invalid_decision_source"
+    minimum = finite(user_input.get(CONF_AI_PLANNING_MIN_INTERVAL, 5))
+    refresh = finite(user_input.get(CONF_AI_PLANNING_REFRESH_INTERVAL, 15))
+    if (minimum is None or refresh is None or not minimum.is_integer() or not refresh.is_integer()
+            or not 1 <= minimum <= 60 or not minimum <= refresh <= 120):
+        errors[CONF_AI_PLANNING_REFRESH_INTERVAL] = "invalid_ai_planning_cadence"
     if user_input.get(CONF_HVAC_PRECONDITIONING_MODE, "automatic") not in {
         "automatic", "cooling_only", "heating_only",
     }:

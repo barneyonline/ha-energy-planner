@@ -110,6 +110,10 @@ class DecisionSlot:
     baseline_load_forecast_upper_kw: float | None = None
     carbon_intensity_g_per_kwh: float | None = None
     end_at: datetime | None = None
+    projected_battery_kw: float = 0.0
+    projected_battery_soc_percent: float | None = None
+    planned_battery_profile: str | None = None
+    confirmed_export_cap_kw: float | None = None
 
 
 @dataclass(slots=True)
@@ -211,6 +215,7 @@ class ActionOutcome:
     command_sent: bool | None = None
     capability_issues: list[str] = field(default_factory=list)
     ev_start_dispatched_at: datetime | None = None
+    decision_source: str | None = None
 
 
 @dataclass(slots=True)
