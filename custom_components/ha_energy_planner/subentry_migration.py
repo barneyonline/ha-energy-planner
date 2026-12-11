@@ -36,7 +36,7 @@ _AI_KEYS = {"ai_advisor_service", "ai_task_entity"}
 _CLIMATE_KEYS_FROM_ENERGY = {"weather_entity"}
 _PRESENCE_KEYS = {"person_entities"}
 _ENPHASE_REMOVED_KEYS = {"enphase_arbitrage_profile"}
-# Preserve the historical labels persisted by pre-Select migrations.
+# Preserve the historical profile labels saved by earlier migrations.
 _ENPHASE_DEFAULTS = {
     "enphase_ai_profile": "AI Optimisation",
     "enphase_self_consumption_profile": "Self-Consumption",
