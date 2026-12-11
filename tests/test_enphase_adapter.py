@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -13,9 +13,12 @@ from custom_components.ha_energy_planner.const import (
     CONF_ENPHASE_AI_PROFILE,
     CONF_ENPHASE_PROFILE,
     CONF_ENPHASE_PROFILE_CONTROL_SERVICE,
+    ENPHASE_PROFILE_DEFAULTS,
 )
 from custom_components.ha_energy_planner.enphase_adapter import EnphaseProfileAdapter, _profile_control_service
 from custom_components.ha_energy_planner.models import ActionAsset, ActionKind, PlanAction
+
+PROFILE_OPTIONS = [*ENPHASE_PROFILE_DEFAULTS.values(), "Custom Baseline", "Savings"]
 
 
 @dataclass(slots=True)
@@ -23,6 +26,7 @@ class FakeState:
     """Minimal HA state."""
 
     state: str
+    attributes: dict[str, Any] = field(default_factory=dict)
 
 
 class FakeStates:
@@ -30,10 +34,14 @@ class FakeStates:
 
     def __init__(self, values: dict[str, str]) -> None:
         self.values = values
+        self.attributes: dict[str, dict[str, Any]] = {}
 
     def get(self, entity_id: str) -> FakeState | None:
         value = self.values.get(entity_id)
-        return None if value is None else FakeState(value)
+        if value is None:
+            return None
+        default = {"options": PROFILE_OPTIONS} if entity_id.startswith(("select.", "input_select.")) else {}
+        return FakeState(value, self.attributes.get(entity_id, default))
 
 
 class FakeServices:
@@ -132,6 +140,107 @@ def test_enphase_guards_the_command_after_capturing_baseline(failure) -> None:
     assert not hass.services.calls
 
 
+@pytest.mark.parametrize(("removed", "reason"), [
+    ("Full Backup", "enphase_profile_no_longer_offered"),
+    ("Self-Consumption", "enphase_profile_roles_invalid"),
+    ("Manual", "enphase_profile_roles_invalid"),
+    (None, "enphase_profile_no_longer_offered"),
+])
+def test_enphase_rechecks_advertised_options_after_persisting_baseline(removed, reason):
+    entity = "select.enphase_profile"
+    hass = FakeHass({entity: "Manual"})
+    options = ["Manual", "AI Optimisation", "Full Backup", "Self-Consumption"]
+    hass.states.attributes[entity] = {"options": options}
+    adapter = EnphaseProfileAdapter(hass, _entry_data())
+
+    async def persist_original(profile):
+        assert profile == "Manual"
+        hass.states.attributes[entity] = (
+            {} if removed is None else {"options": [option for option in options if option != removed]}
+        )
+
+    adapter.before_dispatch = persist_original
+    result = asyncio.run(adapter.async_execute(_action(ActionKind.SET_PROFILE, {"profile": "Full Backup"})))
+    assert result.reason == reason
+    assert not result.command_sent
+    assert not hass.services.calls
+
+
+def test_enphase_legacy_service_cannot_write_when_previously_advertised_options_disappear():
+    entity = "sensor.enphase_profile"
+    hass = FakeHass({entity: "AI Optimisation"})
+    hass.states.attributes[entity] = {"options": PROFILE_OPTIONS}
+    adapter = EnphaseProfileAdapter(hass, {
+        **_entry_data(), CONF_ENPHASE_PROFILE: entity, CONF_ENPHASE_PROFILE_CONTROL_SERVICE: "custom.set_profile",
+    })
+
+    async def clear_options(_profile):
+        hass.states.attributes[entity] = {}
+
+    adapter.before_dispatch = clear_options
+    result = asyncio.run(adapter.async_execute(_action(ActionKind.SET_PROFILE, {"profile": "Full Backup"})))
+    assert result.reason == "enphase_profile_no_longer_offered"
+    assert not hass.services.calls
+
+
+def test_enphase_requires_the_first_owned_baseline_to_remain_available():
+    entity = "select.enphase_profile"
+    hass = FakeHass({entity: "Self-Consumption"})
+    hass.states.attributes[entity] = {"options": ["AI Optimisation", "Self-Consumption", "Full Backup"]}
+    adapter = EnphaseProfileAdapter(hass, _entry_data())
+    result = asyncio.run(adapter.async_execute(
+        _action(ActionKind.SET_PROFILE, {"profile": "Full Backup"}), owned_baseline="Manual",
+    ))
+    assert result.reason == "enphase_profile_roles_invalid"
+    assert not hass.services.calls
+
+
+@pytest.mark.parametrize("offered_after", [{"options": ["Full Backup"]}, {}, None])
+def test_enphase_does_not_retry_a_baseline_no_longer_offered(offered_after):
+    entity = "select.enphase_profile"
+    hass = FakeHass({entity: "AI Optimisation"}, confirm_change=False)
+    hass.states.attributes[entity] = {"options": ["AI Optimisation", "Full Backup", "Self-Consumption"]}
+    call = hass.services.async_call
+
+    async def remove_baseline(*args, **kwargs):
+        await call(*args, **kwargs)
+        if offered_after is None:
+            hass.states.values.pop(entity)
+        else:
+            hass.states.attributes[entity] = offered_after
+
+    hass.services.async_call = remove_baseline
+    adapter = EnphaseProfileAdapter(hass, _entry_data(), confirmation_interval_seconds=0)
+    result = asyncio.run(adapter.async_execute(_action(ActionKind.SET_PROFILE, {"profile": "Full Backup"})))
+    assert result.reason == "enphase_profile_not_confirmed_rollback_failed"
+    assert result.saved_profile == "AI Optimisation"
+    assert len(hass.services.calls) == 1
+
+
+def test_enphase_does_not_report_no_op_success_without_native_option_evidence():
+    entity = "select.enphase_profile"
+    hass = FakeHass({entity: "Full Backup"})
+    hass.states.attributes[entity] = {}
+    result = asyncio.run(EnphaseProfileAdapter(hass, _entry_data()).async_restore_profile("Full Backup"))
+    assert result.reason == "enphase_profile_no_longer_offered"
+    assert not result.applied
+    assert not hass.services.calls
+
+
+def test_enphase_requires_native_profiles_before_scheduled_restore():
+    entity = "select.enphase_profile"
+    hass = FakeHass({entity: "Full Backup"})
+    adapter = EnphaseProfileAdapter(hass, _entry_data())
+
+    async def change_options(_baseline):
+        hass.states.attributes[entity] = {"options": ["Full Backup", "AI Optimisation"]}
+
+    adapter.before_dispatch = change_options
+    result = asyncio.run(adapter.async_execute(_action(ActionKind.RESTORE_AI)))
+    assert result.reason == "enphase_profile_roles_invalid"
+    assert not hass.services.calls
+
+
 def test_enphase_profile_change_honors_legacy_configured_service() -> None:
     hass = FakeHass({"input_select.enphase_profile": "AI Optimisation"})
     adapter = EnphaseProfileAdapter(
@@ -171,6 +280,7 @@ def test_enphase_profile_change_infers_input_select_service() -> None:
 
 def test_enphase_restore_profile_uses_saved_profile_instead_of_ai_default() -> None:
     hass = FakeHass({"select.enphase_profile": "Full Backup"})
+    hass.states.attributes["select.enphase_profile"] = {"options": ["Full Backup", "Self-Consumption"]}
     adapter = EnphaseProfileAdapter(hass, _entry_data())
 
     result = asyncio.run(adapter.async_restore_profile("Self-Consumption"))
@@ -189,6 +299,46 @@ def test_enphase_profile_change_fails_when_not_confirmed() -> None:
     assert result.command_sent is True
     assert result.rollback_succeeded is True
     assert hass.services.calls[-1][2]["option"] == "AI Optimisation"
+
+
+@pytest.mark.parametrize("loses_choice_during", ["requested", "rollback"])
+def test_enphase_confirmation_requires_the_observed_profile_to_remain_offered(loses_choice_during):
+    entity = "select.enphase_profile"
+    hass = FakeHass({entity: "AI Optimisation"}, confirm_change=loses_choice_during == "requested")
+    call = hass.services.async_call
+
+    async def update_options(*args, **kwargs):
+        await call(*args, **kwargs)
+        requested = len(hass.services.calls) == 1
+        if requested == (loses_choice_during == "requested"):
+            removed = "Full Backup" if requested else "AI Optimisation"
+            hass.states.attributes[entity] = {"options": [option for option in PROFILE_OPTIONS if option != removed]}
+
+    hass.services.async_call = update_options
+    adapter = EnphaseProfileAdapter(hass, _entry_data(), confirmation_interval_seconds=0)
+    result = asyncio.run(adapter.async_execute(_action(ActionKind.SET_PROFILE, {"profile": "Full Backup"})))
+    assert not result.applied
+    assert [values["option"] for _, _, values in hass.services.calls] == ["Full Backup", "AI Optimisation"]
+    assert result.rollback_succeeded is (loses_choice_during == "requested")
+
+
+def test_enphase_cannot_confirm_acquisition_after_the_saved_baseline_disappears():
+    entity = "select.enphase_profile"
+    hass = FakeHass({entity: "Custom Baseline"})
+    call = hass.services.async_call
+
+    async def remove_baseline(*args, **kwargs):
+        await call(*args, **kwargs)
+        hass.states.attributes[entity] = {"options": list(ENPHASE_PROFILE_DEFAULTS.values())}
+
+    hass.services.async_call = remove_baseline
+    adapter = EnphaseProfileAdapter(hass, _entry_data(), confirmation_interval_seconds=0)
+    result = asyncio.run(adapter.async_execute(_action(ActionKind.SET_PROFILE, {"profile": "Full Backup"})))
+    assert not result.applied
+    assert result.command_sent
+    assert result.saved_profile == "Custom Baseline"
+    assert result.reason == "enphase_profile_not_confirmed_rollback_failed"
+    assert len(hass.services.calls) == 1
 
 
 def test_enphase_profile_change_accepts_delayed_state_confirmation() -> None:
@@ -563,6 +713,7 @@ def test_enphase_predispatch_rejection_restores_previous_ownership_without_comma
             store.data["ownership"].update(prior)
             previous = deepcopy(store.data["ownership"])
             hass = FakeHass({"select.enphase_profile": "Custom Baseline"})
+            hass.states.attributes["select.enphase_profile"] = {"options": [*PROFILE_OPTIONS, "Original"]}
             original_flush = store.async_flush
 
             async def disappear(original_flush: Any = original_flush, hass: Any = hass) -> None:

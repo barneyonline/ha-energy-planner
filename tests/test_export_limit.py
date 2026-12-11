@@ -674,6 +674,27 @@ def select_setup(setup):
     return setup
 
 
+@pytest.mark.parametrize("profile", ["select.missing_profile", "sensor.legacy_profile"])
+def test_export_limit_mapping_can_change_without_revalidating_an_existing_profile(select_setup, profile):
+    from custom_components.ha_energy_planner.config_flow import INPUT_STEP_ENPHASE, OptionsFlow
+
+    setup = select_setup
+    original = {CONF_ENPHASE_PROFILE: profile, "enphase_profile_control_service": "vendor.set_profile"}
+    if profile.startswith("sensor."):
+        setup.states[profile] = SimpleNamespace(state="AI Optimisation", attributes={})
+    entry = SimpleNamespace(data=original, options={})
+    flow = OptionsFlow(entry)
+    flow.hass = setup.hass
+    setup.hass.config_entries = SimpleNamespace(async_update_entry=Mock())
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_ENPHASE: {
+        CONF_ENPHASE_PROFILE: profile, CONF_ENPHASE_EXPORT_LIMIT_ENTITY: setup.select,
+    }}))
+    assert result["type"] == "create_entry"
+    setup.hass.config_entries.async_update_entry.assert_called_once_with(
+        entry, data={**original, CONF_ENPHASE_EXPORT_LIMIT_ENTITY: setup.select},
+    )
+
+
 @pytest.mark.parametrize("failure", [None, "missing", "entry", "device", "stale", "unavailable", "sensor_unavailable"])
 def test_select_resolves_only_its_matching_readback(select_setup, failure):
     setup = select_setup
@@ -1168,7 +1189,9 @@ def test_blocked_export_evidence_keeps_other_control_ready(setup, blocked_by):
     from custom_components.ha_energy_planner.preflight import build_preflight_report, production_evidence_fingerprint
 
     profile = "select.enphase_profile"
-    setup.states[profile] = SimpleNamespace(state="self_consumption", attributes={})
+    setup.states[profile] = SimpleNamespace(
+        state="Self-Consumption", attributes={"options": ["ai_optimization", "Self-Consumption", "Full Backup"]},
+    )
     mapping = {**DATA, CONF_ENPHASE_PROFILE: profile, CONF_ENPHASE_AI_PROFILE: "ai_optimization"}
     options = {**OPTIONS, CONF_DRY_RUN: False, CONF_ENPHASE_CONTROL_ENABLED: True}
     owner = _coordinator_for_runtime_services(entry_data=mapping, options=options, hass=setup.hass)
@@ -1228,7 +1251,7 @@ def test_export_only_reports_inactive_until_startup_preflight_opens_write_gate(s
     options = {**OPTIONS, CONF_DRY_RUN: False, CONF_BYPASS_SAFETY_GATES: bypassed}
     owner = _coordinator_for_runtime_services(entry_data=DATA, options=options, hass=setup.hass)
     runtime_options = owner.options
-    assert runtime_options[CONF_BYPASS_SAFETY_GATES] is False
+    assert CONF_BYPASS_SAFETY_GATES not in runtime_options
     owner.data = DryRunPlanner(runtime_options).create_plan(
         context(runtime.evidence(setup.hass, DATA, runtime_options, NOW)),
     )
@@ -1894,7 +1917,9 @@ def test_completed_operator_arm_preserves_authorization_across_restart(setup, dr
 
     async def run():
         profile = "select.enphase_profile"
-        setup.states[profile] = SimpleNamespace(state="self_consumption", attributes={})
+        setup.states[profile] = SimpleNamespace(
+            state="Self-Consumption", attributes={"options": ["ai_optimization", "Self-Consumption", "Full Backup"]},
+        )
         mapping = {**DATA, CONF_ENPHASE_PROFILE: profile, CONF_ENPHASE_AI_PROFILE: "ai_optimization"}
         options = {**OPTIONS, CONF_DRY_RUN: dry_run, CONF_ENPHASE_CONTROL_ENABLED: True}
         owner = _coordinator_for_runtime_services(entry_data=mapping, options=options, hass=setup.hass)
@@ -4579,6 +4604,7 @@ def test_export_retry_rechecks_authority_after_probe(setup, retry_owner, scenari
 
 @pytest.mark.parametrize(("change", "reason"), [
     ("disable_planner", "export_limit_retry_interrupted"),
+    ("explain_provider", None),
     ("disarm", "export_limit_retry_interrupted"),
     ("disable_enphase", "export_limit_upstream_controls_disabled"),
     ("external", "external_export_limit_changed"),
@@ -4608,6 +4634,8 @@ def test_export_retry_rechecks_stop_and_feedback_after_dispatch_reservation(setu
                 return
             if change == "disable_planner":
                 owner.entry.options[CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED] = False
+            elif change == "explain_provider":
+                owner.entry.data["ai_task_entity"] = "ai_task.explain"
             elif change == "disarm":
                 setup.store.data["production"]["armed"] = False
             elif change == "disable_enphase":
@@ -4633,6 +4661,10 @@ def test_export_retry_rechecks_stop_and_feedback_after_dispatch_reservation(setu
 
         setup.store.async_flush = flush_with_change
         await owner._async_retry_export_limit()
+        if change == "explain_provider":
+            assert owner.entry.data["ai_task_entity"] == "ai_task.explain"
+            assert len(setup.calls) == 2
+            return
         assert len(setup.calls) == 1
         assert setup.control.state["retry"]["reason"] == reason
         assert not setup.control.state.get("pending")

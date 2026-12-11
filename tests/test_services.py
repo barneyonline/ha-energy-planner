@@ -105,6 +105,8 @@ class FakeStates:
         if value is None:
             return None
         attributes = {"temperature": 21.0} if entity_id.startswith("climate.") else None
+        if entity_id == "select.enphase_profile":
+            attributes = {"options": ["AI Optimisation", "Self-Consumption", "Full Backup"]}
         return FakeState(value, attributes)
 
 

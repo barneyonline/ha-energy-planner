@@ -36,6 +36,11 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def _explain_provider_changed(self: EnergyPlannerCoordinator, provider: object) -> bool:
+    return provider is not None and provider != self.entry_data.get(CONF_AI_TASK_ENTITY)
+
+
 async def _async_get_throttled_ai_advice(
     self: EnergyPlannerCoordinator,
     context: Any,
@@ -110,6 +115,8 @@ async def _async_get_throttled_ai_advice(
     await self.store.async_save_ai_attempt({"created_at": admitted_at})
     if getattr(self, "_tearing_down", False):
         return AIAdviceResult("skipped", {}, "ai_entry_unloading", None), False
+    if _explain_provider_changed(self, entry_data.get(CONF_AI_TASK_ENTITY)):
+        return AIAdviceResult("skipped", {}, "ai_provider_changed", None), False
     result = await LocalAIAdvisor(self.hass, entry_data, options).async_get_advice(context, plan)
     # The caller persists provider metadata; attach the stable key without
     # widening the public AI result contract.
@@ -121,7 +128,9 @@ async def async_request_ai_advice(self: EnergyPlannerCoordinator) -> None:
     """Schedule a fresh bounded explanation for the current safe plan."""
     if getattr(self, "_tearing_down", False):
         return
-    if not str(self.entry_data.get(CONF_AI_TASK_ENTITY, "") or "").strip():
+    entry_data = self.entry_data
+    provider = entry_data.get(CONF_AI_TASK_ENTITY)
+    if not str(provider or "").strip():
         await self._async_reject_ai_advice_request(
             "AI troubleshooting is not ready: no AI Task entity is configured.",
             "No AI Task entity is configured.",
@@ -160,16 +169,19 @@ async def async_request_ai_advice(self: EnergyPlannerCoordinator) -> None:
     self._ai_current_plan_fingerprint = fingerprint
     self._ai_advice_fingerprint = fingerprint
     self._set_ai_advice_pending(fingerprint, "request_in_flight")
+    token = object()
+    self._ai_advice_pending_token = token
     request_context = replace(context, created_at=now)
     self.async_update_listeners()
     await self._async_notify_ai_advice("Preparing an explanation for the current plan…")
-    if getattr(self, "_tearing_down", False):
+    if (getattr(self, "_tearing_down", False) or _explain_provider_changed(self, provider)
+            or self._ai_advice_pending_token is not token):
         return
     self._ai_advice_task = self.hass.async_create_task(
         self._async_run_ai_advice(
             request_context,
             plan,
-            self.entry_data,
+            entry_data,
             self.options,
             fingerprint,
             force_current_plan=True,
@@ -204,7 +216,14 @@ async def _async_run_ai_advice(
 ) -> None:
     """Persist one bounded button-triggered troubleshooting result."""
     started = perf_counter()
+    provider = entry_data.get(CONF_AI_TASK_ENTITY)
+
+    def obsolete() -> bool:
+        return getattr(self, "_tearing_down", False) or _explain_provider_changed(self, provider)
+
     try:
+        if obsolete():
+            return
         if force_current_plan:
             ai_result, should_store = await self._async_get_throttled_ai_advice(
                 context,
@@ -215,7 +234,7 @@ async def _async_run_ai_advice(
             )
         else:
             ai_result, should_store = await self._async_get_throttled_ai_advice(context, plan, entry_data, options)
-        if getattr(self, "_tearing_down", False):
+        if obsolete():
             return
         if not should_store:
             self._clear_ai_advice_pending(fingerprint)
@@ -236,7 +255,7 @@ async def _async_run_ai_advice(
             return
         plan_changed_while_waiting = False
         async with self._planner_lock:
-            if getattr(self, "_tearing_down", False):
+            if obsolete():
                 return
             if not self._ai_current_plan_safe or self._ai_current_plan_fingerprint != fingerprint:
                 self._clear_ai_advice_pending(fingerprint)
@@ -254,7 +273,7 @@ async def _async_run_ai_advice(
                             "rejected_reason": ai_result.rejected_reason,
                             "rejected_detail": ai_result.rejected_detail,
                             "service_called": ai_result.service_called,
-                            CONF_AI_TASK_ENTITY: ai_result.ai_task_entity,
+                            CONF_AI_TASK_ENTITY: provider or ai_result.ai_task_entity,
                         }
                     )
                     await self.store.async_attach_ai_to_forecast_snapshot(
@@ -265,7 +284,7 @@ async def _async_run_ai_advice(
                             "rejected_reason": ai_result.rejected_reason,
                             "rejected_detail": ai_result.rejected_detail,
                             "service_called": ai_result.service_called,
-                            CONF_AI_TASK_ENTITY: ai_result.ai_task_entity,
+                            CONF_AI_TASK_ENTITY: provider or ai_result.ai_task_entity,
                         },
                     )
         if plan_changed_while_waiting:
@@ -274,7 +293,7 @@ async def _async_run_ai_advice(
                     "The plan changed before the explanation completed. Press Explain to try again."
                 )
             return
-        if getattr(self, "_tearing_down", False):
+        if obsolete():
             return
         self._clear_ai_advice_pending(fingerprint)
         self._last_phase_durations["ai_background_ms"] = round((perf_counter() - started) * 1000, 3)
@@ -282,14 +301,15 @@ async def _async_run_ai_advice(
         if force_current_plan:
             await self._async_notify_ai_advice(_ai_advice_notification_message(ai_result))
     except asyncio.CancelledError:
-        self._clear_ai_advice_pending(fingerprint)
-        if force_current_plan and not getattr(self, "_tearing_down", False):
-            await self._async_notify_ai_advice(
-                "The plan changed before the explanation completed. Press Explain to try again."
-            )
+        if not obsolete():
+            self._clear_ai_advice_pending(fingerprint)
+            if force_current_plan:
+                await self._async_notify_ai_advice(
+                    "The plan changed before the explanation completed. Press Explain to try again."
+                )
         raise
     except Exception:  # noqa: BLE001 - advice must never fail the planner task.
-        if getattr(self, "_tearing_down", False):
+        if obsolete():
             return
         self._clear_ai_advice_pending(fingerprint)
         self.async_update_listeners()
@@ -318,6 +338,7 @@ def _clear_ai_advice_pending(self: EnergyPlannerCoordinator, fingerprint: str | 
         return
     self._ai_advice_pending_fingerprint = None
     self._ai_advice_pending_reason = None
+    self._ai_advice_pending_token = None
 
 
 async def _async_notify_ai_advice(self: EnergyPlannerCoordinator, message: str) -> None:

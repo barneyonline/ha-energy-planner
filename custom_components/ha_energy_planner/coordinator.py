@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -69,19 +69,20 @@ from .ai_runtime import AIPlanningRuntime
 from .ai_schedule import ScheduleError, ev_power_kw, provider_available
 from .availability import AvailabilityIdentity, availability_details
 from .calendar_history import calendar_feedback_recheck_delay
-from .climate_inputs import finite, hvac_feedback_is_assumed, hvac_feedback_is_observed
+from .climate_inputs import climate_identity, finite, hvac_feedback_is_assumed, hvac_feedback_is_observed
 from .climate_inputs import temperature_targets_match as _matching_hvac_target
-from .climate_learning import observe
+from .climate_learning import observe, rebind_climate_timing_identity
 from .climate_runtime import update_readiness
 from .const import (
     AI_CONTINUATION,
     AI_PLANNING_OPTIONS,
     CONF_AI_PLANNING_PROVIDER,
+    CONF_AI_PLANNING_PROVIDER_INHERITED,
+    CONF_AI_TASK_ENTITY,
     CONF_AMBER_EXPORT_PRICE,
     CONF_AMBER_IMPORT_PRICE,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_SOC,
-    CONF_BYPASS_SAFETY_GATES,
     CONF_CARBON_INTENSITY_FORECAST,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
     CONF_CLIMATE_CONTROL_ENABLED,
@@ -92,6 +93,7 @@ from .const import (
     CONF_DAIKIN_CLIMATE,
     CONF_DAIKIN_POWER,
     CONF_DECISION_SOURCE,
+    CONF_DEDICATED_EV_CHARGE_RATE_KW,
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
     CONF_ENPHASE_CONTROL_ENABLED,
@@ -104,6 +106,7 @@ from .const import (
     CONF_EV_CONNECTED,
     CONF_EV_CONTROL_ENABLED,
     CONF_EV_KEEP_CHARGER_ON,
+    CONF_EV_LOW_PRICE_CHARGING_ENABLED,
     CONF_EV_LOW_PRICE_THRESHOLD,
     CONF_EV_SMART_CHARGING,
     CONF_EV_SMART_CHARGING_READY_BY,
@@ -114,6 +117,8 @@ from .const import (
     CONF_GRID_IMPORT_LIMIT_KW,
     CONF_HOUSEHOLD_LOAD,
     CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
+    CONF_HVAC_ZONE_CONTROL,
+    CONF_HVAC_ZONE_MAPPINGS,
     CONF_LOAD_RECOVERY_MAX_AGE_MINUTES,
     CONF_MANUAL_HVAC_OVERRIDE_MINUTES,
     CONF_MATERIAL_CHANGE_THRESHOLD_PERCENT,
@@ -121,13 +126,16 @@ from .const import (
     CONF_PERSON_ENTITIES,
     CONF_PLANNER_ENABLED,
     CONF_PLANNING_INTERVAL_MINUTES,
+    CONF_PRECONDITION_RESUME_LEAD_MINUTES,
     CONF_PRICE_FRESHNESS_MINUTES,
+    CONF_PRIORITY_WEIGHTS,
     CONF_PV_FORECAST,
     CONF_PV_FORECAST_SECONDARY,
     CONF_WEATHER,
     DAIKIN_ZONE_TARGET_DELTA_C,
     DEBOUNCE_SECONDS,
     DEFAULT_OPTIONS,
+    DETERMINISTIC_HVAC_TIMING_OPTIONS,
     DOMAIN,
     EV_RESERVATION_EXTERNAL_BASELINE,
     HVAC_DRY_TAKEOVER_SUMMARY,
@@ -166,7 +174,8 @@ from .enphase_export_limit import evidence as export_limit_evidence
 from .enphase_export_limit import feedback as export_limit_feedback
 from .enphase_export_limit import feedback_entity_id as export_limit_feedback_entity_id
 from .enphase_export_limit import target_identity as export_target_identity
-from .entry_data import combined_entry_data
+from .enphase_profiles import native_profile_options
+from .entry_data import combined_entry_data, merged_entry_options
 from .ev import effective_ev_soc_per_kwh, ev_charger_control_entity, ev_charging_state
 from .ev_adapter import EVChargerAdapter, EVCommandResult
 from .ev_control import _ev_action_wants_power
@@ -273,6 +282,7 @@ from .vehicles import (
     connection,
     state_value,
     vehicle_entity_ids,
+    vehicle_power_options,
 )
 from .weather import (
     _bounded_reason as _bounded_reason,
@@ -342,6 +352,32 @@ _MATERIAL_STATE_ATTRIBUTE_KEYS = frozenset(
         "resolution_minutes",
     }
 )
+
+
+_ROOM_SETTING_KEYS = (CONF_HVAC_ZONE_MAPPINGS, CONF_HVAC_ZONE_CONTROL)
+_SETTINGS_METADATA = frozenset({CONF_AI_PLANNING_PROVIDER_INHERITED, CONF_PRECONDITION_RESUME_LEAD_MINUTES})
+
+
+def _room_settings_snapshot(data: dict[str, Any]) -> dict[str, Any]:
+    """Retain the room settings that can be changed without a topology reload."""
+    return deepcopy({key: data[key] for key in _ROOM_SETTING_KEYS if key in data})
+
+
+def _decision_mapping(data: dict[str, Any]) -> dict[str, Any]:
+    """Retain mappings that can affect the planner's decisions."""
+    return {key: value for key, value in data.items() if key != CONF_AI_TASK_ENTITY}
+
+
+def _decision_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Retain effective options that affect the selected decision source."""
+    excluded = _SETTINGS_METADATA
+    if options.get(CONF_DECISION_SOURCE) == "ai":
+        excluded |= DETERMINISTIC_HVAC_TIMING_OPTIONS
+    result = {key: value for key, value in options.items() if key not in excluded}
+    shared = result.get("_ev_shared_options")
+    if isinstance(shared, Mapping):
+        result["_ev_shared_options"] = {key: value for key, value in shared.items() if key not in excluded}
+    return result
 
 
 def _updated_load_forecast_training_attempted(previously_attempted: bool, reason: str) -> bool:
@@ -629,9 +665,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._operator_disarm_request: object | None = None
         self._command_lock = asyncio.Lock()
         self._last_handled_options = dict(entry.options)
+        self._last_explain_provider = self.entry_data.get(CONF_AI_TASK_ENTITY)
         self._last_control_mode_state = (self.planner_enabled, self.dry_run)
         self.entry_topology_signature: tuple[Any, ...] | None = None
-        self._last_zone_mappings = deepcopy(self.entry_data.get("hvac_zone_mappings", {}))
+        self._last_zone_settings = _room_settings_snapshot(self.entry_data)
         self._refresh_generation = 0
         self._last_non_manual_refresh_requested_at: float | None = None
         self._pending_refresh_trigger = "startup"
@@ -671,6 +708,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._calendar_feedback_flush_pending = False
         self._ai_advice_fingerprint: str | None = None
         self._ai_advice_pending_fingerprint: str | None = None
+        self._ai_advice_pending_token: object | None = None
         self._ai_advice_pending_reason: str | None = None
         self._ai_current_plan_fingerprint: str | None = None
         self._ai_current_plan_safe = False
@@ -696,15 +734,18 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     @property
     def options(self) -> dict[str, Any]:
         """Return merged options."""
-        return {**DEFAULT_OPTIONS, **dict(self.entry.options), CONF_BYPASS_SAFETY_GATES: False}
+        return merged_entry_options(self.entry.options)
 
     @property
     def planner_options(self) -> dict[str, Any]:
         """Return options including runtime service overrides used by planning."""
-        options = {**self.options, CONF_DEFAULT_READY_BY: self.ready_by}
+        options = {key: value for key, value in self.options.items() if key not in _SETTINGS_METADATA}
+        options[CONF_DEFAULT_READY_BY] = self.ready_by
         if VEHICLES in combined_entry_data(self.entry):
             self._update_vehicle_session()
             return self.vehicle_session.options(options)
+        if CONF_DEDICATED_EV_CHARGE_RATE_KW in options:
+            return vehicle_power_options(options, options[CONF_DEDICATED_EV_CHARGE_RATE_KW])
         return options
 
     @property
@@ -1733,6 +1774,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if _is_manual_hvac_zone_change(self.hass, entry_data, self.store.data, event):
                 feedback_commands.clear()
                 self._queue_manual_hvac_change(event, entity_id, outages, is_main=False)
+                return
+            if entity_id == entry_data.get(CONF_ENPHASE_PROFILE) and (
+                native_profile_options(event.data.get("old_state"), entity_id)
+                != native_profile_options(event.data.get("new_state"), entity_id)
+            ):
+                self._schedule_debounced_refresh("enphase_profile_options_changed", force=True)
                 return
             tariff = entity_id in {entry_data.get(CONF_AMBER_IMPORT_PRICE), entry_data.get(CONF_AMBER_EXPORT_PRICE)}
             options = self.options
@@ -3010,7 +3057,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         or control_pause_reason(
                             self.store.data.get("control_pause"), dt_util.utcnow(), asset=EXPORT_ASSET,
                         )
-                        or self.entry_data != control.data or self.planner_options != control.options):
+                        or _decision_mapping(self.entry_data) != _decision_mapping(control.data)
+                        or _decision_options(self.planner_options) != _decision_options(control.options)):
                     return "export_limit_retry_interrupted"
                 target = control.data[CONF_ENPHASE_EXPORT_LIMIT_ENTITY]
                 live_identity = export_target_identity(self.hass, target)
@@ -3237,7 +3285,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         tariff_fingerprints: dict[str, _TariffFingerprint] = {}
         decision_fingerprint = _decision_input_fingerprint(
             self.hass,
-            entry_data,
+            _decision_mapping(entry_data),
             options,
             self.overrides,
             now=dt_util.utcnow(),
@@ -3445,8 +3493,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if thermal_model != stored_thermal:
             await self.store.async_save_thermal_model(thermal_model)
         context.climate_inputs["thermal_model"] = thermal_model
-        climate_state = observe(dict(self.store.data.get("climate_engine", {})), context,
-                                int(options.get("hvac_min_cycle_minutes", 20)))
+        climate_state = dict(self.store.data.get("climate_engine", {}))
+        identity = context.climate_inputs.get("identity")
+        if isinstance(identity, str) and climate_state.get("identity") not in (None, identity):
+            climate_state = rebind_climate_timing_identity(
+                climate_state, identity, climate_identity(entry_data, options, include_deterministic_timing=True),
+            )
+        climate_state = observe(climate_state, context, int(options.get("hvac_min_cycle_minutes", 20)))
         context.climate_engine = update_readiness(climate_state, climate_state.get("model", {}), context, options)
         preparation_ms = round((perf_counter() - preparation_started) * 1000, 3)
         planner = DryRunPlanner(
@@ -3498,7 +3551,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             ai_input_identity = (
                 _digest_decision_inputs({
                     "inputs": decision_fingerprint, "targets": targets, "vehicle": context.ev_vehicle_id,
-                    "session": context.ev_session_generation, "mapping": mapped_entry_data,
+                    "session": context.ev_session_generation,
+                    "mapping": _decision_mapping(mapped_entry_data),
                     "health": context.input_health, "climate": context.climate_inputs.get("identity"),
                     "export_setting": {
                         key: context.export_limit.get("feedback", {}).get(key)
@@ -4032,28 +4086,32 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     _async_update_startup_auto_recovery = startup_recovery._async_update_startup_auto_recovery
 
     async def async_handle_zone_mapping_update(self) -> None:
-        """Refresh room feedback without restoring unrelated actuator ownership."""
-        current = deepcopy(self.entry_data.get("hvac_zone_mappings", {}))
-        previous = getattr(self, "_last_zone_mappings", current)
-        if current == previous:
-            return
+        """Reconcile the changed HVAC policy without releasing unrelated equipment."""
         async with self._options_update_lock:
             async with self._command_lock:
-                # Actuator mappings are unchanged: the persisted original HVAC
-                # baselines remain the restoration targets. Reconcile uncertain
-                # HVAC commands before the new feedback can acquire control.
+                entry_data = self.entry_data
+                mapped_data = combined_entry_data(self.entry)
+                current = _room_settings_snapshot(mapped_data)
+                previous = self._last_zone_settings
+                if current == previous:
+                    return
+                # Physical actuator mappings have not changed. Retain original
+                # HVAC baselines and finish releasing them before reacquisition.
                 await self.executor.async_release_hvac_control("hvac_configuration_changed")
                 production = dict(parse_production_state(self.store.data.get("production")).raw)
-                old_data = {**self.entry_data, "hvac_zone_mappings": previous}
+                old_data = {key: value for key, value in mapped_data.items() if key not in _ROOM_SETTING_KEYS}
+                old_data.update(previous)
+                old_options = getattr(self, "_last_handled_options", None) or {}
+                evidence_options = merged_entry_options(old_options)
                 if production.get("dry_run_evidence_fingerprint") == production_evidence_fingerprint(
-                    old_data, self.options,
+                    old_data, evidence_options,
                 ):
                     production["dry_run_evidence_fingerprint"] = production_evidence_fingerprint(
-                        self.entry_data, self.options,
+                        mapped_data, evidence_options,
                     )
                     await self._async_save_production(production)
-                self.executor.entry_data = self.entry_data
-                self._last_zone_mappings = current
+                self.executor.entry_data = entry_data
+                self._last_zone_settings = current
                 refresh = getattr(self, "_refresh_input_subscription", None)
                 if callable(refresh):
                     refresh()
@@ -4077,23 +4135,46 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         async with self._options_update_lock:
             if getattr(self, "_tearing_down", False):
                 return
+            explain_provider = self.entry_data.get(CONF_AI_TASK_ENTITY)
+            explain_changed = explain_provider != getattr(self, "_last_explain_provider", explain_provider)
+            if explain_changed:
+                self._last_explain_provider = explain_provider
+                advice_task = getattr(self, "_ai_advice_task", None)
+                if advice_task is not None and not advice_task.done():
+                    advice_task.cancel()
+                self._ai_advice_fingerprint = None
+                self._clear_ai_advice_pending()
+                refresh_subscription = getattr(self, "_refresh_input_subscription", None)
+                if callable(refresh_subscription):
+                    refresh_subscription()
             option_state = dict(self.entry.options)
             previous_option_state = getattr(self, "_last_handled_options", None)
             if option_state == previous_option_state:
                 if selection_changed:
                     await self.async_request_replan()
+                elif explain_changed:
+                    await self.async_request_refresh()
                 return
             previous_options = (
-                {**DEFAULT_OPTIONS, **previous_option_state}
+                merged_entry_options(previous_option_state)
                 if isinstance(previous_option_state, dict)
                 else None
             )
-            current_options = {**DEFAULT_OPTIONS, **option_state}
+            current_options = self.options
             changed_option_keys = {
                 key
                 for key in set(previous_options or {}) | set(current_options)
                 if (previous_options or {}).get(key) != current_options.get(key)
             }
+            changed_option_keys.difference_update(_SETTINGS_METADATA)
+            if previous_options is not None and not changed_option_keys:
+                self._last_handled_options = option_state
+                if explain_changed:
+                    await self.async_request_refresh()
+                return
+            if previous_options is not None and CONF_DEFAULT_READY_BY in changed_option_keys:
+                self.ready_by = str(current_options[CONF_DEFAULT_READY_BY])
+                self._mark_forced_refresh("ready_by_changed")
             device_control_only_change = bool(changed_option_keys) and changed_option_keys <= {
                 CONF_EV_CONTROL_ENABLED,
                 CONF_CLIMATE_CONTROL_ENABLED,
@@ -4110,8 +4191,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 "manual_hvac_override_minutes", "plan_fallback_notifications_enabled",
                 "ev_charging_strategy", "ev_readiness_buffer_minutes", "ev_schedule_min_saving",
                 "ev_schedule_min_saving_percent", "ev_min_dwell_minutes",
-                "hvac_precondition_lead_minutes", "hvac_precondition_max_lead_minutes",
-                "hvac_thermal_learning_enabled", "hvac_precondition_min_price_delta",
+                CONF_EV_LOW_PRICE_THRESHOLD, CONF_EV_LOW_PRICE_CHARGING_ENABLED, CONF_PRIORITY_WEIGHTS,
+                *DETERMINISTIC_HVAC_TIMING_OPTIONS, CONF_DEFAULT_READY_BY, "hvac_precondition_min_price_delta",
                 "hvac_suppression_min_price_delta", "hvac_precondition_while_away",
                 "hvac_precondition_configured_zones_only",
             }
@@ -4136,7 +4217,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         if callable(refresh_subscription):
                             refresh_subscription()
                     self._schedule_export_retry()
-                await self.async_request_replan()
+                if (
+                    current_options.get(CONF_DECISION_SOURCE) == "ai"
+                    and changed_option_keys <= DETERMINISTIC_HVAC_TIMING_OPTIONS
+                ):
+                    await self.async_request_refresh()
+                else:
+                    await self.async_request_replan()
                 return
             store_data = getattr(getattr(self, "store", None), "data", {})
             production = parse_production_state(
@@ -5519,11 +5606,22 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         """Recheck inputs that can change before an event advances the generation."""
         # Core may replace entry options or a subentry before its listener runs.
         # A producer can mutate nested tariff attributes without a state event.
-        return (
-            (entry_options is None or entry_options == self.entry.options)
-            and (mapped_entry_data is None or mapped_entry_data == combined_entry_data(self.entry))
-            and (tariffs_current is None or tariffs_current())
-        )
+        if entry_options is not None:
+            current_options = self.entry.options
+            if (
+                entry_options != current_options
+                and _decision_options(merged_entry_options(entry_options))
+                != _decision_options(merged_entry_options(current_options))
+            ):
+                return False
+        if mapped_entry_data is not None:
+            current_mapping = combined_entry_data(self.entry)
+            if (
+                mapped_entry_data != current_mapping
+                and _decision_mapping(mapped_entry_data) != _decision_mapping(current_mapping)
+            ):
+                return False
+        return tariffs_current is None or tariffs_current()
 
     async def _async_commit_plan_if_current(
         self,
@@ -5738,7 +5836,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 and live_options == getattr(self, "_last_handled_options", live_options)
             ):
                 return True
-            return options == self.planner_options and has_current_generation()
+            return _decision_options(options) == _decision_options(self.planner_options) and has_current_generation()
 
         def inputs_current() -> bool:
             if not self._plan_input_snapshot_matches(mapped_entry_data, tariffs_current, entry_options=entry_options):
@@ -6054,7 +6152,8 @@ def _decision_input_fingerprint(
         "interval_bucket": int(now.timestamp()) // interval_seconds if include_time_bucket else None,
         "states": states,
         "options": options if include_time_bucket else {
-            key: value for key, value in options.items() if key not in {CONF_DRY_RUN, CONF_PLANNER_ENABLED}
+            key: value for key, value in _decision_options(options).items()
+            if key not in {CONF_DRY_RUN, CONF_PLANNER_ENABLED}
         },
         "overrides": to_jsonable(overrides),
         "weather_forecast": weather_forecast or {},

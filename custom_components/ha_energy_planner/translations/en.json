@@ -43,12 +43,12 @@
     },
     "abort": {
       "already_configured": "Energy Planner is already configured.",
-      "reconfigure_successful": "Reconfigure Successful",
       "entry_removed": "This Energy Planner configuration was removed.",
       "already_repaired": "This configuration has already been repaired.",
       "entry_disabled": "Enable this Energy Planner configuration, then open Repairs again.",
       "repair_required": "The vehicle target was saved. Open Settings > System > Repairs to finish migrating this configuration.",
-      "unsupported_version": "This configuration was created by a newer Energy Planner version. Update Energy Planner before changing it."
+      "unsupported_version": "This configuration was created by a newer Energy Planner version. Update Energy Planner before changing it.",
+      "use_vehicle_settings": "Open the vehicle editor in Energy Planner options to change the vehicle mappings."
     }
   },
   "options": {
@@ -113,7 +113,7 @@
               "hvac_maximum_humidity": "Maximum relative humidity",
               "hvac_preconditioning_mode": "Preconditioning mode",
               "hvac_safe_off_start": "Allow safe Off starts (AirBase)",
-              "preconditioning_timing": "Preconditioning timing",
+              "preconditioning_timing": "Deterministic preconditioning timing",
               "zone_control_mode": "Zone control"
             },
             "data_description": {
@@ -135,7 +135,7 @@
               "hvac_maximum_humidity": "Optional humidity ceiling in percent; requires a validated humidity model.",
               "hvac_preconditioning_mode": "Restrict planner acquisition to cooling, heating, or automatic direction. Automatic mapped-room fallback requires room demand or recent qualified passive trends, regardless of equipment mode. Cold weather alone cannot justify heating comfortable rooms. Stops and original-state restoration remain allowed.",
               "hvac_safe_off_start": "Opt in to synchronized preconditioning from Off only when the core Daikin AirBase controller returns complete fresh heating and cooling memories. No zone or learning is enabled by this setting. Unsupported or incomplete readback stays blocked. A failed mode-aware restoration shuts down and retains evidence for operator recovery.",
-              "preconditioning_timing": "Adaptive uses qualified room learning and the initial duration when rates are unavailable. Fixed uses the initial duration for all opportunities.",
+              "preconditioning_timing": "Controls tariff-driven preconditioning in Deterministic mode. Adaptive uses qualified room learning with the initial duration as a fallback. Fixed always uses the initial duration.",
               "zone_control_mode": "Configure verified airflow and room pairs under Climate rooms and airflow before selecting Independent."
             }
           },
@@ -144,10 +144,16 @@
             "description": "Configure independent Enphase profile and Export Limit controls.",
             "data": {
               "enphase_profile_entity": "Enphase Profile",
+              "enphase_ai_profile": "Restore profile",
+              "enphase_self_consumption_profile": "Consume battery profile",
+              "enphase_full_backup_profile": "Charge battery profile",
               "enphase_export_limit_entity": "Enphase Export Limit control entity"
             },
             "data_description": {
               "enphase_profile_entity": "Optional Select entity used to read and change the Enphase system profile. Leave unmapped for export-only operation, or keep Enphase Profile control off to preserve the current profile.",
+              "enphase_ai_profile": "Restore this profile after Planner releases ownership.",
+              "enphase_self_consumption_profile": "Use this profile when the battery should supply the home or export.",
+              "enphase_full_backup_profile": "Use this profile when the battery should charge or retain its energy.",
               "enphase_export_limit_entity": "Select the Enphase Export Limit Select entity. Automatic control requests 0 W for negative export prices and Disabled otherwise, replacing any existing nonzero limit. Enable Export Limit controls and installer access in Enphase first. For export-only operation, leave Enphase Profile control off."
             }
           },
@@ -174,7 +180,7 @@
               "ev_charging_entity": "EV charging state entity",
               "ev_connected_entity": "EV connected entity",
               "ev_charger_entity": "EV charger control",
-              "ev_charge_rate_kw": "Shared charger power (kW)",
+              "ev_charge_rate_kw": "Charger power (kW)",
               "ev_earliest_start": "Earliest charging start",
               "ev_max_import_price": "Maximum import price",
               "ev_low_price_threshold": "Opportunistic charging price threshold",
@@ -196,7 +202,7 @@
               "ev_charging_entity": "Required entity that reports whether the EV is actively charging and identifies completed calibration sessions.",
               "ev_connected_entity": "Optional entity that reports whether the EV is plugged in.",
               "ev_charger_entity": "Switch or input boolean that directly enables and disables the charger.",
-              "ev_charge_rate_kw": "Power available from the shared charger. Caps each tracked vehicle’s effective charging power and reserves load for Manual or unidentified charging. Also used for legacy single-vehicle schedule projections.",
+              "ev_charge_rate_kw": "Available power at the charger. Caps planning power for dedicated and shared vehicles and reserves load for Manual or unidentified charging.",
               "ev_earliest_start": "Local HH:MM time before which scheduled charging will not start, or None for no restriction.",
               "ev_max_import_price": "Leave blank for no scheduled price cap. Zero sets a cap of zero.",
               "ev_low_price_threshold": "Leave blank to disable opportunistic charging. At or below the threshold, charging can start before the earliest charging time.",
@@ -239,10 +245,10 @@
           "ev_soc_entity": "Vehicle SOC sensor",
           "ev_smart_charging_target_soc_entity": "Vehicle target SOC sensor",
           "default_ready_by": "Ready by",
-          "ev_charge_rate_kw": "Vehicle charging power override (kW)"
+          "ev_charge_rate_kw": "Vehicle planning power limit (kW)"
         },
         "data_description": {
-          "ev_charge_rate_kw": "Leave blank to use Shared charger power from Energy Planner settings. Set an override if this vehicle charges more slowly. Planning uses the lower of the override and shared charger power.",
+          "ev_charge_rate_kw": "Leave blank to use Charger power from Energy Planner settings. Enter a lower limit if this vehicle charges more slowly.",
           "default_ready_by": "Ready-by time for this vehicle only."
         },
         "sections": {
@@ -268,10 +274,10 @@
           "ev_soc_entity": "Vehicle SOC sensor",
           "ev_smart_charging_target_soc_entity": "Vehicle target SOC sensor",
           "default_ready_by": "Ready by",
-          "ev_charge_rate_kw": "Vehicle charging power override (kW)"
+          "ev_charge_rate_kw": "Vehicle planning power limit (kW)"
         },
         "data_description": {
-          "ev_charge_rate_kw": "Leave blank to use Shared charger power from Energy Planner settings. Set an override if this vehicle charges more slowly. Planning uses the lower of the override and shared charger power.",
+          "ev_charge_rate_kw": "Leave blank to use Charger power from Energy Planner settings. Enter a lower limit if this vehicle charges more slowly.",
           "default_ready_by": "Ready-by time for this vehicle only."
         },
         "sections": {
@@ -445,9 +451,11 @@
         "title": "Climate rooms and airflow",
         "description": "Map room sensors and comfort helpers against configured zone entities. For independent control, pair each switch with its zone thermostat and enter installer-verified safe open sets.",
         "data": {
+          "climate_zone_entities": "Climate zone entities",
           "safe_open_sets": "Verified safe open sets"
         },
         "data_description": {
+          "climate_zone_entities": "Select the zone switches and thermostats. Review the room rows and verify airflow before saving changes to an existing layout.",
           "safe_open_sets": "Enter lists of zone switches that may safely run together. Include a set with all switches open."
         }
       },
@@ -456,10 +464,12 @@
         "data": {
           "ev_soc_entity": "Vehicle SOC sensor",
           "ev_smart_charging_target_soc_entity": "Vehicle target SOC sensor",
-          "default_ready_by": "Ready by"
+          "default_ready_by": "Ready by",
+          "ev_charge_rate_kw": "Vehicle planning power limit (kW)"
         },
         "data_description": {
-          "default_ready_by": "Local ready-by time. This is also writable by the Set EV ready by action."
+          "default_ready_by": "Local ready-by time. This is also writable by the Set EV ready by action.",
+          "ev_charge_rate_kw": "Use a lower planning limit if this vehicle cannot draw the configured charger power."
         },
         "sections": {
           "advanced": {
@@ -472,6 +482,14 @@
               "ev_soc_per_kwh": "Initial SOC gain estimate for this vehicle, used until enough completed charging intervals have been learned."
             }
           }
+        }
+      },
+      "ev_amperage": {
+        "title": "Verify charger electrical configuration",
+        "description": "Set the verified charging phases and a conservative upper phase voltage before enabling this current limit.",
+        "data": {
+          "ev_voltage": "Conservative phase voltage (V)",
+          "ev_phases": "Charging phases"
         }
       }
     },
@@ -497,13 +515,24 @@
       "invalid_precondition_lead": "Both preconditioning leads must be finite values from 0 to 360 minutes, and the maximum learned lead must be at least the base lead.",
       "invalid_preconditioning_mode": "Select Automatic, Cooling only, or Heating only.",
       "invalid_pv_forecast_sources": "Select up to two different PV forecast sensors.",
-      "configure_independent_rooms": "Configure thermostat pairs and verified airflow under Climate rooms and airflow first."
+      "configure_independent_rooms": "Configure thermostat pairs and verified airflow under Climate rooms and airflow first.",
+      "review_room_layout": "Review the updated room pairings and enter the safe open sets for the new layout before saving.",
+      "review_room_mappings": "Review the room mappings for the selected zones before saving.",
+      "household_actuator_in_use": "This entity is already assigned to another Planner control.",
+      "ev_planning_sensor_required": "Select both the vehicle SOC sensor and its target SOC sensor to enable EV planning.",
+      "invalid_ev_electrical_settings": "Enter a voltage from 100 to 300 V and select one or three phases.",
+      "invalid_enphase_profile_role": "Choose the restore, consume battery and charge battery profiles from the options offered by this entity.",
+      "enphase_profile_options_unavailable": "The selected entity must offer at least three distinct profiles. Check its available options or clear the profile mapping.",
+      "duplicate_enphase_profile_roles": "Choose a different native profile for each battery role."
     },
     "abort": {
       "no_vehicles": "No tracked vehicles are configured. Choose Add vehicle first.",
       "vehicle_not_found": "This vehicle was removed. Open Configure again.",
       "no_climate_zones": "Configure Climate Zones in Planner settings before mapping zone temperatures.",
-      "no_dedicated_vehicle": "This charger uses tracked vehicle profiles."
+      "no_dedicated_vehicle": "This charger uses tracked vehicle profiles.",
+      "charger_limit_edit_expired": "Reopen the charger settings to confirm the current limit.",
+      "planner_settings_changed": "Planner settings changed while this draft was open. Reopen Configure and apply your changes again.",
+      "room_configuration_changed": "Climate room configuration changed. Reopen the room editor to review the latest mappings."
     }
   },
   "exceptions": {

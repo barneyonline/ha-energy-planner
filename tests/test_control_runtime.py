@@ -116,11 +116,16 @@ from custom_components.ha_energy_planner.planner import DryRunPlanner
 from custom_components.ha_energy_planner.preflight import production_evidence_fingerprint
 from custom_components.ha_energy_planner.storage import PlannerStore
 
+_PROFILE_ATTRIBUTES = {"options": [
+    "Original profile", "Operator profile", "Saved baseline", "AI Optimisation", "Self-Consumption",
+    "Self Consumption", "Full Backup",
+]}
+
 
 def _devices(hass: HomeAssistant) -> list[tuple[str, str, dict[str, Any]]]:
     """Only devices are simulated; dispatch and published states use real HA."""
     calls = []
-    hass.states.async_set("select.profile", "Original profile")
+    hass.states.async_set("select.profile", "Original profile", _PROFILE_ATTRIBUTES)
     hass.states.async_set("switch.charger", "off")
     hass.states.async_set("binary_sensor.connected", "on")
     hass.states.async_set("climate.home", "heat", {"temperature": 20.0})
@@ -443,7 +448,7 @@ def test_ai_profile_recovery_preserves_manual_edits_and_uncertain_writes(tmp_pat
             await store.async_save_ownership({**store.data["ownership"], "enphase_profile": "Original profile"})
             if confirmed:
                 await async_confirm_enphase_end(executor, action, now)
-                hass.states.async_set("select.profile", "Operator profile")
+                hass.states.async_set("select.profile", "Operator profile", _PROFILE_ATTRIBUTES)
             await store.async_flush()
 
             reopened = PlannerStore(hass, "runtime")
@@ -457,7 +462,7 @@ def test_ai_profile_recovery_preserves_manual_edits_and_uncertain_writes(tmp_pat
                 assert hass.states.get("select.profile").state == "Operator profile"
             else:
                 assert active_ends(reopened.data["ownership"]) == {"battery": end}
-                hass.states.async_set("select.profile", "Self Consumption")
+                hass.states.async_set("select.profile", "Self Consumption", _PROFILE_ATTRIBUTES)
                 await async_finish_ends(executor, end + timedelta(seconds=1))
                 assert len(calls) == 1
                 assert hass.states.get("select.profile").state == "Original profile"
@@ -617,12 +622,12 @@ def test_ai_profile_continuation_keeps_original_end_when_live_reserve_or_profile
             for soc, profile in [("unavailable", "Self Consumption"), ("5", "Self Consumption"),
                                  ("60", "Operator profile")]:
                 hass.states.async_set("sensor.battery_charge", soc)
-                hass.states.async_set("select.profile", profile)
+                hass.states.async_set("select.profile", profile, _PROFILE_ATTRIBUTES)
                 await executor.async_evaluate(plan, plan_is_current=lambda: True)
                 assert store.data["execution_audit"][-1]["reason"] == "ai_control_continuation_unverified"
                 assert active_ends(store.data["ownership"]) == {"battery": old_end}
 
-            hass.states.async_set("select.profile", "Self Consumption")
+            hass.states.async_set("select.profile", "Self Consumption", _PROFILE_ATTRIBUTES)
             await executor.async_evaluate(plan, plan_is_current=lambda: True)
             assert store.data["execution_audit"][-1]["reason"] == "ai_control_continued"
             assert not calls
@@ -4005,19 +4010,25 @@ def test_ordinary_unload_disarms_an_entry_without_pending_startup_recovery(tmp_p
 
 @pytest.mark.parametrize("fault", [
     "terminal_save_succeeds", "terminal_save_fails", "ev_bookkeeping_fails_once", "terminal_during_shutdown",
-    "restart", "restart_unavailable", "restart_available_during_restore",
+    "restart", "restart_unavailable", "restart_available_during_restore", "restart_missing_profile_option",
     "ownership_ack_once", "ownership_ack_on_unload",
 ])
 def test_terminal_startup_failure_restores_owned_enphase_profile(tmp_path, monkeypatch, fault):
     async def run():
         hass = HomeAssistant(str(tmp_path))
         available_during_restore = fault == "restart_available_during_restore"
-        waiting_for_entity = available_during_restore or fault == "restart_unavailable"
+        missing_profile_option = fault == "restart_missing_profile_option"
+        waiting_for_entity = available_during_restore or fault == "restart_unavailable" or missing_profile_option
         combined_ownership = fault in {"terminal_save_fails", "ev_bookkeeping_fails_once"}
         shutting_down = fault == "terminal_during_shutdown"
         hass.state = CoreState.starting if waiting_for_entity else CoreState.running
         calls = _devices(hass)
-        hass.states.async_set("select.profile", "unavailable" if waiting_for_entity else "Self Consumption")
+        hass.states.async_set(
+            "select.profile",
+            "unavailable" if waiting_for_entity and not missing_profile_option else "Self Consumption",
+            {"options": ["AI Optimisation", "Self Consumption", "Full Backup"]}
+            if missing_profile_option else _PROFILE_ATTRIBUTES,
+        )
         devices = {CONF_ENPHASE_PROFILE: "select.profile"}
         if combined_ownership:
             devices[CONF_EV_CHARGER] = "switch.charger"
@@ -4094,7 +4105,13 @@ def test_terminal_startup_failure_restores_owned_enphase_profile(tmp_path, monke
                     else:
                         await hass.async_block_till_done()
                     assert calls == []
-                    hass.states.async_set("select.profile", "Self Consumption")
+                    if missing_profile_option:
+                        hass.states.async_set("select.profile", "Self Consumption", {
+                            "options": ["AI Optimisation", "Self Consumption", "Full Backup", "Other profile"],
+                        })
+                        await hass.async_block_till_done()
+                        assert calls == []
+                    hass.states.async_set("select.profile", "Self Consumption", _PROFILE_ATTRIBUTES)
                     finish_attempt.set()
                     await hass.async_block_till_done()
             else:
@@ -4196,7 +4213,7 @@ def test_shutdown_drains_dispatched_terminal_startup_restore(tmp_path, monkeypat
         hass.config_entries = ConfigEntries(hass, {})
         hass.state = CoreState.running
         _devices(hass)
-        hass.states.async_set("select.profile", "Self Consumption")
+        hass.states.async_set("select.profile", "Self Consumption", _PROFILE_ATTRIBUTES)
         entry = ConfigEntry(
             domain=DOMAIN, title="Drain terminal startup restore", data={CONF_ENPHASE_PROFILE: "select.profile"},
             options={**DEFAULT_OPTIONS, "dry_run": False, "planner_enabled": True, "enphase_control_enabled": True},
@@ -4220,7 +4237,9 @@ def test_shutdown_drains_dispatched_terminal_startup_restore(tmp_path, monkeypat
 
         async def restore_profile(call):
             if not direct_shutdown:
-                hass.states.async_set(call.data["entity_id"], call.data["option"], context=call.context)
+                hass.states.async_set(
+                    call.data["entity_id"], call.data["option"], _PROFILE_ATTRIBUTES, context=call.context,
+                )
             dispatched.set()
             await finish_service.wait()
             if direct_shutdown:
@@ -4327,7 +4346,7 @@ def test_terminal_partial_release_ignores_feedback_from_the_released_asset(tmp_p
         hass = HomeAssistant(str(tmp_path))
         hass.state = CoreState.running
         calls = _devices(hass)
-        hass.states.async_set("select.profile", "unavailable")
+        hass.states.async_set("select.profile", "unavailable", _PROFILE_ATTRIBUTES)
         hass.states.async_set("number.limit", "unavailable")
         entry = ConfigEntry(
             domain=DOMAIN, title="Ignore readiness of a released asset", data={
@@ -4348,14 +4367,14 @@ def test_terminal_partial_release_ignores_feedback_from_the_released_asset(tmp_p
         try:
             coordinator.async_start_listeners()
             await hass.async_block_till_done()
-            hass.states.async_set("select.profile", "Self Consumption")
+            hass.states.async_set("select.profile", "Self Consumption", _PROFILE_ATTRIBUTES)
             await hass.async_block_till_done()
             assert calls == [("select", "select_option", {"entity_id": "select.profile", "option": "Original profile"})]
             assert store.data["ownership"] == {"ev_smart_charging_state": ev_baseline}
             before = list(store.data["execution_audit"])
             for _ in range(3):
-                hass.states.async_set("select.profile", "unavailable")
-                hass.states.async_set("select.profile", "Self Consumption")
+                hass.states.async_set("select.profile", "unavailable", _PROFILE_ATTRIBUTES)
+                hass.states.async_set("select.profile", "Self Consumption", _PROFILE_ATTRIBUTES)
                 await hass.async_block_till_done()
             assert store.data["execution_audit"] == before
             assert coordinator._failed_startup_restore_watch_cancel is not None

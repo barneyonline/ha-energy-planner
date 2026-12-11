@@ -21,7 +21,6 @@ from .ai_advisor import ai_rejection_detail, ai_target_detail
 from .climate_inputs import climate_storage_value
 from .const import (
     CONF_AI_TASK_ENTITY,
-    CONF_BYPASS_SAFETY_GATES,
     CONF_CLIMATE_AUTOMATIONS,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_CLIMATE_ZONES,
@@ -1122,15 +1121,17 @@ def _current_ai_recommendation(
     recommendations = coordinator.store.data.get("ai_recommendations", [])
     if not isinstance(recommendations, list):
         return None
+    provider = coordinator.entry_data.get(CONF_AI_TASK_ENTITY)
     plan_id = getattr(coordinator.data, "plan_id", None)
     for item in reversed(recommendations):
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get(CONF_AI_TASK_ENTITY, provider) != provider:
             continue
         if item.get("plan_id") == plan_id and item.get("plan_fingerprint") == fingerprint:
             return item
     latest = recommendations[-1] if recommendations else None
-    if _ai_recommendation_fingerprint(latest) == fingerprint:
-        return latest if isinstance(latest, dict) else None
+    if (isinstance(latest, dict) and latest.get(CONF_AI_TASK_ENTITY, provider) == provider
+            and _ai_recommendation_fingerprint(latest) == fingerprint):
+        return latest
     return None
 
 
@@ -1191,17 +1192,13 @@ def _load_forecast_coverage_attrs(
     model = model if isinstance(model, dict) else {}
     score, score_source, score_evaluated_at = _load_forecast_coverage_details(model)
     active_model_score = _coverage_percent(model.get("validation", {}))
-    bypass_enabled = strict_bool(
-        coordinator.options.get(CONF_BYPASS_SAFETY_GATES),
-        default=False,
-    )
     return {
         "required_threshold_percent": MIN_UPPER_COVERAGE * 100,
         "meets_threshold": None if score is None else score >= MIN_UPPER_COVERAGE * 100,
         "score_source": score_source,
         "score_evaluated_at": score_evaluated_at,
         "active_model_score_percent": active_model_score,
-        "bypass_enabled": bypass_enabled,
+        "bypass_enabled": False,
         "bypass_applied_to_model": model.get("safety_gates_bypassed") is True,
         "model_status": model.get("status", "unknown"),
         "quality_failures": list(model.get("quality_failures", []))[:8]

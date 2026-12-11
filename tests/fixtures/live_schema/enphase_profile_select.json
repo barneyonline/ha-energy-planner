@@ -1,0 +1,22 @@
+{
+  "kind": "enphase_profile_select",
+  "name": "synthetic_enphase_profile_options",
+  "entity_id": "select.enphase_system_profile",
+  "cases": [
+    {
+      "state": "AI Optimisation",
+      "attributes": {"options": ["AI Optimisation", "Self-Consumption", "Full Backup", "Savings"]},
+      "expected_valid": true
+    },
+    {
+      "state": "AI Optimisation",
+      "attributes": {"options": ["AI Optimisation", "Self-Consumption", "Savings"]},
+      "expected_valid": false
+    },
+    {
+      "state": "AI Optimisation",
+      "attributes": {},
+      "expected_valid": false
+    }
+  ]
+}

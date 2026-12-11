@@ -287,13 +287,14 @@ def test_zone_temperature_options_preserve_mappings_and_actuators():
     assert result['type'] == 'create_entry'
     assert updates[-1]['data']['hvac_zone_mappings'][ZONE] == {'humidity':'sensor.humidity','temperature':'sensor.room'}
     assert entry.data == original and result['data']['hvac_precondition_lead_minutes'] == 60
+    entry.data = updates[-1]["data"]
     assert asyncio.run(flow.async_step_rooms({ZONE:{'temperature':'switch.bad'}}))['errors'][ZONE] == 'invalid_unit'
     asyncio.run(flow.async_step_rooms({ZONE:{'humidity':'sensor.humidity'}}))
     assert updates[-1]['data']['hvac_zone_mappings'][ZONE] == {'humidity':'sensor.humidity'}
-    flow._data['hvac_zone_mappings'][ZONE] = {'temperature':'sensor.room'}
+    entry.data = updates[-1]["data"]
     asyncio.run(flow.async_step_rooms({}))
     assert updates[-1]['data']['hvac_zone_mappings'] == {}
-    flow._data = {}
+    entry.data = {}
     assert asyncio.run(flow.async_step_rooms())['reason'] == 'no_climate_zones'
 
 

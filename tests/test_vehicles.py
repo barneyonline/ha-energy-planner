@@ -577,6 +577,8 @@ def test_ready_by_updates_selected_profile_only() -> None:
         coordinator.entry.subentries = {}
         coordinator.entry.runtime_data = coordinator
         coordinator.entry_topology_signature = _entry_topology_signature(coordinator.entry)
+        coordinator._last_zone_settings = {}
+        coordinator._options_update_lock = asyncio.Lock()
         coordinator.async_handle_options_update = AsyncMock()
         coordinator.async_prepare_configuration_reload = AsyncMock()
         await coordinator._async_reconcile_vehicle_ownership()
@@ -707,9 +709,9 @@ def test_charger_settings_preserve_vehicle_owned_values(monkeypatch: Any, vehicl
         assert result["data"][CONF_EV_CHARGE_RATE_KW] == 11
         assert result["data"][CONF_DEFAULT_READY_BY] == "06:00"
         assert result["data"][CONF_EV_SOC_PER_KWH] == 1.5
-        saved = hass.config_entries.async_update_entry.call_args.kwargs["data"]
-        assert saved[CONF_EV_SOC] == "sensor.a_soc"
-        assert saved[CONF_EV_SMART_CHARGING_TARGET_SOC] == "sensor.a_target"
+        hass.config_entries.async_update_entry.assert_not_called()
+        assert entry.data[CONF_EV_SOC] == "sensor.a_soc"
+        assert entry.data[CONF_EV_SMART_CHARGING_TARGET_SOC] == "sensor.a_target"
         assert not hass.services.async_call.called
 
     asyncio.run(run())

@@ -160,7 +160,7 @@ def test_remaining_preflight_helpers() -> None:
                 "ai_task.local": "unknown",
             }
         ),
-        services=Services({("ok", "service")}),
+        services=Services({("enphase_ev", "set_export_limit")}),
         config=SimpleNamespace(components={"recorder"}),
         data={},
     )
@@ -177,12 +177,8 @@ def test_remaining_preflight_helpers() -> None:
     }
 
     assert _entity_report(hass, entry_data)["unavailable"] == ["button.ev_unavailable", "sensor.a"]
-    assert _service_report(hass, {"ai_advisor_service": "badservice"})[
-        "missing"
-    ] == ["badservice"]
-    assert _service_report(hass, {"ai_advisor_service": "missing.service"})["unavailable"] == [
-        "missing.service"
-    ]
+    assert _service_report(hass, []) == {"configured": [], "missing": [], "unavailable": []}
+    assert _service_report(hass, ["enphase_export_limit"])["unavailable"] == ["enphase_ev.disable_export_limit"]
     assert _availability_message(
         "ready",
         missing=["sensor.missing"],

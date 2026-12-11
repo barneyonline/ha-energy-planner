@@ -17,6 +17,10 @@ sys.path.insert(0, str(ROOT))
 
 from custom_components.ha_energy_planner.climate_inputs import read_climate_inputs  # noqa: E402
 from custom_components.ha_energy_planner.const import DEFAULT_OPTIONS  # noqa: E402
+from custom_components.ha_energy_planner.enphase_profiles import (  # noqa: E402
+    enphase_profile_roles_valid,
+    native_profile_options,
+)
 from custom_components.ha_energy_planner.export_limit_policy import confirmed_feedback, tariff_blocks  # noqa: E402
 from custom_components.ha_energy_planner.forecasts import forecast_series_from_state  # noqa: E402
 
@@ -85,6 +89,13 @@ def main() -> int:
 
 def _validate_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
     kind = fixture.get("kind")
+    if kind == "enphase_profile_select":
+        for case in fixture["cases"]:
+            state = FixtureState(case["state"], case["attributes"])
+            offered = native_profile_options(state, fixture["entity_id"])
+            if enphase_profile_roles_valid({}, offered.names) != case["expected_valid"]:
+                raise ValueError("Enphase profile roles do not match the expected Select capability")
+        return {"kind": kind, "name": fixture["name"]}
     if kind in {"enphase_export_limit", "export_tariff"}:
         now = datetime.fromisoformat(fixture["now"])
         state = SimpleNamespace(**fixture["state"])

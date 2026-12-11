@@ -193,7 +193,7 @@ def test_builtin_load_forecast_loads_optional_cleaning_histories_and_persists_on
     def fake_train(*args: Any) -> dict[str, Any]:
         training_calls.append(args)
         assert args[1:4] == ("sensor.house_load", "sensor.ev_charging", "sensor.hvac_power")
-        assert args[-3:] == ("W", "kW", False)
+        assert args[-2:] == ("W", "kW")
         return {
             "model_version": 1,
             "source_entity_id": "sensor.house_load",
@@ -285,6 +285,30 @@ def test_builtin_load_forecast_reports_dense_history_as_actionable(monkeypatch: 
     assert changed is True
     assert reason == "load_forecast_history_limit_exceeded:LoadForecastHistoryLimitError"
     assert model["last_training_quality_failures"] == ["history_limit_exceeded"]
+
+
+def test_recorder_failure_does_not_retain_bypassed_model_as_ready(monkeypatch: Any) -> None:
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    entity = "sensor.house_load"
+    model = {
+        "model_version": MODEL_VERSION, "contract_version": FORECAST_CONTRACT_VERSION,
+        "source_entity_id": entity, "timezone": "UTC", "quality_ready": True, "status": "ready",
+        "safety_gates_bypassed": True, "validation": {"upper_coverage": 0.86},
+    }
+
+    def unavailable(*args: Any) -> dict[str, Any]:
+        raise recorder_import.LoadForecastRecorderError("unavailable")
+
+    monkeypatch.setattr(recorder_import, "_build_household_load_forecast_model", unavailable)
+    result, changed, reason = asyncio.run(recorder_import.async_update_builtin_load_forecast(
+        ForecastHass({entity: CurrentState("1")}), {CONF_HOUSEHOLD_LOAD: entity}, model, now=now, timezone="UTC",
+    ))
+    assert changed is True
+    assert reason == "load_forecast_recorder_unavailable:LoadForecastRecorderError"
+    assert result["status"] == "failed"
+    assert result["quality_ready"] is False
+    assert result["unusable_since"] == now.isoformat()
+    assert not recorder_import.training_due(result, now=now, source_entity_id=entity, timezone="UTC")
 
 
 def test_builtin_load_forecast_delays_internal_training_error(monkeypatch: Any) -> None:

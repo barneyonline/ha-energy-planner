@@ -1,6 +1,6 @@
 # AI decision mode
 
-Select **AI** under **Decision source** and choose an **AI planning provider** in the integration settings. The provider is a Home Assistant AI Task entity. Deterministic planning is the default, including on upgrade. **Explain** remains an independent, on-demand feature with its own provider setting.
+Select **AI** under **Decision source** to use scheduled AI planning. By default it uses the Home Assistant **AI Task provider** configured for on-demand **Explain**. Choose a **Separate scheduled planning provider** to use a different AI Task entity or to run scheduled planning with Explain unconfigured. Entries without a saved decision source use deterministic planning. Upgrades preserve an existing decision source and provider selection.
 
 In Review, the calendar shows the proposed schedule and Next actions shows whether it passed validation. Automatic uses the existing area controls and arming workflow. Changing the decision source or selected provider keeps approval for the current equipment and retires the old plan. New actions wait for a valid schedule from the selected source.
 
@@ -8,7 +8,7 @@ In Review, the calendar shows the proposed schedule and Next actions shows wheth
 
 Energy Planner sends the selected provider the relevant tariff, solar, load, and weather forecast intervals, and the readings and targets needed by enabled devices. Climate planning uses derived comfort state and generic zone information. Vehicle and device labels are generic. Entity names, names of people, locations, credentials, and raw history stay local. Scheduled requests use Home Assistant's AI Task helper directly so raw prompts stay off the service-call event bus. A remotely hosted provider may process the request outside Home Assistant and apply its own logging policy.
 
-With steady inputs, the default request interval is fifteen minutes. A material input change or **Replan** can request an earlier call after the five-minute minimum. Both intervals are under **Advanced settings**. The integration sends one request at a time and combines changes while a request runs. Turning planning off or losing every usable control area stops new background requests.
+With steady inputs, the default request interval is fifteen minutes. A material input change or **Replan** can request an earlier call after the five-minute minimum. Existing custom request intervals can be edited under **Advanced settings**. The integration sends one request at a time and combines changes while a request runs. Turning planning off or losing every usable control area stops new background requests.
 
 The selected AI Task entity must support structured data generation. Each request is limited to 192 KiB of encoded instructions and the configured AI timeout, which defaults to 20 seconds. A response can contain up to 32 actions and one supported rationale, or explicitly report no action. Actions use timezone-aware start and end times within the available forecast horizon. Windows for the same device cannot overlap. The provider can request EV charging, heating or cooling with a target in Celsius, the configured battery arbitrage profile, and zero or unrestricted export. Local limits can further restrict each setting.
 

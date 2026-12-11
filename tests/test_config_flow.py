@@ -24,13 +24,7 @@ from custom_components.ha_energy_planner.config_flow import (
     INPUT_STEP_EV,
     INPUT_STEP_PRESENCE,
     PLANNER_SUBENTRY_SCHEMAS,
-    POLICY_STEP_AI_SAFETY,
-    POLICY_STEP_CLIMATE,
-    POLICY_STEP_DATA_HEALTH,
-    POLICY_STEP_ENPHASE,
-    POLICY_STEP_EV_BATTERY_GRID,
     POLICY_STEP_PRIORITIES,
-    POLICY_STEP_SCHEDULE,
     STEP_USER_DATA_SCHEMA,
     SUBENTRY_EV,
     ConfigFlow,
@@ -70,6 +64,7 @@ from custom_components.ha_energy_planner.const import (
     CONF_DRY_RUN,
     CONF_ENPHASE_AI_PROFILE,
     CONF_ENPHASE_CONTROL_ENABLED,
+    CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
     CONF_ENPHASE_FULL_BACKUP_PROFILE,
     CONF_ENPHASE_PROFILE,
     CONF_ENPHASE_PROFILE_CONTROL_SERVICE,
@@ -297,17 +292,8 @@ def _settings_submission(
         if CONF_PV_FORECAST in values:
             values[config_flow_module.PV_FORECAST_SOURCES] = [values.pop(CONF_PV_FORECAST)]
         submission[target].update(values)
-    merged_section = {
-        POLICY_STEP_SCHEDULE: POLICY_STEP_PRIORITIES,
-        POLICY_STEP_EV_BATTERY_GRID: INPUT_STEP_EV,
-        POLICY_STEP_CLIMATE: INPUT_STEP_CLIMATE,
-        POLICY_STEP_ENPHASE: INPUT_STEP_ENPHASE,
-        POLICY_STEP_AI_SAFETY: INPUT_STEP_AI,
-        POLICY_STEP_DATA_HEALTH: INPUT_STEP_ENERGY,
-        POLICY_STEP_PRIORITIES: POLICY_STEP_PRIORITIES,
-    }
     for step_id, values in (policy_overrides or {}).items():
-        submission[merged_section[step_id]].update(values)
+        submission[step_id].update(values)
     return submission
 
 
@@ -646,7 +632,7 @@ def test_weather_entity_lives_in_climate_group_not_energy_group() -> None:
     assert CONF_WEATHER not in energy_fields
 
 
-def test_enphase_profile_defaults_match_planner_roles() -> None:
+def test_enphase_roles_do_not_implicitly_write_profile_names() -> None:
     enphase_schema = PLANNER_SUBENTRY_SCHEMAS["enphase"]
     fields = {getattr(key, "schema", key) for key in enphase_schema.schema}
     defaults = {
@@ -656,9 +642,8 @@ def test_enphase_profile_defaults_match_planner_roles() -> None:
     }
 
     assert CONF_ENPHASE_PROFILE_CONTROL_SERVICE not in fields
-    assert defaults[CONF_ENPHASE_AI_PROFILE] == "AI Optimisation"
-    assert defaults[CONF_ENPHASE_SELF_CONSUMPTION_PROFILE] == "Self-Consumption"
-    assert defaults[CONF_ENPHASE_FULL_BACKUP_PROFILE] == "Full Backup"
+    assert set(config_flow_module.ENPHASE_PROFILE_DEFAULTS) <= fields
+    assert not set(config_flow_module.ENPHASE_PROFILE_DEFAULTS) & defaults.keys()
 
 
 def test_ev_charger_uses_one_stateful_control() -> None:
@@ -733,6 +718,19 @@ def test_form_suggested_values_convert_legacy_comma_lists_for_multi_selectors() 
     }
 
 
+@pytest.mark.parametrize("stored", [None, "switch.room, switch.study"])
+def test_saving_unchanged_multi_selector_preserves_legacy_storage(stored):
+    data = {CONF_CLIMATE_ZONES: stored} if stored is not None else {}
+    flow = OptionsFlow(SimpleNamespace(data=data, options={}))
+    flow.hass = _valid_hass()
+    flow.hass.config_entries = FakeConfigEntries()
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_CLIMATE: {
+        CONF_CLIMATE_ZONES: config_flow_module._entity_values(stored),
+    }}))
+    assert result["type"] == "create_entry"
+    assert not flow.hass.config_entries.entry_updates
+
+
 def test_config_flow_fields_have_readable_translation_labels() -> None:
     strings = _strings()
     labels = strings["config"]["step"]["user"]["data"]
@@ -749,14 +747,20 @@ def test_config_flow_fields_have_readable_translation_labels() -> None:
 def test_central_input_sections_have_readable_translation_labels() -> None:
     strings = _strings()
     flow = OptionsFlow(SimpleNamespace(
-        data={CONF_ENPHASE_PROFILE: "select.profile"},
+        data={
+            CONF_ENPHASE_PROFILE: "select.profile", CONF_BATTERY_SOC: "sensor.battery_soc",
+            "ev_power_limit_entity": "number.charger",
+        },
         options={key: DEFAULT_OPTIONS[key] + 1 for key in config_flow_module._LEGACY_TUNING_FIELDS},
     ))
+    flow.hass = FakeHass({"number.charger"}, set(), {"number.charger": {"unit_of_measurement": "A"}})
     for advanced, step in ((False, "settings"), (True, "advanced")):
         labels = strings["options"]["step"][step]["sections"]
         for marker, schema in flow._settings_schema(advanced=advanced).schema.items():
             translated = labels[marker.schema]
             keys = {field.schema for field in schema.schema.schema}
+            if not advanced and marker.schema == INPUT_STEP_ENPHASE:
+                keys.update(config_flow_module.ENPHASE_PROFILE_DEFAULTS)
             assert keys == translated["data"].keys()
             assert keys == translated["data_description"].keys()
             assert all("_" not in label for label in translated["data"].values())
@@ -782,15 +786,18 @@ def test_english_locale_files_include_central_input_section_labels() -> None:
         translations = json.loads(translations_path.read_text(encoding="utf-8"))
         assert "config_subentries" not in translations
         assert expected_steps <= translations["options"]["step"]["settings"]["sections"].keys()
+        assert {"household_actuator_in_use", "ev_planning_sensor_required", "invalid_ev_electrical_settings"} <= (
+            translations["options"]["error"].keys()
+        )
 
 
-def test_english_locale_files_translate_reconfigure_success() -> None:
+def test_english_locale_files_direct_healthy_reconfigure_to_vehicle_editor() -> None:
     integration_dir = Path(__file__).parents[1] / "custom_components" / "ha_energy_planner"
 
     for translations_path in (integration_dir / "translations").glob("en*.json"):
         translations = json.loads(translations_path.read_text(encoding="utf-8"))
 
-        assert translations["config"]["abort"]["reconfigure_successful"] == "Reconfigure Successful"
+        assert "vehicle editor" in translations["config"]["abort"]["use_vehicle_settings"]
 
 
 def test_english_locale_files_explain_solcast_pv_forecast_sensor() -> None:
@@ -828,11 +835,11 @@ def test_english_locale_files_label_ev_charge_rate_as_kw() -> None:
         translations = json.loads(translations_path.read_text(encoding="utf-8"))
         label = translations["options"]["step"]["settings"]["sections"][INPUT_STEP_EV]["data"][CONF_EV_CHARGE_RATE_KW]
 
-        assert label == "Shared charger power (kW)"
-        for step in ("add_vehicle", "vehicle"):
+        assert label == "Charger power (kW)"
+        for step in ("add_vehicle", "vehicle", "dedicated_vehicle"):
             vehicle = translations["options"]["step"][step]
-            assert vehicle["data"][CONF_EV_CHARGE_RATE_KW] == "Vehicle charging power override (kW)"
-            assert "lower of" in vehicle["data_description"][CONF_EV_CHARGE_RATE_KW]
+            assert vehicle["data"][CONF_EV_CHARGE_RATE_KW] == "Vehicle planning power limit (kW)"
+            assert "lower" in vehicle["data_description"][CONF_EV_CHARGE_RATE_KW]
 
 
 def test_options_flow_fields_have_readable_translation_labels() -> None:
@@ -1015,7 +1022,7 @@ def test_options_flow_saves_all_sections_together_and_preserves_options() -> Non
         flow,
         advanced=True,
         policy_overrides={
-            POLICY_STEP_SCHEDULE: {
+            POLICY_STEP_PRIORITIES: {
                 CONF_PLANNING_HORIZON_HOURS: 36,
                 CONF_PLANNING_INTERVAL_MINUTES: 10,
             }
@@ -1025,7 +1032,7 @@ def test_options_flow_saves_all_sections_together_and_preserves_options() -> Non
     result = asyncio.run(flow.async_step_advanced(submission))
 
     assert result["type"] == "create_entry"
-    assert updates == [{"data": {CONF_INSTANCE_NAME: "Energy Planner", "hvac_power_source_type": "auto"}}]
+    assert not updates
     assert result["data"][CONF_PLANNING_HORIZON_HOURS] == 36
     assert result["data"][CONF_EV_CHARGE_RATE_KW] == 5.5
     assert result["data"][CONF_PRIORITY_WEIGHTS] == (
@@ -1120,7 +1127,7 @@ def test_options_flow_discards_legacy_ev_soc_limits() -> None:
     submission = _settings_submission(
         flow,
         policy_overrides={
-            POLICY_STEP_EV_BATTERY_GRID: {
+            INPUT_STEP_EV: {
                 CONF_EV_MIN_SOC_PERCENT: 95,
                 CONF_EV_MAX_SOC_PERCENT: 80,
             }
@@ -1170,7 +1177,7 @@ def test_options_flow_rejects_keep_on_without_persistent_control() -> None:
     flow.hass = SimpleNamespace(config_entries=SimpleNamespace())
     submission = _settings_submission(
         flow,
-        policy_overrides={POLICY_STEP_EV_BATTERY_GRID: {CONF_EV_KEEP_CHARGER_ON: True}},
+        policy_overrides={INPUT_STEP_EV: {CONF_EV_KEEP_CHARGER_ON: True}},
     )
 
     result = asyncio.run(flow.async_step_settings(submission))
@@ -1203,7 +1210,7 @@ def test_options_flow_rejects_zone_only_preconditioning_without_zone_thermostat(
     submission = _settings_submission(
         flow,
         policy_overrides={
-            POLICY_STEP_CLIMATE: {
+            INPUT_STEP_CLIMATE: {
                 config_flow_module.ZONE_CONTROL_MODE: "synchronised",
             }
         },
@@ -1237,7 +1244,7 @@ def test_options_flow_accepts_zone_only_preconditioning_with_zone_thermostat() -
     submission = _settings_submission(
         flow,
         policy_overrides={
-            POLICY_STEP_CLIMATE: {
+            INPUT_STEP_CLIMATE: {
                 config_flow_module.ZONE_CONTROL_MODE: "synchronised",
             }
         },
@@ -1846,13 +1853,13 @@ def test_options_flow_validates_ev_mapping_with_submitted_keep_on(enable_keep_on
     submission = _settings_submission(
         flow,
         input_sections={INPUT_STEP_EV: {**sensors, **switch}},
-        policy_overrides={POLICY_STEP_EV_BATTERY_GRID: {CONF_EV_KEEP_CHARGER_ON: enable_keep_on}},
+        policy_overrides={INPUT_STEP_EV: {CONF_EV_KEEP_CHARGER_ON: enable_keep_on}},
     )
     result = asyncio.run(flow.async_step_settings(submission))
     assert result["type"] == "create_entry"
     assert result["data"][CONF_EV_KEEP_CHARGER_ON] is enable_keep_on
-    saved = manager.async_update_entry.call_args.kwargs["data"]
-    assert {key: value for key, value in saved.items() if key.startswith("ev_")} == {
+    manager.async_update_entry.assert_not_called()
+    assert {key: value for key, value in entry.data.items() if key.startswith("ev_")} == {
         **sensors, **switch
     }
 
@@ -1998,18 +2005,50 @@ def test_pv_forecast_sources_keep_order_and_reject_ambiguous_lists(sources, expe
 
 
 def test_select_profile_discovers_only_unique_standard_roles():
-    flow = OptionsFlow(SimpleNamespace(data={}, options={}))
+    entry = SimpleNamespace(data={}, options={})
+    flow = OptionsFlow(entry)
     profile = "select.profile"
     flow.hass = FakeHass({profile}, set(), {profile: {
         "options": ["ai_optimization", "Self-Consumption", "self_consumption", "full_backup"],
     }})
     flow.hass.config_entries = FakeConfigEntries()
-    result = asyncio.run(flow.async_step_settings({INPUT_STEP_ENPHASE: {CONF_ENPHASE_PROFILE: profile}}))
+    section_data = {CONF_ENPHASE_PROFILE: profile}
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_ENPHASE: section_data}))
+    assert result["errors"] == {"base": "invalid_enphase_profile_role"}
+    assert not flow.hass.config_entries.entry_updates
+    enphase = next(group for marker, group in result["data_schema"].schema.items()
+                   if marker.schema == INPUT_STEP_ENPHASE)
+    selectors = {marker.schema: selector for marker, selector in enphase.schema.schema.items()}
+    choices = selectors[CONF_ENPHASE_SELF_CONSUMPTION_PROFILE].config["options"]
+    assert choices == ["ai_optimization", "Self-Consumption", "self_consumption", "full_backup"]
+    section_data[CONF_ENPHASE_SELF_CONSUMPTION_PROFILE] = "full_backup"
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_ENPHASE: section_data}))
+    assert result["errors"] == {"base": "duplicate_enphase_profile_roles"}
+    section_data[CONF_ENPHASE_SELF_CONSUMPTION_PROFILE] = "self_consumption"
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_ENPHASE: section_data}))
     assert result["type"] == "create_entry"
     data = flow.hass.config_entries.entry_updates[-1][1]["data"]
     assert data[CONF_ENPHASE_AI_PROFILE] == "ai_optimization"
     assert data[CONF_ENPHASE_FULL_BACKUP_PROFILE] == "full_backup"
-    assert CONF_ENPHASE_SELF_CONSUMPTION_PROFILE not in data
+    assert data[CONF_ENPHASE_SELF_CONSUMPTION_PROFILE] == "self_consumption"
+
+
+def test_enphase_mapping_rejects_malformed_native_option_list():
+    flow = OptionsFlow(SimpleNamespace(data={}, options={}))
+    profile = "select.profile"
+    flow.hass = FakeHass({profile}, set(), {profile: {
+        "options": ["ai_optimization", None, "full_backup"],
+    }})
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_ENPHASE: {CONF_ENPHASE_PROFILE: profile}}))
+    assert result["errors"] == {"base": "enphase_profile_options_unavailable"}
+
+
+def test_enphase_remap_rejects_a_label_that_cannot_resolve_to_an_exact_native_option():
+    roles, error = config_flow_module._resolve_enphase_remap(
+        [" Custom ", "Self-Consumption", "Full Backup"], {}, {CONF_ENPHASE_AI_PROFILE: " Custom "},
+    )
+    assert roles[CONF_ENPHASE_AI_PROFILE] == " Custom "
+    assert error == "invalid_enphase_profile_role"
 
 
 def test_one_ai_task_provider_can_author_schedules_and_explain():
@@ -2054,6 +2093,7 @@ def test_dedicated_vehicle_edit_preserves_actuator_and_existing_deadline(externa
     assert result["data"][CONF_DEFAULT_READY_BY] == "06:30"
     assert result["data"][CONF_EV_SOC_PER_KWH] == 1.5
     assert flow.hass.config_entries.entry_updates[-1][1]["data"][CONF_EV_CHARGER] == "switch.charger"
+    entry.data = flow.hass.config_entries.entry_updates[-1][1]["data"]
     assert asyncio.run(flow.async_step_dedicated_vehicle({}))["type"] == "create_entry"
     assert CONF_EV_SOC not in flow.hass.config_entries.entry_updates[-1][1]["data"]
 
@@ -2081,7 +2121,8 @@ def test_existing_independent_room_topology_survives_settings_save():
         config_flow_module.ZONE_CONTROL_MODE: "independent", CONF_CLIMATE_ZONES: zones,
     }}))
     assert result["type"] == "create_entry"
-    assert flow.hass.config_entries.entry_updates[-1][1]["data"]["hvac_zone_control"] == topology
+    assert not flow.hass.config_entries.entry_updates
+    assert entry.data["hvac_zone_control"] == topology
 
 
 def test_settings_save_keeps_automated_ready_by_and_room_edits_made_in_other_forms():
@@ -2094,7 +2135,8 @@ def test_settings_save_keeps_automated_ready_by_and_room_edits_made_in_other_for
     result = asyncio.run(flow.async_step_settings({INPUT_STEP_EV: {CONF_EV_EARLIEST_START: "01:00"}}))
     assert result["type"] == "create_entry"
     assert result["data"][CONF_DEFAULT_READY_BY] == "05:30"
-    assert flow.hass.config_entries.entry_updates[-1][1]["data"]["hvac_zone_mappings"] == room_mapping
+    assert not flow.hass.config_entries.entry_updates
+    assert entry.data["hvac_zone_mappings"] == room_mapping
 
 
 def test_tracked_vehicles_do_not_expose_a_dedicated_vehicle_editor():
@@ -2110,6 +2152,15 @@ def test_rooms_menu_is_available_when_a_zone_is_configured():
     assert "dedicated_vehicle" in menu
 
 
+def test_saving_empty_room_rows_does_not_create_a_room_mapping():
+    room = "climate.room"
+    flow = OptionsFlow(SimpleNamespace(data={CONF_CLIMATE_ZONES: [room]}, options={}))
+    flow.hass = _valid_hass()
+    flow.hass.config_entries = FakeConfigEntries()
+    assert asyncio.run(flow.async_step_rooms({room: {}}))["type"] == "create_entry"
+    assert not flow.hass.config_entries.entry_updates
+
+
 @pytest.mark.parametrize("unit", [None, "W", "kW", "A", "unknown"])
 def test_saved_power_limit_only_shows_phase_inputs_for_amp_controls(unit):
     limit = "number.charger_limit"
@@ -2118,7 +2169,7 @@ def test_saved_power_limit_only_shows_phase_inputs_for_amp_controls(unit):
     flow.hass = state
     schema = flow._settings_schema()
     ev = next(group for marker, group in schema.schema.items() if marker.schema == INPUT_STEP_EV)
-    assert ("ev_phases" in {marker.schema for marker in ev.schema.schema}) is (unit not in {"W", "kW"})
+    assert ("ev_phases" in {marker.schema for marker in ev.schema.schema}) is (unit == "A")
 
 
 def test_advanced_settings_preserve_older_subentry_mappings_when_disabled():
@@ -2132,3 +2183,570 @@ def test_advanced_settings_preserve_older_subentry_mappings_when_disabled():
     assert result["type"] == "create_entry"
     assert flow.hass.config_entries.removed == ["prices"]
     assert flow.hass.config_entries.entry_updates[-1][1]["data"] == tariff
+
+
+def test_room_settings_preserve_new_unrelated_mapping_and_reject_topology_conflicts():
+    entry = SimpleNamespace(data={CONF_CLIMATE_ZONES: ["climate.room"]}, options={})
+    flow = OptionsFlow(entry)
+    flow.hass = _valid_hass()
+    flow.hass.config_entries = FakeConfigEntries()
+    asyncio.run(flow.async_step_rooms())
+    entry.data[CONF_AMBER_IMPORT_PRICE] = "sensor.new_tariff"
+    result = asyncio.run(flow.async_step_rooms({"climate.room": {"humidity": "sensor.room_humidity"}}))
+    assert result["type"] == "create_entry"
+    assert flow.hass.config_entries.entry_updates[-1][1]["data"][CONF_AMBER_IMPORT_PRICE] == "sensor.new_tariff"
+    asyncio.run(flow.async_step_rooms())
+    entry.data[CONF_CLIMATE_ZONES] = ["climate.replacement"]
+    assert asyncio.run(flow.async_step_rooms({"climate.room": {}}))["reason"] == "room_configuration_changed"
+
+
+def test_room_settings_preserve_existing_unavailable_temperature_and_hidden_humidity_ceiling():
+    room = "climate.room"
+    topic = "hvac_zone_mappings"
+    temperature = {"temperature": "sensor.temporarily_unavailable"}
+    entry = SimpleNamespace(data={CONF_CLIMATE_ZONES: [room], topic: {
+        room: {**temperature, "humidity": "sensor.humidity", "maximum_humidity": 65},
+    }}, options={})
+    flow = OptionsFlow(entry)
+    flow.hass = _valid_hass()
+    flow.hass.config_entries = FakeConfigEntries()
+    row = {**temperature, "presence": "binary_sensor.room_presence"}
+    assert asyncio.run(flow.async_step_rooms({room: row}))["type"] == "create_entry"
+    entry.data = flow.hass.config_entries.entry_updates[-1][1]["data"]
+    assert entry.data[topic] == {room: {**row, "maximum_humidity": 65}}
+    assert asyncio.run(flow.async_step_rooms())["step_id"] == "rooms"
+    assert asyncio.run(flow.async_step_rooms({room: row}))["type"] == "create_entry"
+    assert flow.hass.config_entries.entry_updates[-1][1]["data"][topic] == {room: row}
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_rooms_can_replace_an_actuator_without_discarding_paired_tuning(monkeypatch, duplicate):
+    old, replacement, bedroom = "switch.old", "switch.replacement", "switch.bedroom"
+    main, bedroom_thermostat = "climate.main", "climate.bedroom"
+    original_zones = [old, bedroom, main, bedroom_thermostat]
+    changed_zones = [replacement, bedroom, main, bedroom_thermostat]
+    offset = "cooling_equipment_offset_c"
+    old_evidence = {offset: -1, "temperature": "sensor.main", "humidity": "sensor.humidity", "maximum_humidity": 65}
+    mappings = {old: old_evidence, bedroom_thermostat: {offset: -0.5}}
+    entry = SimpleNamespace(data={
+        CONF_CLIMATE_ZONES: original_zones, "hvac_zone_mappings": mappings,
+        "hvac_zone_control": {"pairs": {old: main, bedroom: bedroom_thermostat}, "safe_open_sets": [[old, bedroom]]},
+    }, options={})
+    if duplicate:
+        entry.data[CONF_EV_CHARGER] = replacement
+    flow = OptionsFlow(entry)
+    flow.hass = FakeHass(set(changed_zones), set())
+    flow.hass.config_entries = FakeConfigEntries()
+    monkeypatch.setattr(config_flow_module, "read_topology", lambda *_: {"supported": True})
+    form = asyncio.run(flow.async_step_rooms({CONF_CLIMATE_ZONES: changed_zones}))
+    assert form["errors"] == {"base": "review_room_layout"}
+    assert not flow.hass.config_entries.entry_updates
+    fields = {marker.schema: group for marker, group in form["data_schema"].schema.items()}
+    assert old not in fields and replacement in fields
+    marker = next(marker for marker in fields[main].schema.schema if marker.schema == offset)
+    assert marker.description["suggested_value"] == -1
+    temperature = next(marker for marker in fields[main].schema.schema if marker.schema == "temperature")
+    assert temperature.description["suggested_value"] == "sensor.main"
+    if not duplicate:
+        incomplete = asyncio.run(flow.async_step_rooms({CONF_CLIMATE_ZONES: changed_zones}))
+        assert incomplete["errors"] == {"base": "review_room_layout"}
+        assert not flow.hass.config_entries.entry_updates
+    result = asyncio.run(flow.async_step_rooms({
+        CONF_CLIMATE_ZONES: changed_zones, replacement: {"thermostat": main}, main: old_evidence,
+        bedroom: {"thermostat": bedroom_thermostat, offset: -0.5}, bedroom_thermostat: {},
+        "safe_open_sets": [[replacement, bedroom]],
+    }))
+    if duplicate:
+        assert result["errors"] == {"base": "household_actuator_in_use"}
+        assert not flow.hass.config_entries.entry_updates
+        return
+    assert result["type"] == "create_entry"
+    stored = flow.hass.config_entries.entry_updates[-1][1]["data"]
+    assert stored[CONF_CLIMATE_ZONES] == changed_zones
+    assert stored["hvac_zone_mappings"] == {
+        main: old_evidence, bedroom_thermostat: {offset: -0.5},
+    }
+
+
+def test_room_evidence_follows_retained_switch_when_replacing_its_thermostat():
+    actuator, previous = "switch.room", "climate.old"
+    mappings = {previous: {"temperature": "sensor.room", "low": "input_number.room_low"}}
+    result = config_flow_module._relocate_room_mappings(mappings, {actuator: previous}, [actuator, "climate.new"])
+    assert result[actuator] == mappings[previous]
+    assert actuator not in mappings
+
+
+@pytest.mark.parametrize("explicit_mode", [False, True])
+def test_settings_recheck_independent_room_support_when_replacing_the_shared_head(monkeypatch, explicit_mode):
+    old, replacement = "climate.old_head", "climate.replacement_head"
+    zones = ["switch.main", "switch.bed", "climate.main", "climate.bed"]
+    entry = SimpleNamespace(data={CONF_DAIKIN_CLIMATE: old, CONF_CLIMATE_ZONES: zones, "hvac_zone_control": {
+        "pairs": {"switch.main": "climate.main", "switch.bed": "climate.bed"},
+        "safe_open_sets": [["switch.main", "switch.bed"]],
+    }}, options={})
+    flow = OptionsFlow(entry)
+    flow.hass = FakeHass(set(zones) | {old, replacement}, set())
+    flow.hass.config_entries = FakeConfigEntries()
+    monkeypatch.setattr(config_flow_module, "read_topology", lambda *_: {"supported": False})
+    proposed = {CONF_DAIKIN_CLIMATE: replacement}
+    if explicit_mode:
+        proposed[config_flow_module.ZONE_CONTROL_MODE] = "independent"
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_CLIMATE: proposed}))
+    assert result["errors"] == {"base": "configure_independent_rooms"}
+    assert not flow.hass.config_entries.entry_updates
+
+
+def test_rooms_do_not_clear_required_synchronised_climate_targets():
+    room = "climate.room"
+    entry = SimpleNamespace(data={
+        CONF_CLIMATE_ZONES: [room], "hvac_zone_control": {"enabled": False},
+    }, options={"hvac_precondition_configured_zones_only": True})
+    flow = OptionsFlow(entry)
+    flow.hass = _valid_hass()
+    flow.hass.config_entries = FakeConfigEntries()
+    assert asyncio.run(flow.async_step_rooms({CONF_CLIMATE_ZONES: []}))["errors"] == {"base": "review_room_layout"}
+    result = asyncio.run(flow.async_step_rooms({CONF_CLIMATE_ZONES: []}))
+    assert result["errors"] == {"base": "zone_only_preconditioning_requires_climate_zone"}
+    assert not flow.hass.config_entries.entry_updates
+
+
+def test_synchronised_rooms_can_replace_hardware_without_clearing_other_room_mappings():
+    old, replacement, retained = "climate.old", "climate.replacement", "climate.retained"
+    room_evidence = {"temperature": "sensor.retained"}
+    entry = SimpleNamespace(data={
+        CONF_CLIMATE_ZONES: [old, retained],
+        "hvac_zone_mappings": {old: {"temperature": "sensor.old"}, retained: room_evidence},
+    }, options={"hvac_precondition_configured_zones_only": True})
+    flow = OptionsFlow(entry)
+    flow.hass = FakeHass({old, replacement, retained}, set())
+    flow.hass.config_entries = FakeConfigEntries()
+    zones = [replacement, retained]
+    result = asyncio.run(flow.async_step_rooms({CONF_CLIMATE_ZONES: zones}))
+    assert result["errors"] == {"base": "review_room_mappings"}
+    result = asyncio.run(flow.async_step_rooms({CONF_CLIMATE_ZONES: zones, replacement: {}, retained: room_evidence}))
+    assert result["type"] == "create_entry"
+    assert flow.hass.config_entries.entry_updates[-1][1]["data"] == {
+        CONF_CLIMATE_ZONES: zones, "hvac_zone_mappings": {retained: room_evidence},
+    }
+
+
+def test_advanced_settings_promote_measured_load_from_a_disabled_legacy_subentry():
+    from custom_components.ha_energy_planner.const import CONF_BASELINE_LOAD_OBSERVED
+
+    subentry = SimpleNamespace(
+        subentry_id="legacy-load", subentry_type="energy",
+        data={CONF_BASELINE_LOAD_OBSERVED: "sensor.measured_load"},
+    )
+    entry = SimpleNamespace(data={}, options={}, subentries={"legacy-load": subentry})
+    flow = OptionsFlow(entry)
+    flow.hass = SimpleNamespace(config_entries=FakeConfigEntries())
+    assert asyncio.run(flow.async_step_advanced({}))["type"] == "create_entry"
+    assert flow.hass.config_entries.removed == ["legacy-load"]
+    assert flow.hass.config_entries.entry_updates[-1][1]["data"] == {CONF_HOUSEHOLD_LOAD: "sensor.measured_load"}
+
+
+def test_saving_unchanged_secondary_only_pv_preserves_its_role():
+    entry = SimpleNamespace(data={CONF_PV_FORECAST_SECONDARY: "sensor.pv_forecast"}, options={})
+    flow = OptionsFlow(entry)
+    flow.hass = _valid_hass()
+    flow.hass.config_entries = FakeConfigEntries()
+    result = asyncio.run(flow.async_step_settings({
+        INPUT_STEP_ENERGY: {config_flow_module.PV_FORECAST_SOURCES: ["sensor.pv_forecast"]},
+    }))
+    assert result["type"] == "create_entry"
+    assert not flow.hass.config_entries.entry_updates
+    assert flow._data == {CONF_PV_FORECAST_SECONDARY: "sensor.pv_forecast"}
+
+
+@pytest.mark.parametrize("extra", ["cost", "unknown"])
+def test_priority_order_rejects_extra_tokens(extra):
+    options = {**DEFAULT_OPTIONS, CONF_PRIORITY_WEIGHTS: f"{DEFAULT_OPTIONS[CONF_PRIORITY_WEIGHTS]},{extra}"}
+    assert _validate_options(options)["base"] == "invalid_priority_weights"
+
+
+def test_preconditioning_off_preserves_custom_lead_on_resume():
+    entry = SimpleNamespace(data={}, options={
+        CONF_HVAC_PRECONDITION_LEAD_MINUTES: 210, CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES: 300,
+    })
+    flow = OptionsFlow(entry)
+    flow.hass = SimpleNamespace(config_entries=FakeConfigEntries())
+    result = asyncio.run(flow.async_step_settings({
+        INPUT_STEP_CLIMATE: {config_flow_module.PRECONDITION_TIMING: "off"},
+    }))
+    assert result["data"][CONF_HVAC_PRECONDITION_LEAD_MINUTES] == 0
+    entry.options = result["data"]
+    flow = OptionsFlow(entry)
+    flow.hass = SimpleNamespace(config_entries=FakeConfigEntries())
+    result = asyncio.run(flow.async_step_settings({
+        INPUT_STEP_CLIMATE: {config_flow_module.PRECONDITION_TIMING: "adaptive"},
+    }))
+    assert result["data"][CONF_HVAC_PRECONDITION_LEAD_MINUTES] == 210
+    assert result["data"][CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES] == 300
+
+
+def test_separate_ai_provider_equal_to_explain_stays_explicit():
+    provider = "ai_task.shared"
+    entry = SimpleNamespace(data={CONF_AI_TASK_ENTITY: provider}, options={
+        CONF_DECISION_SOURCE: "ai", CONF_AI_PLANNING_PROVIDER: provider,
+    })
+    flow = OptionsFlow(entry)
+    flow.hass = FakeHass({provider, "ai_task.replacement"}, set())
+    flow.hass.config_entries = FakeConfigEntries()
+    submission = _settings_submission(flow)[INPUT_STEP_AI]
+    assert submission[CONF_AI_PLANNING_PROVIDER] == provider
+    submission[CONF_AI_TASK_ENTITY] = "ai_task.replacement"
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_AI: submission}))
+    assert result["data"][CONF_AI_PLANNING_PROVIDER] == provider
+
+
+@pytest.mark.parametrize("advanced", [False, True])
+def test_complete_settings_form_keeps_equivalent_numeric_representations(advanced):
+    from custom_components.ha_energy_planner.coordinator import _decision_options
+    from custom_components.ha_energy_planner.preflight import production_evidence_fingerprint
+
+    original = {CONF_AI_TASK_ENTITY: "ai_task.original"}
+    options = {**DEFAULT_OPTIONS, CONF_DECISION_SOURCE: "ai", CONF_AI_PLANNING_PROVIDER: "ai_task.schedule"}
+    flow = OptionsFlow(SimpleNamespace(data=original, options=options))
+    flow.hass = FakeHass({"ai_task.original", "ai_task.schedule", "ai_task.replacement"}, set())
+    flow.hass.config_entries = FakeConfigEntries()
+    submission = _settings_submission(flow, advanced=advanced)
+    if advanced:
+        submission[INPUT_STEP_CLIMATE][CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES] = 240.0
+        result = asyncio.run(flow.async_step_advanced(submission))
+    else:
+        submission[INPUT_STEP_AI][CONF_AI_TASK_ENTITY] = "ai_task.replacement"
+        result = asyncio.run(flow.async_step_settings(submission))
+    assert result["type"] == "create_entry"
+    assert json.dumps(_decision_options(options), sort_keys=True) == json.dumps(
+        _decision_options(result["data"]), sort_keys=True,
+    )
+    if not advanced:
+        saved = flow.hass.config_entries.entry_updates[-1][1]["data"]
+        assert production_evidence_fingerprint(original, options) == production_evidence_fingerprint(
+            saved, result["data"],
+        )
+
+
+def test_new_amp_limit_does_not_save_until_electrical_configuration_is_confirmed():
+    from homeassistant.core import State
+
+    charger = "number.current_limit"
+    data = {CONF_EV_CHARGING: "binary_sensor.ev_charging", "ev_power_entity": "sensor.ev_power",
+            "ev_power_limit_entity": "number.power_limit"}
+    entry = SimpleNamespace(data=data, options={"ev_limit_min": 6, "ev_limit_max": 16})
+    flow = OptionsFlow(entry)
+    states = {
+        charger: State(charger, "10", {"min": 6, "max": 16, "step": 1, "unit_of_measurement": "A"}),
+        data["ev_power_limit_entity"]: State("number.power_limit", "6", {"unit_of_measurement": "kW"}),
+        data[CONF_EV_CHARGING]: State("binary_sensor.ev_charging", "off"),
+        data["ev_power_entity"]: State("sensor.ev_power", "0", {"unit_of_measurement": "W"}),
+    }
+    flow.hass = SimpleNamespace(states=SimpleNamespace(get=states.get), config_entries=FakeConfigEntries())
+    settings = asyncio.run(flow.async_step_settings({INPUT_STEP_EV: {**data, "ev_power_limit_entity": charger}}))
+    assert settings["step_id"] == "ev_amperage"
+    assert not flow.hass.config_entries.entry_updates
+    assert all(field.default is vol.UNDEFINED for field in settings["data_schema"].schema)
+    invalid = asyncio.run(flow.async_step_ev_amperage({"ev_voltage": 250, "ev_phases": 2}))
+    assert invalid["errors"] == {"base": "invalid_ev_electrical_settings"}
+    assert invalid["step_id"] == "ev_amperage"
+    assert not flow.hass.config_entries.entry_updates
+    saved = asyncio.run(flow.async_step_ev_amperage({"ev_voltage": 250, "ev_phases": 3}))
+    assert saved["type"] == "create_entry"
+    assert saved["data"]["ev_phases"] == 3
+    assert flow.hass.config_entries.entry_updates[-1][1]["data"]["ev_power_limit_entity"] == charger
+
+
+def test_saved_charger_limit_rejects_bounds_outside_the_device_range():
+    from homeassistant.core import State
+
+    charger = "number.current_limit"
+    flow = OptionsFlow(SimpleNamespace(data={"ev_power_limit_entity": charger}, options={}))
+    state = State(charger, "10", {"min": 6, "max": 16, "step": 1, "unit_of_measurement": "A"})
+    flow.hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: state), config_entries=FakeConfigEntries())
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_EV: {
+        "ev_power_limit_entity": charger, "ev_limit_min": 18, "ev_limit_max": 20,
+    }}))
+    assert result["errors"] == {"base": "invalid_ev_policy"}
+    assert not flow.hass.config_entries.entry_updates
+
+
+def test_amp_confirmation_without_a_pending_mapping_aborts():
+    flow = OptionsFlow(SimpleNamespace(data={}, options={}))
+    assert asyncio.run(flow.async_step_ev_amperage())["reason"] == "charger_limit_edit_expired"
+
+
+def test_verified_room_layout_is_dormant_until_enabled_and_preserved_when_suspended(monkeypatch):
+    from custom_components.ha_energy_planner.zone_control import topology
+
+    main, bed = "switch.main", "switch.bed"
+    main_thermostat, bed_thermostat = "climate.main", "climate.bed"
+    zones = [main, bed, main_thermostat, bed_thermostat]
+    entry = SimpleNamespace(data={CONF_CLIMATE_ZONES: zones}, options={})
+    manager = FakeConfigEntries()
+
+    def flow_for_entry():
+        flow = OptionsFlow(entry)
+        flow.hass = FakeHass(set(zones), set())
+        flow.hass.config_entries = manager
+        return flow
+
+    verified = False
+
+    def read_layout(_hass, data):
+        assert data["hvac_zone_control"]["enabled"] is True
+        return topology(data) if verified else {"supported": False}
+
+    monkeypatch.setattr(config_flow_module, "read_topology", read_layout)
+    room_edit = {
+        main: {"thermostat": main_thermostat, "cooling_equipment_offset_c": -1},
+        bed: {"thermostat": bed_thermostat}, "safe_open_sets": [[main, bed]],
+    }
+    assert asyncio.run(flow_for_entry().async_step_rooms(room_edit))["errors"] == {
+        "base": "invalid_climate_configuration",
+    }
+    verified = True
+    assert asyncio.run(flow_for_entry().async_step_rooms(room_edit))["type"] == "create_entry"
+    entry.data = manager.entry_updates[-1][1]["data"]
+    assert topology(entry.data)["reason"] == "independent_control_disabled"
+    for mode in ("independent", "shared"):
+        result = asyncio.run(flow_for_entry().async_step_settings({
+            INPUT_STEP_CLIMATE: {CONF_CLIMATE_ZONES: zones, config_flow_module.ZONE_CONTROL_MODE: mode},
+        }))
+        assert result["type"] == "create_entry"
+        entry.data = manager.entry_updates[-1][1]["data"]
+        entry.options = result["data"]
+        assert topology(entry.data)["supported"] is (mode == "independent")
+        assert entry.data["hvac_zone_control"]["pairs"] == {main: main_thermostat, bed: bed_thermostat}
+        assert entry.data["hvac_zone_mappings"][main]["cooling_equipment_offset_c"] == -1
+    verified = False
+    result = asyncio.run(flow_for_entry().async_step_settings({
+        INPUT_STEP_CLIMATE: {CONF_CLIMATE_ZONES: zones, config_flow_module.ZONE_CONTROL_MODE: "independent"},
+    }))
+    assert result["errors"] == {"base": "configure_independent_rooms"}
+
+
+def test_advanced_enphase_profile_roles_reject_unavailable_options_and_allow_resolution():
+    from custom_components.ha_energy_planner.discovery import CapabilityDiscovery
+    from custom_components.ha_energy_planner.inputs import _profile_name
+
+    profile = "select.profile"
+    entry = SimpleNamespace(data={
+        CONF_ENPHASE_PROFILE: profile,
+        CONF_ENPHASE_AI_PROFILE: "ai_optimization",
+        CONF_ENPHASE_SELF_CONSUMPTION_PROFILE: "",
+        CONF_ENPHASE_FULL_BACKUP_PROFILE: "full_backup",
+    }, options={})
+    flow = OptionsFlow(entry)
+    attributes = {"options": ["ai_optimization", "self_consumption", "Self-Consumption", "full_backup"]}
+    flow.hass = FakeHass({profile}, {("select", "select_option")}, {profile: attributes})
+    flow.hass.states.get = lambda _: FakeState("ai_optimization", attributes)
+    flow.hass.config_entries = FakeConfigEntries()
+    assert _profile_name(entry.data, CONF_ENPHASE_SELF_CONSUMPTION_PROFILE, "Self-Consumption") == "Self-Consumption"
+    discovery = CapabilityDiscovery(flow.hass, entry.data)
+    assert discovery.inspect().enphase.issues == []
+    submission = _settings_submission(flow, advanced=True)[INPUT_STEP_ENPHASE]
+    submission[CONF_ENPHASE_SELF_CONSUMPTION_PROFILE] = "unavailable_role"
+    assert asyncio.run(flow.async_step_advanced({INPUT_STEP_ENPHASE: submission}))["errors"] == {
+        "base": "invalid_enphase_profile_role",
+    }
+    submission[CONF_ENPHASE_SELF_CONSUMPTION_PROFILE] = "self_consumption"
+    result = asyncio.run(flow.async_step_advanced({INPUT_STEP_ENPHASE: submission}))
+    assert result["type"] == "create_entry"
+    stored = flow.hass.config_entries.entry_updates[-1][1]["data"]
+    assert CapabilityDiscovery(flow.hass, stored).inspect().enphase.issues == []
+
+
+@pytest.mark.parametrize("offers_default", [False, True])
+def test_clearing_a_legacy_enphase_role_requires_an_offered_default(offers_default):
+    profile = "select.profile"
+    entry = SimpleNamespace(data={
+        CONF_ENPHASE_PROFILE: profile, CONF_ENPHASE_AI_PROFILE: "ai_optimization",
+    }, options={})
+    offered = ["ai_optimization", "Self-Consumption", "Full Backup"]
+    if offers_default:
+        offered.append("AI Optimisation")
+    flow = OptionsFlow(entry)
+    flow.hass = FakeHass({profile}, set(), {profile: {"options": offered}})
+    flow.hass.config_entries = FakeConfigEntries()
+    result = asyncio.run(flow.async_step_advanced({INPUT_STEP_ENPHASE: {CONF_ENPHASE_AI_PROFILE: ""}}))
+    if offers_default:
+        assert result["type"] == "create_entry"
+        assert flow.hass.config_entries.entry_updates[-1][1]["data"][CONF_ENPHASE_AI_PROFILE] == "AI Optimisation"
+    else:
+        assert result["errors"] == {"base": "invalid_enphase_profile_role"}
+        assert not flow.hass.config_entries.entry_updates
+
+
+def test_dedicated_vehicle_can_supply_a_lower_verified_charging_rate():
+    from custom_components.ha_energy_planner.const import CONF_DEDICATED_EV_CHARGE_RATE_KW
+    from custom_components.ha_energy_planner.coordinator import EnergyPlannerCoordinator
+
+    entry = SimpleNamespace(data={}, options={CONF_EV_CHARGE_RATE_KW: 11, CONF_EV_SOC_PER_KWH: 15})
+    flow = OptionsFlow(entry)
+    flow.hass = _valid_hass()
+    flow.hass.config_entries = FakeConfigEntries()
+    invalid = asyncio.run(flow.async_step_dedicated_vehicle({CONF_EV_CHARGE_RATE_KW: 0}))
+    assert invalid["errors"] == {"base": "invalid_vehicle_settings"}
+    result = asyncio.run(flow.async_step_dedicated_vehicle({CONF_EV_CHARGE_RATE_KW: 7}))
+    assert result["data"][CONF_DEDICATED_EV_CHARGE_RATE_KW] == 7
+    assert result["data"][CONF_EV_CHARGE_RATE_KW] == 11
+    assert result["data"][CONF_EV_SOC_PER_KWH] == 15
+    entry.options = result["data"]
+    coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    coordinator.entry = entry
+    coordinator.ready_by = "07:00"
+    assert coordinator.planner_options[CONF_EV_CHARGE_RATE_KW] == 7
+    assert coordinator.options[CONF_EV_CHARGE_RATE_KW] == 11
+    reopened = OptionsFlow(entry)
+    reopened.hass = flow.hass
+    result = asyncio.run(reopened.async_step_dedicated_vehicle({}))
+    assert CONF_DEDICATED_EV_CHARGE_RATE_KW not in result["data"]
+
+
+@pytest.mark.parametrize("replacement", [None, "switch.shared_charger", "input_boolean.charger"])
+@pytest.mark.parametrize("canonical_present", [False, True])
+def test_legacy_charger_alias_is_editable_without_resurrecting_or_duplicating_it(replacement, canonical_present):
+    legacy = "switch.shared_charger"
+    feedback = "binary_sensor.ev_charging"
+    entry = SimpleNamespace(data={CONF_EV_SMART_CHARGING: legacy, CONF_EV_CHARGING: feedback}, options={})
+    if canonical_present:
+        entry.data[CONF_EV_CHARGER] = legacy
+    flow = OptionsFlow(entry)
+    flow.hass = FakeHass({legacy, feedback, "input_boolean.charger"}, set())
+    flow.hass.config_entries = FakeConfigEntries()
+    flow.hass.config_entries.async_entries = lambda _: [entry]
+    submission = _settings_submission(flow)[INPUT_STEP_EV]
+    assert submission[CONF_EV_CHARGER] == legacy
+    if replacement is None:
+        submission.pop(CONF_EV_CHARGER)
+    else:
+        submission[CONF_EV_CHARGER] = replacement
+    assert asyncio.run(flow.async_step_settings({INPUT_STEP_EV: submission}))["type"] == "create_entry"
+    if replacement == legacy:
+        assert not flow.hass.config_entries.entry_updates
+    else:
+        updated = flow.hass.config_entries.entry_updates[-1][1]["data"]
+        assert CONF_EV_SMART_CHARGING not in updated
+        assert updated.get(CONF_EV_CHARGER) == replacement
+
+
+def test_shared_charger_edit_preserves_inactive_dedicated_vehicle_mappings():
+    from custom_components.ha_energy_planner.const import CONF_EV_CONNECTED
+    from custom_components.ha_energy_planner.vehicles import VEHICLES
+
+    previous, replacement = "switch.shared_charger", "input_boolean.charger"
+    feedback, connected = "binary_sensor.ev_charging", "binary_sensor.ev_connected"
+    dedicated_mappings = {
+        CONF_EV_SOC: "sensor.retired_soc",
+        CONF_EV_SMART_CHARGING_TARGET_SOC: "sensor.retired_target",
+        CONF_EV_SMART_CHARGING_READY_BY: "sensor.retired_ready_by",
+    }
+    entry = SimpleNamespace(data={
+        VEHICLES: [], CONF_EV_CHARGER: previous, CONF_EV_CHARGING: feedback,
+        CONF_EV_CONNECTED: connected, **dedicated_mappings,
+    }, options={})
+    flow = OptionsFlow(entry)
+    flow.hass = FakeHass({previous, replacement, feedback, connected}, set())
+    flow.hass.config_entries = FakeConfigEntries()
+    flow.hass.config_entries.async_entries = lambda _: [entry]
+    submission = _settings_submission(flow)[INPUT_STEP_EV]
+    submission[CONF_EV_CHARGER] = replacement
+
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_EV: submission}))
+
+    assert result["type"] == "create_entry"
+    updated = flow.hass.config_entries.entry_updates[-1][1]["data"]
+    assert updated[CONF_EV_CHARGER] == replacement
+    assert {key: updated[key] for key in dedicated_mappings} == dedicated_mappings
+
+
+@pytest.mark.parametrize("also_map_actuator", [False, True])
+def test_room_save_keeps_explicit_enable_and_existing_offset_location(monkeypatch, also_map_actuator):
+    main, bed = "switch.main", "switch.bed"
+    thermostat, bed_thermostat = "climate.main", "climate.bed"
+    topology = {"pairs": {main: thermostat, bed: bed_thermostat}, "safe_open_sets": [[main, bed]], "enabled": True}
+    data = {
+        CONF_CLIMATE_ZONES: [main, bed, thermostat, bed_thermostat],
+        "hvac_zone_control": topology,
+        "hvac_zone_mappings": {thermostat: {"temperature": "sensor.room", "cooling_equipment_offset_c": -1}},
+    }
+    if also_map_actuator:
+        data["hvac_zone_mappings"][main] = {"temperature": "sensor.room"}
+    flow = OptionsFlow(SimpleNamespace(data=data, options={}))
+    flow.hass = FakeHass({"sensor.room"}, set(), {"sensor.room": {"unit_of_measurement": "°C"}})
+    flow.hass.config_entries = FakeConfigEntries()
+    monkeypatch.setattr(config_flow_module, "read_topology", lambda *_: {"supported": False})
+    form = asyncio.run(flow.async_step_rooms())
+    fields = {marker.schema: group for marker, group in form["data_schema"].schema.items()}
+    offset = next(marker for marker in fields[main].schema.schema if marker.schema == "cooling_equipment_offset_c")
+    assert offset.description["suggested_value"] == -1
+    result = asyncio.run(flow.async_step_rooms({
+        main: {"thermostat": thermostat, "cooling_equipment_offset_c": -1.0,
+               **({"temperature": "sensor.room"} if also_map_actuator else {})},
+        bed: {"thermostat": bed_thermostat},
+        thermostat: {"temperature": "sensor.room"},
+        "safe_open_sets": [[main, bed]],
+    }))
+    assert result["type"] == "create_entry"
+    assert not flow.hass.config_entries.entry_updates
+
+
+def test_enphase_remap_retains_valid_override_and_rejects_duplicate_changed_roles():
+    old, new = "input_select.previous_profile", "select.replacement_profile"
+    entry = SimpleNamespace(data={
+        CONF_ENPHASE_PROFILE: old,
+        CONF_ENPHASE_PROFILE_CONTROL_SERVICE: "input_select.select_option",
+        CONF_ENPHASE_SELF_CONSUMPTION_PROFILE: "vendor_discharge",
+    }, options={})
+    flow = OptionsFlow(entry)
+    flow.hass = FakeHass({old, new}, set(), {
+        new: {"options": ["ai_optimization", "vendor_discharge", "full_backup"]},
+    })
+    flow.hass.config_entries = FakeConfigEntries()
+    untouched = asyncio.run(flow.async_step_settings({INPUT_STEP_ENPHASE: {CONF_ENPHASE_PROFILE: old}}))
+    assert untouched["type"] == "create_entry"
+    assert not flow.hass.config_entries.entry_updates
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_ENPHASE: {CONF_ENPHASE_PROFILE: new}}))
+    assert result["type"] == "create_entry"
+    entry.data = flow.hass.config_entries.entry_updates[-1][1]["data"]
+    assert entry.data[CONF_ENPHASE_SELF_CONSUMPTION_PROFILE] == "vendor_discharge"
+    assert CONF_ENPHASE_PROFILE_CONTROL_SERVICE not in entry.data
+    reopened = OptionsFlow(entry)
+    reopened.hass = flow.hass
+    advanced = {CONF_ENPHASE_FULL_BACKUP_PROFILE: "vendor_discharge"}
+    assert asyncio.run(reopened.async_step_advanced({INPUT_STEP_ENPHASE: advanced}))["errors"] == {
+        "base": "duplicate_enphase_profile_roles",
+    }
+
+
+def test_clearing_the_enphase_profile_removes_only_its_actuator_service(monkeypatch):
+    from homeassistant.helpers import entity_registry
+
+    profile = "input_select.legacy_profile"
+    export = "select.export_limit"
+    entry = SimpleNamespace(data={
+        CONF_ENPHASE_PROFILE: profile,
+        CONF_ENPHASE_PROFILE_CONTROL_SERVICE: "input_select.select_option",
+        CONF_ENPHASE_EXPORT_LIMIT_ENTITY: export,
+    }, options={})
+    flow = OptionsFlow(entry)
+    flow.hass = FakeHass({profile, export}, set())
+    flow.hass.config_entries = FakeConfigEntries()
+    registry = {export: SimpleNamespace(
+        platform="enphase_ev", domain="select", config_entry_id="site", unique_id="site_export_limit", device_id=None,
+    )}
+    monkeypatch.setattr(entity_registry, "async_get", lambda _: SimpleNamespace(async_get=registry.get))
+    submission = _settings_submission(flow)[INPUT_STEP_ENPHASE]
+    submission.pop(CONF_ENPHASE_PROFILE)
+
+    assert asyncio.run(flow.async_step_settings({INPUT_STEP_ENPHASE: submission}))["type"] == "create_entry"
+    saved = flow.hass.config_entries.entry_updates[-1][1]["data"]
+    assert saved == {CONF_ENPHASE_EXPORT_LIMIT_ENTITY: export}
+
+
+def test_battery_efficiency_requires_a_battery_mapping():
+    key = "battery_round_trip_efficiency_percent"
+    flow = OptionsFlow(SimpleNamespace(data={}, options={key: 85}))
+    advanced = flow._settings_schema(advanced=True)
+    section = next(group for marker, group in advanced.schema.items() if marker.schema == INPUT_STEP_ENERGY)
+    assert key not in {marker.schema for marker in section.schema.schema}

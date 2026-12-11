@@ -308,6 +308,7 @@ def test_offset_options_update_both_aliases_preserving_sources_and_household_hel
         "temperature": "sensor.living", "humidity": "sensor.rh", "cooling_equipment_offset_c": -2}
     assert saved["hvac_zone_mappings"][MAIN]["cooling_equipment_offset_c"] == -2
     assert saved["climate_target_low_entity"] == config["climate_target_low_entity"]
+    entry.data = saved
     submitted[MAIN]["cooling_equipment_offset_c"] = -3
     assert asyncio.run(flow.async_step_rooms(submitted))["errors"]
     config["hvac_zone_mappings"][MAIN]["cooling_equipment_offset_c"] = -2
@@ -315,7 +316,7 @@ def test_offset_options_update_both_aliases_preserving_sources_and_household_hel
     assert validate_climate_config(config)
     config.pop("hvac_zone_control")
     assert validate_climate_config(config)
-    flow._data = {}
+    entry.data = {}
     assert asyncio.run(flow.async_step_rooms())["reason"] == "no_climate_zones"
 
 
@@ -590,8 +591,27 @@ def test_equipment_form_preserves_effective_offset_from_either_paired_alias(stor
     submitted = _room_settings(config)
     submitted[MAIN]["cooling_equipment_offset_c"] = shown
     assert asyncio.run(flow.async_step_rooms(submitted))["type"] == "create_entry"
-    saved = updates[-1]["data"]["hvac_zone_mappings"]
-    assert saved[MAIN]["cooling_equipment_offset_c"] == saved[MAIN_CLIMATE]["cooling_equipment_offset_c"] == -2
+    assert not updates
+
+
+def test_equipment_form_edits_a_thermostat_offset_without_creating_an_actuator_mapping():
+    config = data()
+    config["hvac_zone_mappings"][MAIN_CLIMATE] = {
+        **config["hvac_zone_mappings"].pop(MAIN), "cooling_equipment_offset_c": -1,
+    }
+    updated = []
+    flow = OptionsFlow(SimpleNamespace(data=config, options={}))
+    flow.hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(attributes={"unit_of_measurement": "°C"})),
+        config_entries=SimpleNamespace(async_update_entry=lambda entry, **kwargs: updated.append(kwargs)),
+    )
+    submitted = _room_settings(config)
+    submitted[MAIN]["cooling_equipment_offset_c"] = -2
+
+    assert asyncio.run(flow.async_step_rooms(submitted))["type"] == "create_entry"
+    mappings = updated[-1]["data"]["hvac_zone_mappings"]
+    assert MAIN not in mappings
+    assert mappings[MAIN_CLIMATE] == {"temperature": "sensor.living", "cooling_equipment_offset_c": -2}
 
 
 def test_compensated_calendar_and_action_describe_room_goal_separately_from_equipment():

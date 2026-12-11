@@ -302,7 +302,7 @@ def test_day_block_calibration_preserves_correlated_peak_evidence() -> None:
     assert _finite_sample_upper_quantile([0.0, 1.0, 2.0, 3.0], 0.90) == 3
 
 
-def test_conservative_coverage_gate_has_explicit_narrow_bypass() -> None:
+def test_conservative_coverage_gate_rejects_insufficient_holdout_coverage() -> None:
     validation = {
         "origin_count": 2,
         "sample_count": 144,
@@ -321,16 +321,7 @@ def test_conservative_coverage_gate_has_explicit_narrow_bypass() -> None:
         validation=validation,
         profiles=profiles,
     )
-    bypassed = _quality_failures(
-        training_days=3,
-        history_coverage=1.0,
-        validation=validation,
-        profiles=profiles,
-        bypass_conservative_bound_gate=True,
-    )
-
     assert "conservative_bound_coverage_below_gate" in enforced
-    assert "conservative_bound_coverage_below_gate" not in bypassed
 
 
 def test_bounded_negative_and_ev_gaps_still_qualify_training_days() -> None:
@@ -628,10 +619,9 @@ def test_model_age_transitions_and_source_or_shape_mismatch_fail_closed() -> Non
     assert training_due(model, now=now + timedelta(hours=6), source_entity_id="sensor.house_load") is True
     assert training_due(model, now=now, source_entity_id="sensor.replacement") is True
     assert training_due(
-        model,
+        {**model, "safety_gates_bypassed": True},
         now=now,
         source_entity_id="sensor.house_load",
-        bypass_conservative_bound_gate=True,
     ) is True
     assert training_due(
         {**model, "contract_version": FORECAST_CONTRACT_VERSION - 1},
@@ -682,6 +672,17 @@ def test_model_age_transitions_and_source_or_shape_mismatch_fail_closed() -> Non
     assert corrupt.status == "failed"
     assert missing_bypass_contract.status == "failed"
     assert wrong_source.expected_kw == [None] * 12
+    bypassed = load_forecast_from_model(
+        {**model, "safety_gates_bypassed": True, "validation": {**model["validation"], "upper_coverage": 0.86}},
+        now=now,
+        timezone="UTC",
+        horizon_hours=1,
+        interval_minutes=5,
+        source_entity_id="sensor.house_load",
+    )
+    assert bypassed.status == "failed"
+    assert bypassed.expected_kw == [None] * 12
+    assert bypassed.details["safety_gates_bypassed"] is True
     corrupt_quality = load_forecast_from_model(
         {**model, "validation": {**model["validation"], "upper_coverage": 0.2}},
         now=now,

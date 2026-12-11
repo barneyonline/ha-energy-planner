@@ -35,6 +35,7 @@ from .const import (
     CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
     CONF_PERSON_ENTITIES,
     CONF_PLANNER_ENABLED,
+    CONF_PRECONDITION_RESUME_LEAD_MINUTES,
 )
 from .discovery import CapabilityDiscovery
 from .enphase_export_limit import EXPORT_IDENTITY_ISSUES, current_tariff_blocks
@@ -53,11 +54,11 @@ from .safety import (
 )
 from .storage import audit_records
 
-_SERVICE_KEYS = (CONF_AI_ADVISOR_SERVICE,)
 _EVIDENCE_OPTION_EXCLUSIONS = {
     *AI_PLANNING_OPTIONS,
     CONF_AI_ADVISOR_SERVICE,
     CONF_DEFAULT_READY_BY,
+    CONF_PRECONDITION_RESUME_LEAD_MINUTES,
     "ai_enabled",
     "ai_timeout_seconds",
     CONF_DRY_RUN,
@@ -94,7 +95,6 @@ class PreflightEvidence:
     control_area_blocking: bool
     safe_to_activate_now: bool
     active_control_ready: bool
-    safety_gates_bypassed: bool
 
 
 def evaluate_preflight(
@@ -109,7 +109,6 @@ def evaluate_preflight(
     """Evaluate live authority and per-area readiness from the same evidence."""
     entry_data = combined_entry_data(coordinator.entry)
     options = coordinator.options if options_override is None else {**coordinator.options, **options_override}
-    bypass_safety_gates = strict_bool(options.get(CONF_BYPASS_SAFETY_GATES), default=False)
     now = dt_util.utcnow() if now is None else now
     plan = getattr(coordinator, "data", None)
     if plan is not None and export_limit_override is not None:
@@ -155,7 +154,7 @@ def evaluate_preflight(
         current_plan["message"] = "Export Limit has fresh tariff and gateway readback evidence."
     control_paused = bool(control_areas["ready"] and not control_areas["available"])
     control_area_blocking = bool(control_areas["required"] and not control_areas["ready"])
-    safe_to_activate_now = bypass_safety_gates or (
+    safe_to_activate_now = (
         not control_area_blocking
         and (not recorder_required or recorder["available"])
         and bool(control_areas["available"])
@@ -166,7 +165,7 @@ def evaluate_preflight(
         and not control_paused
     )
     production["safe_to_activate_now"] = safe_to_activate_now
-    production["safety_gates_bypassed"] = bypass_safety_gates
+    production["safety_gates_bypassed"] = False
     arm_confirmed = not require_export_write_gate or getattr(coordinator, "_operator_arm_confirmed", lambda: True)()
     active_control_ready = safe_to_activate_now and production["armed"] and arm_confirmed and not (
         export_write_blocked and control_areas["required"] == [EXPORT_ASSET]
@@ -176,7 +175,6 @@ def evaluate_preflight(
         current_plan=current_plan, production=production, recorder=recorder, recorder_required=recorder_required,
         control_paused=control_paused, control_area_blocking=control_area_blocking,
         safe_to_activate_now=safe_to_activate_now, active_control_ready=active_control_ready,
-        safety_gates_bypassed=bypass_safety_gates,
     )
 
 
@@ -195,7 +193,7 @@ def build_preflight_report(
     )
     control_areas, current_plan, production = evidence.control_areas, evidence.current_plan, evidence.production
     entity_report = _entity_report(hass, evidence.entry_data, required_areas=control_areas["required"])
-    service_report = _service_report(hass, evidence.entry_data, required_areas=control_areas["required"])
+    service_report = _service_report(hass, control_areas["required"])
     safety = _safety_report(evidence.options)
     confidence_eligible_areas = control_areas["confidence_eligible"]
     checks = [
@@ -300,7 +298,7 @@ def build_preflight_report(
         "ok": evidence.active_control_ready,
         "active_control_ready": evidence.active_control_ready,
         "safe_to_activate_now": evidence.safe_to_activate_now,
-        "safety_gates_bypassed": evidence.safety_gates_bypassed,
+        "safety_gates_bypassed": False,
         "current_plan": current_plan,
         "mode": safety,
         "production": production,
@@ -524,42 +522,21 @@ def _entity_unavailable(entity_id: str, state_value: Any) -> bool:
     return state in {"unknown", "unavailable"}
 
 
-def _service_report(
-    hass: HomeAssistant,
-    entry_data: dict[str, Any],
-    *,
-    required_areas: list[str] | None = None,
-) -> dict[str, Any]:
-    configured = _configured_services(entry_data, required_areas=required_areas)
-    missing: list[str] = []
+def _service_report(hass: HomeAssistant, required_areas: list[str]) -> dict[str, Any]:
+    configured = (
+        ["enphase_ev.set_export_limit", "enphase_ev.disable_export_limit"] if EXPORT_ASSET in required_areas else []
+    )
     unavailable: list[str] = []
     for service_name in configured:
-        if "." not in service_name:
-            missing.append(service_name)
-            continue
         domain, service = service_name.split(".", 1)
         has_service = getattr(hass.services, "has_service", None)
         if callable(has_service) and not has_service(domain, service):
             unavailable.append(service_name)
     return {
         "configured": configured,
-        "missing": missing,
+        "missing": [],
         "unavailable": unavailable,
     }
-
-
-def _configured_services(entry_data: dict[str, Any], *, required_areas: list[str] | None = None) -> list[str]:
-    configured: list[str] = []
-    if required_areas is None:
-        configured.extend(
-            str(entry_data[key])
-            for key in _SERVICE_KEYS
-            if entry_data.get(key)
-        )
-    if required_areas and EXPORT_ASSET in required_areas:
-        configured.extend(["enphase_ev.set_export_limit", "enphase_ev.disable_export_limit"])
-    return configured
-
 
 def _recorder_report(hass: HomeAssistant) -> dict[str, Any]:
     components: Collection[str] = getattr(getattr(hass, "config", None), "components", set())
@@ -635,7 +612,8 @@ def _production_report(
 def production_evidence_fingerprint(entry_data: dict[str, Any], options: dict[str, Any]) -> str:
     """Bind dry-run evidence to the currently configured control contract."""
     entry_data = remove_retired_config_keys(entry_data.get("_ev_configuration", entry_data))
-    options = options.get("_ev_shared_options", options)
+    # Preserve the hash of existing evidence recorded with normal safety gates.
+    options = {**options.get("_ev_shared_options", options), CONF_BYPASS_SAFETY_GATES: False}
     if "ev_vehicles" in entry_data:
         entry_data["ev_vehicles"] = [
             {key: value for key, value in profile.items() if key != CONF_DEFAULT_READY_BY}

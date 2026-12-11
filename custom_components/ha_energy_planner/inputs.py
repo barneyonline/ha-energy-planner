@@ -56,6 +56,7 @@ from .const import (
     DEFAULT_ENPHASE_SELF_CONSUMPTION_PROFILE,
     STATE_UNKNOWN_VALUES,
 )
+from .enphase_profiles import profile_name as _profile_name
 from .ev import ev_charger_control_entity, ev_charging_state, ev_vehicle_suspended
 from .ev_telemetry import measured
 from .export_limit_policy import (
@@ -1789,11 +1790,6 @@ def _forecast_training_indices(
         set(range(min(12, slot_count)))
         | {min(max(round(minutes / interval_minutes), 0), slot_count - 1) for minutes in target_minutes if minutes >= 0}
     )
-
-
-def _profile_name(data: Mapping[str, Any], key: str, default: str) -> str | None:
-    value = str(data.get(key) or default).strip()
-    return value or None
 
 
 def _finite_float_or_none(value: Any) -> float | None:

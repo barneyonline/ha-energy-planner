@@ -2331,6 +2331,7 @@ def test_start_listeners_handles_manual_ev_and_material_changes(monkeypatch: obj
             CONF_EV_CONNECTED: "binary_sensor.ev_connected",
             CONF_EV_SOC: "sensor.ev_soc",
             "amber_import_price_entity": "sensor.price",
+            CONF_ENPHASE_PROFILE: "select.system_profile",
         },
         {CONF_PLANNING_INTERVAL_MINUTES: 5},
     )
@@ -2377,6 +2378,14 @@ def test_start_listeners_handles_manual_ev_and_material_changes(monkeypatch: obj
     assert len(scheduled) >= 2
     callback(FakeEvent("number.limit", "3", "4"))
     assert synced == [True]
+    coordinator._schedule_debounced_refresh = Mock()
+    offered = {"options": ["AI Optimisation", "Full Backup", "Self-Consumption"]}
+    callback(FakeEvent("select.system_profile", "AI Optimisation", "AI Optimisation",
+                       old_attributes=offered, new_attributes=offered))
+    coordinator._schedule_debounced_refresh.assert_not_called()
+    callback(FakeEvent("select.system_profile", "AI Optimisation", "AI Optimisation",
+                       old_attributes=offered, new_attributes={"options": ["AI Optimisation"]}))
+    coordinator._schedule_debounced_refresh.assert_called_once_with("enphase_profile_options_changed", force=True)
 
 
 def test_start_listeners_queues_stop_for_unsolicited_ev_charging(
@@ -3746,17 +3755,22 @@ def test_background_ai_rechecks_committed_plan_under_planner_lock() -> None:
     asyncio.run(scenario())
 
 
-def test_cancelled_manual_ai_request_clears_pending_and_task_reference() -> None:
+@pytest.mark.parametrize("provider_replaced", [False, True])
+def test_cancelled_manual_ai_request_clears_only_its_own_pending_state(provider_replaced: bool) -> None:
     async def scenario() -> None:
         coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
         coordinator.hass = FakeHass()
-        coordinator.entry = FakeEntry({})
+        entry_data = {CONF_AI_TASK_ENTITY: "ai_task.original"}
+        coordinator.entry = FakeEntry(dict(entry_data))
         coordinator._ai_advice_pending_fingerprint = "fingerprint"
         coordinator._ai_advice_pending_reason = "request_in_flight"
         coordinator._last_phase_durations = {}
         coordinator.async_update_listeners = lambda: None
 
         async def cancelled(*args: object, **kwargs: object) -> tuple[AIAdviceResult, bool]:
+            if provider_replaced:
+                coordinator.entry.data[CONF_AI_TASK_ENTITY] = "ai_task.replacement"
+                coordinator._set_ai_advice_pending("fingerprint", "replacement_request")
             raise asyncio.CancelledError
 
         coordinator._async_get_throttled_ai_advice = cancelled
@@ -3764,7 +3778,7 @@ def test_cancelled_manual_ai_request_clears_pending_and_task_reference() -> None
             coordinator._async_run_ai_advice(
                 SimpleNamespace(created_at=datetime(2026, 6, 27, tzinfo=UTC)),
                 _plan("cancelled"),
-                {},
+                entry_data,
                 {},
                 "fingerprint",
                 force_current_plan=True,
@@ -3774,9 +3788,13 @@ def test_cancelled_manual_ai_request_clears_pending_and_task_reference() -> None
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        assert coordinator._ai_advice_pending_fingerprint is None
         assert coordinator._ai_advice_task is None
-        assert "plan changed" in coordinator.hass.services.calls[-1][2]["message"].lower()
+        if provider_replaced:
+            assert coordinator._ai_advice_pending_reason == "replacement_request"
+            assert not coordinator.hass.services.calls
+        else:
+            assert coordinator._ai_advice_pending_fingerprint is None
+            assert "plan changed" in coordinator.hass.services.calls[-1][2]["message"].lower()
 
     asyncio.run(scenario())
 
@@ -6172,7 +6190,7 @@ def test_native_ev_settings_persist_and_manual_control_replans() -> None:
     coordinator.hass = SimpleNamespace(config_entries=ConfigEntries())
     coordinator.ready_by = "07:00"
     coordinator.overrides = []
-    coordinator.store = SimpleNamespace(async_save_overrides=AsyncMock())
+    coordinator.store = SimpleNamespace(data={}, async_save_overrides=AsyncMock(), async_save_production=AsyncMock())
     coordinator.executor = FakeExecutor()
     coordinator._last_decision_context = SimpleNamespace(plan_id="latest-context")
     coordinator._refresh_generation = 0
@@ -9677,7 +9695,27 @@ def test_ai_admission_stops_before_or_during_durable_attempt_save() -> None:
     asyncio.run(run())
 
 
-def test_ai_request_cannot_launch_after_notification_yields_to_teardown() -> None:
+def test_ai_provider_change_during_durable_attempt_save_prevents_dispatch() -> None:
+    async def run() -> None:
+        entry_data = {CONF_AI_TASK_ENTITY: "ai_task.original"}
+        coordinator = _coordinator_for_runtime_services(entry_data=dict(entry_data))
+
+        async def save_while_switching_provider(attempt: dict) -> None:
+            coordinator.store.data["ai_last_attempt"] = attempt
+            coordinator.entry.data[CONF_AI_TASK_ENTITY] = "ai_task.replacement"
+
+        coordinator.store.async_save_ai_attempt = save_while_switching_provider
+        result, save = await coordinator._async_get_throttled_ai_advice(
+            SimpleNamespace(created_at=datetime.now(UTC)), _plan("ai"), entry_data, {},
+        )
+        assert result.rejected_reason == "ai_provider_changed" and not save
+        assert not coordinator.hass.services.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transition", ["provider_changed", "provider_restored", "unloaded"])
+def test_ai_request_cannot_launch_after_notification_yields_to_configuration_change(transition: str) -> None:
     @dataclass
     class RequestContext:
         created_at: datetime
@@ -9687,10 +9725,65 @@ def test_ai_request_cannot_launch_after_notification_yields_to_teardown() -> Non
         coordinator.data = _plan("ai")
         coordinator._last_decision_context = RequestContext(datetime.now(UTC))
         async def notification(message: str) -> None:
-            coordinator._tearing_down = True
+            if transition == "unloaded":
+                coordinator._tearing_down = True
+            else:
+                coordinator.entry.data[CONF_AI_TASK_ENTITY] = "ai_task.replacement"
+                if transition == "provider_restored":
+                    coordinator._clear_ai_advice_pending()
+                    coordinator.entry.data[CONF_AI_TASK_ENTITY] = "ai_task.local"
         coordinator._async_notify_ai_advice = notification
         await coordinator.async_request_ai_advice()
         assert coordinator.hass.created_tasks == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change_at", ["before_dispatch", "provider_reply", "planner_lock", "snapshot_save"])
+def test_explanation_from_replaced_provider_cannot_publish(change_at: str) -> None:
+    async def run() -> None:
+        request_mapping = {CONF_AI_TASK_ENTITY: "ai_task.original"}
+        coordinator = _coordinator_for_runtime_services(entry_data=dict(request_mapping))
+        coordinator._ai_current_plan_safe = True
+        coordinator._ai_current_plan_fingerprint = "fingerprint"
+        coordinator._ai_advice_fingerprint = "fingerprint"
+        coordinator.async_update_listeners = Mock()
+        provider_called = asyncio.Event()
+
+        def replace_provider() -> None:
+            coordinator.entry.data[CONF_AI_TASK_ENTITY] = "ai_task.replacement"
+
+        async def provider(*args: object, **kwargs: object) -> tuple[AIAdviceResult, bool]:
+            provider_called.set()
+            if change_at == "provider_reply":
+                replace_provider()
+            return AIAdviceResult("accepted", {"summary": "Former provider"}, None, "ai_task.generate_data"), True
+
+        async def save_snapshot(*args: object) -> None:
+            replace_provider()
+
+        coordinator._async_get_throttled_ai_advice = provider
+        if change_at == "before_dispatch":
+            replace_provider()
+        if change_at == "snapshot_save":
+            coordinator.store.async_attach_ai_to_forecast_snapshot = save_snapshot
+        await coordinator._planner_lock.acquire()
+        task = asyncio.create_task(coordinator._async_run_ai_advice(
+            SimpleNamespace(created_at=datetime.now(UTC)), _plan("ai"), request_mapping, {}, "fingerprint",
+            force_current_plan=True,
+        ))
+        if change_at == "planner_lock":
+            await asyncio.wait_for(provider_called.wait(), timeout=1)
+            replace_provider()
+        coordinator._planner_lock.release()
+        await task
+
+        assert provider_called.is_set() is (change_at != "before_dispatch")
+        if change_at == "snapshot_save":
+            assert coordinator.store.ai_recommendations[-1][CONF_AI_TASK_ENTITY] == "ai_task.original"
+        else:
+            assert coordinator.store.ai_recommendations == []
+        assert not coordinator.hass.services.calls
+        coordinator.async_update_listeners.assert_not_called()
     asyncio.run(run())
 
 
@@ -13173,12 +13266,14 @@ def test_head_target_feedback_uses_current_restoration_stage():
 
 @pytest.mark.parametrize('key,value', [
     ('hvac_precondition_lead_minutes', 120), ('hvac_precondition_lead_minutes', 240),
-    ('hvac_precondition_max_lead_minutes', 240),
+    ('hvac_precondition_max_lead_minutes', 240), ('precondition_resume_lead_minutes', 210),
     ('hvac_thermal_learning_enabled', False), ('hvac_precondition_min_price_delta', .15),
     ('hvac_suppression_min_price_delta', .15), ('hvac_precondition_while_away', True),
     ('hvac_precondition_configured_zones_only', True),
+    ('ev_low_price_threshold', .12), ('ev_low_price_charging_enabled', True),
+    ('priority_weights', 'ev_readiness,comfort,cost,battery_reserve,solar_self_consumption,carbon'),
 ])
-def test_climate_policy_edits_preserve_export_ownership_and_pending_confirmation(key, value):
+def test_policy_edits_preserve_export_ownership_and_pending_confirmation(key, value):
     export = {'baseline': {'watts': None}, 'expected': {'watts': 0},
               'pending': {'action_id': 'existing', 'sent_at': 123}}
     coordinator = _coordinator_for_runtime_services(
@@ -13191,7 +13286,7 @@ def test_climate_policy_edits_preserve_export_ownership_and_pending_confirmation
     assert coordinator.store.data['production']['armed'] is True
     assert coordinator.executor.device_restores == []
     assert coordinator.executor.restored == []
-    assert coordinator.refresh_requested == 1
+    assert coordinator.refresh_requested == int(key != "precondition_resume_lead_minutes")
 
 
 @pytest.mark.parametrize("has_listener", [True, False])
@@ -13201,7 +13296,7 @@ def test_zone_feedback_mapping_change_releases_only_hvac_and_refreshes_sensor_li
         options={CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False},
         store_data={'production': {'armed': True}, 'ownership': {'enphase_export_limit': {'baseline': {'watts': 0}}}},
     )
-    coordinator._last_zone_mappings = {'climate.room': {'temperature': 'sensor.old'}}
+    coordinator._last_zone_settings = {'hvac_zone_mappings': {'climate.room': {'temperature': 'sensor.old'}}}
     refreshed = []
     if has_listener:
         coordinator._refresh_input_subscription = lambda: refreshed.append(True)
@@ -13226,7 +13321,7 @@ def test_zone_mapping_refresh_rebinds_new_sensor_and_matching_production_evidenc
     coordinator.hass.bus = SimpleNamespace(async_listen=lambda *_: lambda: None)
     monkeypatch.setattr(coordinator_module, 'export_limit_feedback_entity_id',
                         lambda *_: 'sensor.export_feedback' if feedback_available else None)
-    coordinator._last_zone_mappings = old
+    coordinator._last_zone_settings = {'hvac_zone_mappings': old}
     coordinator.store.data['production']['dry_run_evidence_fingerprint'] = production_evidence_fingerprint(
         coordinator.entry_data, coordinator.options)
     tracked = []
@@ -14989,3 +15084,173 @@ def test_ai_tariff_fingerprint_accepts_a_new_report_with_same_payload() -> None:
     assert coordinator_module._tariff_fingerprints_current(
         hass, fingerprints, now=now + timedelta(seconds=1), options=options, export_entity=None,
     )
+
+
+def test_dedicated_ready_by_options_change_replans_without_releasing_devices():
+    export = {"baseline": {"watts": 0}}
+    coordinator = _coordinator_for_runtime_services(
+        options={CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False, "default_ready_by": "07:00"},
+        store_data={"production": {"armed": True}, "ownership": {"enphase_export_limit": export}},
+    )
+    coordinator.ready_by = "07:00"
+    coordinator.entry.options = {**coordinator.entry.options, "default_ready_by": "05:30"}
+    asyncio.run(coordinator.async_handle_options_update())
+    assert coordinator.planner_options["default_ready_by"] == "05:30"
+    assert coordinator.store.data["production"]["armed"] is True
+    assert coordinator.store.data["ownership"]["enphase_export_limit"] == export
+    assert coordinator.executor.restored == []
+    assert coordinator.refresh_requested == 1
+
+
+@pytest.mark.parametrize(("has_subscription", "change_metadata", "change_explain", "task_finished"), [
+    (True, False, True, False), (False, True, True, True), (False, True, False, False),
+])
+def test_explain_provider_changes_preserve_the_separate_scheduled_plan(
+    has_subscription, change_metadata, change_explain, task_finished,
+):
+    from custom_components.ha_energy_planner import _entry_topology_signature
+    from custom_components.ha_energy_planner.const import DEFAULT_OPTIONS
+
+    baseline = {"baseline": {"watts": 0}}
+    coordinator = _coordinator_for_runtime_services(
+        entry_data={CONF_AI_TASK_ENTITY: "ai_task.original"},
+        options={
+            CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False,
+            "decision_source": "ai", "ai_planning_provider": "ai_task.schedule",
+        },
+        store_data={"production": {"armed": True}, "ownership": {"enphase_export_limit": baseline}},
+    )
+    coordinator._last_explain_provider = "ai_task.original"
+    coordinator._ai_advice_task = Mock()
+    coordinator._ai_advice_task.done.return_value = task_finished
+    coordinator._ai_advice_fingerprint = "current-plan"
+    coordinator._set_ai_advice_pending("current-plan", "request_in_flight")
+    published = object()
+    coordinator.ai_planning = SimpleNamespace(provider="ai_task.schedule", published=published, reset=Mock())
+    coordinator.async_request_replan = AsyncMock()
+    if has_subscription:
+        coordinator._refresh_input_subscription = Mock()
+    old_signature = _entry_topology_signature(coordinator.entry)
+    old_mapping = coordinator_module._decision_mapping(coordinator.entry_data)
+    old_options = coordinator.planner_options
+    admitted_data = dict(coordinator.entry.data)
+    admitted_options = dict(coordinator.entry.options)
+    if change_explain:
+        coordinator.entry.data[CONF_AI_TASK_ENTITY] = "ai_task.replacement"
+    if change_metadata:
+        coordinator.entry.options = {
+            **DEFAULT_OPTIONS, **coordinator.entry.options, "ai_planning_provider_inherited": False,
+        }
+    assert _entry_topology_signature(coordinator.entry) == old_signature
+    assert coordinator_module._decision_mapping(coordinator.entry_data) == old_mapping
+    assert coordinator.planner_options == old_options
+    assert coordinator._plan_input_snapshot_matches(admitted_data, None, entry_options=admitted_options)
+    asyncio.run(coordinator.async_handle_options_update())
+    assert coordinator._ai_advice_task.cancel.call_count == int(change_explain and not task_finished)
+    expected_advice = None if change_explain else "current-plan"
+    assert coordinator._ai_advice_fingerprint == expected_advice
+    assert coordinator._ai_advice_pending_fingerprint == expected_advice
+    if has_subscription:
+        coordinator._refresh_input_subscription.assert_called_once()
+    assert coordinator.refresh_requested == int(change_explain)
+    coordinator.async_request_replan.assert_not_awaited()
+    coordinator.ai_planning.reset.assert_not_called()
+    assert coordinator.ai_planning.published is published
+    assert coordinator.store.data["production"]["armed"] is True
+    assert coordinator.store.data["ownership"]["enphase_export_limit"] == baseline
+    assert coordinator.executor.restored == []
+    coordinator.entry.options["ai_planning_provider"] = "ai_task.other_schedule"
+    assert not coordinator._plan_input_snapshot_matches(admitted_data, None, entry_options=admitted_options)
+
+
+def test_deterministic_timing_edit_does_not_accelerate_or_retire_the_ai_schedule():
+    from custom_components.ha_energy_planner.climate_inputs import climate_identity
+
+    lead = "hvac_precondition_lead_minutes"
+    initial = {"decision_source": "ai", "ai_planning_provider": "ai_task.schedule", lead: 90}
+    coordinator = _coordinator_for_runtime_services(options=initial)
+    coordinator.ai_planning = SimpleNamespace(provider="ai_task.schedule", reset=Mock())
+    coordinator.async_request_replan = AsyncMock()
+    now = datetime(2026, 11, 4, 8, tzinfo=UTC)
+    previous = _decision_input_fingerprint(
+        coordinator.hass, {}, {**initial, "_ev_shared_options": initial}, [], now=now, include_time_bucket=False,
+    )
+    replacement = {**initial, lead: 120}
+    coordinator.entry.options = replacement
+    assert climate_identity({}, initial) == climate_identity({}, replacement)
+    assert _decision_input_fingerprint(
+        coordinator.hass, {}, {**replacement, "_ev_shared_options": replacement}, [], now=now,
+        include_time_bucket=False,
+    ) == previous
+    assert coordinator._plan_input_snapshot_matches(None, None, entry_options=initial)
+    asyncio.run(coordinator.async_handle_options_update())
+    coordinator.async_request_replan.assert_not_awaited()
+    coordinator.ai_planning.reset.assert_not_called()
+    assert coordinator.refresh_requested == 1
+
+
+def test_refresh_rebinds_the_legacy_climate_model_for_the_same_equipment(monkeypatch):
+    from custom_components.ha_energy_planner.climate_inputs import climate_identity
+
+    coordinator = _coordinator_for_runtime_services(options={"hvac_precondition_lead_minutes": 120})
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: datetime(2026, 11, 4, 8, tzinfo=UTC))
+
+    async def run() -> None:
+        coordinator.data = await coordinator._async_update_data()
+        saved = coordinator.store.data["climate_engine"]
+        current = saved["identity"]
+        legacy = climate_identity(
+            coordinator.entry_data, coordinator.planner_options, include_deterministic_timing=True,
+        )
+        assert current != legacy
+        saved["identity"] = legacy
+        saved["model"] = {"identity": legacy}
+        coordinator._force_next_refresh = True
+
+        await coordinator._async_update_data()
+
+        updated = coordinator.store.data["climate_engine"]
+        assert updated["identity"] == current
+        assert updated["model"]["identity"] == current
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("shared_charger", [False, True])
+def test_zone_mode_changes_release_only_hvac_and_rebind_production_evidence(shared_charger):
+    from custom_components.ha_energy_planner import _entry_topology_signature
+    from custom_components.ha_energy_planner.vehicles import VEHICLES, VehicleSession
+
+    stored_layout = {"pairs": {"switch.main": "climate.main"}, "safe_open_sets": [["switch.main"]]}
+    entry_data = {"hvac_zone_control": stored_layout}
+    if shared_charger:
+        entry_data[VEHICLES] = [{"id": "tracked", "name": "Vehicle", "default_ready_by": "06:30"}]
+    coordinator = _coordinator_for_runtime_services(
+        entry_data=entry_data,
+        options={CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False},
+        store_data={"production": {"armed": True}, "ownership": {"enphase_export_limit": {"baseline": {"watts": 0}}}},
+    )
+    if shared_charger:
+        coordinator.vehicle_session = VehicleSession()
+        coordinator._update_vehicle_session = Mock()
+        assert "_ev_configuration" in coordinator.entry_data
+    coordinator._last_zone_settings = {"hvac_zone_control": stored_layout}
+    old_signature = _entry_topology_signature(coordinator.entry)
+    coordinator.store.data["production"]["dry_run_evidence_fingerprint"] = production_evidence_fingerprint(
+        coordinator.entry_data, coordinator.options,
+    )
+    coordinator.entry.data["hvac_zone_control"] = {**stored_layout, "enabled": False}
+    assert _entry_topology_signature(coordinator.entry) == old_signature
+    asyncio.run(coordinator.async_handle_zone_mapping_update())
+    assert coordinator.executor.hvac_releases == ["hvac_configuration_changed"]
+    assert coordinator.executor.restored == []
+    assert coordinator.store.data["production"]["armed"] is True
+    assert coordinator.store.data["production"]["dry_run_evidence_fingerprint"] == production_evidence_fingerprint(
+        coordinator.entry_data, coordinator.options,
+    )
+    coordinator.entry.data["hvac_zone_control"] = {
+        **stored_layout, "enabled": False, "safe_open_sets": [["switch.main", "switch.bedroom"]],
+    }
+    assert _entry_topology_signature(coordinator.entry) != old_signature
+    coordinator.entry.data["hvac_zone_control"] = {"enabled": False}
+    assert _entry_topology_signature(coordinator.entry) != old_signature

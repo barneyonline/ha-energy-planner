@@ -11,7 +11,13 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant import auth, loader
-from homeassistant.config_entries import ConfigEntries, ConfigEntry, ConfigEntryState, ConfigSubentry
+from homeassistant.config_entries import (
+    ConfigEntries,
+    ConfigEntry,
+    ConfigEntryDisabler,
+    ConfigEntryState,
+    ConfigSubentry,
+)
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -20,7 +26,7 @@ from homeassistant.helpers import frame
 from homeassistant.helpers.storage import Store
 
 from custom_components.ha_energy_planner import async_migrate_entry
-from custom_components.ha_energy_planner.config_flow import ConfigFlow
+from custom_components.ha_energy_planner.config_flow import ConfigFlow, OptionsFlow
 from custom_components.ha_energy_planner.const import (
     CONF_AMBER_IMPORT_PRICE,
     CONF_EV_SMART_CHARGING_TARGET_SOC,
@@ -33,10 +39,10 @@ from custom_components.ha_energy_planner.storage import PlannerStore
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def make_entry(data, *, version=5, options=None):
+def make_entry(data, *, version=5, minor_version=1, options=None, disabled_by=None):
     return ConfigEntry(
         domain=DOMAIN, title="Upgrade fixture", data=data, options=options or {},
-        source="user", unique_id=None, version=version, minor_version=1,
+        source="user", unique_id=None, version=version, minor_version=minor_version, disabled_by=disabled_by,
         discovery_keys=MappingProxyType({}), subentries_data=[],
     )
 
@@ -300,7 +306,7 @@ def test_legacy_target_reconfigure_directs_recovery_without_replacing_entry(tmp_
     asyncio.run(run())
 
 
-def test_loaded_target_repair_updates_legacy_subentry_and_uses_update_listener(tmp_path: Path) -> None:
+def test_vehicle_editor_updates_legacy_subentry_data_and_uses_update_listener(tmp_path: Path) -> None:
     async def run():
         hass = HomeAssistant(str(tmp_path))
         frame.async_setup(hass)
@@ -322,14 +328,16 @@ def test_loaded_target_repair_updates_legacy_subentry_and_uses_update_listener(t
         async def listener(hass, current):
             notifications.append(current.entry_id)
         entry.add_update_listener(listener)
-        flow = ConfigFlow()
+        flow = OptionsFlow(entry)
         flow.hass = hass
-        flow.context = {"source": "reconfigure", "entry_id": entry.entry_id}
         hass.states.async_set("sensor.new_target", "90", {"unit_of_measurement": "%"})
+        hass.states.async_set("sensor.vehicle_soc", "50", {"unit_of_measurement": "%"})
         try:
             with patch.object(ConfigEntries, "async_schedule_reload") as reload:
-                result = await flow.async_step_reconfigure({CONF_EV_SMART_CHARGING_TARGET_SOC: "sensor.new_target"})
-                assert result["reason"] == "reconfigure_successful"
+                result = await flow.async_step_dedicated_vehicle({
+                    "ev_soc_entity": "sensor.vehicle_soc", CONF_EV_SMART_CHARGING_TARGET_SOC: "sensor.new_target",
+                })
+                assert result["type"] == "create_entry"
                 reload.assert_not_called()
             await hass.async_block_till_done()
             assert notifications
@@ -377,6 +385,35 @@ def test_settings_migration_retires_safety_bypass_and_keeps_device_and_automatio
             assert ir.async_get(hass).async_get_issue(DOMAIN, f"safety_bypass_retired_{entry.entry_id}")
             assert await async_migrate_entry(hass, entry)
             assert dict(entry.options) == {**custom, "dry_run": True, "planner_enabled": True}
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("step", ["settings", "advanced", "dedicated_vehicle"])
+def test_disabled_entry_keeps_safety_migration_pending_after_a_settings_save(tmp_path, step):
+    from homeassistant.helpers import issue_registry as ir
+
+    async def run():
+        hass = HomeAssistant(str(tmp_path))
+        loader.async_setup(hass)
+        hass.config_entries = ConfigEntries(hass, {})
+        await hass.config_entries.async_initialize()
+        entry = make_entry({}, minor_version=2, disabled_by=ConfigEntryDisabler.USER, options={
+            "planner_enabled": True, "dry_run": False, "bypass_safety_gates": True,
+        })
+        hass.config_entries._entries[entry.entry_id] = entry
+        try:
+            flow = OptionsFlow(entry)
+            flow.hass = hass
+            result = await getattr(flow, f"async_step_{step}")({})
+            hass.config_entries.async_update_entry(entry, options=result["data"])
+            assert entry.options["bypass_safety_gates"] is True
+            assert await async_migrate_entry(hass, entry)
+            assert entry.options["dry_run"] is True
+            assert "bypass_safety_gates" not in entry.options
+            assert ir.async_get(hass).async_get_issue(DOMAIN, f"safety_bypass_retired_{entry.entry_id}")
         finally:
             await hass.async_stop(force=True)
 

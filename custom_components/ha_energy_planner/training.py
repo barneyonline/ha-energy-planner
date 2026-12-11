@@ -13,7 +13,6 @@ from homeassistant.util import dt as dt_util
 from .climate_inputs import climate_identity
 from .climate_learning import train_climate
 from .const import (
-    CONF_BYPASS_SAFETY_GATES,
     CONF_DAIKIN_POWER,
     CONF_EV_CHARGE_RATE_KW,
     CONF_EV_CHARGING,
@@ -23,7 +22,6 @@ from .const import (
     DOMAIN,
 )
 from .recorder_import import async_update_builtin_load_forecast, async_update_ev_charge_calibration
-from .safety import strict_bool
 from .vehicles import VEHICLES
 
 _LOGGER = logging.getLogger(__name__)
@@ -58,7 +56,6 @@ class TrainingRequest:
     entry_data: dict[str, Any]
     charge_rate_kw: float
     timezone: str
-    bypass_safety_gates: bool
     ev_model: dict[str, Any]
     load_model: dict[str, Any]
     climate_state: dict[str, Any] = field(default_factory=dict)
@@ -78,7 +75,6 @@ class TrainingRequest:
             ),
             self.charge_rate_kw,
             self.timezone,
-            self.bypass_safety_gates,
             self.climate_state.get("identity"),
             self.climate_window_minutes,
             self.climate_state.get("comfort_signature"),
@@ -110,7 +106,6 @@ def training_request(
         climate_state = {"identity": identity}
     return TrainingRequest(
         dict(entry_data), float(options[CONF_EV_CHARGE_RATE_KW]), timezone,
-        strict_bool(options.get(CONF_BYPASS_SAFETY_GATES), default=False),
         dict(store_data.get("ev_vehicle_calibrations", {}).get(entry_data.get("ev_vehicle_id"), {}))
         if VEHICLES in entry_data else dict(store_data.get("ev_charge_calibration", {})),
         dict(store_data.get("built_in_load_forecast", {})),
@@ -180,7 +175,6 @@ class HistoryTraining:
         load, load_changed, load_reason = await async_update_builtin_load_forecast(
             self.hass, request.entry_data, request.load_model, now=now, timezone=request.timezone,
             force=not self.load_training_attempted,
-            bypass_conservative_bound_gate=request.bypass_safety_gates,
         )
         climate_model = request.climate_state.get("model", {})
         if (request.climate_state.get("observations")

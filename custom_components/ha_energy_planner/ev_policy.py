@@ -10,6 +10,8 @@ from typing import Any
 EV_INPUTS = ("ev_power_entity", "ev_energy_entity", "ev_power_limit_entity")
 EV_CURRENT_EXPORT_PROJECTION = "ev_current_export_projection"
 EV_CONTROL_STILL_ON = "ev_control_still_on"
+EV_VOLTAGE_RANGE = (100, 300)
+EV_PHASE_COUNTS = (1, 3)
 EV_DEFAULTS = {
     "ev_charging_strategy": "legacy",
     "ev_readiness_buffer_minutes": 30,
@@ -34,6 +36,15 @@ def finite(value: Any) -> float | None:
     except (ValueError, TypeError, OverflowError):
         return None
     return number if isfinite(number) else None
+
+
+def charger_electrical_parameters(volts: Any, phase_count: Any) -> tuple[float, float] | None:
+    """Validate the electrical values used to convert a native amp limit to power."""
+    voltage, phases = finite(volts), finite(phase_count)
+    minimum, maximum = EV_VOLTAGE_RANGE
+    if voltage is None or phases is None or not minimum <= voltage <= maximum or phases not in EV_PHASE_COUNTS:
+        return None
+    return voltage, phases
 
 
 def native_limit_value_matches(state: Any, value: float) -> bool:
@@ -107,9 +118,10 @@ def power_capability(state: Any, options: Mapping[str, Any]) -> PowerCapability 
         return None
     factor = {"W": 0.001, "kW": 1.0}.get(unit)
     if unit == "A":
-        voltage, phases = finite(options.get("ev_voltage")), finite(options.get("ev_phases"))
-        if voltage is None or not 100 <= voltage <= 300 or phases not in {1, 3}:
+        electrical = charger_electrical_parameters(options.get("ev_voltage"), options.get("ev_phases"))
+        if electrical is None:
             return None
+        voltage, phases = electrical
         factor = voltage * phases / 1000
     if factor is None:
         return None

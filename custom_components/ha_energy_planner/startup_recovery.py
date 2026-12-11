@@ -27,6 +27,7 @@ from .const import (
     STATE_UNKNOWN_VALUES,
 )
 from .enphase_export_limit import feedback_entity_id
+from .enphase_profiles import native_profile_options
 from .ev import ev_charging_state_for_stop
 from .ev_policy import native_limit_value_matches
 from .ev_runtime import EVRestoreFeedback
@@ -355,8 +356,18 @@ def _observe_failed_startup_availability(self: EnergyPlannerCoordinator, event: 
     elif (scopes := self._failed_startup_restore_device_scopes.get(new.entity_id)) and (
         old is None or old.state in STATE_UNKNOWN_VALUES
         or _ev_restore_feedback_advanced(self, self._failed_startup_restore_ev_feedback, old, new)
+        or ("enphase" in scopes and _enphase_restore_option_returned(self, old, new))
     ) and any(_retained_restore_scope(self, scope) for scope in scopes):
         self._queue_failed_startup_restore()
+
+
+def _enphase_restore_option_returned(self: EnergyPlannerCoordinator, old: State, new: State) -> bool:
+    baseline = self.store.data.get("ownership", {}).get("enphase_profile")
+    return (
+        isinstance(baseline, str)
+        and native_profile_options(new, new.entity_id).permits(baseline)
+        and not native_profile_options(old, new.entity_id).permits(baseline)
+    )
 
 
 def _retained_restore_scope(self: EnergyPlannerCoordinator, scope: str) -> bool:

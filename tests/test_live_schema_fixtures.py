@@ -29,7 +29,7 @@ def _fixtures() -> list[dict[str, Any]]:
 
 def test_representative_live_schema_fixtures_parse_successfully() -> None:
     for fixture in _fixtures():
-        if fixture["kind"] in {"ev_power_control", "enphase_export_limit", "export_tariff"}:
+        if fixture["kind"] in {"ev_power_control", "enphase_export_limit", "export_tariff", "enphase_profile_select"}:
             _load_validator()._validate_fixture(fixture)
         elif fixture["kind"] == "forecast_state":
             _assert_forecast_fixture(fixture)
@@ -171,4 +171,13 @@ def test_invalid_ev_power_schema_fails_validation() -> None:
     fixture = json.loads((FIXTURE_DIR / "ev_current_limit.json").read_text())
     fixture["number_state"]["attributes"]["unit_of_measurement"] = "unsupported"
     with pytest.raises(ValueError, match="safe setpoint"):
+        _load_validator()._validate_fixture(fixture)
+
+
+def test_missing_enphase_profile_role_fails_live_schema_validation() -> None:
+    import pytest
+
+    fixture = json.loads((FIXTURE_DIR / "enphase_profile_select.json").read_text())
+    fixture["cases"][0]["attributes"]["options"].remove("Full Backup")
+    with pytest.raises(ValueError, match="expected Select capability"):
         _load_validator()._validate_fixture(fixture)

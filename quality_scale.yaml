@@ -2,7 +2,11 @@
 # advanced settings and preserves canonical hardware, vehicle and automation
 # contracts. tests/test_config_flow.py, test_conditional_ev_options_runtime.py,
 # test_hvac_equipment_learning.py and test_upgrade_runtime.py cover the new forms
-# and migrated data. See docs/requirements-audit.md. Gate: scripts/docker-validate.sh.
+# and migrated data. tests/test_coordinator.py covers scoped room and deadline
+# updates. tests/test_discovery.py and test_enphase_adapter.py cover profile role
+# and current Select evidence, with tests/fixtures/live_schema/enphase_profile_select.json.
+# See docs/requirements-audit.md.
+# Gate: scripts/docker-validate.sh.
 # Weather outage evidence: weather.py and weather_control.py bound in-memory
 # hourly fallback to 15 minutes and the shorter freshness policy without renewing
 # original evidence age. Successful live polls and a latched outage/recovery clock

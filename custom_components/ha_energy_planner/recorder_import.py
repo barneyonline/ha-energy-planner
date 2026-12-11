@@ -22,6 +22,7 @@ from .load_forecast import (
     MODEL_VERSION,
     build_load_forecast_model_from_buckets,
     clean_load_history_buckets,
+    current_load_model_contract,
     training_due,
 )
 
@@ -62,7 +63,6 @@ async def async_update_builtin_load_forecast(
     now: datetime,
     timezone: str,
     force: bool = False,
-    bypass_conservative_bound_gate: bool = False,
 ) -> tuple[dict[str, Any], bool, str]:
     """Train the compact household-load model when its bounded refresh is due."""
     load_entity = str(entry_data.get(CONF_HOUSEHOLD_LOAD, "") or "").strip()
@@ -80,15 +80,14 @@ async def async_update_builtin_load_forecast(
         now=now,
         source_entity_id=load_entity,
         timezone=timezone,
-        bypass_conservative_bound_gate=bypass_conservative_bound_gate,
     ):
         return model, False, "load_forecast_training_recent"
-    model_contract_current = (
-        model.get("model_version") == MODEL_VERSION
-        and model.get("contract_version") == FORECAST_CONTRACT_VERSION
-    )
-    model_policy_current = (
-        model.get("safety_gates_bypassed") is bypass_conservative_bound_gate
+    model_contract_current = current_load_model_contract(model)
+    can_retain_model = (
+        model_contract_current
+        and model.get("quality_ready") is True
+        and model.get("source_entity_id") == load_entity
+        and model.get("timezone") == timezone
     )
     attempted = {
         **model,
@@ -107,7 +106,7 @@ async def async_update_builtin_load_forecast(
                 "source_entity_id": load_entity,
                 "timezone": timezone,
                 "profiles": {},
-                "safety_gates_bypassed": bypass_conservative_bound_gate,
+                "safety_gates_bypassed": False,
             }
         )
     load_unit = _state_unit(load_state)
@@ -126,16 +125,8 @@ async def async_update_builtin_load_forecast(
             timezone,
             load_unit,
             _state_unit(hvac_state),
-            bypass_conservative_bound_gate,
         )
-        if (
-            updated.get("status") != "ready"
-            and model_contract_current
-            and model_policy_current
-            and model.get("quality_ready") is True
-            and model.get("source_entity_id") == load_entity
-            and model.get("timezone") == timezone
-        ):
+        if updated.get("status") != "ready" and can_retain_model:
             retained = {
                 **model,
                 "last_attempt_at": now.isoformat(),
@@ -172,11 +163,7 @@ async def async_update_builtin_load_forecast(
         )
         if not model_contract_current:
             attempted["quality_failures"] = [failure]
-        if not (
-            model.get("quality_ready") is True
-            and model.get("source_entity_id") == load_entity
-            and model.get("timezone") == timezone
-        ):
+        if not can_retain_model:
             attempted["unusable_since"] = (
                 model.get("unusable_since")
                 if model.get("source_entity_id") == load_entity and model.get("unusable_since")
@@ -460,7 +447,6 @@ def _build_household_load_forecast_model(
     timezone: str,
     load_unit: str,
     hvac_power_unit: str,
-    bypass_conservative_bound_gate: bool = False,
 ) -> dict[str, Any]:
     """Query, clean, and compact Recorder history one bounded UTC chunk at a time."""
     history_start = now - HISTORY_LOOKBACK
@@ -528,7 +514,6 @@ def _build_household_load_forecast_model(
         history_start=effective_start or history_start,
         ev_intervals_excluded=ev_intervals_excluded,
         hvac_power_subtracted=hvac_power_subtracted,
-        bypass_conservative_bound_gate=bypass_conservative_bound_gate,
     )
 
 

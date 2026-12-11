@@ -4,7 +4,7 @@ This is the current product contract. The [historical design](docs/archive/speci
 
 ## Scope and configuration
 
-Energy Planner composes existing Home Assistant tariff, solar, household load, battery, EV and climate inputs into a deterministic plan. It issues commands through mapped HA services; it has no direct vendor cloud client. Multiple EVs use separate named entries, shared grid reservations and exclusive actuator ownership.
+Energy Planner composes existing Home Assistant tariff, solar, household load, battery, EV and climate inputs into a plan. It uses deterministic planning by default and supports opt-in scheduled AI planning. It issues commands through mapped Home Assistant services. Shared chargers use tracked vehicle profiles. Separate named entries coordinate shared grid reservations and enforce exclusive actuator ownership.
 
 Create a named entry, then use Configure to map inputs and policy. Planning evidence includes import/export tariff forecasts, an external PV forecast, gross instantaneous household consumption retained in Recorder, and battery SOC. Device controls need feedback and restoration inputs. Weather, measured PV, carbon intensity and AI explanation are optional.
 
@@ -12,7 +12,7 @@ EV planning uses the mapped vehicle target SOC, charging and connected state, an
 
 ## Planning and authority
 
-The pure planner works with normalized snapshots; the executor rechecks current evidence before dispatch. Automatic control is operator intent; Armed is actual command authority. Review and Recovery do not grant permission to acquire control. Missing, stale or uncertain evidence fails closed. The default-off safety bypass retains its explicitly documented constraints and cannot be enabled by an AI response or restored plan.
+The pure planner works with normalized snapshots. The executor rechecks current evidence before dispatch. Automatic control records operator intent, while Armed grants command authority. Control acquisition requires current evidence and fails closed when that evidence is missing, stale or uncertain. Upgrades retire the safety bypass and move entries that used it to Review. Automatic control can resume after normal preflight qualifies the entry and the operator arms it.
 
 EV scheduling respects ready-by, target SOC, battery reserve and grid limits. Opt-in daylight preference requires complete slots within sunrise and sunset and does not outrank ready-by or manual controls. Unsolicited charging is compensated when automatic EV authority is active; expected planner feedback is not treated as manual interference.
 
@@ -28,7 +28,7 @@ Reload stops admission and drains in-flight transactions. Startup may retain ope
 
 Recorder training runs outside the event loop with bounded history, single-flight work, source/lifetime checks and retry backoff. Readiness depends on qualifying days, coverage and holdout quality, not only elapsed time.
 
-AI explanations receive selected planner context through a configured AI Task provider, which may be local or remote. Responses are bounded, validated and advisory; they cannot execute services or change policy. Provider failure cannot grant authority. Raw prompts and raw responses are not persisted.
+Explain sends selected planner context to a configured Home Assistant AI Task provider. Scheduled AI uses the same provider by default and can use a separate one. Planner validates the provider's proposed schedules against local constraints before the executor checks live evidence and command authority. Provider failure leaves the existing safety checks in force. Planner stores bounded result metadata. Prompts and raw responses remain transient. [AI decision mode](docs/ai-decision-mode.md) describes the provider inputs, validation and dispatch requirements.
 
 ## Stable interface and acceptance
 

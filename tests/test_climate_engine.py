@@ -26,6 +26,7 @@ from custom_components.ha_energy_planner.climate_learning import (
     neighbours,
     observe,
     quantile,
+    rebind_climate_timing_identity,
     ridge,
     temperature_step,
     train_climate,
@@ -289,6 +290,31 @@ def test_observations_tag_ownership_manual_and_washout():
     assert len(observe(state, ctx, 20)["observations"]) == 1
     ctx.current_hvac_power_kw = None
     assert observe({}, ctx, 20)["observations"] == []
+
+
+@pytest.mark.parametrize("has_model", [False, True])
+def test_climate_refresh_preserves_learning_when_deterministic_timing_changes(has_model):
+    before = {**DEFAULT_OPTIONS, "decision_source": "ai", "hvac_precondition_lead_minutes": 120}
+    after = {**before, "hvac_precondition_lead_minutes": 150}
+    hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: None))
+    older = climate_identity({}, before, include_deterministic_timing=True)
+    initial = read_climate_inputs(hass, {}, before, NOW, NOW + timedelta(hours=1), {})["identity"]
+    changed = read_climate_inputs(hass, {}, after, NOW, NOW + timedelta(hours=1), {})["identity"]
+    assert older != initial == changed
+
+    ctx = context()
+    ctx.climate_inputs["identity"] = older
+    saved = observe({}, ctx, 20)
+    if has_model:
+        saved["model"] = {"identity": older, "validation": {"ready": True}}
+    ctx.climate_inputs["identity"] = changed
+    rebound = rebind_climate_timing_identity(saved, initial, older)
+    retained = observe(rebound, ctx, 20)
+    assert retained["identity"] == changed
+    assert retained["observations"] == saved["observations"]
+    if has_model:
+        assert retained["model"] == {"identity": changed, "validation": {"ready": True}}
+    assert rebind_climate_timing_identity(saved, initial, "different mapping") is saved
 
 
 def test_neighbours_exclude_future_interventions_and_incompatible_conditions():

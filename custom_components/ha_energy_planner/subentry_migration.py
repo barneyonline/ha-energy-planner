@@ -36,6 +36,7 @@ _AI_KEYS = {"ai_advisor_service", "ai_task_entity"}
 _CLIMATE_KEYS_FROM_ENERGY = {"weather_entity"}
 _PRESENCE_KEYS = {"person_entities"}
 _ENPHASE_REMOVED_KEYS = {"enphase_arbitrage_profile"}
+# Preserve the historical labels persisted by pre-Select migrations.
 _ENPHASE_DEFAULTS = {
     "enphase_ai_profile": "AI Optimisation",
     "enphase_self_consumption_profile": "Self-Consumption",
@@ -44,6 +45,8 @@ _ENPHASE_DEFAULTS = {
 _LEGACY_LOAD_FORECAST = "baseline_load_forecast_entity"
 _LEGACY_LOAD_OBSERVED = "baseline_load_observed_entity"
 _HOUSEHOLD_LOAD = "household_load_entity"
+
+
 def _migrate_load_keys(data: dict[str, Any]) -> dict[str, Any]:
     """Retain only an explicitly measured legacy load as built-in model input."""
     migrated = remove_retired_config_keys(data)
@@ -95,20 +98,12 @@ def grouped_subentry_data(entry: EnergyPlannerConfigEntry) -> dict[str, dict[str
     return {target: data for target, data in grouped.items() if data}
 
 
-def async_migrate_subentries_to_entry_data(hass: HomeAssistant, entry: EnergyPlannerConfigEntry) -> bool:
-    """Move every legacy Add device section into the main config entry."""
-    subentries = list(getattr(entry, "subentries", {}).values())
-    if not subentries:
-        data = _migrate_load_keys(dict(entry.data))
-        if data == dict(entry.data):
-            return False
-        hass.config_entries.async_update_entry(entry, data=data)
-        return True
-
-    data = _migrate_load_keys(dict(entry.data))
+def consolidated_entry_data(entry: EnergyPlannerConfigEntry) -> dict[str, Any]:
+    """Project legacy input sections into their current persisted representation."""
+    data = _migrate_load_keys(dict(getattr(entry, "data", {})))
     for section_data in grouped_subentry_data(entry).values():
         data.update(section_data)
-    for subentry in subentries:
+    for subentry in getattr(entry, "subentries", {}).values():
         if subentry.subentry_type == VEHICLE:
             profiles = [p for p in data.get(VEHICLES, []) if p["id"] != subentry.subentry_id]
             data[VEHICLES] = [*profiles, {**subentry.data, "id": subentry.subentry_id, "name": subentry.title}]
@@ -116,6 +111,18 @@ def async_migrate_subentries_to_entry_data(hass: HomeAssistant, entry: EnergyPla
         elif subentry.subentry_type not in _LEGACY_TO_TARGET:
             data.update(_migrate_load_keys(dict(subentry.data)))
 
+    return data
+
+
+def async_migrate_subentries_to_entry_data(
+    hass: HomeAssistant, entry: EnergyPlannerConfigEntry, *, data: dict[str, Any] | None = None,
+) -> bool:
+    """Persist the consolidated data and remove superseded subentries."""
+    subentries = list(getattr(entry, "subentries", {}).values())
+    if data is None:
+        data = consolidated_entry_data(entry)
+    if not subentries and data == dict(entry.data):
+        return False
     hass.config_entries.async_update_entry(entry, data=data)
     for subentry in subentries:
         hass.config_entries.async_remove_subentry(entry, subentry.subentry_id)
