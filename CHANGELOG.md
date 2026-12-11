@@ -22,6 +22,29 @@
 
 - None
 
+## 1.8.1 - 2026-12-11
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Resume AI scheduling after startup when nested export tariff data previously kept Energy Planner in Recovery after the cooldown. Automatic control still requires a valid schedule and the usual safety checks. ([#215](https://github.com/barneyonline/ha-energy-planner/pull/215))
+- Keep valid export tariff rows usable when an unused forecast has an invalid issue timestamp. Export control stays blocked when the tariff it needs has an invalid issue timestamp. ([#215](https://github.com/barneyonline/ha-energy-planner/pull/215))
+
+### 🔧 Improvements
+
+- Show why an AI schedule request could not start in **Next actions**, including unavailable inputs, an expired forecast window, or disabled AI scheduling. ([#215](https://github.com/barneyonline/ha-energy-planner/pull/215))
+
+### 🔄 Other changes
+
+- None
+
 ## 1.8.0 - 2026-12-11
 
 ### 🚧 Breaking changes
