@@ -249,7 +249,7 @@ def test_routine_reprojection_keeps_owned_climate_demand_when_the_compressor_is_
         return ClimateTrajectory((21.0,) * len(powers), powers)
 
     monkeypatch.setattr(ai_projection, "simulate", simulate)
-    planner = DryRunPlanner(options)
+    planner = DryRunPlanner({**options, CONF_GRID_IMPORT_LIMIT_KW: options[CONF_EV_CHARGE_RATE_KW] + 5})
     plan, projected = project(
         planner, context, schedule, status="ai_accepted", active_ends=projected_ends, active_windows=ownership,
     )
