@@ -14,7 +14,7 @@ from typing import Any, TypeGuard
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from homeassistant.const import SUN_EVENT_SUNRISE, SUN_EVENT_SUNSET
+from homeassistant.const import SUN_EVENT_SUNRISE, SUN_EVENT_SUNSET, EntityStateAttribute
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
@@ -204,6 +204,14 @@ class _TariffInput:
     shares_fingerprint: bool = False
 
 
+def tariff_state_attributes(attributes: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize Home Assistant's built-in attribute names at the tariff boundary."""
+    return {
+        str(key) if type(key) is EntityStateAttribute else key: value
+        for key, value in tariff_source_attributes(attributes).items()
+    }
+
+
 def _tariff_age_band(age: timedelta, timeout: timedelta) -> str:
     """Return the age classification used by price freshness and validity checks."""
     if age < timedelta():
@@ -323,10 +331,10 @@ class InputManager:
             state = states[entity_id]
             if state is not None:
                 if entity_id not in captured:
-                    attributes: Mapping[str, Any] = state.attributes or {}
+                    attributes = tariff_state_attributes(state.attributes or {})
                     reusable = self._fingerprint_tariffs.get(entity_id)
                     if reusable is not None and tariff_snapshot_matches(
-                        tariff_source_attributes(attributes), reusable, acyclic_snapshot=True,
+                        attributes, reusable, acyclic_snapshot=True,
                         match=TariffSnapshotMatch.SHARED,
                     ):
                         captured[entity_id] = _TariffInput(reusable, shares_fingerprint=True)
@@ -367,7 +375,7 @@ class InputManager:
             assert snapshot is not None
             if current.state != state.state:
                 return False
-            attributes = tariff_source_attributes(current.attributes or {})
+            attributes = tariff_state_attributes(current.attributes or {})
             if snapshot.shares_fingerprint and tariff_snapshot_matches(
                 attributes, snapshot.attributes, acyclic_snapshot=True, match=TariffSnapshotMatch.SHARED,
             ):

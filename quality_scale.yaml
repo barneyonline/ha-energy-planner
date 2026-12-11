@@ -1077,5 +1077,7 @@ rules:
 # and export issue-time changes, including mixed tariff sources during input capture. Next actions exposes bounded
 # fingerprint issue details with canonical field names, checked in tests/test_coordinator.py.
 # tests/test_inputs.py verifies the AI fallback requires independently comparable tariff values.
+# tests/test_export_limit.py checks AI re-arming when both tariff entities use Home Assistant's
+# EntityStateAttribute unit key, including when an oversized attribute forces the parsed fallback.
 # tests/test_ai_schedule.py and tests/test_export_limit.py cover the schedule admission reasons.
 # Full validation remains scripts/docker-validate.sh.
