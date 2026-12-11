@@ -4,11 +4,11 @@
 
 ### 🚧 Breaking changes
 
-- Removed the safety bypass. Upgrades that used it return to Review and require ordinary preflight before Automatic control can resume.
+- None
 
 ### ✨ New features
 
-- Added an opt-in AI decision source that proposes a joint energy schedule through Home Assistant AI Task.
+- None
 
 ### 🐛 Bug fixes
 
@@ -16,9 +16,31 @@
 
 ### 🔧 Improvements
 
-- Simplified Energy Planner settings with dedicated vehicle, climate room and advanced settings editors.
-- Combined the PV forecast source selection and made EV price limits optional values. Existing mappings, custom tuning, vehicle IDs, and automation actions carry forward.
-- Preserved verified climate room layouts when changing control mode, and added explicit verification when remapping a charger limit to amps or assigning ambiguous Enphase profile roles.
+- None
+
+### 🔄 Other changes
+
+- None
+
+## 1.8.0 - 2026-12-11
+
+### 🚧 Breaking changes
+
+- Removed the safety bypass. Upgrades that used it return to Review and require ordinary preflight before Automatic control can resume. ([#213](https://github.com/barneyonline/ha-energy-planner/pull/213))
+
+### ✨ New features
+
+- Added an opt-in AI decision source that proposes a joint EV, climate and Enphase schedule through Home Assistant AI Task. Energy Planner validates each schedule locally before it can control equipment. ([#212](https://github.com/barneyonline/ha-energy-planner/pull/212), [AI decision mode](https://github.com/barneyonline/ha-energy-planner/blob/6ccfff9660ac5bafd1d96c59030b03a2fbde036b/docs/ai-decision-mode.md))
+
+### 🐛 Bug fixes
+
+- None
+
+### 🔧 Improvements
+
+- Simplified Energy Planner settings with dedicated vehicle, climate room and advanced settings editors. ([#213](https://github.com/barneyonline/ha-energy-planner/pull/213))
+- Combined the PV forecast source selection and made EV price limits optional values. Existing mappings, custom tuning, vehicle IDs, and automation actions carry forward. ([#213](https://github.com/barneyonline/ha-energy-planner/pull/213))
+- Preserved verified climate room layouts when changing control mode, and added explicit verification when remapping a charger limit to amps or assigning ambiguous Enphase profile roles. ([#213](https://github.com/barneyonline/ha-energy-planner/pull/213))
 
 ### 🔄 Other changes
 
