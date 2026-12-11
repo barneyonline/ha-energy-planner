@@ -198,12 +198,12 @@ def _tariff_metadata(attributes: dict[str, Any], last_updated: datetime) -> tupl
     return _tariff_issued_at(attributes, last_updated), _tariff_confidence(attributes)
 
 
-def export_tariff_issued_at(attributes: Mapping[str, Any], last_updated: datetime) -> datetime | None:
+def export_tariff_issued_at(attributes: Mapping[str, Any], last_updated: datetime | None = None) -> datetime | None:
     """Resolve the provider's issue time, falling back to the HA update instant."""
     return _tariff_issued_at(_with_canonical_keys(dict(attributes)), last_updated)
 
 
-def _tariff_issued_at(attributes: dict[str, Any], last_updated: datetime) -> datetime | None:
+def _tariff_issued_at(attributes: dict[str, Any], last_updated: datetime | None) -> datetime | None:
     return aware_time(attributes.get("issued_at") or attributes.get("last_updated") or last_updated)
 
 

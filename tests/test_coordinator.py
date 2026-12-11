@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, tzinfo
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -5048,6 +5048,27 @@ def test_refresh_validates_keyed_tariffs_beyond_the_fingerprint_budget(monkeypat
         assert owner._last_decision_context.slots[0].import_price == expected_price
 
     asyncio.run(refresh())
+
+
+class _ProviderTariffField(StrEnum):
+    DETAILED_FORECAST = "detailedForecast"
+
+
+@pytest.mark.parametrize("alias", ["detailedForecast", "detailed_forecast", _ProviderTariffField.DETAILED_FORECAST])
+def test_tariff_fingerprint_diagnostic_uses_canonical_field_name(alias: str) -> None:
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    entity = "sensor.import_tariff"
+    hass = FakeHass({entity: FakeState("0.2", {alias: [{"per_kwh": "9" * 257}]}, now)})
+    issues: dict[str, dict[str, str]] = {}
+    _decision_input_fingerprint(
+        hass, {CONF_AMBER_IMPORT_PRICE: entity}, {}, [], now=now, tariff_fingerprint_issues=issues,
+    )
+    field, native_type, reason = (
+        ("detailed_forecast", "_ProviderTariffField", "unsupported_type")
+        if type(alias) is _ProviderTariffField
+        else ("detailed_forecast[0].per_kwh", "str", "scalar_size_limit")
+    )
+    assert issues == {entity: {"entity_id": entity, "field": field, "type": native_type, "reason": reason}}
 
 
 def test_refresh_replans_when_native_tariff_price_becomes_an_enum(monkeypatch: pytest.MonkeyPatch) -> None:

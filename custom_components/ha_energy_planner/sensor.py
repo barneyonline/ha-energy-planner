@@ -198,6 +198,7 @@ class NextActionsSensor(PlannerSensor):
         "ai_schedule_rationale",
         "ai_schedule_valid_until",
         "ai_schedule_refresh_pending",
+        "ai_tariff_fingerprint_issues",
         "export_limit",
         "climate_capability",
         "weather_forecast",

@@ -35,6 +35,13 @@ See the [offline comparison with deterministic planning](ai-decision-comparison.
   not establish a stable identity for the current inputs. `ai_forecast_horizon_expired`
   means the forecast window has elapsed. Planner continues to recheck its inputs
   during Recovery.
+- If a raw tariff attribute exceeds the refresh fingerprint limits, Planner
+  uses validated tariff evidence to identify AI inputs and still checks live
+  tariff data before accepting or executing a schedule. It suspends AI
+  authority when it cannot verify the values of a custom provider object. Check
+  `ai_tariff_fingerprint_issues` in **Next actions** or integration diagnostics
+  for the affected entity, schema field, native type, and reason. The attribute
+  omits tariff values and time-map keys.
 - If Next actions shows an unavailable provider or an invalid response, verify that the selected AI planning provider is available in Home Assistant and supports structured AI Task generation. Restore or replace the provider and use **Replan** in Review. The minimum request interval still applies. An accepted no-action result means the provider supplied a valid empty schedule.
 - After changing the source or provider, check the selected decision source and schedule authority in Next actions. Wait for a newly accepted schedule from the selected source before judging the calendar or expecting Automatic to issue a new action. If authority expires repeatedly, inspect the input health and forecast coverage for stale or missing readings.
 - If Automatic stays in Review or Recovery after a valid schedule arrives, check the **Mode** and **Recovery** sensors for the current blocking input, ownership recovery, or production approval. Follow the regular arming workflow if approval is required. If Recovery reports an unconfirmed closeout, check the device's actual state and the configured feedback entity before handing it back to Automatic.

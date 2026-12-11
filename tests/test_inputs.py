@@ -2807,6 +2807,77 @@ def test_async_tariff_fingerprint_preserves_datetime_capture(monkeypatch, copyab
     assert matched == ({entity_id} if copyable else set())
 
 
+@pytest.mark.parametrize("field", ["unit_of_measurement", "forecast_confidence", "forecast_row_unit"])
+def test_ai_tariff_identity_refuses_unverifiable_provider_values(monkeypatch, field):
+    import asyncio
+
+    class ProviderReading:
+        def __init__(self, value: str | float) -> None:
+            self.value = value
+
+        def __float__(self) -> float:
+            return float(self.value)
+
+        def __str__(self) -> str:
+            return str(self.value)
+
+        def __deepcopy__(self, memo):
+            return self
+
+    now = datetime(2026, 11, 4, 8, tzinfo=UTC)
+    monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
+    entity = "sensor.tariff"
+    attributes: dict[str, Any] = {}
+    if field == "forecast_confidence":
+        attributes[field] = ProviderReading(1.0)
+        attributes["forecasts"] = [{"valid_at": now.isoformat(), "per_kwh": 0.25}]
+    elif field == "forecast_row_unit":
+        attributes["forecasts"] = [{
+            "valid_at": now.isoformat(), "per_kwh": 0.25, "unit": ProviderReading("$/kWh"),
+        }]
+    else:
+        attributes[field] = ProviderReading("$/kWh")
+    state = FakeState("0.25", attributes, last_updated=now)
+    hass = FakeHass({entity: state})
+    hass.async_add_executor_job = asyncio.to_thread
+    manager = InputManager(
+        hass, {CONF_AMBER_IMPORT_PRICE: entity}, DEFAULT_OPTIONS,
+        incomplete_tariff_fingerprint_entities=(entity,),
+    )
+
+    context = asyncio.run(manager.async_build_context())
+    assert context is not None and context.slots[0].import_price == 0.25
+    assert manager.ai_tariff_identity() is None
+
+
+@pytest.mark.parametrize("native_timezone", [True, False])
+def test_ai_tariff_identity_distinguishes_native_from_provider_timestamps(monkeypatch, native_timezone):
+    import asyncio
+
+    class ProviderTimezone(tzinfo):
+        def utcoffset(self, value):
+            return timedelta()
+
+        def __deepcopy__(self, memo):
+            return self
+
+    now = datetime(2026, 11, 4, 8, tzinfo=UTC)
+    monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
+    entity = "sensor.tariff"
+    stamp = now if native_timezone else now.replace(tzinfo=ProviderTimezone())
+    state = FakeState("0.25", {"forecast": [{"valid_at": stamp, "per_kwh": 0.25}]}, last_updated=now)
+    hass = FakeHass({entity: state})
+    hass.async_add_executor_job = asyncio.to_thread
+    manager = InputManager(
+        hass, {CONF_AMBER_IMPORT_PRICE: entity}, DEFAULT_OPTIONS,
+        incomplete_tariff_fingerprint_entities=(entity,),
+    )
+
+    context = asyncio.run(manager.async_build_context())
+    assert context is not None and context.slots[0].import_price == 0.25
+    assert (manager.ai_tariff_identity() is not None) is native_timezone
+
+
 @pytest.mark.parametrize("configured", [False, True])
 def test_async_tariff_checks_read_only_configured_entities(monkeypatch, configured):
     import asyncio

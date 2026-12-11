@@ -2062,14 +2062,12 @@ def test_production_evidence_rejects_gateway_replacement_published_after_plan_cr
     asyncio.run(run())
 
 
-def _export_startup_recovery_owner(setup, monkeypatch, options):
-    """Exercise the real refresh and recovery flow with a fake export context."""
+def _export_startup_recovery_owner(setup, options):
+    """Exercise the real refresh and recovery flow with fake Home Assistant I/O."""
     from test_coordinator import _coordinator_for_runtime_services
 
-    from custom_components.ha_energy_planner import coordinator as module
-
     owner = _coordinator_for_runtime_services(
-        entry_data=DATA, options=options, hass=setup.hass, store_data={"production": {"armed": False}},
+        entry_data=dict(DATA), options=options, hass=setup.hass, store_data={"production": {"armed": False}},
     )
     owner._startup_auto_recovery_authorized = True
     owner._startup_auto_recovery_validation_active = False
@@ -2087,6 +2085,12 @@ def _export_startup_recovery_owner(setup, monkeypatch, options):
         owner.data = await owner._async_update_data()
 
     owner.async_refresh = refresh
+    return owner
+
+
+def _stub_export_input_manager(setup, monkeypatch, options):
+    from custom_components.ha_energy_planner import coordinator as module
+
     monkeypatch.setattr(module, "InputManager", lambda *args, **kwargs: SimpleNamespace(
         current_forecast_observations=lambda: {},
         async_build_context=AsyncMock(side_effect=lambda overrides: context(
@@ -2095,7 +2099,6 @@ def _export_startup_recovery_owner(setup, monkeypatch, options):
         retained_hvac_tariff_slots=lambda ctx: None, thermal_sample=lambda built: {},
         forecast_training_slots=[], forecast_calibration={}, load_forecast_details={},
     ))
-    return owner
 
 
 @pytest.mark.parametrize("scenario", [
@@ -2107,7 +2110,8 @@ def test_export_only_startup_validation_and_activation_wait_for_reconciliation(s
 
     async def run():
         opts = {**OPTIONS, CONF_DRY_RUN: False, "ai_enabled": False}
-        owner = _export_startup_recovery_owner(setup, monkeypatch, opts)
+        owner = _export_startup_recovery_owner(setup, opts)
+        _stub_export_input_manager(setup, monkeypatch, opts)
         checks = []
         first_flush = asyncio.Event()
         release_first_flush = asyncio.Event()
@@ -2233,41 +2237,21 @@ def test_export_only_startup_validation_and_activation_wait_for_reconciliation(s
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("nested_tariff", "reply_version"), [
-    pytest.param(False, 1, id="direct"),
-    pytest.param(True, 1, id="nested"),
-    pytest.param(True, 2, id="malformed-reply"),
+@pytest.mark.parametrize(("tariff_fixture", "reply_version"), [
+    pytest.param(None, 1, id="direct"),
+    pytest.param("nested_supported_depth", 1, id="nested"),
+    pytest.param("uncacheable_convenience", 1, id="uncacheable"),
+    pytest.param("nested_supported_depth", 2, id="malformed-reply"),
 ])
-def test_ai_startup_recovers_when_export_limit_becomes_eligible(setup, monkeypatch, nested_tariff, reply_version):
+def test_ai_startup_recovers_when_export_limit_becomes_eligible(setup, monkeypatch, tariff_fixture, reply_version):
     from homeassistant.components import ai_task
-    from homeassistant.core import CoreState
 
     from custom_components.ha_energy_planner import startup_recovery
     from custom_components.ha_energy_planner.export_limit_cooldown import MIN_CHANGE_SECONDS
     from custom_components.ha_energy_planner.sensor import _mode_state, _next_actions_attrs
 
     async def run():
-        provider = "ai_task.schedule"
-        opts = {
-            **OPTIONS, CONF_DRY_RUN: False, CONF_DECISION_SOURCE: "ai", CONF_AI_PLANNING_PROVIDER: provider,
-        }
-        setup.hass.state = CoreState.running
-        setup.states[provider] = State(provider, "ready")
-        setup.states[ENTITY] = limit_state(0)
-        if nested_tariff:
-            path = Path(__file__).parent / "fixtures/live_schema/export_tariff_nested_supported_depth.json"
-            fixture = json.loads(path.read_text())
-            tariff = _export_tariff_fixture_state(fixture)
-        else:
-            tariff = amber_price_state((0.1, 0.1, 0.1))
-        setup.states["sensor.export_price"] = tariff
-        timing = await setup.control.prepare_cooldown(NOW)
-        identity = runtime.target_identity(setup.hass, ENTITY)
-        assert identity is not None and timing is not None
-        await setup.control.save_timing(identity, {**timing, "confirmed_at": NOW.timestamp()})
-        owner = _export_startup_recovery_owner(setup, monkeypatch, opts)
-        owner.store.data["command_rate_limits"] = deepcopy(setup.store.data["command_rate_limits"])
-        owner.store.data["production"]["startup_auto_recovery"] = {"status": "waiting_for_safe"}
+        owner = await _ai_export_startup_owner(setup, tariff_fixture)
         generate = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", {
             "version": reply_version, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
         }))
@@ -2280,7 +2264,7 @@ def test_ai_startup_recovers_when_export_limit_becomes_eligible(setup, monkeypat
             assert not owner.active_control
             assert not setup.calls
             if setup.clock["now"] >= cooldown_end:
-                assert reply_version == 2
+                assert reply_version == 2, _next_actions_attrs(owner)["ai_schedule_status"]
                 assert owner.ai_planning.status == "ai_invalid_version"
                 # End simulated monitoring after observing the rejected reply.
                 owner._startup_auto_recovery_authorized = False
@@ -2293,12 +2277,17 @@ def test_ai_startup_recovers_when_export_limit_becomes_eligible(setup, monkeypat
 
         assert setup.clock["now"] == cooldown_end
         generate.assert_awaited_once()
-        assert generate.await_args.kwargs["entity_id"] == provider
+        assert generate.await_args.kwargs["entity_id"] == "ai_task.schedule"
         prompt = json.loads(generate.await_args.kwargs["instructions"].splitlines()[-1])
         assert prompt["allowed_operations"] == {"export_limit": "export"}
         if reply_version == 1:
             assert _mode_state(owner) == "active"
-            assert _next_actions_attrs(owner)["ai_schedule_status"] == "ai_accepted"
+            actions = _next_actions_attrs(owner)
+            assert actions["ai_schedule_status"] == "ai_accepted"
+            assert actions["ai_tariff_fingerprint_issues"] == ([
+                {"entity_id": "sensor.export_price", "field": "forecast[0].value", "type": "str",
+                 "reason": "scalar_size_limit"},
+            ] if tariff_fixture == "uncacheable_convenience" else [])
             assert owner._ai_plan_current(owner.data)
         else:
             assert _mode_state(owner) == "recovery"
@@ -2308,12 +2297,191 @@ def test_ai_startup_recovers_when_export_limit_becomes_eligible(setup, monkeypat
     asyncio.run(run())
 
 
-def test_ai_next_actions_reports_planner_is_disabled(setup, monkeypatch):
+async def _ai_export_startup_owner(setup, tariff_fixture):
+    from homeassistant.core import CoreState
+
+    provider = "ai_task.schedule"
+    opts = {**OPTIONS, CONF_DRY_RUN: False, CONF_DECISION_SOURCE: "ai", CONF_AI_PLANNING_PROVIDER: provider}
+    setup.hass.state = CoreState.running
+    setup.states[provider] = State(provider, "ready")
+    setup.states[ENTITY] = limit_state(0)
+    if tariff_fixture:
+        path = Path(__file__).parent / f"fixtures/live_schema/export_tariff_{tariff_fixture}.json"
+        tariff = _export_tariff_fixture_state(json.loads(path.read_text()))
+    else:
+        tariff = amber_price_state((0.1, 0.1, 0.1))
+    setup.states["sensor.export_price"] = tariff
+    timing = await setup.control.prepare_cooldown(NOW)
+    identity = runtime.target_identity(setup.hass, ENTITY)
+    assert identity is not None and timing is not None
+    await setup.control.save_timing(identity, {**timing, "confirmed_at": NOW.timestamp()})
+    owner = _export_startup_recovery_owner(setup, opts)
+    owner.store.data["command_rate_limits"] = deepcopy(setup.store.data["command_rate_limits"])
+    owner.store.data["production"]["startup_auto_recovery"] = {"status": "waiting_for_safe"}
+    return owner
+
+
+def _track_initial_plan_commit(owner, monkeypatch):
+    committed = asyncio.Event()
+    refresh = owner.async_refresh
+
+    async def record_refresh():
+        await refresh()
+        assert owner.data is not None
+        committed.set()
+
+    monkeypatch.setattr(owner, "async_refresh", record_refresh)
+    return committed
+
+
+@pytest.mark.parametrize("tariff_changed_after_fingerprinting", [False, True], ids=["parsed", "mixed"])
+def test_ai_recovery_rejects_reply_when_native_tariff_changes_in_flight(
+    setup, monkeypatch, tariff_changed_after_fingerprinting,
+):
+    from homeassistant.components import ai_task
+
+    from custom_components.ha_energy_planner.const import CONF_AMBER_IMPORT_PRICE
+    from custom_components.ha_energy_planner.sensor import _mode_state, _next_actions_attrs
+
+    async def run():
+        owner = await _ai_export_startup_owner(setup, "uncacheable_convenience")
+        tariff = setup.states["sensor.export_price"]
+        change_queued = False
+        if tariff_changed_after_fingerprinting:
+            # Read a cacheable export tariff alongside an uncacheable import tariff.
+            setup.states["sensor.import_price"] = deepcopy(tariff)
+            owner.entry.data[CONF_AMBER_IMPORT_PRICE] = "sensor.import_price"
+            tariff.attributes.pop("forecast")
+            save_discovery = owner.store.async_save_discovery
+
+            async def change_during_preparation(report):
+                nonlocal change_queued
+                await save_discovery(report)
+                if change_queued:
+                    tariff.attributes["detailedForecast"][0]["per_kwh"] = -0.2
+                    change_queued = False
+
+            monkeypatch.setattr(owner.store, "async_save_discovery", change_during_preparation)
+        advance_clock(setup)
+        initial_plan_committed = _track_initial_plan_commit(owner, monkeypatch)
+
+        async def generate(hass, *, instructions, **kwargs):
+            nonlocal change_queued
+            prompt = json.loads(instructions.splitlines()[-1])
+            assert prompt["export_intervals"][0][-1] == "disabled"
+            await asyncio.wait_for(initial_plan_committed.wait(), 1)
+            # Change the preferred tariff in place without a State replacement or event.
+            if tariff_changed_after_fingerprinting:
+                change_queued = True
+            else:
+                tariff.attributes["detailedForecast"][0]["per_kwh"] = -0.2
+            return ai_task.GenDataTaskResult("fake-session", {
+                "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
+            })
+
+        provider = AsyncMock(side_effect=generate)
+        monkeypatch.setattr(ai_task, "async_generate_data", provider)
+
+        assert await owner._async_run_startup_auto_recovery_validation() == (False, "validation_plan_unsafe")
+        provider.assert_awaited_once()
+        assert _mode_state(owner) == "recovery"
+        actions = _next_actions_attrs(owner)
+        assert actions["ai_schedule_authority"] == "unavailable"
+        await owner.async_refresh()
+        assert _next_actions_attrs(owner)["export_limit"]["blocks"][0]["watts"] == 0
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("copyable", [True, False], ids=["standard-unit", "noncopyable-unit"])
+def test_ai_recovery_rejects_reply_when_uncacheable_point_price_unit_changes(setup, monkeypatch, copyable):
+    from homeassistant.components import ai_task
+
+    from custom_components.ha_energy_planner.const import CONF_AMBER_IMPORT_PRICE
+    from custom_components.ha_energy_planner.sensor import _next_actions_attrs
+
+    class NoncopyableUnit(str):
+        def __deepcopy__(self, memo):
+            raise TypeError("Provider unit cannot be copied")
+
+    async def run():
+        unit = str if copyable else NoncopyableUnit
+        owner = await _ai_export_startup_owner(setup, None)
+        tariff = SimpleNamespace(state="1", last_updated=NOW, attributes={
+            "unit_of_measurement": unit("$/kWh"),
+            "forecast_confidence": "9" * 257,
+        })
+        setup.states["sensor.import_price"] = tariff
+        owner.entry.data[CONF_AMBER_IMPORT_PRICE] = "sensor.import_price"
+        advance_clock(setup)
+        initial_plan_committed = _track_initial_plan_commit(owner, monkeypatch)
+
+        async def generate(hass, *, instructions, **kwargs):
+            await asyncio.wait_for(initial_plan_committed.wait(), 1)
+            tariff.attributes["unit_of_measurement"] = unit("c/kWh")
+            return ai_task.GenDataTaskResult("fake-session", {
+                "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
+            })
+
+        provider = AsyncMock(side_effect=generate)
+        monkeypatch.setattr(ai_task, "async_generate_data", provider)
+        assert await owner._async_run_startup_auto_recovery_validation() == (False, "validation_plan_unsafe")
+        if not copyable:
+            provider.assert_not_awaited()
+            assert _next_actions_attrs(owner)["ai_schedule_status"] == "ai_input_fingerprint_unavailable"
+            assert not setup.calls
+            return
+
+        provider.assert_awaited_once()
+        prompt = json.loads(provider.await_args.kwargs["instructions"].splitlines()[-1])
+        assert prompt["forecast"][0][2] == 1.0
+        assert owner._last_decision_context.slots[0].import_price == 0.01
+        assert _next_actions_attrs(owner)["ai_schedule_authority"] == "unavailable"
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+def test_ai_recovery_rejects_reply_when_uncacheable_export_issue_time_moves_backwards(setup, monkeypatch):
+    from homeassistant.components import ai_task
+
+    from custom_components.ha_energy_planner.sensor import _next_actions_attrs
+
+    async def run():
+        owner = await _ai_export_startup_owner(setup, "uncacheable_convenience")
+        tariff = setup.states["sensor.export_price"]
+        now = advance_clock(setup)
+        tariff.attributes["issued_at"] = now.isoformat()
+        initial_plan_committed = _track_initial_plan_commit(owner, monkeypatch)
+
+        async def generate(hass, *, instructions, **kwargs):
+            await asyncio.wait_for(initial_plan_committed.wait(), 1)
+            tariff.attributes["issued_at"] = (now - timedelta(minutes=10)).isoformat()
+            return ai_task.GenDataTaskResult("fake-session", {
+                "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
+            })
+
+        provider = AsyncMock(side_effect=generate)
+        monkeypatch.setattr(ai_task, "async_generate_data", provider)
+        assert await owner._async_run_startup_auto_recovery_validation() == (False, "validation_plan_unsafe")
+
+        provider.assert_awaited_once()
+        actions = _next_actions_attrs(owner)
+        assert actions["export_limit"]["ready"]
+        assert actions["export_limit"]["blocks"][0]["price"] == 0.1
+        assert actions["ai_schedule_authority"] == "unavailable"
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+def test_ai_next_actions_reports_planner_is_disabled(setup):
     from custom_components.ha_energy_planner.sensor import _next_actions_attrs
 
     async def run():
         opts = {**OPTIONS, CONF_PLANNER_ENABLED: False, CONF_DECISION_SOURCE: "ai"}
-        owner = _export_startup_recovery_owner(setup, monkeypatch, opts)
+        owner = _export_startup_recovery_owner(setup, opts)
         await owner.async_refresh()
 
         assert _next_actions_attrs(owner)["ai_schedule_status"] == "ai_disabled"

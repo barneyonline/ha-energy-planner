@@ -205,6 +205,7 @@ from .forecasts import (
     TariffSnapshotMatch,
     _canonical_key,
     cacheable_tariff_snapshot,
+    tariff_fingerprint_field,
     tariff_mapping_items,
     tariff_snapshot_matches,
     tariff_source_attributes,
@@ -3284,6 +3285,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         )
         self._log_dry_takeover_transition(dry_hvac is not None and HVAC_DRY_ZONE_TARGETS_ABSENT in dry_hvac.issues)
         tariff_fingerprints: dict[str, _TariffFingerprint] = {}
+        ai_mode = options.get(CONF_DECISION_SOURCE) == "ai"
+        tariff_fingerprint_issues: dict[str, dict[str, str]] = {}
         decision_fingerprint = _decision_input_fingerprint(
             self.hass,
             _decision_mapping(entry_data),
@@ -3292,20 +3295,21 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             now=dt_util.utcnow(),
             weather_forecast=weather_forecast,
             tariff_fingerprints=tariff_fingerprints,
+            tariff_fingerprint_issues=tariff_fingerprint_issues if ai_mode else None,
             previous_tariff_fingerprints=getattr(self, "_last_tariff_fingerprints", {}),
             ai_material_values=(
                 self.__dict__.setdefault("_ai_material_values", {})
-                if options.get(CONF_DECISION_SOURCE) == "ai" else None
+                if ai_mode else None
             ),
             dry_hvac=dry_hvac,
             dry_takeover_revision=getattr(self, "_dry_takeover_revision", 0),
             dry_during_provisional_off_start=dry_during_provisional_off_start,
-            include_time_bucket=options.get(CONF_DECISION_SOURCE) != "ai",
+            include_time_bucket=not ai_mode,
         )
         self._last_tariff_fingerprints = tariff_fingerprints
         if (
             not force_refresh
-            and options.get(CONF_DECISION_SOURCE) != "ai"
+            and not ai_mode
             and not getattr(self, "_export_reconcile_pending", False)
             and not load_source_outage
             and not getattr(self, "_load_recovery_pending", False)
@@ -3347,6 +3351,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             fingerprint_tariffs={
                 entity_id: fingerprint.attributes for entity_id, fingerprint in tariff_fingerprints.items()
             },
+            incomplete_tariff_fingerprint_entities=tariff_fingerprint_issues,
         )
         if (calibration_index := getattr(self, "_forecast_calibration_index", None)) is None:
             calibration_index = self._forecast_calibration_index = ForecastCalibrationIndex()
@@ -3372,6 +3377,15 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return self.data
 
         context: DecisionContext = observed_context
+        if ai_mode and not _tariff_fingerprints_current(
+            self.hass, tariff_fingerprints, now=context.created_at, options=options,
+            export_entity=entry_data.get(CONF_AMBER_EXPORT_PRICE),
+        ):
+            # An early fingerprint must describe the same tariffs as the detached context.
+            self.ai_planning.reset("ai_waiting")
+            self._mark_replan_requested(force=True)
+            self._discard_superseded_refresh()
+            return self.data
         matched_fingerprint_entity_ids: set[str] = set()
         if (check_tariffs := getattr(manager, "tariff_inputs_current", None)) is not None:
             tariffs_current = partial(check_tariffs, matched_fingerprint_entity_ids=matched_fingerprint_entity_ids)
@@ -3515,7 +3529,6 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         # Executor admission and computation are elapsed durations, not CPU time.
         worker_times: list[float] = []
 
-        ai_mode = options.get(CONF_DECISION_SOURCE) == "ai"
         decision = None
         ai_status = "ai_disabled"
         active_ends: dict[str, datetime] = {}
@@ -3549,9 +3562,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             coverage.extend(end for block in context.export_limit.get("blocks", ())
                             if (end := _parse_datetime_or_none(block.get("end"))) is not None)
             horizon = max(coverage, default=context.created_at)
+            parsed_tariffs = manager.ai_tariff_identity() if tariff_fingerprint_issues else {}
             ai_input_identity = (
                 _digest_decision_inputs({
-                    "inputs": decision_fingerprint, "targets": targets, "vehicle": context.ev_vehicle_id,
+                    "inputs": decision_fingerprint, "parsed_tariffs": parsed_tariffs,
+                    "targets": targets, "vehicle": context.ev_vehicle_id,
                     "session": context.ev_session_generation,
                     "mapping": _decision_mapping(mapped_entry_data),
                     "health": context.input_health, "climate": context.climate_inputs.get("identity"),
@@ -3564,7 +3579,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     "forecast_training": load_forecast_model.get("trained_at"),
                     "battery_above_reserve": context.current_battery_soc_percent is not None
                     and context.current_battery_soc_percent >= float(options[CONF_BATTERY_MIN_SOC_PERCENT]),
-                }) if decision_fingerprint is not None else None
+                }) if decision_fingerprint is not None and parsed_tariffs is not None else None
             )
             evidence_deadline = getattr(manager, "ai_evidence_deadline", None)
             if not options[CONF_PLANNER_ENABLED]:
@@ -3621,6 +3636,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._increment_refresh_counter("computed")
         if ai_mode:
             plan.decision_audit["ai_refresh_pending"] = self.ai_planning.pending
+            plan.decision_audit["ai_tariff_fingerprint_issues"] = list(tariff_fingerprint_issues.values())
             if decision is not None and plan.decision_audit.get("ai_revision") is not None:
                 plan.decision_audit["ai_valid_until"] = decision.expires.isoformat()
         if not is_current():
@@ -3713,7 +3729,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 # The early digest can precede the tariff snapshot used to
                 # build this plan. Leave the shortcut unset if they differ.
                 self._last_decision_fingerprint = (
-                    decision_fingerprint if decision_fingerprint is not None
+                    decision_fingerprint if decision_fingerprint is not None and not tariff_fingerprint_issues
                     and _tariff_fingerprints_current(
                         self.hass, tariff_fingerprints, now=context.created_at, options=options,
                         export_entity=entry_data.get(CONF_AMBER_EXPORT_PRICE),
@@ -6098,6 +6114,7 @@ def _decision_input_fingerprint(
     now: datetime,
     weather_forecast: dict[str, Any] | None = None,
     tariff_fingerprints: dict[str, _TariffFingerprint] | None = None,
+    tariff_fingerprint_issues: dict[str, dict[str, str]] | None = None,
     previous_tariff_fingerprints: dict[str, _TariffFingerprint] | None = None,
     ai_material_values: dict[str, float] | None = None,
     dry_hvac: CapabilityEvidence | None = None,
@@ -6115,42 +6132,44 @@ def _decision_input_fingerprint(
     entity_ids = _configured_entity_ids(entry_data)
     if not include_time_bucket:
         entity_ids = list(dict.fromkeys([*entity_ids, *_ai_load_entity_ids(entry_data)]))
-    try:
-        for entity_id in entity_ids:
-            state = hass.states.get(entity_id)
-            if entity_id in tariffs:
+    for entity_id in entity_ids:
+        state = hass.states.get(entity_id)
+        if entity_id in tariffs:
+            try:
                 fingerprint = _tariff_state_fingerprint(
                     state, now=now, price_timeout=price_timeout,
                     export_options=options if entity_id == export_entity else None,
                     previous=(previous_tariff_fingerprints or {}).get(entity_id),
                     include_update_time=include_time_bucket,
                 )
-                if tariff_fingerprints is not None:
-                    tariff_fingerprints[entity_id] = fingerprint
-                states[entity_id] = fingerprint.digest
-            elif not include_time_bucket and entity_id in meter_entities:
-                # Fast power/energy telemetry is consumed by local checks and
-                # load learning. Individual readings do not supersede a model call.
-                states[entity_id] = getattr(state, "state", None) not in (None, "unknown", "unavailable")
-            else:
-                evidence = _decision_entity_inputs(state)
-                if not include_time_bucket and evidence is not None:
-                    evidence.pop("last_updated", None)
-                    if ai_material_values is not None:
-                        value = finite(evidence["state"])
-                        if value is None:
-                            ai_material_values.pop(entity_id, None)
-                        else:
-                            previous = ai_material_values.get(entity_id)
-                            threshold = float(options.get(CONF_MATERIAL_CHANGE_THRESHOLD_PERCENT, 0))
-                            if previous and abs(value - previous) * 100 < abs(previous) * threshold:
-                                value = previous
-                            evidence["state"] = ai_material_values[entity_id] = float(value)
-                states[entity_id] = evidence
-    except _IncompleteTariffFingerprint:
-        # The parser uses the complete source. A clipped tariff digest
-        # cannot establish that a retained State still has the same rows.
-        return None
+            except _IncompleteTariffFingerprint as error:
+                # A clipped fingerprint cannot justify refresh reuse.
+                if tariff_fingerprint_issues is None:
+                    return None
+                tariff_fingerprint_issues[entity_id] = {"entity_id": entity_id, **error.details}
+                continue
+            if tariff_fingerprints is not None:
+                tariff_fingerprints[entity_id] = fingerprint
+            states[entity_id] = fingerprint.digest
+        elif not include_time_bucket and entity_id in meter_entities:
+            # Fast power/energy telemetry is consumed by local checks and
+            # load learning. Individual readings do not supersede a model call.
+            states[entity_id] = getattr(state, "state", None) not in (None, "unknown", "unavailable")
+        else:
+            evidence = _decision_entity_inputs(state)
+            if not include_time_bucket and evidence is not None:
+                evidence.pop("last_updated", None)
+                if ai_material_values is not None:
+                    value = finite(evidence["state"])
+                    if value is None:
+                        ai_material_values.pop(entity_id, None)
+                    else:
+                        previous = ai_material_values.get(entity_id)
+                        threshold = float(options.get(CONF_MATERIAL_CHANGE_THRESHOLD_PERCENT, 0))
+                        if previous and abs(value - previous) * 100 < abs(previous) * threshold:
+                            value = previous
+                        evidence["state"] = ai_material_values[entity_id] = float(value)
+            states[entity_id] = evidence
     payload = {
         "interval_bucket": int(now.timestamp()) // interval_seconds if include_time_bucket else None,
         "states": states,
@@ -6242,10 +6261,12 @@ def _digest_tariff_evidence(evidence: dict[str, Any] | None, attributes: dict[st
     if evidence is None:
         return _digest_decision_inputs(None)
     budget = TariffSnapshotBudget()
-    ordered_attributes = [
-        [_bounded_material_value(key, budget=budget), _bounded_material_value(value, budget=budget)]
-        for key, value in attributes.items()
-    ]
+    ordered_attributes = []
+    for key, value in attributes.items():
+        field = tariff_fingerprint_field(key)
+        ordered_attributes.append([
+            _bounded_tariff_value(key, budget, field), _bounded_tariff_value(value, budget, field),
+        ])
     return _digest_decision_inputs({**evidence, "attributes": ordered_attributes})
 
 
@@ -7638,54 +7659,64 @@ def _material_attributes_changed(old_state: Any, new_state: Any, *, tariff: bool
 class _IncompleteTariffFingerprint(Exception):
     """The bounded fingerprint cannot represent the exact tariff evidence."""
 
+    def __init__(self, field: str, value: Any, reason: str) -> None:
+        super().__init__(reason)
+        self.details = {"field": field, "type": type(value).__name__[:64], "reason": reason}
 
-def _bounded_material_value(value: Any, *, depth: int = 0, budget: TariffSnapshotBudget | None = None) -> Any:
-    """Bound nested containers and preserve tariff alias order through JSON sorting."""
-    ordered = budget is not None
-    if budget is not None and not budget.consume(value):
-        raise _IncompleteTariffFingerprint
-    # Field depth in the tariff snapshot starts at one. This traversal starts
-    # at zero for the same fields, including the outermost attribute values.
-    if depth >= (MAX_TARIFF_FIELD_DEPTH if ordered else 6):
-        if ordered:
-            raise _IncompleteTariffFingerprint
-        return None
-    if isinstance(value, list) or (ordered and isinstance(value, tuple)):
-        if ordered and len(value) > MAX_FORECAST_SOURCE_ROWS:
-            raise _IncompleteTariffFingerprint
-        items = [
-            _bounded_material_value(item, depth=depth + 1, budget=budget)
-            for item in value[:MAX_FORECAST_SOURCE_ROWS]
-        ]
-        return [type(value).__name__, items] if ordered else items
+
+def _bounded_tariff_value(value: Any, budget: TariffSnapshotBudget, field: str, *, depth: int = 0) -> Any:
+    """Preserve native types and alias order while bounding the raw cache key."""
+    if not budget.consume(value):
+        reason = "field_count_limit" if budget.remaining < 0 else "scalar_size_limit"
+        raise _IncompleteTariffFingerprint(field, value, reason)
+    # Field depth in the tariff snapshot starts at one.
+    if depth >= MAX_TARIFF_FIELD_DEPTH:
+        raise _IncompleteTariffFingerprint(field, value, "nesting_limit")
+    if isinstance(value, (list, tuple)):
+        if len(value) > MAX_FORECAST_SOURCE_ROWS:
+            raise _IncompleteTariffFingerprint(field, value, "row_count_limit")
+        return [type(value).__name__, [
+            _bounded_tariff_value(item, budget, f"{field}[{index}]", depth=depth + 1)
+            for index, item in enumerate(value)
+        ]]
     if isinstance(value, dict):
-        if ordered:
-            fields = list(islice(tariff_mapping_items(value, nested=True), MAX_FORECAST_SOURCE_ROWS + 1))
-            if len(fields) > MAX_FORECAST_SOURCE_ROWS:
-                raise _IncompleteTariffFingerprint
-            items = [
-                [_bounded_material_value(key, depth=depth + 1, budget=budget),
-                 _bounded_material_value(item, depth=depth + 1, budget=budget)]
-                for key, item in fields
-            ]
-            return ["dict", items]
+        fields = list(islice(tariff_mapping_items(value, nested=True), MAX_FORECAST_SOURCE_ROWS + 1))
+        if len(fields) > MAX_FORECAST_SOURCE_ROWS:
+            raise _IncompleteTariffFingerprint(field, value, "row_count_limit")
+        items = []
+        for key, item in fields:
+            child = f"{field}.{tariff_fingerprint_field(key)}"
+            items.append([
+                _bounded_tariff_value(key, budget, child, depth=depth + 1),
+                _bounded_tariff_value(item, budget, child, depth=depth + 1),
+            ])
+        return ["dict", items]
+    if type(value) is datetime:
+        try:
+            return ["datetime", value.isoformat()]
+        except Exception:
+            # The timezone may fail while resolving its UTC offset.
+            raise _IncompleteTariffFingerprint(field, value, "invalid_timestamp") from None
+    if value is not None and type(value) not in (str, bool, int, float):
+        # JSON can erase subclass identity that native tariff validation requires.
+        raise _IncompleteTariffFingerprint(field, value, "unsupported_type")
+    return value
+
+
+def _bounded_material_value(value: Any, *, depth: int = 0) -> Any:
+    """Bound nested forecast attributes used for other decision inputs."""
+    if depth >= 6:
+        return None
+    if isinstance(value, list):
+        return [_bounded_material_value(item, depth=depth + 1) for item in value[:MAX_FORECAST_SOURCE_ROWS]]
+    if isinstance(value, dict):
         return {
             str(key): _bounded_material_value(item, depth=depth + 1)
             for key, item in islice(value.items(), MAX_FORECAST_SOURCE_ROWS)
         }
-    if not ordered and type(value) is int and value.bit_length() > 1024:
+    if type(value) is int and value.bit_length() > 1024:
         # Oversized numeric attributes cannot provide usable climate evidence.
         return None
-    if ordered and value is not None:
-        if type(value) is datetime:
-            try:
-                return ["datetime", value.isoformat()]
-            except Exception as error:
-                # A provider timezone can fail while resolving the UTC offset.
-                raise _IncompleteTariffFingerprint from error
-        if type(value) not in (str, bool, int, float):
-            # JSON can erase subclass identity that native tariff validation requires.
-            raise _IncompleteTariffFingerprint
     return value
 
 

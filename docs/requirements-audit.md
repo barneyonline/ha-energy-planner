@@ -914,10 +914,18 @@ use throughout; the Docker and pull-request gates enforce that result.
   snapshot and skips reuse when a provider timestamp cannot be serialized.
   `tests/test_export_limit.py` verifies that Recovery requests one AI schedule
   after an export cooldown clears with either direct or nested tariff rows and
-  only arms after validation. The nested shape also passes the live-schema
-  validator. `tests/test_export_limit.py` verifies that Next actions reports
-  disabled planning and that export preflight rejects unreadable tariff issue
-  times while still using valid native rows beside an unreadable convenience
+  only arms after validation. The nested and uncacheable convenience forecast
+  shapes also pass the live-schema validator. A raw fingerprint failure skips
+  refresh reuse and AI identifies the input using validated tariff evidence.
+  `tests/test_inputs.py` checks that mutable provider objects in tariff point,
+  row, or confidence data cannot grant AI authority.
+  Recovery rejects replies after a same-State change to a native price,
+  the units of a point price, or the export forecast's issue time. It also rejects replies when a cacheable tariff
+  changes between fingerprinting and input capture while another tariff uses
+  the fallback. Next actions reports the affected tariff entity, canonical
+  field, native type, and failure reason. `tests/test_export_limit.py` also
+  verifies that Next actions reports disabled planning and that export
+  preflight rejects unreadable tariff issue times while still using valid native rows beside an unreadable convenience
   forecast. `tests/test_ai_schedule.py` verifies distinct admission
   reasons for an unavailable fingerprint, no eligible controls, an expired
   forecast window, and a stopped scheduler.

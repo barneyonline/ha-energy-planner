@@ -1072,6 +1072,10 @@ rules:
 # and local release after reopening durable ownership. Docker smoke validates an accepted AI EV schedule.
 # tests/test_ai_comparison.py verifies projections from both sources on the same fixture.
 # tests/test_export_limit.py covers AI startup recovery after the export cooldown with both direct
-# and nested tariff rows. The accepted nested shape is also a live-schema fixture.
+# and nested tariff rows, including valid native rows beside an uncacheable convenience forecast.
+# Live-schema fixtures verify both shapes. Recovery rejects replies after native price, point unit,
+# and export issue-time changes, including mixed tariff sources during input capture. Next actions exposes bounded
+# fingerprint issue details with canonical field names, checked in tests/test_coordinator.py.
+# tests/test_inputs.py verifies the AI fallback requires independently comparable tariff values.
 # tests/test_ai_schedule.py and tests/test_export_limit.py cover the schedule admission reasons.
 # Full validation remains scripts/docker-validate.sh.

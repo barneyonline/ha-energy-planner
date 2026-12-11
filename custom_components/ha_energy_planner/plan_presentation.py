@@ -76,6 +76,7 @@ def decision_source_attrs(plan: EnergyPlan, coordinator: EnergyPlannerCoordinato
         "ai_schedule_rationale": audit.get("ai_rationale"),
         "ai_schedule_valid_until": audit.get("ai_valid_until"),
         "ai_schedule_refresh_pending": audit.get("ai_refresh_pending", False),
+        "ai_tariff_fingerprint_issues": audit.get("ai_tariff_fingerprint_issues", []),
         "ai_ev_readiness": plan.device_plans.get("ev", {}).get("ai_readiness"),
         "ai_climate_comfort": plan.device_plans.get("climate", {}).get("ai_comfort"),
     }
