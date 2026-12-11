@@ -20,7 +20,6 @@ from custom_components.ha_energy_planner import (
 from custom_components.ha_energy_planner import forecasts as forecasts_module
 from custom_components.ha_energy_planner import sensor as sensor_module
 from custom_components.ha_energy_planner.ai_advisor import _invalid_response_reason, _parse_response, _preview_summary
-from custom_components.ha_energy_planner.config_flow import _validate_config
 from custom_components.ha_energy_planner.const import DEFAULT_OPTIONS, DOMAIN
 from custom_components.ha_energy_planner.constraints import ConstraintValidator, _projected_grid_flows_kw
 from custom_components.ha_energy_planner.coordinator import (
@@ -161,7 +160,7 @@ def test_remaining_preflight_helpers() -> None:
                 "ai_task.local": "unknown",
             }
         ),
-        services=Services({("ok", "service")}),
+        services=Services({("enphase_ev", "set_export_limit")}),
         config=SimpleNamespace(components={"recorder"}),
         data={},
     )
@@ -178,12 +177,8 @@ def test_remaining_preflight_helpers() -> None:
     }
 
     assert _entity_report(hass, entry_data)["unavailable"] == ["button.ev_unavailable", "sensor.a"]
-    assert _service_report(hass, {"ai_advisor_service": "badservice"})[
-        "missing"
-    ] == ["badservice"]
-    assert _service_report(hass, {"ai_advisor_service": "missing.service"})["unavailable"] == [
-        "missing.service"
-    ]
+    assert _service_report(hass, []) == {"configured": [], "missing": [], "unavailable": []}
+    assert _service_report(hass, ["enphase_export_limit"])["unavailable"] == ["enphase_ev.disable_export_limit"]
     assert _availability_message(
         "ready",
         missing=["sensor.missing"],
@@ -501,12 +496,7 @@ def test_remaining_ai_diagnostics_replay_and_system_health() -> None:
     assert info["latest_ai_status"] == "accepted"
 
 
-def test_remaining_config_and_adapter_tail_branches(monkeypatch: pytest.MonkeyPatch) -> None:
-    hass = SimpleNamespace(states=States({"sensor.value": "1"}), services=Services())
-    assert _validate_config(hass, {"amber_import_price_entity": "sensor.value", "ai_advisor_service": "bad"})[
-        "ai_advisor_service"
-    ]
-
+def test_adapter_without_configured_automations() -> None:
     assert DaikinHVACAdapter(SimpleNamespace(states=States({}), services=Services()), {})._automation_entities() == []
 
 
@@ -691,10 +681,6 @@ def test_final_exact_remaining_branches(monkeypatch: pytest.MonkeyPatch) -> None
         is False
     )
     assert EnphaseProfileGuard(min_hold=timedelta(minutes=5), last_changed_at=None).remaining_hold(now) == timedelta(0)
-    assert _validate_config(
-        SimpleNamespace(states=States({}), services=Services()), {"ai_advisor_service": "missing.service"}
-    ) == {"ai_advisor_service": "service_not_found"}
-
     class FailingServices:
         def has_service(self, domain: str, service: str) -> bool:
             return True

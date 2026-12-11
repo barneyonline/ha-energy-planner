@@ -272,7 +272,7 @@ def test_load_forecast_coverage_sensor_exposes_score_threshold_and_bypass() -> N
         "score_source": "active_model",
         "score_evaluated_at": None,
         "active_model_score_percent": 86.4,
-        "bypass_enabled": True,
+        "bypass_enabled": False,
         "bypass_applied_to_model": True,
         "model_status": "ready",
         "quality_failures": [],
@@ -1370,9 +1370,10 @@ def test_next_actions_ai_explanation_uses_effective_entity_and_service_availabil
     assert sensor_module._ai_advice_attrs(coordinator)["availability_reason"] == "ai_task_entity_unavailable"
 
 
-def test_next_actions_ai_explanation_reuses_accepted_response_for_equivalent_new_plan() -> None:
+@pytest.mark.parametrize("same_plan", [False, True])
+def test_next_actions_ai_explanation_only_reuses_response_from_the_current_provider(same_plan: bool) -> None:
     previous = _plan()
-    current = replace(previous, plan_id="plan-2")
+    current = previous if same_plan else replace(previous, plan_id="plan-2")
     coordinator = _coordinator(
         current,
         entry_data={"ai_task_entity": "ai_task.provider"},
@@ -1382,6 +1383,7 @@ def test_next_actions_ai_explanation_reuses_accepted_response_for_equivalent_new
                     "created_at": "2026-06-27T00:00:00+00:00",
                     "plan_id": previous.plan_id,
                     "plan_fingerprint": _material_plan_fingerprint(previous),
+                    "ai_task_entity": "ai_task.provider",
                     "status": "accepted",
                     "accepted": {"outcome": "no_action_needed", "summary": "Still applicable."},
                 }
@@ -1393,8 +1395,11 @@ def test_next_actions_ai_explanation_reuses_accepted_response_for_equivalent_new
 
     assert attrs["plan_id"] == "plan-1"
     assert "current_plan_id" not in attrs
-    assert attrs["reused_for_current_plan"] is True
+    assert attrs.get("reused_for_current_plan", False) is not same_plan
     assert attrs["summary"] == "Still applicable."
+
+    coordinator.entry_data["ai_task_entity"] = "ai_task.replacement"
+    assert "summary" not in sensor_module._ai_advice_attrs(coordinator)
 
 
 def test_next_actions_ai_explanation_keeps_rejection_visible_for_equivalent_new_plan() -> None:

@@ -38,6 +38,7 @@ from .const import (
     DEFAULT_OPTIONS,
     HVAC_DRY_ZONE_TARGETS_ABSENT,
 )
+from .enphase_profiles import enphase_profile_roles_valid, native_profile_options, profile_name
 from .ev_policy import power_capability
 from .models import ActionAsset
 from .planner_values import finite_float
@@ -294,7 +295,7 @@ class CapabilityDiscovery:
         service = self.entry_data.get(CONF_ENPHASE_PROFILE_CONTROL_SERVICE) or _profile_control_service(
             profile
         )
-        ai_profile = self.entry_data.get(CONF_ENPHASE_AI_PROFILE)
+        ai_profile = profile_name(self.entry_data, CONF_ENPHASE_AI_PROFILE, "")
         self_consumption_profile = self.entry_data.get(CONF_ENPHASE_SELF_CONSUMPTION_PROFILE)
         full_backup_profile = self.entry_data.get(CONF_ENPHASE_FULL_BACKUP_PROFILE)
         if not profile:
@@ -305,6 +306,11 @@ class CapabilityDiscovery:
         issues.extend(service_evidence.issues)
         if not ai_profile:
             issues.append("enphase_ai_profile_not_configured")
+        live = available_state(self.hass, profile)
+        offered = native_profile_options(live, profile)
+        if (not enphase_profile_roles_valid(self.entry_data, offered.names)
+                or live is not None and not offered.permits(live.state)):
+            issues.append("enphase_profile_roles_invalid")
         return CapabilityEvidence(
             not issues,
             issues,

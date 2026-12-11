@@ -42,6 +42,17 @@ def quantile(values: list[float], fraction: float) -> float:
     return ordered[min(max(ceil(len(ordered) * fraction) - 1, 0), len(ordered) - 1)] if ordered else 0.0
 
 
+def rebind_climate_timing_identity(state: dict[str, Any], identity: str, legacy: str) -> dict[str, Any]:
+    """Carry observations forward when only the timing part of the identity changed."""
+    if state.get("identity") != legacy or identity == legacy:
+        return state
+    updated = {**state, "identity": identity}
+    model = state.get("model")
+    if isinstance(model, dict) and model.get("identity") == legacy:
+        updated["model"] = {**model, "identity": identity}
+    return updated
+
+
 def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) -> dict[str, Any]:
     """Collect five-minute measurements, explicitly marking intervention washout."""
     identity = context.climate_inputs.get("identity")

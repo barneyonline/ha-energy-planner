@@ -65,7 +65,7 @@ Missed-preconditioning diagnostics reconcile a changed tariff tail with confirme
 
 Independent room completion is available for explicitly paired switch zones with fresh room sensors, confirmed actuator states and installer-verified minimum-airflow combinations. A completed room pauses while remaining rooms prepare; reopening requires a 0.3°C temperature margin and ten minutes paused. The shared head stops with an airflow path retained when preparation completes. Unsupported installations keep the existing shared-unit handoff. See [zone topology and airflow requirements](climate-decisions.md#independent-zone-completion) before enabling this optional control.
 
-Configure → **Cooling equipment compensation** optionally offsets each physical zone's cooling equipment setpoint by −2 to 0°C, default 0. For a 21°C room goal, Main −2 commands Main equipment and the shared head to 19°C while Bedrooms 0 remains at 21°C. Room completion still uses 21°C; heating and household comfort helpers are unchanged. Paired aliases update together. Independent airflow proof and fresh room feedback remain required, and incompatible live mode, range or step feedback blocks control. This compensation is a configurable trial, not a guarantee of room temperature or savings. See [equipment compensation](climate-decisions.md#cooling-equipment-compensation). Calendar preparation titles retain the room goal; action descriptions state the shared equipment target separately. Cooling target limits are checked after the requested mode is confirmed.
+Configure → **Climate rooms and airflow** optionally offsets each physical zone's cooling equipment setpoint by −2 to 0°C, default 0. For a 21°C room goal, Main −2 commands Main equipment and the shared head to 19°C while Bedrooms 0 remains at 21°C. Room completion still uses 21°C; heating and household comfort helpers are unchanged. Each paired room has one offset. Independent airflow proof and fresh room feedback remain required, and incompatible live mode, range or step feedback blocks control. This compensation is a configurable trial, not a guarantee of room temperature or savings. See [equipment compensation](climate-decisions.md#cooling-equipment-compensation). Calendar preparation titles retain the room goal; action descriptions state the shared equipment target separately. Cooling target limits are checked after the requested mode is confirmed.
 
 ## HVAC cycle and rest intervals
 
@@ -110,7 +110,13 @@ Coverage thresholds retain exact elapsed durations when tariff timestamps differ
 
 Energy Planner is configured through the UI; a `ha_energy_planner:` entry in `configuration.yaml` is unsupported.
 
-The EV import price limit toggle reveals the maximum import price and price policy. Selecting **Departure priority** also reveals the emergency price and budget. The low-price charging threshold appears when low-price charging is enabled. Hidden settings retain their saved values and restore them when shown again.
+Leave **Maximum import price** or **Opportunistic charging price threshold** blank to disable that rule. Zero is a valid price. A maximum price reveals the price policy. **Departure priority** also reveals the emergency price and budget. Hidden departure settings retain their saved values.
+
+**Planner settings** contains the energy and equipment mappings and everyday planning preferences. Select up to two PV forecast sources in order, with **Forecast Today** first and **Forecast Tomorrow** second for Solcast. **Dedicated vehicle** holds the SOC, target SOC and ready-by time for a dedicated charger. Shared chargers use their tracked vehicle profiles. **Set EV ready by** saves the new time in the selected vehicle profile or in the dedicated charger settings. If a dedicated charger has a legacy ready-by helper, Planner also attempts to update that helper and continues to read the deadline from it.
+
+When mapping an Enphase profile selector, Planner reads the offered profiles. Confirm each role when a label is ambiguous. **Advanced settings** can adjust profile roles on an existing mapping. Export Limit uses its own mapping and preflight.
+
+**Advanced settings** contains device action budgets and applicable equipment overrides. Existing non-default tuning for planner timing, freshness, confidence, and cost thresholds carries forward and remains editable. **Automatic control** runs preflight and arms eligible equipment. A planner that previously used the safety bypass returns to Review on upgrade. The Mode and Recovery sensors show remaining blockers and outstanding restoration.
 
 ## Compatibility
 
@@ -121,3 +127,9 @@ The EV import price limit toggle reveals the maximum import price and price poli
 - Export Limit accepts Amber's declared 30-minute intervals with first-second starts as contiguous half-hour windows. Other malformed intervals, gaps and overlaps still block control.
 - The load model needs at least three qualifying history days and must pass validation before forecast-dependent commands are allowed.
 - No third-party Python dependencies or separate vendor credentials are required. A configured AI provider may run remotely.
+
+
+A new amp-based EV limit requires confirmation of the conservative upper voltage
+and number of charging phases before the mapping can be saved. Use the verified
+vehicle charging limit in the vehicle editor when the vehicle always draws less
+than the shared charger's rating.

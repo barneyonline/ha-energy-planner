@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from .const import (
+    CONF_AI_ADVISOR_SERVICE,
+    CONF_BYPASS_SAFETY_GATES,
     CONF_EV_CHARGER,
     CONF_EV_CHARGER_START,
     CONF_EV_CHARGER_STOP,
@@ -15,12 +17,16 @@ from .const import (
     CONF_EV_SMART_CHARGING_STOP,
     CONF_EV_SMART_CHARGING_TARGET_SOC,
     CONF_EV_SOC,
+    DEFAULT_OPTIONS,
 )
 from .type_defs import EnergyPlannerConfigEntry
 from .vehicles import VEHICLE, VEHICLES
 
+DEDICATED_EV_MAPPING_KEYS = frozenset({CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC, CONF_EV_SMART_CHARGING_READY_BY})
+
 _RETIRED_CONFIG_KEYS = frozenset(
     {
+        CONF_AI_ADVISOR_SERVICE,
         "haeo_config_entry_id",
         "haeo_entry_id",
         "haeo_optimize_service",
@@ -35,6 +41,13 @@ _RETIRED_CONFIG_KEYS = frozenset(
 def remove_retired_config_keys(data: Mapping[str, Any]) -> dict[str, Any]:
     """Return config data without retired integration or control mappings."""
     return {key: value for key, value in data.items() if key not in _RETIRED_CONFIG_KEYS}
+
+
+def merged_entry_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply current defaults without retaining the retired safety override."""
+    merged = {**DEFAULT_OPTIONS, **options}
+    merged.pop(CONF_BYPASS_SAFETY_GATES, None)
+    return merged
 
 
 def combined_entry_data(entry: EnergyPlannerConfigEntry) -> dict[str, Any]:
@@ -52,7 +65,7 @@ def combined_entry_data(entry: EnergyPlannerConfigEntry) -> dict[str, Any]:
             data.update(remove_retired_config_keys(subentry_data))
     if data.get("ev_vehicle_mode") or VEHICLES in data:
         data.setdefault(VEHICLES, [])
-        for key in (CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC, CONF_EV_SMART_CHARGING_READY_BY):
+        for key in DEDICATED_EV_MAPPING_KEYS:
             data.pop(key, None)
     # Read legacy EV Smart Charging control keys as direct charger controls.
     # This keeps existing entries safe until the EV subentry is reconfigured.

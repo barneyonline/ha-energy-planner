@@ -195,7 +195,6 @@ def test_training_failure_is_bounded_and_request_models_are_detached(monkeypatch
         base = request()
         assert replace(base, charge_rate_kw=11).identity != base.identity
         assert replace(base, timezone="Australia/Melbourne").identity != base.identity
-        assert replace(base, bypass_safety_gates=True).identity != base.identity
     asyncio.run(run())
 
 

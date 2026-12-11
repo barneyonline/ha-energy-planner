@@ -107,7 +107,6 @@ def _armed_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
     )
     evidence_matches = evidence.production["dry_run_evidence_fingerprint_matches"]
     evidence_complete = evidence.production["dry_run_evidence_complete"]
-    safety_bypassed = evidence.safety_gates_bypassed
     planner_enabled = strict_bool(
         evidence.options.get(CONF_PLANNER_ENABLED),
         default=False,
@@ -124,15 +123,15 @@ def _armed_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
         reason = "planner_disabled"
     elif not production.armed:
         reason = "safety_gate_not_armed"
-    elif not safety_bypassed and not evidence_matches:
+    elif not evidence_matches:
         reason = "production_evidence_contract_changed"
-    elif not safety_bypassed and not evidence_complete:
+    elif not evidence_complete:
         reason = "production_dry_run_evidence_incomplete"
-    elif not safety_bypassed and current_plan_reason is not None:
+    elif current_plan_reason is not None:
         reason = current_plan_reason
-    elif not safety_bypassed and not available_control_areas:
+    elif not available_control_areas:
         reason = "no_ready_control_area"
-    elif not safety_bypassed and not confidence_eligible_areas:
+    elif not confidence_eligible_areas:
         reason = "no_confidence_eligible_control_area"
     else:
         reason = "armed"
@@ -164,7 +163,7 @@ def _armed_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
         "dry_run_cycles_required": DRY_RUN_READY_CYCLES_REQUIRED,
         "dry_run_evidence_complete": evidence_complete,
         "dry_run_evidence_matches_configuration": evidence_matches,
-        "safety_gates_bypassed": safety_bypassed,
+        "safety_gates_bypassed": False,
         "startup_auto_recovery_status": startup_recovery.get("status", "inactive"),
         "startup_auto_recovery_successful_runs": startup_recovery.get("successful_runs", 0),
         "startup_auto_recovery_required_runs": startup_recovery.get(

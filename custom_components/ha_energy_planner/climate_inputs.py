@@ -30,6 +30,8 @@ from .const import (
     CONF_PLANNING_HORIZON_HOURS,
     CONF_PLANNING_INTERVAL_MINUTES,
     CONF_WEATHER,
+    DEFAULT_OPTIONS,
+    DETERMINISTIC_HVAC_TIMING_OPTIONS,
     STATE_UNKNOWN_VALUES,
 )
 from .forecasts import tariff_source_intervals
@@ -74,7 +76,9 @@ def instant(value: Any) -> datetime | None:
     return result.astimezone(UTC) if result.tzinfo is not None else None
 
 
-def climate_identity(data: dict[str, Any], options: dict[str, Any]) -> str:
+def climate_identity(
+    data: dict[str, Any], options: dict[str, Any], *, include_deterministic_timing: bool = False,
+) -> str:
     """Invalidate learning on changes to sources, control and comfort policy."""
     keys = {
         CONF_DAIKIN_CLIMATE,
@@ -90,8 +94,11 @@ def climate_identity(data: dict[str, Any], options: dict[str, Any]) -> str:
         for key, value in data.items()
         if key != CONF_HVAC_POWER_SOURCE_TYPE and (key in keys or key.startswith("hvac_") or key.startswith("weather"))
     }
+    timing_defaults = {} if include_deterministic_timing else {
+        key: DEFAULT_OPTIONS[key] for key in DETERMINISTIC_HVAC_TIMING_OPTIONS
+    }
     payload["options"] = {
-        key: value
+        key: timing_defaults.get(key, value)
         for key, value in options.items()
         if key.startswith("hvac_")
         or key.startswith("occupied_temperature")
@@ -104,7 +111,8 @@ def validate_climate_config(data: dict[str, Any]) -> dict[str, str]:
     """Validate structured optional mappings before they reach a model."""
     errors: dict[str, str] = {}
     from .zone_control import CONFIG_KEY, topology
-    if data.get(CONFIG_KEY) and not topology(data)["supported"]:
+    configured_topology = topology(data, include_disabled=True)
+    if data.get(CONFIG_KEY) and not configured_topology["supported"]:
         errors[CONFIG_KEY] = "invalid_climate_configuration"
     if data.get(CONF_HVAC_POWER_SOURCE_TYPE, "auto") not in {"auto", "measured", "estimated"}:
         errors[CONF_HVAC_POWER_SOURCE_TYPE] = "invalid_climate_configuration"
@@ -168,10 +176,9 @@ def validate_climate_config(data: dict[str, Any]) -> dict[str, str]:
                     errors[CONF_HVAC_ZONE_MAPPINGS] = "invalid_climate_configuration"
         offsets = {key: row["cooling_equipment_offset_c"] for key, row in zones.items()
                    if isinstance(row, dict) and "cooling_equipment_offset_c" in row}
-        config = topology(data)
-        if any(finite(value) != 0 for value in offsets.values()) and not config.get("supported"):
+        if any(finite(value) != 0 for value in offsets.values()) and not configured_topology["supported"]:
             errors[CONF_HVAC_ZONE_MAPPINGS] = "invalid_climate_configuration"
-        for actuator, climate in config.get("pairs", {}).items():
+        for actuator, climate in configured_topology.get("pairs", {}).items():
             if actuator in offsets and climate in offsets and offsets[actuator] != offsets[climate]:
                 errors[CONF_HVAC_ZONE_MAPPINGS] = "invalid_climate_configuration"
     return errors

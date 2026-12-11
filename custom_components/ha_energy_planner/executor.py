@@ -38,7 +38,6 @@ from .const import (
     AI_END,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_SOC,
-    CONF_BYPASS_SAFETY_GATES,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_CLIMATE_MANUAL_OVERRIDE,
@@ -196,9 +195,15 @@ _RESTORE_ASSETS = frozenset({"ev", "daikin", "enphase", EXPORT_ASSET})
 _UNOWNED_ENPHASE_STARTUP_RESTORE_REASONS = frozenset(
     {
         "production_evidence_contract_changed",
+        "startup_auto_recovery",
         "startup_control_paused",
     }
 )
+_UNAVAILABLE_ENPHASE_FALLBACK_REASONS = frozenset({
+    "enphase_profile_entity_unavailable",
+    "enphase_profile_no_longer_offered",
+    "enphase_profile_roles_invalid",
+})
 _PLAN_FALLBACK_NOTIFICATION_IDS = (
     _PLAN_UNSAFE_NOTIFICATION_ID,
     _GRID_LIMIT_NOTIFICATION_ID,
@@ -2817,7 +2822,7 @@ class Executor:
                         "not_configured" not in enphase_result.reason
                         and not (
                             reason in _UNOWNED_ENPHASE_STARTUP_RESTORE_REASONS
-                            and enphase_result.reason == "enphase_profile_entity_unavailable"
+                            and enphase_result.reason in _UNAVAILABLE_ENPHASE_FALLBACK_REASONS
                         )
                     ):
                         restore_failed = True
@@ -3268,14 +3273,13 @@ class Executor:
             production = parse_production_state(self.store.data.get("production"))
             if not production.armed or not self.operator_arm_confirmed():
                 return "production_gate_not_armed"
-            if not strict_bool(self.options.get(CONF_BYPASS_SAFETY_GATES), default=False):
-                if production.dry_run_evidence_fingerprint != production_evidence_fingerprint(
-                    self.entry_data,
-                    self.options,
-                ):
-                    return "production_evidence_contract_changed"
-                if production.dry_run_ready_cycles < DRY_RUN_READY_CYCLES_REQUIRED:
-                    return "production_dry_run_evidence_incomplete"
+            if production.dry_run_evidence_fingerprint != production_evidence_fingerprint(
+                self.entry_data,
+                self.options,
+            ):
+                return "production_evidence_contract_changed"
+            if production.dry_run_ready_cycles < DRY_RUN_READY_CYCLES_REQUIRED:
+                return "production_dry_run_evidence_incomplete"
             device_reason = _device_control_disabled_reason(action.asset, self.options)
             if device_reason is not None:
                 return device_reason

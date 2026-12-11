@@ -14,7 +14,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 from homeassistant.util.file import WriteError
 from homeassistant.util.json import SerializationError
-from test_enphase_adapter import _action, _entry_data
+from test_enphase_adapter import PROFILE_OPTIONS, _action, _entry_data
 
 from custom_components.ha_energy_planner import async_remove_entry
 from custom_components.ha_energy_planner.enphase_adapter import EnphaseProfileAdapter
@@ -32,10 +32,10 @@ def test_real_write_failure_blocks_dispatch_and_retries(tmp_path: Path, failure)
         await store.async_save_ownership({"enphase_profile": "AI Optimisation"})
         original = Path(store._store.path).read_bytes()
         calls = []
-        hass.states.async_set("select.enphase_profile", "AI Optimisation")
+        hass.states.async_set("select.enphase_profile", "AI Optimisation", {"options": PROFILE_OPTIONS})
         async def select(call):
             calls.append(call)
-            hass.states.async_set(call.data["entity_id"], call.data["option"])
+            hass.states.async_set(call.data["entity_id"], call.data["option"], {"options": PROFILE_OPTIONS})
         hass.services.async_register("select", "select_option", select)
         async def fail(self, data):
             raise failure("synthetic write failure")
@@ -82,9 +82,9 @@ def test_existing_enphase_restore_can_dispatch_when_storage_is_unwritable(tmp_pa
         hass = HomeAssistant(str(tmp_path))
         store = PlannerStore(hass, "runtime")
         await store.async_save_ownership({"enphase_profile": "AI Optimisation"})
-        hass.states.async_set("select.enphase_profile", "Full Backup")
+        hass.states.async_set("select.enphase_profile", "Full Backup", {"options": PROFILE_OPTIONS})
         async def select(call):
-            hass.states.async_set(call.data["entity_id"], call.data["option"])
+            hass.states.async_set(call.data["entity_id"], call.data["option"], {"options": PROFILE_OPTIONS})
         hass.services.async_register("select", "select_option", select)
         async def fail(self, data):
             raise WriteError("synthetic write failure")

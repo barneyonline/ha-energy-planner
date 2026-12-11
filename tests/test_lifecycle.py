@@ -147,7 +147,7 @@ def test_migration_upgrades_legacy_fallback_once(grace, minor, expected):
     assert asyncio.run(async_migrate_entry(FakeHass(manager), entry)) is True
     changes = manager.updated_entries[-1][1]
     assert changes["options"][CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES] == expected
-    assert changes["minor_version"] == 2
+    assert changes["minor_version"] == 3
 
 
 def test_config_entry_migration_uses_only_measured_legacy_load() -> None:

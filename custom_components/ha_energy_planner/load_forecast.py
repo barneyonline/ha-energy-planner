@@ -87,7 +87,6 @@ def build_load_forecast_model(
     ev_charging_states: list[Any] | None = None,
     hvac_power_states: list[Any] | None = None,
     hvac_power_unit: str = "",
-    bypass_conservative_bound_gate: bool = False,
 ) -> dict[str, Any]:
     """Build a compact deterministic model from Recorder state changes."""
     now_utc = _as_utc(now)
@@ -110,7 +109,6 @@ def build_load_forecast_model(
         history_start=effective_start or start,
         ev_intervals_excluded=ev_excluded,
         hvac_power_subtracted=hvac_subtracted,
-        bypass_conservative_bound_gate=bypass_conservative_bound_gate,
     )
 
 
@@ -158,7 +156,6 @@ def build_load_forecast_model_from_buckets(
     history_start: datetime,
     ev_intervals_excluded: bool = False,
     hvac_power_subtracted: bool = False,
-    bypass_conservative_bound_gate: bool = False,
 ) -> dict[str, Any]:
     """Build a compact model from already-cleaned 15-minute history buckets."""
     now_utc = _as_utc(now)
@@ -192,7 +189,6 @@ def build_load_forecast_model_from_buckets(
         history_coverage=history_coverage,
         validation=validation,
         profiles=profiles,
-        bypass_conservative_bound_gate=bypass_conservative_bound_gate,
     )
     insufficient_history = any(
         failure in {"insufficient_training_days", "insufficient_history_coverage", "insufficient_holdout_samples"}
@@ -207,7 +203,7 @@ def build_load_forecast_model_from_buckets(
         "status": status,
         "quality_ready": status == "ready",
         "quality_failures": quality_failures,
-        "safety_gates_bypassed": bypass_conservative_bound_gate,
+        "safety_gates_bypassed": False,
         "source_entity_id": source_entity_id,
         "trained_at": now_utc.isoformat(),
         "last_attempt_at": now_utc.isoformat(),
@@ -335,24 +331,30 @@ def load_forecast_model_status(model: dict[str, Any], *, now: datetime) -> tuple
     return "stale", age_hours
 
 
+def current_load_model_contract(model: dict[str, Any]) -> bool:
+    """Recognize current models trained under the normal holdout coverage gate."""
+    return (
+        model.get("model_version") == MODEL_VERSION
+        and model.get("contract_version") == FORECAST_CONTRACT_VERSION
+        and model.get("safety_gates_bypassed") is False
+    )
+
+
 def training_due(
     model: dict[str, Any] | None,
     *,
     now: datetime,
     source_entity_id: str,
     timezone: str | None = None,
-    bypass_conservative_bound_gate: bool = False,
 ) -> bool:
     """Return whether a new Recorder training pass is due."""
     if not isinstance(model, dict):
         return True
     now_utc = _as_utc(now)
     if (
-        model.get("model_version") != MODEL_VERSION
-        or model.get("contract_version") != FORECAST_CONTRACT_VERSION
+        not current_load_model_contract(model)
         or model.get("source_entity_id") != source_entity_id
         or (timezone is not None and model.get("timezone") != timezone)
-        or model.get("safety_gates_bypassed") is not bypass_conservative_bound_gate
     ):
         return True
     attempted_source = model.get("last_attempt_source_entity_id")
@@ -654,7 +656,6 @@ def _quality_failures(
     history_coverage: float,
     validation: dict[str, Any],
     profiles: dict[str, Any],
-    bypass_conservative_bound_gate: bool = False,
 ) -> list[str]:
     failures: list[str] = []
     if training_days < MIN_COMPLETE_DAYS:
@@ -669,11 +670,7 @@ def _quality_failures(
         if mae > float(baseline_mae) * MAX_BASELINE_MAE_RATIO:
             failures.append("forecast_accuracy_below_persistence_gate")
     coverage = validation.get("upper_coverage")
-    if (
-        not bypass_conservative_bound_gate
-        and isinstance(coverage, int | float)
-        and coverage < MIN_UPPER_COVERAGE
-    ):
+    if isinstance(coverage, int | float) and coverage < MIN_UPPER_COVERAGE:
         failures.append("conservative_bound_coverage_below_gate")
     if any(not _profile_is_forecastable(profile) for profile in profiles.values()):
         failures.append("forecast_profile_unavailable")
@@ -700,9 +697,7 @@ def _validated_model(
 ) -> dict[str, Any] | None:
     if not isinstance(model, dict):
         return None
-    if model.get("model_version") != MODEL_VERSION or model.get("contract_version") != FORECAST_CONTRACT_VERSION:
-        return None
-    if not isinstance(model.get("safety_gates_bypassed"), bool):
+    if not current_load_model_contract(model):
         return None
     if (
         model.get("source_entity_id") != source_entity_id
@@ -766,7 +761,6 @@ def _validated_model(
             ),
             validation=validation if isinstance(validation, dict) else {},
             profiles=model["profiles"],
-            bypass_conservative_bound_gate=model["safety_gates_bypassed"],
         )
     ):
         return None

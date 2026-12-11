@@ -22,7 +22,13 @@ HYSTERESIS_C = 0.3
 PAUSE_MINUTES = 10
 
 
-def topology(data: dict[str, Any]) -> dict[str, Any]:
+def independent_control_enabled(data: dict[str, Any]) -> bool:
+    """Treat existing verified topology as enabled unless suspended explicitly."""
+    config = data.get(CONFIG_KEY)
+    return isinstance(config, dict) and bool(config) and config.get("enabled", True) is True
+
+
+def topology(data: dict[str, Any], *, include_disabled: bool = False) -> dict[str, Any]:
     """Validate explicit one-to-one pairs, without sensor or prefix inference."""
     config = data.get(CONFIG_KEY)
     if not config:
@@ -30,8 +36,12 @@ def topology(data: dict[str, Any]) -> dict[str, Any]:
     configured = data.get("climate_zone_entities", [])
     if isinstance(configured, str):
         configured = [entity.strip() for entity in configured.split(",") if entity.strip()]
-    if not isinstance(config, dict) or set(config) != {"pairs", "safe_open_sets"}:
+    required = {"pairs", "safe_open_sets"}
+    if (not isinstance(config, dict) or not required <= config.keys() or config.keys() - (required | {"enabled"})
+            or not isinstance(config.get("enabled", True), bool)):
         return {"supported": False, "reason": "invalid_zone_topology"}
+    if not include_disabled and not independent_control_enabled(data):
+        return {"supported": False, "reason": "independent_control_disabled"}
     pairs, safe = config["pairs"], config["safe_open_sets"]
     if (not isinstance(pairs, dict) or not 2 <= len(pairs) <= 8
             or any(not isinstance(a, str) or not a.startswith("switch.")

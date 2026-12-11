@@ -59,6 +59,7 @@ from custom_components.ha_energy_planner.const import (
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_PROFILE,
+    CONF_ENPHASE_SELF_CONSUMPTION_PROFILE,
     CONF_EV_CONTROL_ENABLED,
     CONF_EV_MAX_IMPORT_PRICE,
     CONF_EV_PRICE_LIMIT_ENABLED,
@@ -1328,8 +1329,12 @@ def test_enphase_ai_window_persists_until_profile_restoration_is_confirmed(tmp_p
         await store.async_load()
         entity = "select.enphase_profile"
         baseline, requested = "AI Optimisation", "Self Consumption"
-        hass.states.async_set(entity, baseline, {"options": [baseline, requested]})
-        entry_data = {CONF_ENPHASE_PROFILE: entity, CONF_ENPHASE_AI_PROFILE: baseline}
+        profile_options = [baseline, requested, "Full Backup"]
+        hass.states.async_set(entity, baseline, {"options": profile_options})
+        entry_data = {
+            CONF_ENPHASE_PROFILE: entity, CONF_ENPHASE_AI_PROFILE: baseline,
+            CONF_ENPHASE_SELF_CONSUMPTION_PROFILE: requested,
+        }
         options = {**_OPTIONS, CONF_DRY_RUN: False, CONF_ENPHASE_CONTROL_ENABLED: True}
         executor = Executor(store, hass=hass, entry_data=entry_data, options=options)
         await store.async_save_production({
@@ -1349,7 +1354,7 @@ def test_enphase_ai_window_persists_until_profile_restoration_is_confirmed(tmp_p
                 ownership_at_dispatch.append(persisted.data["ownership"])
             if profile == baseline and dispatch == "uncertain" and now[0] < end:
                 raise RuntimeError("compensation failed before applying")
-            hass.states.async_set(entity, profile, {"options": [baseline, requested]}, context=call.context)
+            hass.states.async_set(entity, profile, {"options": profile_options}, context=call.context)
             if profile == requested and dispatch != "confirmed":
                 raise RuntimeError("write failed after applying")
 

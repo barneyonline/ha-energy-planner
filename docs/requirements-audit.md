@@ -204,7 +204,7 @@ use throughout; the Docker and pull-request gates enforce that result.
 - EV battery economics prepares forecast validation, terminal value and slot inputs once per synchronous search. Each candidate resumes from the baseline stored energy and running cost at its first changed slot. Self-consumption and backup reference cases verify the rows visited and cover partial or elapsed slots, reserve, negative prices, solar and HVAC. The full-horizon search has a five-second performance gate (`tests/test_ev_optimization.py`).
 - The EV search prepares slot prices, solar surplus, carbon intensity and learned charge bands before evaluating candidates. Capacity increases still invalidate in-flight decisions immediately. One worker persists the latest reservation independently of the coalesced planner refresh and drains observations already accepted when unload begins and retries a failed reservation write at handoff. Tariff digest reuse requires matching detached tariff content and freshness evidence. Payloads that cannot be cached keep the bounded digest check. Plan staging references unchanged replay and dry-run history by canonical index, preserving the previous accepted plan on an interrupted save. Regressions cover these paths in `tests/test_ev_optimization.py`, `tests/test_coordinator.py`, and `tests/test_storage.py`. `tests/test_control_runtime.py` reopens the real Store while a Core refresh remains blocked and after shutdown begins. It also verifies a single persistence worker across cancelled unload.
 - Recovery tests preserve operator disarm during interrupted writes and retry startup restoration when devices still under planner ownership report readiness. A delayed native cap readback can complete restoration without repeating the write. Ownership, capacity, premium exposure and the allocation deadline remain live while a release is being saved. Manual stops, scheduled stops and recovery compare meter and control timestamps before releasing ownership. Setup and unload retain evidence from the original native charger, including a positive reading followed by unavailability. Below-reservation draw timestamps use the coalesced Store worker without requesting a replan. Confirmed stop evidence can settle premium exposure while cap restoration is pending. If delayed activity falls inside an interval omitted from bounded stop history, settlement uses a later retained stop. The Recovery sensor reports a terminal save failure (`tests/test_control_runtime.py`, `tests/test_ev_runtime.py`, `tests/test_storage.py`, and `tests/test_recovery_presentation.py`).
-- Device service calls reject unavailable targets before dispatch, including during compensation; pending restoration is retained for retry. An Enphase pre-dispatch rejection consumes no command attempt and restores prior ownership without sending compensation. Never-pressed buttons remain usable, and expired manual-helper cleanup waits silently for availability (`tests/test_adapter_helpers.py`, `tests/test_ev_adapter.py`, `tests/test_enphase_adapter.py`, `tests/test_coordinator.py`).
+- Device service calls reject unavailable targets before dispatch, including during compensation; pending restoration is retained for retry. An Enphase pre-dispatch rejection consumes no command attempt and restores prior ownership without sending compensation. If startup recovery is waiting for the saved Enphase profile, it retries when the profile option returns. Never-pressed buttons remain usable, and expired manual-helper cleanup waits silently for availability (`tests/test_adapter_helpers.py`, `tests/test_control_runtime.py`, `tests/test_ev_adapter.py`, `tests/test_enphase_adapter.py`, `tests/test_coordinator.py`).
 - Weather service calls wait until the configured entity is present and available; unknown current weather conditions still allow fetching forecasts; unavailable entities use only freshness-bounded cached forecasts and recover on the next fetch (`tests/test_coordinator.py`).
 - Startup input warnings have a bounded 30-minute grace without bypassing input safety. Persistent outages warn after the deadline and preserve their original duration; new or repeated outages warn immediately even while other inputs are starting (`tests/test_coordinator.py`).
 - Zone restoration retains incompatible targets without repeated device or scheduler-guard commands, releases other eligible states, and retries the original target after recovery, and accepts an already-observed baseline despite changed command bounds (`tests/test_hvac_adapter.py`). Plan health exposes unresolved durable HVAC restoration as degraded independently of input quality and handles legacy non-mapping HVAC ownership (`tests/test_sensor.py`).
@@ -237,9 +237,8 @@ use throughout; the Docker and pull-request gates enforce that result.
   These supplement the existing constraint-only supplied-plan replay fixtures.
 - Custom integration scaffold, config flow, options flow, entities, services,
   diagnostics, and versioned Home Assistant `Store` persistence are present.
-  EV price settings use native `data_entry_flow.Required` visibility markers.
-  The import and low-price toggles control their own fields. Emergency price
-  and budget also require Departure priority. Hidden values are retained
+  EV price limits use optional values. Clearing a limit disables it. Emergency
+  price and budget require Departure priority. Hidden values are retained
   through the options merge.
   `tests/test_config_flow.py` covers section-local conditions, omitted values,
   repeated disable/enable edits, and native serialization and validation.
@@ -571,9 +570,9 @@ use throughout; the Docker and pull-request gates enforce that result.
   profile IDs and removes stale vehicle devices after profile removal. Repeated
   migration and setup retain device IDs and user names
   (`tests/test_device_registry_runtime.py`, `tests/test_vehicles.py`).
-- **Configure** offers Planner settings and Add/Edit/Remove vehicle actions.
-  Planner settings retains the central form with collapsible input and policy
-  sections. No config-subentry flows are exposed. Existing legacy input mappings
+- **Configure** offers Planner settings, Advanced settings, Climate rooms and
+  airflow, and the applicable vehicle editors. Settings use collapsible input
+  and policy sections. Existing legacy input mappings
   and vehicle profiles migrate to main-entry data during setup. Ready-by-only
   updates still replan without a configuration reload or control handoff. Options
   saves also migrate pending subentries when the integration is disabled, so
@@ -874,7 +873,7 @@ use throughout; the Docker and pull-request gates enforce that result.
 - Discovery records non-commanding capability evidence for EV, Daikin,
   Enphase, and the local AI service before active control is allowed.
 - AI explanation and troubleshooting is on-demand, minimized, structured, and
-  whitelisted. Automatic background calls and the AI Enabled entity are removed.
+  whitelisted. Explain calls its provider when requested. The AI Enabled entity was removed.
   The primary **Explain** button accepts only **No action
   needed** or one complete action anchored to a current planner issue/rejection
   target, including the affected configured entity or setting, problem, exact
@@ -893,8 +892,9 @@ use throughout; the Docker and pull-request gates enforce that result.
   exercises a response-capable local AI advisor service through Home Assistant
   Core, waits for Explain's background task before replanning, and verifies
   accepted bounded advice and forecast metadata in Store after shutdown.
-- The opt-in AI decision source uses a separately selected AI Task entity and a
-  bounded schedule contract. `ai_schedule.py` builds the allowlisted input and
+- The opt-in AI decision source uses a bounded schedule contract. It uses the Explain
+  AI Task provider by default and accepts a separate scheduled provider.
+  `ai_schedule.py` builds the allowlisted input and
   validates the structured reply. `ai_projection.py` independently projects
   explicit actions through the same weather, device, and grid evidence used for
   local control. `ai_runtime.py` schedules single requests and tracks decision
@@ -1116,14 +1116,15 @@ use throughout; the Docker and pull-request gates enforce that result.
   conservative 95% finite-sample upper quantile across those day scores. This
   prevents correlated 15-minute samples from overstating independent evidence
   while preserving the separate 90% leakage-free holdout coverage gate.
-- The default-off `bypass_safety_gates` option explicitly waives that coverage
-  failure, all production preflight checks, and dry-run evidence/fingerprint
-  checks. Automatic control still must be selected and armed, and runtime
-  service errors and feedback confirmation remain observable. The
+- Automatic control requires current coverage, production preflight and
+  matching dry-run evidence. Upgrades from the retired safety bypass return
+  to Review. Previously bypassed load models remain unusable until normal
+  training qualifies a replacement, including when Recorder is unavailable.
+  Runtime service errors and feedback confirmation remain observable. The
   `load_forecast_coverage_score` diagnostic sensor exposes the latest evaluated
   percentage (including a failed retraining score when the prior safe model is
   retained), its evaluation time, the active-model score,
-  required threshold, model status, and whether the combined bypass is active.
+  required threshold and model status.
   The complementary `current_load_forecast` diagnostic sensor exposes the
   expected load used for the current interval, its conservative upper bound,
   horizon coverage, correction state, model age, and source/fallback health.
@@ -1779,7 +1780,7 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 ### Shared charger vehicle profiles
 
-- Planner settings expose shared charger power and charging policies; Vehicle settings own SOC, target SOC, ready-by, effective vehicle power and bootstrap efficiency. Vehicle power is an optional override capped at shared charger power; omitted overrides follow shared power changes. Existing overrides are preserved. Initial efficiency is in a collapsed Advanced calibration section and is stored flat for compatibility. The displayed hub schema also defines permitted writes. Profile-owned fields are excluded from hub form writes as well as display, preserving hidden legacy values even after the last profile is removed (`tests/test_vehicles.py`).
+- Planner settings expose charger power and charging policies. Dedicated and shared vehicle editors own SOC, target SOC, ready-by, vehicle power and initial calibration. Vehicle power is an optional override capped at the mapped charger's rating. Omitted overrides follow the charger rating. Initial calibration is in a collapsed Advanced section and uses the existing persisted keys. The settings schema excludes profile-owned fields, preserving hidden legacy values even after the last profile is removed (`tests/test_vehicles.py`, `tests/test_config_flow.py`).
 
 - `vehicles.py`, `config_flow.py`, and `entry_data.py` provide repeatable vehicle profiles without flattening car telemetry into charger settings. `select.py` and `sensor.py` expose selection, resolved identity, and detection reasons. Required target SOC comes from a sensor only; ready-by and charging characteristics are per vehicle.
 - `coordinator.py` resolves home/port/charger evidence, listens to all vehicle entities, persists Manual selection across reloads and resets it on unplug. EV charging overrides are removed synchronously at a session boundary before the replacement vehicle’s planning context is built. Previously connected vehicle IDs are excluded from automatic reuse until port-disconnect evidence is observed, including across restart. Listener saves also persist port-only evidence changes, and queued unplug boundaries following unknown feedback reset the session. Queued saves read the current session to preserve newer selections. Ambiguous or unavailable evidence withholds EV commands while permitting unrelated household planning.
@@ -2503,3 +2504,11 @@ the revision and completing its existing CI reporting workflow.
   Full validation remains `scripts/docker-validate.sh`. See
   `docs/climate-decisions.md` for the operator policy and diagnostic semantics.
   Offline evidence is not deployment or physical-performance verification.
+
+
+## Settings and upgrade compatibility
+
+- The integration exposes everyday equipment and policy settings separately from advanced tuning. The OptionsFlow projects existing configuration into the PV, vehicle, room, priority and price editors. Tests exercise form serialization, upgrade handling and persisted edits.
+- Opportunistic EV charging and priority edits replan in place and retain unrelated ownership. Deterministic preconditioning timing changes preserve scheduled AI authority and climate learning that matches the installation's configuration. See `tests/test_coordinator.py` and `tests/test_climate_engine.py`.
+- Room changes retain saved safety limits and verified layouts. Replacing room hardware requires a newly verified layout and checks for actuator conflicts. Changing paired actuators or verified safe-open sets revalidates the physical layout. Switching room control mode refreshes HVAC policy without disarming unrelated controls. Changes to the native dedicated vehicle deadline replan in place. For a legacy helper, the effective deadline follows the helper's reported value. Charger limits remapped to amps require explicit voltage and phase confirmation. Enphase profile acquisition requires distinct configured roles. Profile writes and confirmation use the current Select options, including changes made while Planner saves the original profile. Coverage lives in `tests/test_config_flow.py`, `tests/test_conditional_ev_options_runtime.py`, `tests/test_coordinator.py`, `tests/test_discovery.py` and `tests/test_enphase_adapter.py`.
+- The charging strategy editor reads the legacy EV strategy without changing the existing safety fingerprint. Version 5.3 of the config entry retires the saved AI Task service string and safety bypass. The normal upgrade leaves device mappings, custom planner values, ownership records and automation interfaces available. Entries with the bypass enabled return to Review and require normal preflight. See `tests/test_upgrade_runtime.py` and `tests/test_conditional_ev_options_runtime.py`.

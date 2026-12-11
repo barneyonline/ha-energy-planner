@@ -371,6 +371,9 @@ class FakeStates:
         if isinstance(value, FakeState):
             return value
         attributes = {"temperature": 21.0} if entity_id.startswith("climate.") else None
+        if entity_id.startswith(("select.enphase", "input_select.enphase")):
+            attributes = {"options": ["AI Optimisation", "Self-Consumption", "Full Backup", "Savings",
+                                      "Self Consumption", "Custom Baseline"]}
         return FakeState(value, attributes)
 
 
@@ -798,13 +801,22 @@ def test_disabled_profile_control_still_restores_owned_baseline(available: bool)
 
 @pytest.mark.parametrize(
     "restore_reason",
-    ["production_evidence_contract_changed", "startup_control_paused"],
+    ["production_evidence_contract_changed", "startup_auto_recovery", "startup_control_paused"],
 )
+@pytest.mark.parametrize(("profile_options", "fallback_reason"), [
+    (None, "enphase_profile_entity_unavailable"),
+    (["Self Consumption", "AI Optimisation"], "enphase_profile_roles_invalid"),
+    (["Self Consumption", "Full Backup"], "enphase_profile_no_longer_offered"),
+])
 def test_restore_safe_state_ignores_unavailable_unowned_enphase_fallback(
     restore_reason: str,
+    profile_options: list[str] | None,
+    fallback_reason: str,
 ) -> None:
     store = FakeStore()
-    hass = FakeHass()
+    hass = FakeHass({
+        "select.enphase": FakeState("Self Consumption", {"options": profile_options}),
+    } if profile_options is not None else {})
     executor = Executor(
         store,
         hass=hass,
@@ -818,9 +830,9 @@ def test_restore_safe_state_ignores_unavailable_unowned_enphase_fallback(
     outcome = asyncio.run(executor.async_restore_safe_state(restore_reason))
 
     assert outcome.result == OutcomeResult.RESTORED
-    assert outcome.reason == f"{restore_reason}:enphase_profile_entity_unavailable"
+    assert outcome.reason == f"{restore_reason}:{fallback_reason}"
     assert store.data["ownership"] == {}
-    assert all(call[1] != "create" for call in hass.services.calls)
+    assert all(call[1] not in {"create", "select_option"} for call in hass.services.calls)
 
 
 def test_restore_safe_state_fails_for_unavailable_owned_enphase_profile() -> None:
@@ -3145,7 +3157,7 @@ def test_executor_pauses_failed_adapter_results(monkeypatch: Any) -> None:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             pass
 
-        async def async_execute(self, action: Any) -> Any:
+        async def async_execute(self, action: Any, *, owned_baseline: str | None = None) -> Any:
             return SimpleNamespace(
                 applied=False,
                 reason="enphase_failed",
@@ -3415,7 +3427,7 @@ def test_executor_control_gate_helpers_cover_pause_controls_and_daily_caps() -> 
         CONF_BYPASS_SAFETY_GATES: True,
         CONF_EV_CONTROL_ENABLED: True,
     }
-    assert executor._control_rejection_reason(action, now) is None
+    assert executor._control_rejection_reason(action, now) == "production_evidence_contract_changed"
     executor.options = {}
     store.data["production"] = {"armed": "true"}
     assert executor._control_rejection_reason(action, now) == "production_gate_not_armed"
@@ -5498,7 +5510,7 @@ def test_executor_applies_enphase_profile_and_saves_original(monkeypatch: object
         def __init__(self, hass: object, entry_data: dict[str, Any]) -> None:
             pass
 
-        async def async_execute(self, action: PlanAction) -> object:
+        async def async_execute(self, action: PlanAction, *, owned_baseline: str | None = None) -> object:
             return type(
                 "Result",
                 (),
@@ -5567,7 +5579,7 @@ def test_executor_retains_uncertain_enphase_command_until_safe_restore(monkeypat
         def __init__(self, hass: object, entry_data: dict[str, Any]) -> None:
             pass
 
-        async def async_execute(self, action: PlanAction) -> object:
+        async def async_execute(self, action: PlanAction, *, owned_baseline: str | None = None) -> object:
             return SimpleNamespace(
                 applied=False,
                 reason="enphase_profile_not_confirmed_rollback_failed",

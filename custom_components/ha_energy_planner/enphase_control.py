@@ -40,7 +40,7 @@ class EnphaseControlTransaction:
 
         self.adapter.before_dispatch = prepare
         try:
-            result = await self.adapter.async_execute(action)
+            result = await self.adapter.async_execute(action, owned_baseline=self.previous.profile)
         finally:
             self.adapter.before_dispatch = None
         ownership = dict(self.store.data.get("ownership", {}))

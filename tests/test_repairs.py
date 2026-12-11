@@ -257,8 +257,8 @@ def test_reconfigure_stale_form_and_loaded_entry(tmp_path):
             fresh.context = flow.context
             with patch.object(ConfigEntries, "async_schedule_reload") as reload:
                 result = await fresh.async_step_reconfigure({TARGET: "sensor.target"})
-                assert result["reason"] == "reconfigure_successful"
-                reload.assert_called_once_with(entry.entry_id)
+                assert result["reason"] == "use_vehicle_settings"
+                reload.assert_not_called()
             from homeassistant.config_entries import ConfigEntryDisabler
             object.__setattr__(entry, "disabled_by", ConfigEntryDisabler.USER)
             assert (await fresh.async_step_reconfigure())["reason"] == "entry_disabled"

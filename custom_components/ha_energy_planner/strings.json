@@ -26,8 +26,6 @@
       "invalid_unit": "Entity unit is not compatible with this field.",
       "observation_must_differ_from_forecast": "Select a measured power sensor, not the forecast sensor.",
       "forecast_sources_must_differ": "Select a different sensor for the second PV forecast.",
-      "invalid_service_name": "Service name must use domain.service format.",
-      "service_not_found": "Service was not found in Home Assistant.",
       "instance_name_required": "Enter a planner name.",
       "instance_name_in_use": "Choose a unique planner name.",
       "household_actuator_in_use": "This actuator is already controlled by another Energy Planner entry.",
@@ -45,12 +43,12 @@
     },
     "abort": {
       "already_configured": "Energy Planner is already configured.",
-      "reconfigure_successful": "Reconfigure Successful",
       "entry_removed": "This Energy Planner configuration was removed.",
       "already_repaired": "This configuration has already been repaired.",
       "entry_disabled": "Enable this Energy Planner configuration, then open Repairs again.",
       "repair_required": "The vehicle target was saved. Open Settings > System > Repairs to finish migrating this configuration.",
-      "unsupported_version": "This configuration was created by a newer Energy Planner version. Update Energy Planner before changing it."
+      "unsupported_version": "This configuration was created by a newer Energy Planner version. Update Energy Planner before changing it.",
+      "use_vehicle_settings": "Open the vehicle editor in Energy Planner options to change the vehicle mappings."
     }
   },
   "options": {
@@ -60,113 +58,37 @@
         "description": "Configure each area in one place. Expand only the sections you need; connected inputs and planner policy are saved together.",
         "sections": {
           "energy_inputs": {
-            "name": "Energy, battery, grid, and data",
+            "name": "Energy, grid and battery",
             "description": "Configure tariffs, forecasts, household load, battery and grid limits, and data-health thresholds.",
             "data": {
               "amber_import_price_entity": "Amber import price sensor",
               "amber_export_price_entity": "Amber export price sensor",
-              "pv_forecast_entity": "PV forecast sensor",
-              "pv_forecast_secondary_entity": "Second PV forecast sensor",
               "household_load_entity": "Household load sensor",
               "carbon_intensity_forecast_entity": "Grid carbon intensity forecast sensor",
               "pv_observed_entity": "Observed PV power sensor",
               "battery_soc_entity": "Battery SOC sensor",
               "battery_min_soc_percent": "Minimum battery SOC",
               "battery_usable_capacity_kwh": "Usable battery capacity (kWh)",
-              "battery_round_trip_efficiency_percent": "Battery round-trip efficiency (%)",
               "battery_max_charge_kw": "Battery maximum charge power (kW)",
               "battery_max_discharge_kw": "Battery maximum discharge power (kW)",
-              "ev_charge_rate_kw": "Shared charger power (kW)",
-              "ev_soc_per_kwh": "Bootstrap EV SOC gained per kWh",
-              "ev_continuous_charging": "Prefer one continuous charging session",
-              "ev_earliest_start": "Earliest charging start",
-              "ev_price_limit_enabled": "Apply maximum import price",
-              "ev_max_import_price": "Maximum import price",
-              "ev_low_price_charging_enabled": "Enable opportunistic charging",
-              "ev_low_price_threshold": "Opportunistic charging price threshold",
-              "ev_daylight_lowest_cost_charging_enabled": "Enable lowest-cost daylight charging",
-              "ev_keep_charger_on": "Keep charger enabled after target SOC",
-              "ev_confirmation_timeout_seconds": "Charging confirmation timeout",
-              "ev_confirmation_retries": "Charging confirmation retries",
               "grid_import_limit_kw": "Grid import limit",
               "grid_export_limit_kw": "Grid export limit",
-              "bypass_safety_gates": "Bypass safety gates",
-              "price_freshness_minutes": "Price freshness window",
-              "forecast_freshness_minutes": "Forecast freshness window",
-              "household_load_outage_grace_minutes": "Household-load outage grace",
-              "material_change_threshold_percent": "Material change threshold",
-              "minimum_tariff_confidence": "Minimum tariff confidence",
-              "minimum_solar_confidence": "Minimum solar confidence",
-              "minimum_load_confidence": "Minimum load confidence",
-              "minimum_climate_confidence": "Minimum climate confidence",
-              "minimum_ev_confidence": "Minimum EV confidence",
-              "minimum_enphase_confidence": "Minimum Enphase confidence",
-              "ev_charging_strategy": "Charging strategy",
-              "ev_readiness_buffer_minutes": "Readiness buffer (minutes)",
-              "ev_schedule_min_saving": "Minimum saving to change schedule",
-              "ev_schedule_min_saving_percent": "Minimum relative saving (%)",
-              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)",
-              "ev_price_policy": "Price and departure policy",
-              "ev_emergency_price": "Emergency import price ceiling",
-              "ev_emergency_budget": "Maximum extra cost per plug-in session",
-              "ev_limit_min": "Minimum nonzero charger limit",
-              "ev_limit_max": "Maximum charger limit",
-              "ev_voltage": "Conservative phase voltage (V)",
-              "ev_phases": "Charging phases",
-              "load_recovery_max_age_minutes": "Consumption recovery sample age"
+              "pv_forecast_sources": "PV forecast sources"
             },
             "data_description": {
               "amber_import_price_entity": "Sensor that exposes current and forecast grid import prices in $/kWh, AUD/kWh, or c/kWh.",
               "amber_export_price_entity": "Sensor that exposes current and forecast feed-in prices in $/kWh, AUD/kWh, or c/kWh.",
-              "pv_forecast_entity": "Primary PV forecast sensor. For Solcast, select Forecast Today, not Peak Forecast Today; Energy Planner reads its detailedForecast values.",
-              "pv_forecast_secondary_entity": "Optional continuation forecast. For Solcast, select Forecast Tomorrow; Energy Planner stitches its timezone-aware timestamped values after Forecast Today.",
               "household_load_entity": "Measured whole-home power sensor in W, kW, or MW. Energy Planner learns a local load forecast from Recorder history and excludes known EV charging and measured HVAC power where possible.",
               "carbon_intensity_forecast_entity": "Optional sensor that exposes current and forecast grid carbon intensity in gCO₂/kWh or kgCO₂/kWh.",
               "pv_observed_entity": "Optional actual PV power sensor used to validate and calibrate forecasts. This must be a measured power sensor, not the forecast sensor.",
               "battery_soc_entity": "Battery state-of-charge sensor that exposes a percentage value.",
               "battery_min_soc_percent": "Minimum home battery state of charge the planner tries to preserve.",
               "battery_usable_capacity_kwh": "Usable home battery capacity available for planning decisions.",
-              "battery_round_trip_efficiency_percent": "Estimated battery round-trip efficiency used when valuing stored solar or tariff arbitrage.",
               "battery_max_charge_kw": "Maximum battery charge power used when estimating whether surplus solar can be absorbed.",
               "battery_max_discharge_kw": "Maximum battery discharge power used when estimating whether stored energy can serve load or export.",
-              "ev_charge_rate_kw": "Power available from the shared charger. Caps each tracked vehicle’s effective charging power and reserves load for Manual or unidentified charging. Also used for legacy single-vehicle schedule projections.",
-              "ev_soc_per_kwh": "Conservative bootstrap estimate used until Recorder has enough completed charging history to learn the vehicle-specific percentage gained per kWh.",
-              "ev_continuous_charging": "Choose the best continuous window to reduce charger cycling. Disable to select individual least-cost intervals.",
-              "ev_earliest_start": "Local HH:MM time before which scheduled charging will not start, or None for no restriction.",
-              "ev_price_limit_enabled": "Exclude charging intervals above the maximum import price.",
-              "ev_max_import_price": "Highest grid import price allowed for normal scheduled charging.",
-              "ev_low_price_charging_enabled": "Start opportunistic charging when the current price is at or below the configured threshold and the EV still needs charge, even before the configured earliest charging time.",
-              "ev_low_price_threshold": "Import price that triggers immediate opportunistic charging, including outside the configured charging hours.",
-              "ev_daylight_lowest_cost_charging_enabled": "Prefer daylight when estimated costs are equal. Cheaper eligible charging before ready-by takes precedence. Readiness, price limits and minimum dwell still apply; daylight does not require solar surplus.",
-              "ev_keep_charger_on": "Keep the charger enabled after the EV reaches target SOC so vehicle preconditioning can use grid power. Enable only when the vehicle enforces its own target SOC.",
-              "ev_confirmation_timeout_seconds": "Seconds to wait for the mapped charging-state entity to confirm each start or stop command. Set to 0 for an immediate check.",
-              "ev_confirmation_retries": "Additional bounded command attempts when charging feedback does not confirm the requested state.",
               "grid_import_limit_kw": "Maximum grid import power allowed in planned actions.",
               "grid_export_limit_kw": "Maximum grid export power allowed in planned actions.",
-              "bypass_safety_gates": "Waives the 90% household-load coverage threshold and all production preflight requirements so Automatic control can arm. This reduces protection against unsafe inputs and unexpected demand; leave it off unless you accept that risk.",
-              "price_freshness_minutes": "Maximum age for price inputs before they are treated as stale.",
-              "forecast_freshness_minutes": "Maximum age for forecast inputs before they are treated as stale.",
-              "household_load_outage_grace_minutes": "Minutes that a current, quality-approved built-in load model may cover unavailable or stale household consumption. Default: 360 minutes (6 hours); maximum: 1440 minutes (24 hours). Zero disables fallback. Earlier positive settings below 360 minutes are upgraded once.",
-              "material_change_threshold_percent": "Minimum plan-change percentage before a new plan is considered materially different.",
-              "minimum_tariff_confidence": "Lowest tariff confidence allowed before tariff-driven decisions should be treated as degraded.",
-              "minimum_solar_confidence": "Lowest solar forecast confidence allowed before solar-driven decisions should be treated as degraded.",
-              "minimum_load_confidence": "Lowest load forecast confidence allowed before load-driven decisions should be treated as degraded.",
-              "minimum_climate_confidence": "Lowest climate confidence allowed before climate decisions should be treated as degraded.",
-              "minimum_ev_confidence": "Lowest EV confidence allowed before EV charging decisions should be treated as degraded.",
-              "minimum_enphase_confidence": "Lowest Enphase confidence allowed before battery profile decisions should be treated as degraded.",
-              "ev_charging_strategy": "Charging strategy",
-              "ev_readiness_buffer_minutes": "Readiness buffer (minutes)",
-              "ev_schedule_min_saving": "Minimum saving to change schedule",
-              "ev_schedule_min_saving_percent": "Minimum relative saving (%)",
-              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)",
-              "ev_price_policy": "Price and departure policy",
-              "ev_emergency_price": "Emergency import price ceiling",
-              "ev_emergency_budget": "Maximum extra cost per plug-in session",
-              "ev_limit_min": "Minimum nonzero charger limit",
-              "ev_limit_max": "Maximum charger limit",
-              "ev_voltage": "Conservative phase voltage (V)",
-              "ev_phases": "Charging phases",
-              "load_recovery_max_age_minutes": "Maximum age in minutes of the newest consumption recovery sample. Use 15 for delayed cloud sources or 10 for faster sources. Older paired samples may be retained for 30 minutes."
+              "pv_forecast_sources": "Select up to two sensors in order. For Solcast, select Forecast Today first and Forecast Tomorrow second."
             }
           },
           "climate_inputs": {
@@ -184,30 +106,15 @@
               "climate_target_low_entity": "Occupied Low Temperature",
               "climate_target_high_entity": "Occupied High Temperature",
               "person_entities": "People",
-              "occupied_temperature_tolerance_percent": "Occupied temperature tolerance",
-              "hvac_suppression_min_price_delta": "HVAC suppression price delta",
               "hvac_precondition_lead_minutes": "Base preconditioning lead (minutes)",
-              "hvac_precondition_min_price_delta": "HVAC precondition price delta",
-              "hvac_precondition_configured_zones_only": "Synchronise configured zone temperatures",
               "hvac_precondition_while_away": "Precondition while away",
-              "hvac_min_cycle_minutes": "HVAC minimum cycle time",
-              "manual_hvac_override_minutes": "Manual HVAC override duration",
-              "hvac_decision_policy": "Climate decision policy",
-              "hvac_minimum_saving": "Minimum climate saving",
-              "hvac_observation_cadence": "Climate observation cadence",
               "hvac_arrival_entity": "Expected arrival",
               "hvac_humidity_entity": "Indoor humidity",
               "hvac_maximum_humidity": "Maximum relative humidity",
-              "hvac_irradiance_entity": "Measured solar irradiance",
-              "hvac_irradiance_forecast_entity": "Solar irradiance forecast",
-              "hvac_zone_mappings": "Room measurements",
-              "hvac_zone_control": "Independent zone control and verified airflow",
-              "hvac_cop_table": "Equipment efficiency curve",
-              "hvac_power_source_type": "HVAC power source type",
-              "hvac_precondition_max_lead_minutes": "Maximum learned preconditioning lead (minutes)",
-              "hvac_thermal_learning_enabled": "Learn heating and cooling rates",
               "hvac_preconditioning_mode": "Preconditioning mode",
-              "hvac_safe_off_start": "Allow safe Off starts (AirBase)"
+              "hvac_safe_off_start": "Allow safe Off starts (AirBase)",
+              "preconditioning_timing": "Deterministic preconditioning timing",
+              "zone_control_mode": "Zone control"
             },
             "data_description": {
               "daikin_climate_entity": "Climate entity the planner may control after active mode is enabled.",
@@ -221,30 +128,15 @@
               "climate_target_low_entity": "Input number containing the occupied low comfort target.",
               "climate_target_high_entity": "Input number containing the occupied high comfort target.",
               "person_entities": "Person entities used to infer occupied or away state.",
-              "occupied_temperature_tolerance_percent": "Allowed comfort-band widening while the home is occupied.",
-              "hvac_suppression_min_price_delta": "Minimum price difference before the planner suppresses HVAC usage.",
-              "hvac_precondition_lead_minutes": "Base duration when heating/cooling rates are not ready or temperature learning is disabled. Choose 0–360 minutes; defaults to 90. Zero disables preconditioning. For four hours, set 240 and a learned maximum of at least 240.",
-              "hvac_precondition_min_price_delta": "Minimum price difference required before HVAC preconditioning is considered worthwhile.",
-              "hvac_precondition_configured_zones_only": "After applying and confirming each tariff preconditioning and coast target on the main Daikin thermostat, apply the same target to configured zone climate entities. Leave disabled to keep zone climate targets unchanged while still controlling zone switches or helpers.",
+              "hvac_precondition_lead_minutes": "Duration for fixed timing, or the initial fallback for adaptive timing.",
               "hvac_precondition_while_away": "Allow tariff-driven preconditioning while every configured person is away. Leave off to retain the conservative occupied-only policy.",
-              "hvac_min_cycle_minutes": "Minimum time between planner HVAC mode changes.",
-              "manual_hvac_override_minutes": "How long manual HVAC changes block planner-owned HVAC control.",
-              "hvac_decision_policy": "Automatic learns normal behaviour and activates economic planning when validated; observe compares only; legacy retains tariff rules.",
-              "hvac_minimum_saving": "Minimum estimated saving per cycle in the tariff currency; conservative savings must also be positive.",
-              "hvac_observation_cadence": "Leave every Nth eligible period to normal climate control to validate predictions, at most once per day.",
               "hvac_arrival_entity": "Optional date-and-time helper or timestamp sensor; away preconditioning must also be enabled.",
               "hvac_humidity_entity": "Optional relative humidity sensor in percent.",
               "hvac_maximum_humidity": "Optional humidity ceiling in percent; requires a validated humidity model.",
-              "hvac_irradiance_entity": "Optional irradiance sensor in W/m² for thermal learning.",
-              "hvac_irradiance_forecast_entity": "Optional forecast sensor with issued_at and timestamped valid_at/irradiance points in W/m².",
-              "hvac_zone_mappings": "Map configured zone entity IDs to temperature, humidity, presence, low/high helper IDs and optional maximum_humidity. Optional cooling_equipment_offset_c (−2 to 0 in 0.5°C steps) compensates equipment feedback without changing room goals; requires independent zone control.",
-              "hvac_zone_control": "Optional object with explicit switch-to-thermostat pairs and safe_open_sets verified against manufacturer or installer minimum airflow. Every configured zone must be paired on the same registered controller. See the climate documentation before enabling.",
-              "hvac_cop_table": "Optional heat/cool lists of temperature and cop pairs, ordered by outdoor temperature; used only after calibration.",
-              "hvac_power_source_type": "Auto requires provenance; measured declares a physical source; estimated remains available for legacy planning. Known synthetic sources always remain estimated.",
-              "hvac_precondition_max_lead_minutes": "Allow ready heating/cooling rates to extend the base lead up to this limit (0–360 minutes). Must be at least the base lead; defaults to 180. Raising only this maximum does not extend the fallback duration.",
-              "hvac_thermal_learning_enabled": "Collect room temperature trends and use qualified heating/cooling rates for timing. This does not enable measured-energy savings.",
               "hvac_preconditioning_mode": "Restrict planner acquisition to cooling, heating, or automatic direction. Automatic mapped-room fallback requires room demand or recent qualified passive trends, regardless of equipment mode. Cold weather alone cannot justify heating comfortable rooms. Stops and original-state restoration remain allowed.",
-              "hvac_safe_off_start": "Opt in to synchronized preconditioning from Off only when the core Daikin AirBase controller returns complete fresh heating and cooling memories. No zone or learning is enabled by this setting. Unsupported or incomplete readback stays blocked. A failed mode-aware restoration shuts down and retains evidence for operator recovery."
+              "hvac_safe_off_start": "Opt in to synchronized preconditioning from Off only when the core Daikin AirBase controller returns complete fresh heating and cooling memories. No zone or learning is enabled by this setting. Unsupported or incomplete readback stays blocked. A failed mode-aware restoration shuts down and retains evidence for operator recovery.",
+              "preconditioning_timing": "Controls tariff-driven preconditioning in Deterministic mode. Adaptive uses qualified room learning with the initial duration as a fallback. Fixed always uses the initial duration.",
+              "zone_control_mode": "Configure verified airflow and room pairs under Climate rooms and airflow before selecting Independent."
             }
           },
           "enphase_inputs": {
@@ -252,103 +144,49 @@
             "description": "Configure independent Enphase profile and Export Limit controls.",
             "data": {
               "enphase_profile_entity": "Enphase Profile",
-              "enphase_ai_profile": "Enphase Restore Profile",
-              "enphase_self_consumption_profile": "Enphase Consume Battery Profile",
-              "enphase_full_backup_profile": "Enphase Charge Battery Profile",
-              "enphase_profile_min_hold_minutes": "Enphase profile minimum hold",
-              "enphase_minimum_savings": "Minimum Enphase savings",
+              "enphase_ai_profile": "Restore profile",
+              "enphase_self_consumption_profile": "Consume battery profile",
+              "enphase_full_backup_profile": "Charge battery profile",
               "enphase_export_limit_entity": "Enphase Export Limit control entity"
             },
             "data_description": {
               "enphase_profile_entity": "Optional Select entity used to read and change the Enphase system profile. Leave unmapped for export-only operation, or keep Enphase Profile control off to preserve the current profile.",
-              "enphase_ai_profile": "Profile name to restore when planner ownership ends, normally AI Optimisation.",
-              "enphase_self_consumption_profile": "Profile name used when the planner wants the battery to serve local load or export, normally Self-Consumption.",
-              "enphase_full_backup_profile": "Profile name used when the planner wants to charge or preserve the battery, normally Full Backup.",
-              "enphase_profile_min_hold_minutes": "Minimum time to keep an Enphase profile before changing it again.",
-              "enphase_minimum_savings": "Minimum estimated daily savings required before the planner takes Enphase profile ownership.",
+              "enphase_ai_profile": "Restore this profile after Planner releases ownership.",
+              "enphase_self_consumption_profile": "Use this profile when the battery should supply the home or export.",
+              "enphase_full_backup_profile": "Use this profile when the battery should charge or retain its energy.",
               "enphase_export_limit_entity": "Select the Enphase Export Limit Select entity. Automatic control requests 0 W for negative export prices and Disabled otherwise, replacing any existing nonzero limit. Enable Export Limit controls and installer access in Enphase first. For export-only operation, leave Enphase Profile control off."
             }
           },
           "ai_inputs": {
-            "name": "Safety and troubleshooting",
+            "name": "AI and notifications",
             "description": "Configure the optional AI troubleshooting provider and production-control safeguards.",
             "data": {
               "decision_source": "Decision source",
-              "ai_planning_provider": "AI planning provider",
-              "ai_planning_min_interval": "Minimum minutes between AI planning requests",
-              "ai_planning_refresh_interval": "Minutes between AI requests with steady inputs",
-              "ai_task_entity": "AI task provider",
-              "planner_enabled": "Enable planner control",
-              "dry_run": "Dry run only",
-              "plan_fallback_notifications_enabled": "Enable plan fallback notifications",
-              "ev_control_enabled": "Enable EV control",
-              "climate_control_enabled": "Enable climate control",
-              "enphase_control_enabled": "Enable Enphase Profile control",
-              "ai_timeout_seconds": "AI request timeout",
-              "command_rate_limit_seconds": "Device command cooldown",
-              "max_daily_ev_actions": "Maximum daily EV actions",
-              "max_daily_climate_actions": "Maximum daily climate actions",
-              "max_daily_enphase_actions": "Maximum daily Enphase actions",
-              "enphase_export_limit_control_enabled": "Enable Enphase Export Limit control",
-              "max_daily_export_limit_actions": "Maximum daily Export Limit actions"
+              "ai_planning_provider": "Separate scheduled planning provider",
+              "ai_task_entity": "AI Task provider",
+              "plan_fallback_notifications_enabled": "Enable plan fallback notifications"
             },
             "data_description": {
               "decision_source": "AI sends forecasts, energy readings, equipment and comfort targets to the selected AI Task provider automatically in Review or Automatic. Deterministic planning runs locally.",
-              "ai_planning_provider": "Select the AI Task entity that will author schedules. Its provider may process the shared data remotely.",
-              "ai_planning_min_interval": "Limit how often changed inputs or Replan can request an AI schedule.",
-              "ai_planning_refresh_interval": "Refresh an AI schedule during steady conditions. Set this at or above the minimum request interval.",
-              "ai_task_entity": "Select an AI Task entity for on-demand plan explanation and troubleshooting. Energy Planner accepts only complete actions tied to current planner evidence.",
-              "planner_enabled": "Turns on planner-owned device control. Leave off until preflight and dry-run behavior are reviewed.",
-              "dry_run": "When enabled, the planner records decisions without calling device-control services.",
-              "plan_fallback_notifications_enabled": "Shows persistent notifications only for problems that normally require user action, such as broken required mappings or a configured grid hard limit. Routine changes and successful recovery do not notify.",
-              "ev_control_enabled": "Allows active-mode EV start, stop, and schedule commands after production is armed.",
-              "climate_control_enabled": "Allows active-mode climate commands after production is armed.",
-              "enphase_control_enabled": "Allows active-mode Enphase profile changes after production is armed. Leave off to preserve the current profile when using Export Limit control only.",
-              "ai_timeout_seconds": "Maximum time to wait for Explain or a scheduled AI reply.",
-              "command_rate_limit_seconds": "Cooldown between repeated commands to the same device target.",
-              "max_daily_ev_actions": "Maximum EV control attempts allowed in a rolling 24-hour window. Set to 0 for no cap.",
-              "max_daily_climate_actions": "Maximum climate control attempts allowed in a rolling 24-hour window. Set to 0 for no cap.",
-              "max_daily_enphase_actions": "Maximum Enphase profile control attempts allowed in a rolling 24-hour window. Set to 0 for no cap.",
-              "enphase_export_limit_control_enabled": "Allows independent tariff-based Export Limit changes after Automatic control is armed.",
-              "max_daily_export_limit_actions": "Maximum Export Limit actions in a rolling 24-hour window. Set to 0 for no cap."
+              "ai_planning_provider": "Optional override for scheduled planning only.",
+              "ai_task_entity": "Provider for Explain and, when enabled, scheduled planning.",
+              "plan_fallback_notifications_enabled": "Shows persistent notifications only for problems that normally require user action, such as broken required mappings or a configured grid hard limit. Routine changes and successful recovery do not notify."
             }
           },
           "ev_inputs": {
             "name": "Charger and charging policy",
-            "description": "Configure shared charger inputs, controls, power and electricity-price policies. With vehicle profiles enabled, configure SOC, target SOC, ready-by and charging characteristics on each Vehicle.",
+            "description": "Configure the charger and charging policy. Vehicle readings and ready-by times are set in the vehicle editor.",
             "data": {
-              "ev_soc_entity": "EV SOC sensor",
               "ev_charging_entity": "EV charging state entity",
               "ev_connected_entity": "EV connected entity",
-              "ev_smart_charging_target_soc_entity": "Vehicle target SOC entity",
               "ev_charger_entity": "EV charger control",
-              "battery_min_soc_percent": "Minimum battery SOC",
-              "battery_usable_capacity_kwh": "Usable battery capacity (kWh)",
-              "battery_round_trip_efficiency_percent": "Battery round-trip efficiency (%)",
-              "battery_max_charge_kw": "Battery maximum charge power (kW)",
-              "battery_max_discharge_kw": "Battery maximum discharge power (kW)",
-              "ev_charge_rate_kw": "Shared charger power (kW)",
-              "ev_soc_per_kwh": "Bootstrap EV SOC gained per kWh",
-              "ev_continuous_charging": "Prefer one continuous charging session",
+              "ev_charge_rate_kw": "Charger power (kW)",
               "ev_earliest_start": "Earliest charging start",
-              "ev_price_limit_enabled": "Apply maximum import price",
               "ev_max_import_price": "Maximum import price",
-              "ev_low_price_charging_enabled": "Enable opportunistic charging",
               "ev_low_price_threshold": "Opportunistic charging price threshold",
               "ev_daylight_lowest_cost_charging_enabled": "Enable lowest-cost daylight charging",
               "ev_keep_charger_on": "Keep charger enabled after target SOC",
-              "ev_confirmation_timeout_seconds": "Charging confirmation timeout",
-              "ev_confirmation_retries": "Charging confirmation retries",
-              "grid_import_limit_kw": "Grid import limit",
-              "grid_export_limit_kw": "Grid export limit",
-              "planning_horizon_hours": "Planning horizon",
-              "planning_interval_minutes": "Planning interval",
-              "default_ready_by": "Default EV ready-by time",
               "ev_charging_strategy": "Charging strategy",
-              "ev_readiness_buffer_minutes": "Readiness buffer (minutes)",
-              "ev_schedule_min_saving": "Minimum saving to change schedule",
-              "ev_schedule_min_saving_percent": "Minimum relative saving (%)",
-              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)",
               "ev_price_policy": "Price and departure policy",
               "ev_emergency_price": "Emergency import price ceiling",
               "ev_emergency_budget": "Maximum extra cost per plug-in session",
@@ -361,38 +199,16 @@
               "ev_power_limit_entity": "EV charging current or power limit"
             },
             "data_description": {
-              "ev_soc_entity": "Required EV state-of-charge sensor used for planning and automatic charge-rate calibration.",
               "ev_charging_entity": "Required entity that reports whether the EV is actively charging and identifies completed calibration sessions.",
               "ev_connected_entity": "Optional entity that reports whether the EV is plugged in.",
-              "ev_smart_charging_target_soc_entity": "Required vehicle target-SOC entity. Its live percentage is the authoritative charging target.",
               "ev_charger_entity": "Switch or input boolean that directly enables and disables the charger.",
-              "battery_min_soc_percent": "Minimum home battery state of charge the planner tries to preserve.",
-              "battery_usable_capacity_kwh": "Usable home battery capacity available for planning decisions.",
-              "battery_round_trip_efficiency_percent": "Estimated battery round-trip efficiency used when valuing stored solar or tariff arbitrage.",
-              "battery_max_charge_kw": "Maximum battery charge power used when estimating whether surplus solar can be absorbed.",
-              "battery_max_discharge_kw": "Maximum battery discharge power used when estimating whether stored energy can serve load or export.",
-              "ev_charge_rate_kw": "Power available from the shared charger. Caps each tracked vehicle’s effective charging power and reserves load for Manual or unidentified charging. Also used for legacy single-vehicle schedule projections.",
-              "ev_soc_per_kwh": "Conservative bootstrap estimate used until Recorder has enough completed charging history to learn the vehicle-specific percentage gained per kWh.",
-              "ev_continuous_charging": "Choose the best continuous window to reduce charger cycling. Disable to select individual least-cost intervals.",
+              "ev_charge_rate_kw": "Available power at the charger. Caps planning power for dedicated and shared vehicles and reserves load for Manual or unidentified charging.",
               "ev_earliest_start": "Local HH:MM time before which scheduled charging will not start, or None for no restriction.",
-              "ev_price_limit_enabled": "Exclude charging intervals above the maximum import price.",
-              "ev_max_import_price": "Highest grid import price allowed for normal scheduled charging.",
-              "ev_low_price_charging_enabled": "Start opportunistic charging when the current price is at or below the configured threshold and the EV still needs charge, even before the configured earliest charging time.",
-              "ev_low_price_threshold": "Import price that triggers immediate opportunistic charging, including outside the configured charging hours.",
+              "ev_max_import_price": "Leave blank for no scheduled price cap. Zero sets a cap of zero.",
+              "ev_low_price_threshold": "Leave blank to disable opportunistic charging. At or below the threshold, charging can start before the earliest charging time.",
               "ev_daylight_lowest_cost_charging_enabled": "Prefer daylight when estimated costs are equal. Cheaper eligible charging before ready-by takes precedence. Readiness, price limits and minimum dwell still apply; daylight does not require solar surplus.",
               "ev_keep_charger_on": "Keep the charger enabled after the EV reaches target SOC so vehicle preconditioning can use grid power. Enable only when the vehicle enforces its own target SOC.",
-              "ev_confirmation_timeout_seconds": "Seconds to wait for the mapped charging-state entity to confirm each start or stop command. Set to 0 for an immediate check.",
-              "ev_confirmation_retries": "Additional bounded command attempts when charging feedback does not confirm the requested state.",
-              "grid_import_limit_kw": "Maximum grid import power allowed in planned actions.",
-              "grid_export_limit_kw": "Maximum grid export power allowed in planned actions.",
-              "planning_horizon_hours": "How many hours ahead each planning run evaluates. Twelve hours is recommended for Amber forecasts; at least 12 continuous hours is healthy, 8 to under 12 is degraded, and under 8 is unsafe.",
-              "planning_interval_minutes": "Size of each planning slot in minutes. Smaller intervals give finer control but create more forecast slots.",
-              "default_ready_by": "Local completion time exposed by the native EV Ready by entity.",
               "ev_charging_strategy": "Charging strategy",
-              "ev_readiness_buffer_minutes": "Readiness buffer (minutes)",
-              "ev_schedule_min_saving": "Minimum saving to change schedule",
-              "ev_schedule_min_saving_percent": "Minimum relative saving (%)",
-              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)",
               "ev_price_policy": "Price and departure policy",
               "ev_emergency_price": "Emergency import price ceiling",
               "ev_emergency_budget": "Maximum extra cost per plug-in session",
@@ -403,34 +219,6 @@
               "ev_power_entity": "EV measured charging power",
               "ev_energy_entity": "EV cumulative charging energy",
               "ev_power_limit_entity": "EV charging current or power limit"
-            }
-          },
-          "priorities": {
-            "name": "Planning and priorities",
-            "description": "Configure the planning window and objective order.",
-            "data": {
-              "planning_priority_1": "Priority 1",
-              "planning_priority_2": "Priority 2",
-              "planning_priority_3": "Priority 3",
-              "planning_priority_4": "Priority 4",
-              "planning_priority_5": "Priority 5",
-              "planning_priority_6": "Priority 6",
-              "priority_weights": "Planning priority order",
-              "planning_horizon_hours": "Planning horizon",
-              "planning_interval_minutes": "Planning interval",
-              "default_ready_by": "Default EV ready-by time"
-            },
-            "data_description": {
-              "planning_priority_1": "Highest-priority objective used when comparing otherwise valid plans.",
-              "planning_priority_2": "Second objective used when the first objective does not decide the plan.",
-              "planning_priority_3": "Third objective used as a tie-breaker.",
-              "planning_priority_4": "Fourth objective used as a tie-breaker.",
-              "planning_priority_5": "Fifth objective used as a tie-breaker.",
-              "planning_priority_6": "Lowest-priority objective used last when comparing plans.",
-              "priority_weights": "Stored planning priority order.",
-              "planning_horizon_hours": "How many hours ahead each planning run evaluates. Twelve hours is recommended for Amber forecasts; at least 12 continuous hours is healthy, 8 to under 12 is degraded, and under 8 is unsafe.",
-              "planning_interval_minutes": "Size of each planning slot in minutes. Smaller intervals give finer control but create more forecast slots.",
-              "default_ready_by": "Local completion time exposed by the native EV Ready by entity."
             }
           }
         }
@@ -442,8 +230,9 @@
           "add_vehicle": "Add vehicle",
           "edit_vehicle": "Edit vehicle",
           "remove_vehicle": "Remove vehicle",
-          "zone_temperatures": "Zone temperatures",
-          "zone_equipment": "Cooling equipment compensation"
+          "advanced": "Advanced settings",
+          "rooms": "Climate rooms and airflow",
+          "dedicated_vehicle": "Dedicated vehicle"
         }
       },
       "add_vehicle": {
@@ -456,10 +245,10 @@
           "ev_soc_entity": "Vehicle SOC sensor",
           "ev_smart_charging_target_soc_entity": "Vehicle target SOC sensor",
           "default_ready_by": "Ready by",
-          "ev_charge_rate_kw": "Vehicle charging power override (kW)"
+          "ev_charge_rate_kw": "Vehicle planning power limit (kW)"
         },
         "data_description": {
-          "ev_charge_rate_kw": "Leave blank to use Shared charger power from Energy Planner settings. Set an override if this vehicle charges more slowly. Planning uses the lower of the override and shared charger power.",
+          "ev_charge_rate_kw": "Leave blank to use Charger power from Energy Planner settings. Enter a lower limit if this vehicle charges more slowly.",
           "default_ready_by": "Ready-by time for this vehicle only."
         },
         "sections": {
@@ -485,10 +274,10 @@
           "ev_soc_entity": "Vehicle SOC sensor",
           "ev_smart_charging_target_soc_entity": "Vehicle target SOC sensor",
           "default_ready_by": "Ready by",
-          "ev_charge_rate_kw": "Vehicle charging power override (kW)"
+          "ev_charge_rate_kw": "Vehicle planning power limit (kW)"
         },
         "data_description": {
-          "ev_charge_rate_kw": "Leave blank to use Shared charger power from Energy Planner settings. Set an override if this vehicle charges more slowly. Planning uses the lower of the override and shared charger power.",
+          "ev_charge_rate_kw": "Leave blank to use Charger power from Energy Planner settings. Enter a lower limit if this vehicle charges more slowly.",
           "default_ready_by": "Ready-by time for this vehicle only."
         },
         "sections": {
@@ -517,13 +306,191 @@
           "vehicle_id": "Vehicle"
         }
       },
-      "zone_temperatures": {
-        "title": "Zone temperatures",
-        "description": "Choose one temperature sensor for each zone. An existing average helper can represent several rooms. Leave empty to retain Daikin feedback. Selecting a sensor does not turn the zone on."
+      "advanced": {
+        "title": "Advanced Energy Planner settings",
+        "sections": {
+          "energy_inputs": {
+            "name": "Energy, battery, grid, and data",
+            "data": {
+              "battery_round_trip_efficiency_percent": "Battery round-trip efficiency (%)",
+              "price_freshness_minutes": "Price freshness window",
+              "forecast_freshness_minutes": "Forecast freshness window",
+              "household_load_outage_grace_minutes": "Household-load outage grace",
+              "material_change_threshold_percent": "Material change threshold",
+              "minimum_tariff_confidence": "Minimum tariff confidence",
+              "minimum_solar_confidence": "Minimum solar confidence",
+              "minimum_load_confidence": "Minimum load confidence",
+              "minimum_climate_confidence": "Minimum climate confidence",
+              "minimum_ev_confidence": "Minimum EV confidence",
+              "minimum_enphase_confidence": "Minimum Enphase confidence",
+              "load_recovery_max_age_minutes": "Consumption recovery sample age"
+            },
+            "data_description": {
+              "battery_round_trip_efficiency_percent": "Estimated battery round-trip efficiency used when valuing stored solar or tariff arbitrage.",
+              "price_freshness_minutes": "Maximum age for price inputs before they are treated as stale.",
+              "forecast_freshness_minutes": "Maximum age for forecast inputs before they are treated as stale.",
+              "household_load_outage_grace_minutes": "Minutes that a current, quality-approved built-in load model may cover unavailable or stale household consumption. Default: 360 minutes (6 hours); maximum: 1440 minutes (24 hours). Zero disables fallback. Earlier positive settings below 360 minutes are upgraded once.",
+              "material_change_threshold_percent": "Minimum plan-change percentage before a new plan is considered materially different.",
+              "minimum_tariff_confidence": "Lowest tariff confidence allowed before tariff-driven decisions should be treated as degraded.",
+              "minimum_solar_confidence": "Lowest solar forecast confidence allowed before solar-driven decisions should be treated as degraded.",
+              "minimum_load_confidence": "Lowest load forecast confidence allowed before load-driven decisions should be treated as degraded.",
+              "minimum_climate_confidence": "Lowest climate confidence allowed before climate decisions should be treated as degraded.",
+              "minimum_ev_confidence": "Lowest EV confidence allowed before EV charging decisions should be treated as degraded.",
+              "minimum_enphase_confidence": "Lowest Enphase confidence allowed before battery profile decisions should be treated as degraded.",
+              "load_recovery_max_age_minutes": "Maximum age in minutes of the newest consumption recovery sample. Use 15 for delayed cloud sources or 10 for faster sources. Older paired samples may be retained for 30 minutes."
+            }
+          },
+          "climate_inputs": {
+            "name": "Climate and presence",
+            "data": {
+              "occupied_temperature_tolerance_percent": "Occupied temperature tolerance",
+              "hvac_suppression_min_price_delta": "HVAC suppression price delta",
+              "hvac_precondition_min_price_delta": "HVAC precondition price delta",
+              "hvac_min_cycle_minutes": "HVAC minimum cycle time",
+              "manual_hvac_override_minutes": "Manual HVAC override duration",
+              "hvac_decision_policy": "Climate decision policy",
+              "hvac_minimum_saving": "Minimum climate saving",
+              "hvac_observation_cadence": "Climate observation cadence",
+              "hvac_irradiance_entity": "Measured solar irradiance",
+              "hvac_irradiance_forecast_entity": "Solar irradiance forecast",
+              "hvac_cop_table": "Equipment efficiency curve",
+              "hvac_power_source_type": "HVAC power source type",
+              "hvac_precondition_max_lead_minutes": "Maximum learned preconditioning lead (minutes)"
+            },
+            "data_description": {
+              "occupied_temperature_tolerance_percent": "Allowed comfort-band widening while the home is occupied.",
+              "hvac_suppression_min_price_delta": "Minimum price difference before the planner suppresses HVAC usage.",
+              "hvac_precondition_min_price_delta": "Minimum price difference required before HVAC preconditioning is considered worthwhile.",
+              "hvac_min_cycle_minutes": "Minimum time between planner HVAC mode changes.",
+              "manual_hvac_override_minutes": "How long manual HVAC changes block planner-owned HVAC control.",
+              "hvac_decision_policy": "Automatic learns normal behaviour and activates economic planning when validated; observe compares only; legacy retains tariff rules.",
+              "hvac_minimum_saving": "Minimum estimated saving per cycle in the tariff currency; conservative savings must also be positive.",
+              "hvac_observation_cadence": "Leave every Nth eligible period to normal climate control to validate predictions, at most once per day.",
+              "hvac_irradiance_entity": "Optional irradiance sensor in W/m² for thermal learning.",
+              "hvac_irradiance_forecast_entity": "Optional forecast sensor with issued_at and timestamped valid_at/irradiance points in W/m².",
+              "hvac_cop_table": "Optional heat/cool lists of temperature and cop pairs, ordered by outdoor temperature; used only after calibration.",
+              "hvac_power_source_type": "Auto requires provenance; measured declares a physical source; estimated remains available for legacy planning. Known synthetic sources always remain estimated.",
+              "hvac_precondition_max_lead_minutes": "Allow ready heating/cooling rates to extend the base lead up to this limit (0–360 minutes). Must be at least the base lead; defaults to 180. Raising only this maximum does not extend the fallback duration."
+            }
+          },
+          "enphase_inputs": {
+            "name": "Enphase",
+            "data": {
+              "enphase_ai_profile": "Enphase Restore Profile",
+              "enphase_self_consumption_profile": "Enphase Consume Battery Profile",
+              "enphase_full_backup_profile": "Enphase Charge Battery Profile",
+              "enphase_profile_min_hold_minutes": "Enphase profile minimum hold",
+              "enphase_minimum_savings": "Minimum Enphase savings"
+            },
+            "data_description": {
+              "enphase_ai_profile": "Profile name to restore when planner ownership ends, normally AI Optimisation.",
+              "enphase_self_consumption_profile": "Profile name used when the planner wants the battery to serve local load or export, normally Self-Consumption.",
+              "enphase_full_backup_profile": "Profile name used when the planner wants to charge or preserve the battery, normally Full Backup.",
+              "enphase_profile_min_hold_minutes": "Minimum time to keep an Enphase profile before changing it again.",
+              "enphase_minimum_savings": "Minimum estimated daily savings required before the planner takes Enphase profile ownership."
+            }
+          },
+          "ai_inputs": {
+            "name": "Safety and troubleshooting",
+            "data": {
+              "ai_planning_min_interval": "Minimum minutes between AI planning requests",
+              "ai_planning_refresh_interval": "Minutes between AI requests with steady inputs",
+              "ai_timeout_seconds": "AI request timeout",
+              "command_rate_limit_seconds": "Device command cooldown",
+              "max_daily_ev_actions": "Maximum daily EV actions",
+              "max_daily_climate_actions": "Maximum daily climate actions",
+              "max_daily_enphase_actions": "Maximum daily Enphase actions",
+              "max_daily_export_limit_actions": "Maximum daily Export Limit actions"
+            },
+            "data_description": {
+              "ai_planning_min_interval": "Limit how often changed inputs or Replan can request an AI schedule.",
+              "ai_planning_refresh_interval": "Refresh an AI schedule during steady conditions. Set this at or above the minimum request interval.",
+              "ai_timeout_seconds": "Maximum time to wait for Explain or a scheduled AI reply.",
+              "command_rate_limit_seconds": "Cooldown between repeated commands to the same device target.",
+              "max_daily_ev_actions": "Maximum EV control attempts allowed in a rolling 24-hour window. Set to 0 for no cap.",
+              "max_daily_climate_actions": "Maximum climate control attempts allowed in a rolling 24-hour window. Set to 0 for no cap.",
+              "max_daily_enphase_actions": "Maximum Enphase profile control attempts allowed in a rolling 24-hour window. Set to 0 for no cap.",
+              "max_daily_export_limit_actions": "Maximum Export Limit actions in a rolling 24-hour window. Set to 0 for no cap."
+            }
+          },
+          "ev_inputs": {
+            "name": "Charger and charging policy",
+            "data": {
+              "ev_confirmation_timeout_seconds": "Charging confirmation timeout",
+              "ev_confirmation_retries": "Charging confirmation retries",
+              "ev_readiness_buffer_minutes": "Readiness buffer (minutes)",
+              "ev_schedule_min_saving": "Minimum saving to change schedule",
+              "ev_schedule_min_saving_percent": "Minimum relative saving (%)",
+              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)"
+            },
+            "data_description": {
+              "ev_confirmation_timeout_seconds": "Seconds to wait for the mapped charging-state entity to confirm each start or stop command. Set to 0 for an immediate check.",
+              "ev_confirmation_retries": "Additional bounded command attempts when charging feedback does not confirm the requested state.",
+              "ev_readiness_buffer_minutes": "Readiness buffer (minutes)",
+              "ev_schedule_min_saving": "Minimum saving to change schedule",
+              "ev_schedule_min_saving_percent": "Minimum relative saving (%)",
+              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)"
+            }
+          },
+          "priorities": {
+            "name": "Planning and priorities",
+            "data": {
+              "planning_horizon_hours": "Planning horizon",
+              "planning_interval_minutes": "Planning interval",
+              "priority_weights": "Planning objective order"
+            },
+            "data_description": {
+              "planning_horizon_hours": "How many hours ahead each planning run evaluates. Twelve hours is recommended for Amber forecasts; at least 12 continuous hours is healthy, 8 to under 12 is degraded, and under 8 is unsafe.",
+              "planning_interval_minutes": "Size of each planning slot in minutes. Smaller intervals give finer control but create more forecast slots.",
+              "priority_weights": "List each objective once, in descending order, separated by commas. Use cost, comfort, ev_readiness, battery_reserve, solar_self_consumption and carbon."
+            }
+          }
+        }
       },
-      "zone_equipment": {
-        "title": "Cooling equipment compensation",
-        "description": "Equipment offset in °C (−2 to 0; default 0) for each physical zone. Room comfort goals and heating stay unchanged. Requires verified independent zone pairs and safe airflow. Main −2 with a 21°C room goal commands 19°C equipment; Bedrooms 0 commands 21°C. Paired aliases are updated together. Incompatible live bounds, steps or modes block control. This does not guarantee the room will reach its goal."
+      "rooms": {
+        "title": "Climate rooms and airflow",
+        "description": "Map room sensors and comfort helpers against configured zone entities. For independent control, pair each switch with its zone thermostat and enter installer-verified safe open sets.",
+        "data": {
+          "climate_zone_entities": "Climate zone entities",
+          "safe_open_sets": "Verified safe open sets"
+        },
+        "data_description": {
+          "climate_zone_entities": "Select the zone switches and thermostats. Review the room rows and verify airflow before saving changes to an existing layout.",
+          "safe_open_sets": "Enter lists of zone switches that may safely run together. Include a set with all switches open."
+        }
+      },
+      "dedicated_vehicle": {
+        "title": "Dedicated vehicle",
+        "data": {
+          "ev_soc_entity": "Vehicle SOC sensor",
+          "ev_smart_charging_target_soc_entity": "Vehicle target SOC sensor",
+          "default_ready_by": "Ready by",
+          "ev_charge_rate_kw": "Vehicle planning power limit (kW)"
+        },
+        "data_description": {
+          "default_ready_by": "Local ready-by time. This is also writable by the Set EV ready by action.",
+          "ev_charge_rate_kw": "Use a lower planning limit if this vehicle cannot draw the configured charger power."
+        },
+        "sections": {
+          "advanced": {
+            "name": "Advanced calibration",
+            "description": "The planner learns charging efficiency separately for each vehicle. Change this initial estimate only if needed before enough charging history is available.",
+            "data": {
+              "ev_soc_per_kwh": "Initial SOC gain per kWh (%)"
+            },
+            "data_description": {
+              "ev_soc_per_kwh": "Initial SOC gain estimate for this vehicle, used until enough completed charging intervals have been learned."
+            }
+          }
+        }
+      },
+      "ev_amperage": {
+        "title": "Verify charger electrical configuration",
+        "description": "Set the verified charging phases and a conservative upper phase voltage before enabling this current limit.",
+        "data": {
+          "ev_voltage": "Conservative phase voltage (V)",
+          "ev_phases": "Charging phases"
+        }
       }
     },
     "error": {
@@ -546,12 +513,26 @@
       "invalid_export_limit_entity": "Select the Export Limit Select entity supplied by the Enphase integration. Previously mapped Export Limit sensors are also supported.",
       "invalid_unit": "Select an existing Celsius or Fahrenheit temperature sensor.",
       "invalid_precondition_lead": "Both preconditioning leads must be finite values from 0 to 360 minutes, and the maximum learned lead must be at least the base lead.",
-      "invalid_preconditioning_mode": "Select Automatic, Cooling only, or Heating only."
+      "invalid_preconditioning_mode": "Select Automatic, Cooling only, or Heating only.",
+      "invalid_pv_forecast_sources": "Select up to two different PV forecast sensors.",
+      "configure_independent_rooms": "Configure thermostat pairs and verified airflow under Climate rooms and airflow first.",
+      "review_room_layout": "Review the updated room pairings and enter the safe open sets for the new layout before saving.",
+      "review_room_mappings": "Review the room mappings for the selected zones before saving.",
+      "household_actuator_in_use": "This entity is already assigned to another Planner control.",
+      "ev_planning_sensor_required": "Select both the vehicle SOC sensor and its target SOC sensor to enable EV planning.",
+      "invalid_ev_electrical_settings": "Enter a voltage from 100 to 300 V and select one or three phases.",
+      "invalid_enphase_profile_role": "Choose the restore, consume battery and charge battery profiles from the options offered by this entity.",
+      "enphase_profile_options_unavailable": "The selected entity must offer at least three distinct profiles. Check its available options or clear the profile mapping.",
+      "duplicate_enphase_profile_roles": "Choose a different native profile for each battery role."
     },
     "abort": {
       "no_vehicles": "No tracked vehicles are configured. Choose Add vehicle first.",
       "vehicle_not_found": "This vehicle was removed. Open Configure again.",
-      "no_climate_zones": "Configure Climate Zones in Planner settings before mapping zone temperatures."
+      "no_climate_zones": "Configure Climate Zones in Planner settings before mapping zone temperatures.",
+      "no_dedicated_vehicle": "This charger uses tracked vehicle profiles.",
+      "charger_limit_edit_expired": "Reopen the charger settings to confirm the current limit.",
+      "planner_settings_changed": "Planner settings changed while this draft was open. Reopen Configure and apply your changes again.",
+      "room_configuration_changed": "Climate room configuration changed. Reopen the room editor to review the latest mappings."
     }
   },
   "exceptions": {
@@ -761,6 +742,10 @@
           "unsupported_version": "This configuration was created by a newer Energy Planner version. Update Energy Planner before changing it."
         }
       }
+    },
+    "safety_bypass_retired": {
+      "title": "Energy Planner safety bypass removed",
+      "description": "{title} has returned to Review. Check its Mode and Recovery sensors, then turn on Automatic control when preflight passes."
     }
   },
   "selector": {
@@ -775,6 +760,20 @@
         "automatic": "Automatic",
         "cooling_only": "Cooling only",
         "heating_only": "Heating only"
+      }
+    },
+    "preconditioning_timing": {
+      "options": {
+        "off": "Off",
+        "adaptive": "Adaptive",
+        "fixed": "Fixed"
+      }
+    },
+    "zone_control_mode": {
+      "options": {
+        "shared": "Shared",
+        "synchronised": "Synchronised targets",
+        "independent": "Independent"
       }
     }
   }

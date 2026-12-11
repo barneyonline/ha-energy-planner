@@ -10,12 +10,17 @@ from typing import Any
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, State
 
-from .adapter_helpers import DeviceTargetUnavailable, async_call_device_service, available_state
+from .adapter_helpers import (
+    DeviceTargetUnavailable,
+    async_call_device_service,
+    available_state,
+)
 from .adapter_helpers import profile_control_service as _profile_control_service
 from .const import (
     CONF_ENPHASE_AI_PROFILE,
     CONF_ENPHASE_PROFILE,
 )
+from .enphase_profiles import ProfileChoices, enphase_profile_roles_valid, native_profile_options, profile_name
 from .models import ActionKind, PlanAction
 
 
@@ -51,7 +56,7 @@ class EnphaseProfileAdapter:
         self.confirmation_interval_seconds = max(float(confirmation_interval_seconds), 0.0)
         self.before_dispatch: Callable[[str], Awaitable[str | None]] | None = None
 
-    async def async_execute(self, action: PlanAction) -> EnphaseCommandResult:
+    async def async_execute(self, action: PlanAction, *, owned_baseline: str | None = None) -> EnphaseCommandResult:
         """Execute an Enphase profile action."""
         pre_state = self._snapshot()
         current_profile = pre_state.get(CONF_ENPHASE_PROFILE)
@@ -59,19 +64,23 @@ class EnphaseProfileAdapter:
             desired_profile = action.desired_state.get("profile")
             if not desired_profile:
                 return self._result(False, "enphase_profile_missing", pre_state, current_profile, False)
-            return await self._async_set_profile(str(desired_profile), pre_state, current_profile)
+            return await self._async_set_profile(
+                str(desired_profile), pre_state, current_profile, restore_target=owned_baseline or current_profile,
+            )
         if action.kind == ActionKind.RESTORE_AI:
             return await self.async_restore_ai()
         return self._result(False, "unsupported_enphase_action", pre_state, current_profile, False)
 
     async def async_restore_ai(self) -> EnphaseCommandResult:
         """Restore Enphase AI Optimisation profile where configured."""
-        ai_profile = self.entry_data.get(CONF_ENPHASE_AI_PROFILE)
+        pre_state = self._snapshot()
+        current_profile = pre_state.get(CONF_ENPHASE_PROFILE)
+        ai_profile = profile_name(self.entry_data, CONF_ENPHASE_AI_PROFILE, "")
         if not ai_profile:
-            pre_state = self._snapshot()
-            current_profile = pre_state.get(CONF_ENPHASE_PROFILE)
             return self._result(False, "enphase_ai_profile_not_configured", pre_state, current_profile, False)
-        return await self.async_restore_profile(str(ai_profile))
+        return await self._async_set_profile(
+            ai_profile, pre_state, current_profile, restore_target=current_profile,
+        )
 
     async def async_restore_profile(self, profile: str) -> EnphaseCommandResult:
         """Restore a previously saved Enphase profile."""
@@ -84,13 +93,19 @@ class EnphaseProfileAdapter:
         desired_profile: str,
         pre_state: dict[str, Any],
         current_profile: str | None,
+        *,
+        restore_target: str | None = None,
     ) -> EnphaseCommandResult:
         profile_entity = self.entry_data.get(CONF_ENPHASE_PROFILE)
         control_service = _profile_control_service(self.entry_data, profile_entity)
-        if not profile_entity or self._state(profile_entity) is None:
+        live = self._state(profile_entity)
+        if not profile_entity or live is None:
             return self._result(False, "enphase_profile_entity_unavailable", pre_state, current_profile, False)
         if not control_service:
             return self._result(False, "enphase_profile_control_not_configured", pre_state, current_profile, False)
+        offered = native_profile_options(live, profile_entity)
+        if (reason := self._profile_issue(offered, desired_profile, current_profile, restore_target)) is not None:
+            return self._result(False, reason, pre_state, current_profile, False)
         if current_profile == desired_profile:
             return self._result(True, "already_in_desired_profile", pre_state, current_profile, False)
         if "." not in str(control_service):
@@ -108,6 +123,12 @@ class EnphaseProfileAdapter:
                 return self._result(False, "enphase_profile_entity_unavailable", pre_state, current_profile, False)
             if live.state != current_profile:
                 return self._result(False, "external_enphase_profile_conflict", pre_state, current_profile, False)
+            current_options = native_profile_options(live, profile_entity)
+            if (reason := self._profile_issue(
+                current_options, desired_profile, current_profile, restore_target, previous=offered,
+            )) is not None:
+                return self._result(False, reason, pre_state, current_profile, False)
+            offered = current_options
         try:
             await async_call_device_service(self.hass, domain, service, service_data, blocking=True)
         except DeviceTargetUnavailable:
@@ -124,6 +145,7 @@ class EnphaseProfileAdapter:
                 profile_entity,
                 control_service,
                 current_profile,
+                previous=offered,
             )
             return EnphaseCommandResult(
                 applied=False,
@@ -135,13 +157,16 @@ class EnphaseProfileAdapter:
                 command_sent=True,
                 rollback_succeeded=rollback_succeeded,
             )
-        confirmed = await self._async_confirm_profile(profile_entity, desired_profile)
+        confirmed = await self._async_confirm_profile(
+            profile_entity, desired_profile, previous=offered, restore_target=restore_target,
+        )
         post_state = self._snapshot()
         if not confirmed:
             rollback_succeeded = await self._async_rollback_profile(
                 profile_entity,
                 control_service,
                 current_profile,
+                previous=offered,
             )
             return EnphaseCommandResult(
                 applied=False,
@@ -167,11 +192,30 @@ class EnphaseProfileAdapter:
             command_sent=True,
         )
 
-    async def _async_confirm_profile(self, profile_entity: str, desired_profile: str) -> bool:
+    def _profile_issue(
+        self, offered: ProfileChoices, desired: str, current: str | None, restore_target: str | None,
+        *, previous: ProfileChoices | None = None,
+    ) -> str | None:
+        """Reject a profile request whose live choice or recovery evidence is missing."""
+        if not offered.permits(desired, previous=previous):
+            return "enphase_profile_no_longer_offered"
+        if restore_target is not None and (
+            not enphase_profile_roles_valid(self.entry_data, offered.names)
+            or not offered.permits(restore_target) or not offered.permits(current)
+        ):
+            return "enphase_profile_roles_invalid"
+        return None
+
+    async def _async_confirm_profile(
+        self, profile_entity: str, desired_profile: str, *, previous: ProfileChoices, restore_target: str | None = None,
+    ) -> bool:
         """Wait a bounded time for Home Assistant to expose the requested profile."""
         for attempt in range(self.confirmation_attempts):
-            if self._state_value(profile_entity) == desired_profile:
-                return True
+            live = self._state(profile_entity)
+            if live is not None and live.state == desired_profile:
+                offered = native_profile_options(live, profile_entity)
+                if self._profile_issue(offered, desired_profile, live.state, restore_target, previous=previous) is None:
+                    return True
             if attempt + 1 < self.confirmation_attempts:
                 await asyncio.sleep(self.confirmation_interval_seconds)
         return False
@@ -181,9 +225,14 @@ class EnphaseProfileAdapter:
         profile_entity: str,
         control_service: str,
         saved_profile: str | None,
+        *,
+        previous: ProfileChoices | None = None,
     ) -> bool:
         """Compensate an uncertain profile command and confirm the saved profile."""
         if saved_profile is None or "." not in control_service:
+            return False
+        offered = native_profile_options(self._state(profile_entity), profile_entity)
+        if not offered.permits(saved_profile, previous=previous):
             return False
         domain, service = control_service.split(".", 1)
         try:
@@ -196,7 +245,7 @@ class EnphaseProfileAdapter:
             )
         except Exception:  # noqa: BLE001 - compensation must fail closed.
             return False
-        return await self._async_confirm_profile(profile_entity, saved_profile)
+        return await self._async_confirm_profile(profile_entity, saved_profile, previous=offered)
 
     @staticmethod
     def _service_data(profile_entity: str, desired_profile: str) -> dict[str, Any]:

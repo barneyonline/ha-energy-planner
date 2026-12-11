@@ -281,20 +281,21 @@ def test_zone_temperature_options_preserve_mappings_and_actuators():
     flow.hass = SimpleNamespace(states=SimpleNamespace(get=lambda entity: SimpleNamespace(
         attributes={'unit_of_measurement':'°C'})), config_entries=SimpleNamespace(
             async_update_entry=lambda entry, **kwargs: updates.append(kwargs)))
-    form = asyncio.run(flow.async_step_zone_temperatures())
-    assert form['step_id'] == 'zone_temperatures'
-    result = asyncio.run(flow.async_step_zone_temperatures({ZONE:'sensor.room'}))
+    form = asyncio.run(flow.async_step_rooms())
+    assert form['step_id'] == 'rooms'
+    result = asyncio.run(flow.async_step_rooms({ZONE:{'temperature':'sensor.room','humidity':'sensor.humidity'}}))
     assert result['type'] == 'create_entry'
     assert updates[-1]['data']['hvac_zone_mappings'][ZONE] == {'humidity':'sensor.humidity','temperature':'sensor.room'}
     assert entry.data == original and result['data']['hvac_precondition_lead_minutes'] == 60
-    assert asyncio.run(flow.async_step_zone_temperatures({ZONE:'switch.bad'}))['errors'][ZONE] == 'invalid_unit'
-    asyncio.run(flow.async_step_zone_temperatures({}))
+    entry.data = updates[-1]["data"]
+    assert asyncio.run(flow.async_step_rooms({ZONE:{'temperature':'switch.bad'}}))['errors'][ZONE] == 'invalid_unit'
+    asyncio.run(flow.async_step_rooms({ZONE:{'humidity':'sensor.humidity'}}))
     assert updates[-1]['data']['hvac_zone_mappings'][ZONE] == {'humidity':'sensor.humidity'}
-    flow._data['hvac_zone_mappings'][ZONE] = {'temperature':'sensor.room'}
-    asyncio.run(flow.async_step_zone_temperatures({}))
+    entry.data = updates[-1]["data"]
+    asyncio.run(flow.async_step_rooms({}))
     assert updates[-1]['data']['hvac_zone_mappings'] == {}
-    flow._data = {}
-    assert asyncio.run(flow.async_step_zone_temperatures())['reason'] == 'no_climate_zones'
+    entry.data = {}
+    assert asyncio.run(flow.async_step_rooms())['reason'] == 'no_climate_zones'
 
 
 @pytest.mark.parametrize(('initial','maximum'), [(90,80),(float('nan'),180),(90,float('inf')),(90,361)])
@@ -312,7 +313,7 @@ def test_empty_learning_clock_blank_mapping_and_nonpositive_rate():
            "active_cool_rate_c_per_hour":{"average":-1,"sample_count":12}}
     assert thermal_active_temperature_rate_c_per_hour(old,"cool") is None
     flow = OptionsFlow(SimpleNamespace(data={"climate_zone_entities":[ZONE]}, options={}))
-    assert asyncio.run(flow.async_step_zone_temperatures({}))["type"] == "create_entry"
+    assert asyncio.run(flow.async_step_rooms({}))["type"] == "create_entry"
     policy = HVACPlanningPolicy(DEFAULT_OPTIONS, {})
     policy._project_active_hvac_slots(c, phase="peak_coast", mode="cool", active_until=NOW,
                                      comfort_boundary=25)
@@ -529,7 +530,7 @@ def test_review_zone_selector_rejects_more_mappings_than_the_reader_supports():
     flow.hass = SimpleNamespace(states=SimpleNamespace(get=lambda _:SimpleNamespace(
         attributes={'unit_of_measurement':'°C'})), config_entries=SimpleNamespace(
             async_update_entry=lambda *a,**k:changes.append(k)))
-    result = asyncio.run(flow.async_step_zone_temperatures({zone:'sensor.room' for zone in zones}))
+    result = asyncio.run(flow.async_step_rooms({zone:{'temperature':'sensor.room'} for zone in zones}))
     assert result['type'] == 'form' and result['errors']['base'] == 'invalid_climate_configuration'
     assert not changes
 

@@ -176,7 +176,7 @@ These engineering thresholds are not guarantees of future performance.
 
 ## Zone feedback and learned timing
 
-Configure → **Zone temperatures** selects one temperature sensor for each configured
+Configure → **Climate rooms and airflow** selects one temperature sensor for each configured
 zone, preserving other room mappings. Existing average helpers can represent a
 shared zone. Selecting a sensor does not enable the zone. Celsius and Fahrenheit
 readings use the existing freshness policy. Missing or stale explicitly mapped
@@ -275,12 +275,14 @@ future candidate; it remains separate from electrical/economic readiness.
 
 ## Cooling equipment compensation
 
-Configure → **Cooling equipment compensation** sets `cooling_equipment_offset_c`
+Configure → **Climate rooms and airflow** sets `cooling_equipment_offset_c`
 within `hvac_zone_mappings` for each physical zone. Values are −2 to 0°C in 0.5°C
-steps, default 0. The UI presents a paired zone once and updates its existing
-switch/climate mapping aliases together, preserving sensors and other mappings.
+steps, default 0. The UI presents one offset per paired room. The switch,
+thermostat, or both can carry the same stored offset.
 Direct mapping edits must give both aliases the same offset if both specify one.
-The form reads an existing offset from either alias, including when the switch has
+To change zone entities after configuring room mappings, use **Climate rooms and airflow**.
+For an independent layout, review the replacement pairings and provide verified
+safe open sets before saving. The form reads an existing offset from either alias, including when the switch has
 other mappings but only the thermostat carries the offset. Accepting the displayed
 setting preserves it. Calendar preparation titles show the room goal; action
 sentences show both the room goal and the shared equipment setpoint.
@@ -340,7 +342,7 @@ sensor. It does not infer travel or store locations. Arrival preconditioning sti
 requires **Precondition while away**. Expired or cancelled arrivals invalidate
 arrival-specific acquisition.
 
-Room measurements are an object keyed by an existing configured zone entity:
+Choose **Climate rooms and airflow** to edit room measurements for existing zone entities. The saved mapping uses the zone entity as its key:
 
 ```yaml
 climate.living:
@@ -495,30 +497,26 @@ ownership recovery is resolved.
 ## Independent zone completion
 
 This optional control supports two to eight independently switchable zones on one
-registered controller. Configure `hvac_zone_control` in Climate settings only
+registered controller. Configure switch-to-thermostat pairs and safe open sets under **Climate rooms and airflow** only
 after verifying the physical actuator/thermostat pairs and minimum airflow with
 the manufacturer or installer. Home Assistant's entity registry must put the head,
 switches and thermostats on the same device, integration platform and config
 entry. Different device registrations, climate-only zones, missing controls,
 ambiguous room mappings and incomplete configured-zone coverage are unsupported.
 Names, common sensor mappings and zone floor area do not prove independence or
-safe airflow. No settings or hardware capabilities are inferred.
+safe airflow. No settings or hardware capabilities are inferred. Save the verified layout, then select **Independent** under **Zone control**. Selecting Shared or Synchronised suspends the layout and retains its room offsets for later use.
 
-For example, after the installer has confirmed that either zone alone supports
-the unit's required airflow:
+For example, select `climate.main_temperature` under `switch.main` and
+`climate.bedrooms_temperature` under `switch.bedrooms`. If the installer has
+confirmed that either zone alone supports the required airflow, enter this list in
+**Verified safe open sets**:
 
 ```json
-{
-  "pairs": {
-    "switch.main": "climate.main_temperature",
-    "switch.bedrooms": "climate.bedrooms_temperature"
-  },
-  "safe_open_sets": [
-    ["switch.main", "switch.bedrooms"],
-    ["switch.main"],
-    ["switch.bedrooms"]
-  ]
-}
+[
+  ["switch.main", "switch.bedrooms"],
+  ["switch.main"],
+  ["switch.bedrooms"]
+]
 ```
 
 Each listed set is an **exact** permitted open combination. The full set must be
@@ -531,8 +529,8 @@ this complete topology declaration. Normal manual changes still supersede planne
 control and initiate restoration; they are never treated as an invitation to
 reopen an excluded zone.
 
-Map a fresh temperature sensor to each physical zone's switch or thermostat in
-Room measurements. If both aliases are mapped, their temperature sensor and
+In the same editor, map a fresh temperature sensor to each physical zone's
+switch or thermostat. If both aliases are mapped, their temperature sensor and
 comfort bounds must agree. Two different switches sharing a sensor remain two
 different physical zones. Room-specific low/high helpers take precedence over
 household bounds. Independent preparation explicitly synchronizes the active

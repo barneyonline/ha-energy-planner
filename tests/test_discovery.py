@@ -19,14 +19,17 @@ from custom_components.ha_energy_planner.const import (
     CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
     CONF_ENPHASE_AI_PROFILE,
+    CONF_ENPHASE_FULL_BACKUP_PROFILE,
     CONF_ENPHASE_PROFILE,
     CONF_ENPHASE_PROFILE_CONTROL_SERVICE,
+    CONF_ENPHASE_SELF_CONSUMPTION_PROFILE,
     CONF_EV_CHARGER,
     CONF_EV_SMART_CHARGING,
     CONF_EV_SMART_CHARGING_READY_BY,
     CONF_EV_SMART_CHARGING_TARGET_SOC,
     CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY,
     DEFAULT_OPTIONS,
+    ENPHASE_PROFILE_DEFAULTS,
     HVAC_DRY_ZONE_TARGETS_ABSENT,
 )
 from custom_components.ha_energy_planner.discovery import (
@@ -109,7 +112,9 @@ def test_discovery_reports_supported_controls() -> None:
             "climate.daikin": "heat",
             "automation.climate": "on",
             "ai_task.extended_openai": "ready",
-            "select.enphase_profile": "AI Optimisation",
+            "select.enphase_profile": FakeState(
+                "AI Optimisation", {"options": list(ENPHASE_PROFILE_DEFAULTS.values())},
+            ),
         },
         {("select", "select_option"), ("ai_task", "generate_data")},
     )
@@ -395,6 +400,40 @@ def test_discovery_honors_configured_enphase_profile_control_service() -> None:
         },
     ).inspect()
     assert unavailable.enphase.issues == ["enphase_profile_control_unavailable"]
+
+
+@pytest.mark.parametrize(
+    ("backup", "offered", "issues"),
+    [
+        ("Full Backup", ("AI Optimisation", "Self-Consumption", "Full Backup"), []),
+        ("Self-Consumption", ["AI Optimisation", "Self-Consumption"], ["enphase_profile_roles_invalid"]),
+        ("Full Backup", ["AI Optimisation", "Self-Consumption"], ["enphase_profile_roles_invalid"]),
+        ("Full Backup", "unexpected attributes", ["enphase_profile_roles_invalid"]),
+        ("Full Backup", None, ["enphase_profile_roles_invalid"]),
+        ("", ["AI Optimisation", "Self-Consumption", "Full Backup"], []),
+    ],
+)
+def test_discovery_requires_distinct_offered_enphase_roles(backup, offered, issues):
+    entity = "select.enphase_profile"
+    hass = FakeHass({entity: FakeState("AI Optimisation", {"options": offered})}, {("select", "select_option")})
+    report = CapabilityDiscovery(hass, {
+        CONF_ENPHASE_PROFILE: entity,
+        CONF_ENPHASE_AI_PROFILE: "AI Optimisation",
+        CONF_ENPHASE_SELF_CONSUMPTION_PROFILE: "Self-Consumption",
+        CONF_ENPHASE_FULL_BACKUP_PROFILE: backup,
+    }).inspect()
+    assert report.enphase.issues == issues
+    assert report.enphase.supported is (not issues)
+
+
+def test_discovery_rejects_a_native_profile_without_a_restorable_baseline():
+    entity = "select.enphase_profile"
+    offered = list(ENPHASE_PROFILE_DEFAULTS.values())
+    hass = FakeHass({entity: FakeState("Retired profile", {"options": offered})}, {("select", "select_option")})
+    report = CapabilityDiscovery(hass, {
+        CONF_ENPHASE_PROFILE: entity, CONF_ENPHASE_AI_PROFILE: "AI Optimisation",
+    }).inspect()
+    assert report.enphase.issues == ["enphase_profile_roles_invalid"]
 
 
 def test_discovery_reports_missing_and_invalid_surfaces() -> None:

@@ -15,6 +15,7 @@ from .const import (
     CONF_EV_SOC,
     CONF_EV_SOC_PER_KWH,
 )
+from .ev_policy import finite
 
 VEHICLE = "vehicle"
 VEHICLES = "ev_vehicles"
@@ -22,6 +23,21 @@ PORT = "port_entity"
 HOME = "home_entity"
 AUTO = "Auto"
 MANUAL = "Manual — no tracked charging"
+
+
+def vehicle_charge_rate_kw(charger_rate: float, vehicle_rate: Any = None) -> float:
+    """Use a verified lower vehicle limit within the charger rating."""
+    limit = finite(vehicle_rate)
+    return min(limit, charger_rate) if limit is not None and limit > 0 else charger_rate
+
+
+def vehicle_power_options(options: dict[str, Any], limit: Any) -> dict[str, Any]:
+    """Apply a vehicle planning limit while retaining the charger safety contract."""
+    return {
+        **options,
+        "_ev_shared_options": options,
+        CONF_EV_CHARGE_RATE_KW: vehicle_charge_rate_kw(options[CONF_EV_CHARGE_RATE_KW], limit),
+    }
 
 
 def connection(value: Any) -> bool | None:
@@ -184,8 +200,7 @@ class VehicleSession:
         if not self.profile:
             return options
         return {
-            **options,
-            "_ev_shared_options": options,
+            **vehicle_power_options(options, self.profile.get(CONF_EV_CHARGE_RATE_KW)),
             **{
                 key: self.profile[key]
                 for key in (
@@ -193,10 +208,6 @@ class VehicleSession:
                     CONF_EV_SOC_PER_KWH,
                 )
             },
-            CONF_EV_CHARGE_RATE_KW: min(
-                self.profile.get(CONF_EV_CHARGE_RATE_KW, options[CONF_EV_CHARGE_RATE_KW]),
-                options[CONF_EV_CHARGE_RATE_KW],
-            ),
         }
 
 

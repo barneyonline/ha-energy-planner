@@ -16,9 +16,13 @@ from .const import (
     ATTR_DURATION_MINUTES,
     ATTR_READY_BY,
     ATTR_REASON,
+    CONF_AI_ADVISOR_SERVICE,
+    CONF_AI_TASK_ENTITY,
     CONF_BASELINE_LOAD_FORECAST,
     CONF_BASELINE_LOAD_OBSERVED,
+    CONF_BYPASS_SAFETY_GATES,
     CONF_DEFAULT_READY_BY,
+    CONF_DRY_RUN,
     CONF_EV_CHARGE_RATE_KW,
     CONF_EV_FALLBACK_TARGET_SOC_PERCENT,
     CONF_EV_MAX_SOC_PERCENT,
@@ -28,6 +32,8 @@ from .const import (
     CONF_GRID_IMPORT_LIMIT_KW,
     CONF_HOUSEHOLD_LOAD,
     CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
+    CONF_HVAC_ZONE_CONTROL,
+    CONF_HVAC_ZONE_MAPPINGS,
     CONF_INSTANCE_NAME,
     DEFAULT_OPTIONS,
     DOMAIN,
@@ -128,7 +134,23 @@ async def async_migrate_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEnt
         grace = finite(options.get(CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES))
         if grace is not None and 0 < grace < 360:
             options[CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES] = 360
-    hass.config_entries.async_update_entry(entry, data=data, options=options, version=5, minor_version=2)
+    if getattr(entry, "minor_version", 1) < 3:
+        options.pop("ai_enabled", None)
+        data.pop(CONF_AI_ADVISOR_SERVICE, None)
+        if options.pop(CONF_BYPASS_SAFETY_GATES, False) is True:
+            options[CONF_DRY_RUN] = True
+            from homeassistant.helpers import issue_registry as ir
+
+            ir.async_create_issue(
+                hass, DOMAIN, f"safety_bypass_retired_{entry.entry_id}",
+                config_entry_id=entry.entry_id,
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="safety_bypass_retired",
+                translation_placeholders={"title": entry.title},
+            )
+    hass.config_entries.async_update_entry(entry, data=data, options=options, version=5, minor_version=3)
     async_clear_migration_issue(hass, entry.entry_id)
     return True
 
@@ -987,27 +1009,39 @@ def _entry_topology_signature(entry: EnergyPlannerConfigEntry) -> tuple[Any, ...
     """Return stable config data that requires rebuilding platforms and listeners."""
     subentries = getattr(entry, "subentries", {})
     return (
-        _freeze_config_value({
-            key: [{k: v for k, v in p.items() if k != CONF_DEFAULT_READY_BY} for p in value]
-            if key == VEHICLES else value
-            for key, value in getattr(entry, "data", {}).items() if key != "hvac_zone_mappings"
-        }),
+        _freeze_config_value(_entry_topology_data(getattr(entry, "data", {}))),
         tuple(
             sorted(
                 (
                     str(getattr(subentry, "subentry_id", subentry_id)),
                     str(getattr(subentry, "subentry_type", "")),
-                    _freeze_config_value({
-                        key: value for key, value in getattr(subentry, "data", {}).items()
-                        if key != "hvac_zone_mappings" and (
-                            getattr(subentry, "subentry_type", "") != VEHICLE or key != CONF_DEFAULT_READY_BY
-                        )
-                    }),
+                    _freeze_config_value(_entry_topology_data(
+                        getattr(subentry, "data", {}), vehicle=getattr(subentry, "subentry_type", "") == VEHICLE,
+                    )),
                 )
                 for subentry_id, subentry in subentries.items()
             )
         ),
     )
+
+
+def _entry_topology_data(data: Mapping[str, Any], *, vehicle: bool = False) -> dict[str, Any]:
+    """Exclude in-place policy changes while retaining physical actuator mappings."""
+    result = dict(data)
+    result.pop(CONF_AI_TASK_ENTITY, None)
+    result.pop(CONF_HVAC_ZONE_MAPPINGS, None)
+    control = result.get(CONF_HVAC_ZONE_CONTROL)
+    if isinstance(control, Mapping):
+        airflow = {key: value for key, value in control.items() if key != "enabled"}
+        if airflow:
+            result[CONF_HVAC_ZONE_CONTROL] = airflow
+        else:
+            result.pop(CONF_HVAC_ZONE_CONTROL)
+    if VEHICLES in result:
+        result[VEHICLES] = [_entry_topology_data(profile, vehicle=True) for profile in result[VEHICLES]]
+    if vehicle:
+        result.pop(CONF_DEFAULT_READY_BY, None)
+    return result
 
 
 def _freeze_config_value(value: Any) -> Any:
