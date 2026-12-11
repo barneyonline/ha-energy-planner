@@ -2237,21 +2237,33 @@ def test_export_only_startup_validation_and_activation_wait_for_reconciliation(s
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("tariff_fixture", "reply_version"), [
-    pytest.param(None, 1, id="direct"),
-    pytest.param("nested_supported_depth", 1, id="nested"),
-    pytest.param("uncacheable_convenience", 1, id="uncacheable"),
-    pytest.param("nested_supported_depth", 2, id="malformed-reply"),
+@pytest.mark.parametrize(("tariff_fixture", "reply_version", "core_attribute_key"), [
+    pytest.param(None, 1, False, id="direct"),
+    pytest.param("nested_supported_depth", 1, False, id="nested"),
+    pytest.param("uncacheable_convenience", 1, False, id="uncacheable"),
+    pytest.param("nested_supported_depth", 2, False, id="malformed-reply"),
+    pytest.param(None, 1, True, id="home-assistant-attribute-key"),
+    pytest.param("uncacheable_convenience", 1, True, id="uncacheable-with-home-assistant-attribute-key"),
 ])
-def test_ai_startup_recovers_when_export_limit_becomes_eligible(setup, monkeypatch, tariff_fixture, reply_version):
+def test_ai_startup_recovers_when_export_limit_becomes_eligible(
+    setup, monkeypatch, tariff_fixture, reply_version, core_attribute_key,
+):
     from homeassistant.components import ai_task
+    from homeassistant.const import EntityStateAttribute
 
     from custom_components.ha_energy_planner import startup_recovery
+    from custom_components.ha_energy_planner.const import CONF_AMBER_IMPORT_PRICE
     from custom_components.ha_energy_planner.export_limit_cooldown import MIN_CHANGE_SECONDS
     from custom_components.ha_energy_planner.sensor import _mode_state, _next_actions_attrs
 
     async def run():
         owner = await _ai_export_startup_owner(setup, tariff_fixture)
+        if core_attribute_key:
+            owner.entry.data[CONF_AMBER_IMPORT_PRICE] = "sensor.import_price"
+            setup.states["sensor.import_price"] = amber_price_state((0.2, 0.2, 0.2))
+            for entity_id in ("sensor.import_price", "sensor.export_price"):
+                attributes = setup.states[entity_id].attributes
+                attributes[EntityStateAttribute.UNIT_OF_MEASUREMENT] = attributes.pop("unit_of_measurement")
         generate = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", {
             "version": reply_version, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
         }))

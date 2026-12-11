@@ -22,6 +22,28 @@
 
 - None
 
+## 1.8.3 - 2026-12-12
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Recognize Home Assistant's built-in unit attribute on Amber import and export tariffs so AI scheduling can resume and Automatic control can re-arm after its safety checks.
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- None
+
 ## 1.8.2 - 2026-12-11
 
 ### 🚧 Breaking changes

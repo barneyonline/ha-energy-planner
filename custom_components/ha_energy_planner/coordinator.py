@@ -208,10 +208,9 @@ from .forecasts import (
     tariff_fingerprint_field,
     tariff_mapping_items,
     tariff_snapshot_matches,
-    tariff_source_attributes,
 )
 from .hvac_control import has_hvac_ownership
-from .inputs import InputManager, _percent_float_or_none, _tariff_age_band
+from .inputs import InputManager, _percent_float_or_none, _tariff_age_band, tariff_state_attributes
 from .load_forecast import normalize_power_kw
 from .models import (
     ActionAsset,
@@ -6238,7 +6237,7 @@ def _tariff_fingerprint_evidence(
         if export_options is not None:
             issued_at = export_tariff_issued_at(attributes, updated_at)
             evidence["export_freshness"] = export_tariff_is_fresh(issued_at, now, export_options)
-    return evidence, tariff_source_attributes(attributes)
+    return evidence, tariff_state_attributes(attributes)
 
 
 def _tariff_state_fingerprint(
@@ -7723,7 +7722,7 @@ def _bounded_material_value(value: Any, *, depth: int = 0) -> Any:
 def _forecast_input_attributes(attributes: Any, *, tariff: bool = False) -> dict[str, Any]:
     """Track raw spellings because the parser can read both forms independently."""
     if tariff:
-        return tariff_source_attributes(attributes)
+        return tariff_state_attributes(attributes)
     return {
         key: value
         for key, value in attributes.items()

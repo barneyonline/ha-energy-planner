@@ -917,6 +917,10 @@ use throughout; the Docker and pull-request gates enforce that result.
   only arms after validation. The nested and uncacheable convenience forecast
   shapes also pass the live-schema validator. A raw fingerprint failure skips
   refresh reuse and AI identifies the input using validated tariff evidence.
+  The startup recovery tests use Home Assistant's built-in
+  `EntityStateAttribute.UNIT_OF_MEASUREMENT` keys on both Amber tariffs.
+  AI requests and re-arms with those keys whether it uses the raw tariff
+  fingerprint or falls back to validated rows.
   `tests/test_inputs.py` checks that mutable provider objects in tariff point,
   row, or confidence data cannot grant AI authority.
   Recovery rejects replies after a same-State change to a native price,
