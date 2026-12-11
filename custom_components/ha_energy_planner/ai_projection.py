@@ -1,0 +1,641 @@
+"""Compile and validate explicit AI schedules without searching for alternatives."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime, timedelta
+from typing import Any
+
+from .ai_ownership import control_signature, ev_load_evidence_usable, minimum_window
+from .ai_schedule import RATIONALES, Intent, Schedule, ScheduleError, ev_power_kw
+from .climate_inputs import finite, instant
+from .climate_models import ClimateTrajectory
+from .climate_optimizer import revalidate_fixed_windows, simulate
+from .const import (
+    AI_CONTINUATION,
+    AI_END,
+    AI_WINDOW,
+    CONF_BATTERY_MIN_SOC_PERCENT,
+    CONF_CLIMATE_CONTROL_ENABLED,
+    CONF_DEFAULT_READY_BY,
+    CONF_DRY_RUN,
+    CONF_ENPHASE_CONTROL_ENABLED,
+    CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
+    CONF_EV_CHARGE_RATE_KW,
+    CONF_EV_CONTROL_ENABLED,
+    CONF_EV_EARLIEST_START,
+    CONF_EV_MAX_IMPORT_PRICE,
+    CONF_EV_PRICE_LIMIT_ENABLED,
+    CONF_EV_SOC_PER_KWH,
+    CONF_GRID_EXPORT_LIMIT_KW,
+    CONF_HVAC_MIN_CYCLE_MINUTES,
+    CONF_HVAC_POLICY,
+    CONF_HVAC_PRECONDITION_WHILE_AWAY,
+    CONF_PLANNER_ENABLED,
+    CONF_PLANNING_INTERVAL_MINUTES,
+)
+from .constraints import ConstraintValidator
+from .ev import effective_ev_soc_per_kwh
+from .ev_runtime import allocation_deadline
+from .export_limit_cooldown import interval as export_change_interval
+from .export_limit_policy import assumed_export_limit_watts, block_time, export_action
+from .hvac_direction import mode_allowed
+from .models import (
+    ActionAsset,
+    ActionKind,
+    DecisionContext,
+    DecisionSlot,
+    EnergyPlan,
+    InputHealth,
+    OccupancyState,
+    PlanAction,
+)
+from .ownership import OwnershipState
+from .planner import DryRunPlanner
+from .planner_battery import _battery_model, self_consumption_step
+from .planner_confidence import asset_meets_confidence_threshold
+from .planner_ev import _ev_earliest_start, _next_ready_by
+from .planner_hvac import HVAC_PRECONDITION_PROJECTED_LOAD_KW
+from .planning_grid import slot_end
+from .thermal_model import thermal_hvac_load_kw
+from .zone_temperature import feedback_missing
+
+_Window = tuple[Intent, datetime, list[tuple[DecisionSlot, datetime, datetime]]]
+
+
+def permitted_targets(context: DecisionContext, options: dict[str, Any]) -> dict[str, str]:
+    """Advertise enabled control areas that have adequate current evidence."""
+    targets: dict[str, str] = {}
+    if (options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True
+            and context.export_limit.get("ready") is True):
+        targets["export_limit"] = "export"
+    if (context.input_health not in {InputHealth.HEALTHY, InputHealth.DEGRADED}
+            or context.current_battery_soc_percent is None
+            or context.current_battery_soc_percent < float(options[CONF_BATTERY_MIN_SOC_PERCENT])):
+        return targets
+    available = context.ev_evidence.get("ai_supported_areas", ("ev", "hvac", "enphase"))
+    if (
+        options.get(CONF_EV_CONTROL_ENABLED) is True and context.ev_policy_allowed
+        and "ev" in available and asset_meets_confidence_threshold(ActionAsset.EV, context, options)
+        and context.ev_connected is True and context.current_ev_soc_percent is not None
+        and context.ev_target_soc_percent is not None and 0 < context.ev_target_soc_percent <= 100
+        and context.current_ev_soc_percent < context.ev_target_soc_percent and ev_power_kw(context, options) > 0
+        and ev_load_evidence_usable(context)
+        and not context.ev_evidence.get("vehicle_suspended")
+        and not any(override.kind == "manual_ev_charging" for override in context.active_overrides)
+    ):
+        targets["charge_ev"] = "vehicle"
+    if (
+        options.get(CONF_CLIMATE_CONTROL_ENABLED) is True and options.get(CONF_HVAC_POLICY) != "observe"
+        and (context.occupancy_state == OccupancyState.OCCUPIED or (
+            context.occupancy_state == OccupancyState.AWAY and options.get(CONF_HVAC_PRECONDITION_WHILE_AWAY) is True
+        ))
+        and "hvac" in available and asset_meets_confidence_threshold(ActionAsset.DAIKIN, context, options)
+        and context.current_hvac_mode is not None and not feedback_missing(context)
+        and not context.hvac_control.get("required_evidence_lost")
+        and not any(override.kind == "manual_hvac" for override in context.active_overrides)
+    ):
+        targets.update({mode: "climate" for mode in ("heat", "cool") if mode_allowed(options, mode)})
+    if (options.get(CONF_ENPHASE_CONTROL_ENABLED) is True and context.current_enphase_profile
+            and "enphase" in available and asset_meets_confidence_threshold(ActionAsset.ENPHASE, context, options)):
+        targets["battery_profile"] = "battery"
+    return targets
+
+
+def _split_slots(
+    context: DecisionContext, schedule: Schedule | None, minutes: int, owned_ends: dict[str, datetime],
+) -> None:
+    """Keep forecast values while splitting calculations at proposed boundaries."""
+    intents = schedule.actions if schedule is not None else ()
+    boundaries = {*owned_ends.values(), *(time for intent in intents for time in (intent.start, intent.end))}
+    slots: list[DecisionSlot] = []
+    for slot in context.slots:
+        end = slot_end(slot, minutes)
+        points = [slot.valid_at, *sorted(time for time in boundaries if slot.valid_at < time < end), end]
+        slots.extend(replace(slot, valid_at=start, end_at=stop)
+                     for start, stop in zip(points, points[1:], strict=False))
+    context.slots = slots
+
+
+def _intervals(
+    context: DecisionContext, intent: Intent, minutes: int,
+) -> list[tuple[DecisionSlot, datetime, datetime]]:
+    covered = max(intent.start, context.created_at)
+    intervals = []
+    for slot in context.slots:
+        start = max(intent.start, context.created_at, slot.valid_at)
+        end = min(intent.end, slot_end(slot, minutes))
+        if start >= end:
+            continue
+        if start != covered or any(
+            value is None for value in (
+                slot.import_price, slot.export_price, slot.pv_forecast_kw, slot.baseline_load_forecast_kw,
+            )
+        ):
+            raise ScheduleError("ai_action_forecast_gap")
+        intervals.append((slot, start, end))
+        covered = end
+    if covered < intent.end:
+        raise ScheduleError("ai_action_forecast_gap")
+    return intervals
+
+
+def _ev_action(
+    context: DecisionContext, planner: DryRunPlanner, intent: Intent, end: datetime,
+    intervals: list[tuple[DecisionSlot, datetime, datetime]], current_soc: float, emergency_spend: float,
+) -> tuple[PlanAction, float, float]:
+    options = dict(planner.options)
+    ready_by = _next_ready_by(
+        context.created_at, context.ev_ready_by or str(options[CONF_DEFAULT_READY_BY]), context.local_timezone,
+    )
+    earliest_start = _ev_earliest_start(
+        context.created_at, ready_by, str(options.get(CONF_EV_EARLIEST_START, "None")), context.local_timezone,
+    )
+    if max(intent.start, context.created_at) < earliest_start or intent.end > ready_by:
+        raise ScheduleError("ai_ev_outside_charging_window")
+    power = ev_power_kw(context, options)
+    if power <= 0:
+        raise ScheduleError("ai_ev_power_unavailable")
+    target = float(context.ev_target_soc_percent or 0)
+    if not 0 < target <= 100 or current_soc >= target:
+        raise ScheduleError("ai_ev_target_reached_or_invalid")
+    soc_per_kwh, source = effective_ev_soc_per_kwh(
+        planner.ev_charge_calibration, float(options[CONF_EV_SOC_PER_KWH]),
+        charging_entity_id=planner.ev_charging_entity_id, soc_entity_id=planner.ev_soc_entity_id,
+        charge_rate_kw=power,
+    )
+    normal_limit = float(options[CONF_EV_MAX_IMPORT_PRICE]) if options[CONF_EV_PRICE_LIMIT_ENABLED] else float("inf")
+    allocations = []
+    first_price = intervals[0][0].import_price
+    assert first_price is not None
+    for slot, begins, ends in intervals:
+        assert slot.import_price is not None
+        hours = (ends - begins).total_seconds() / 3600
+        if slot.import_price > normal_limit:
+            # Cheap acquisitions have no premium lease in the executor.
+            if first_price <= normal_limit or slot.import_price > float(options.get("ev_emergency_price", 0)):
+                raise ScheduleError("ai_ev_price_limit")
+        slot.projected_ev_load_kw = max(slot.projected_ev_load_kw, power)
+        added = min(max(target - current_soc, 0), hours * power * soc_per_kwh)
+        current_soc += added
+        allocations.append({
+            "valid_at": begins.isoformat(), "end_at": ends.isoformat(), "charge_kw": power,
+            "interval_start": begins.isoformat(), "interval_end": ends.isoformat(), "energy_kwh": hours * power,
+            "physical_power_kw": power, "added_soc_percent": added, "import_price": slot.import_price,
+        })
+    action = PlanAction(
+        f"{context.plan_id}-ai-ev-{intent.start.isoformat()}", context.plan_id, intent.start, end,
+        ActionAsset.EV, ActionKind.EV_SCHEDULE, {
+            "charging_required_now": True, "charging_observed": context.ev_charging,
+            "ai_vehicle_session": context.ev_session_generation,
+            "charging_reason": "ai_schedule", "projected_load_kw_now": power, "allocated_slots": allocations,
+            "target_soc_percent": target, "ready_by_utc": ready_by.isoformat(), "ready_by": context.ev_ready_by,
+            "soc_per_kwh": soc_per_kwh, "soc_per_kwh_source": source,
+            "infeasible": current_soc < target, "max_attainable_soc_percent": round(current_soc, 3),
+            "price_limit": normal_limit if options[CONF_EV_PRICE_LIMIT_ENABLED] else None,
+            **planner._ev_power_command(context, {"physical_power_by_time": {}}, True),
+        }, ["ev_connection", "ev_price_policy", "grid_import_limit"], ["ai_schedule"], None,
+        context.forecast_confidence,
+    )
+    if first_price > normal_limit:
+        when = max(intent.start, context.created_at)
+        action.desired_state[AI_END] = intent.end.isoformat()
+        deadline, rate, reason = allocation_deadline(
+            action, options, {"emergency_spend": emergency_spend,
+                              "budget_uncertain": context.ev_evidence.get("budget_uncertain")},
+            when, first_price,
+        )
+        if reason or deadline is None or deadline < intent.end:
+            raise ScheduleError("ai_ev_price_limit")
+        emergency_spend += rate * (intent.end - when).total_seconds() / 3600
+    return action, current_soc, emergency_spend
+
+
+def _climate_actions(
+    context: DecisionContext, planner: DryRunPlanner, windows: list[_Window],
+    retained: dict[int, tuple[str, float]],
+) -> tuple[list[PlanAction], dict[str, Any]]:
+    if not windows:
+        return [], {}
+    indices = {slot.valid_at: index for index, slot in enumerate(context.slots)}
+    fixed = dict(retained)
+    actions = []
+    minimum = timedelta(minutes=int(planner.options[CONF_HVAC_MIN_CYCLE_MINUTES]))
+    minutes = int(planner.options[CONF_PLANNING_INTERVAL_MINUTES])
+    for intent, end, intervals in windows:
+        temperature = intent.temperature_c
+        assert temperature is not None
+        release = next((slot.valid_at for slot in context.slots if slot.valid_at > intent.end), None)
+        if (release is None or release - intent.end > timedelta(minutes=minutes)
+                or not any(slot_end(slot, minutes) >= intent.end + minimum for slot in context.slots)):
+            raise ScheduleError("ai_hvac_recovery_coverage")
+        action = planner.hvac_policy._hvac_control_action(
+            context, intent.start, end, phase="preconditioning", mode=intent.operation,
+            target=temperature, period_start=intent.end, period_end=release, precondition_end=intent.end,
+            baseline_price=float(intervals[-1][0].import_price or 0), precondition_min_price_delta=0,
+            suppression_min_price_delta=0,
+        )
+        for slot, _, _ in intervals:
+            fixed[indices[slot.valid_at]] = (intent.operation, temperature)
+            slot.projected_hvac_load_kw = max(
+                slot.projected_hvac_load_kw, action.desired_state["projected_hvac_load_kw"],
+            )
+        actions.append(action)
+    result = revalidate_fixed_windows(
+        context, dict(planner.options), context.climate_engine.get("model", {}), fixed, retained_windows=retained,
+    )
+    if result is None:
+        raise ScheduleError("ai_hvac_trajectory_unproven")
+    trajectory, baseline, saving = result
+    for slot, power in zip(context.slots, trajectory.powers_kw, strict=True):
+        slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, power)
+    actions[0].expected_cost_delta = saving
+    return actions, {
+        "proposed": _comfort_outcome(context, trajectory),
+        "normal_operation": _comfort_outcome(context, baseline),
+    }
+
+
+def _comfort_outcome(context: DecisionContext, trajectory: ClimateTrajectory | None) -> dict[str, float] | None:
+    """Summarize forecast comfort without retaining full or room-specific paths."""
+    if trajectory is None or not trajectory.temperatures:
+        return None
+    low, high = context.occupied_temperature_low_c, context.occupied_temperature_high_c
+    if low is None or high is None:
+        return None
+    occupied_from = instant(context.climate_inputs.get("arrival"))
+    occupied = [
+        value for slot, value in zip(context.slots, trajectory.temperatures, strict=True)
+        if slot.occupied is True or (slot.occupied is None and (
+            context.occupancy_state == OccupancyState.OCCUPIED or
+            (occupied_from is not None and slot.valid_at >= occupied_from)
+        ))
+    ]
+    result = {"min_temperature_c": round(min(trajectory.temperatures), 2),
+              "max_temperature_c": round(max(trajectory.temperatures), 2)}
+    if occupied:
+        result["occupied_shortfall_c"] = round(max(0, low - min(occupied), max(occupied) - high), 2)
+    return result
+
+
+def _retained_climate_windows(
+    context: DecisionContext, planner: DryRunPlanner, *, end: datetime | None, record: dict[str, Any],
+) -> dict[int, tuple[str, float]]:
+    """Carry an owned setting and its active demand through the recorded end."""
+    if end is None or end <= context.created_at:
+        return {}
+    settings = record.get("intent")
+    setting = None
+    if isinstance(settings, dict):
+        mode = settings.get("hvac_mode")
+        if mode in ("heat", "cool") and (target := finite(settings.get("target_temperature"))) is not None:
+            setting = (mode, target)
+    minutes = int(planner.options[CONF_PLANNING_INTERVAL_MINUTES])
+    load = thermal_hvac_load_kw(planner.hvac_policy.thermal_model, HVAC_PRECONDITION_PROJECTED_LOAD_KW)
+    fixed = {}
+    for index, slot in enumerate(context.slots):
+        if slot.valid_at < end and slot_end(slot, minutes) > context.created_at:
+            slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, load)
+            if setting is not None:
+                fixed[index] = setting
+    return fixed
+
+
+def _project_existing_climate(
+    context: DecisionContext, planner: DryRunPlanner, retained: dict[int, tuple[str, float]],
+) -> ClimateTrajectory | None:
+    """Carry normal HVAC demand and any held thermostat settings."""
+    mode = context.current_hvac_mode
+    if retained and mode not in {"heat", "cool"}:
+        mode = next(iter(retained.values()))[0]
+    if mode is None or mode not in {"heat", "cool"} or not context.climate_inputs.get("load_excludes_hvac"):
+        return None
+    model = context.climate_engine.get("model", {})
+    options = dict(planner.options)
+    expected = simulate(context, model, options, mode=mode, fixed_windows=retained)
+    upper = simulate(context, model, options, mode=mode, conservative=True, fixed_windows=retained)
+    if upper is None:
+        estimate = thermal_hvac_load_kw(planner.thermal_model, HVAC_PRECONDITION_PROJECTED_LOAD_KW)
+        powers = (estimate,) * len(context.slots)
+    else:
+        powers = upper.powers_kw
+    for slot, power in zip(context.slots, powers, strict=True):
+        slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, power)
+    return expected
+
+
+def _export_action(
+    context: DecisionContext, intent: Intent, end: datetime, minutes: int, options: dict[str, Any],
+) -> PlanAction:
+    watts = 0 if intent.setting == "zero" else None
+    for block in context.export_limit.get("blocks", ()):
+        if (block["watts"] == watts and (block["price"] < 0) == (watts == 0)
+                and block_time(block["start"]) <= intent.start
+                and intent.end <= block_time(block["end"])):
+            if intent.end - max(intent.start, context.created_at) < minimum_window(
+                ActionAsset.ENPHASE_EXPORT_LIMIT, options,
+            ):
+                raise ScheduleError("ai_export_cooldown")
+            if watts is None:
+                # Removing the cap must be safe even if no other discretionary
+                # action runs. Load from a proposed EV or HVAC start is no guarantee.
+                for slot, _, _ in _intervals(context, intent, minutes):
+                    assert slot.pv_forecast_kw is not None and slot.baseline_load_forecast_kw is not None
+                    if slot.pv_forecast_kw - slot.baseline_load_forecast_kw > float(options[CONF_GRID_EXPORT_LIMIT_KW]):
+                        raise ScheduleError("grid_export_limit_exceeded")
+                    slot.confirmed_export_cap_kw = None
+            context.export_limit["scheduled_blocks"].append({
+                **block, "start": intent.start.isoformat(), "end": intent.end.isoformat(),
+            })
+            action = export_action(context.plan_id, block)
+            return replace(action, execute_not_before=intent.start, execute_not_after=end)
+    raise ScheduleError("ai_export_tariff_mismatch")
+
+
+def _battery_projection(
+    context: DecisionContext, planner: DryRunPlanner,
+    windows: list[_Window],
+    *, owned_end: datetime | None, saved_profile: str | None, continuing: set[Intent],
+) -> list[PlanAction]:
+    """Share battery capacity across all windows and value the resulting flows."""
+    options = planner.options
+    battery = _battery_model(context, options)
+    capacity = battery["capacity_kwh"]
+    if capacity <= 0 or context.current_battery_soc_percent is None:
+        if windows:
+            raise ScheduleError("ai_battery_takeover_unproven")
+        return []
+    stored = capacity * context.current_battery_soc_percent / 100
+    upper_stored = stored
+    self_consumption = context.enphase_self_consumption_profile or context.enphase_arbitrage_profile
+    def baseline_profile(at: datetime) -> str | None:
+        profile = saved_profile if owned_end is not None and at >= owned_end else context.current_enphase_profile
+        return profile if profile in {self_consumption, context.enphase_full_backup_profile} else None
+    actions: list[PlanAction] = []
+    slots = iter(context.slots)
+    slot = next(slots, None)
+    minutes = int(options[CONF_PLANNING_INTERVAL_MINUTES])
+
+    def project_slot(sample: DecisionSlot, start: datetime, stop: datetime, profile: str | None) -> None:
+        nonlocal stored, upper_stored
+        hours = (stop - start).total_seconds() / 3600
+        if hours <= 0:
+            return
+        pv, load = sample.pv_forecast_kw, sample.baseline_load_forecast_kw
+        if profile is None or pv is None or load is None:
+            # The provider's own profile may charge without notice. Reserve
+            # possible energy before claiming headroom for a later acquisition.
+            upper_stored = min(capacity, upper_stored + hours * battery["max_charge_kw"])
+            return
+        flexible = sample.projected_ev_load_kw + sample.projected_hvac_load_kw
+        flexible += float(context.ev_evidence.get("ai_other_ev_kw", 0))
+        net = (load + flexible - pv) * hours
+        stored, after = self_consumption_step(battery, stored, net, hours, discharge=profile == self_consumption)
+        # Avoid promising headroom that depends on a future discharge or load.
+        conservative_surplus = min(pv, battery["max_charge_kw"]) * hours
+        upper_stored, _ = self_consumption_step(
+            battery, upper_stored, -conservative_surplus, hours, discharge=False,
+        )
+        sample.projected_battery_kw = (after - net) / hours
+        sample.projected_battery_soc_percent = stored / capacity * 100
+
+    for intent, end, intervals in windows:
+        first = intervals[0][0]
+        while slot is not None and slot.valid_at < first.valid_at:
+            project_slot(slot, max(slot.valid_at, context.created_at), slot_end(slot, minutes),
+                         baseline_profile(slot.valid_at))
+            slot = next(slots, None)
+        restored_baseline = intent in continuing or (owned_end is not None and intent.start >= owned_end)
+        other_ev_kw = float(context.ev_evidence.get("ai_other_ev_kw", 0))
+        scoped = replace(
+            context,
+            current_enphase_profile=saved_profile if restored_baseline else context.current_enphase_profile,
+            current_battery_soc_percent=max(stored, upper_stored) / capacity * 100,
+            slots=[
+                replace(
+                    sample, valid_at=start, end_at=stop,
+                    projected_ev_load_kw=sample.projected_ev_load_kw + other_ev_kw,
+                    export_price=0.0 if assumed_export_limit_watts(context, start) == 0 else sample.export_price,
+                )
+                for sample, start, stop in intervals
+            ],
+        )
+        candidate = planner._enphase_action(scoped, intent.start, end)
+        if candidate is None or candidate.kind != ActionKind.SET_PROFILE or not self_consumption:
+            raise ScheduleError("ai_battery_takeover_unproven")
+        actions.append(candidate)
+        for sample, start, stop in intervals:
+            project_slot(sample, start, stop, self_consumption)
+            slot = next(slots, None)
+    while slot is not None:
+        project_slot(slot, slot.valid_at, slot_end(slot, minutes), baseline_profile(slot.valid_at))
+        slot = next(slots, None)
+    return actions
+
+
+def _bind_action(
+    context: DecisionContext, action: PlanAction, intent: Intent, continuing: dict[Intent, dict[str, Any]],
+) -> PlanAction:
+    action.action_id = f"{context.plan_id}-ai-{action.asset}-{intent.start.isoformat()}"
+    action.desired_state[AI_END] = intent.end.isoformat()
+    action.desired_state[AI_WINDOW] = intent.start.isoformat()
+    if (record := continuing.get(intent)) is not None:
+        if control_signature(action) != record.get("intent"):
+            raise ScheduleError("ai_control_window_reserved")
+        prior = instant(record.get("end"))
+        assert prior is not None
+        action.desired_state[AI_CONTINUATION] = prior.isoformat()
+        action.execute_not_after = min(action.execute_not_after, prior)
+    return action
+
+
+def project(
+    planner: DryRunPlanner, original: DecisionContext, schedule: Schedule | None, *,
+    status: str, revision: int | None = None, ownership: OwnershipState | None = None,
+    active_ends: dict[str, datetime] | None = None, new_response: bool = False,
+    active_windows: dict[str, dict[str, Any]] | None = None,
+) -> tuple[EnergyPlan, DecisionContext]:
+    """Make an independent projection and admit only a jointly valid plan."""
+    context = deepcopy(original)
+    options = dict(planner.options)
+    minutes = int(options[CONF_PLANNING_INTERVAL_MINUTES])
+    targets = permitted_targets(context, options)
+    actions: list[PlanAction] = []
+    owned_ends = active_ends or {}
+    if context.export_limit:
+        context.export_limit["scheduled_blocks"] = []
+        if (export_end := owned_ends.get("export")) is not None:
+            context.export_limit["owned_until"] = export_end.isoformat()
+    reserved_ev = float(context.ev_evidence.get("ai_reserved_ev_kw", 0))
+    ev_load = reserved_ev
+    if context.ev_charging is True:
+        ev_load = max(ev_load, float(options[CONF_EV_CHARGE_RATE_KW]))
+    ev_end = owned_ends.get("vehicle") if reserved_ev > 0 else None
+    if ev_end is not None and ev_end <= context.created_at:
+        ev_end = None
+    if schedule is not None or owned_ends:
+        _split_slots(context, schedule, minutes, owned_ends)
+    battery_end = owned_ends.get("battery")
+    saved_profile = ownership.enphase_profile if ownership is not None else None
+    if ev_load:
+        for slot in context.slots:
+            if ev_end is None or slot.valid_at < ev_end:
+                slot.projected_ev_load_kw = max(slot.projected_ev_load_kw, ev_load)
+    if context.current_hvac_mode not in {None, "off"} and context.current_hvac_power_kw:
+        for slot in context.slots:
+            slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, context.current_hvac_power_kw)
+    retained_climate = _retained_climate_windows(
+        context, planner, end=owned_ends.get("climate"), record=(active_windows or {}).get("climate", {}),
+    )
+    if schedule is not None:
+        current_soc = float(context.current_ev_soc_percent or 0)
+        if ev_end is not None and context.ev_charging is True:
+            renewed_at = min(
+                (intent.start for intent in schedule.actions if intent.target == "vehicle"
+                 and intent.start < ev_end and intent.end >= ev_end and (new_response or intent.end != ev_end)),
+                default=ev_end,
+            )
+            hours = max((renewed_at - context.created_at).total_seconds(), 0) / 3600
+            rate = float(context.ev_evidence.get("ai_soc_per_kwh", options[CONF_EV_SOC_PER_KWH]))
+            target = float(context.ev_target_soc_percent or 100)
+            current_soc += min(max(target - current_soc, 0), hours * reserved_ev * rate)
+        emergency_spend = float(context.ev_evidence.get("emergency_spend", 0))
+        battery_windows: list[_Window] = []
+        climate_windows: list[_Window] = []
+        continuing: dict[Intent, dict[str, Any]] = {}
+        previous_end: dict[str, datetime] = {}
+        if (export_end := owned_ends.get("export")) and context.export_limit.get("feedback_ready"):
+            if (watts := context.export_limit.get("feedback", {}).get("watts")) is not None:
+                for slot in context.slots:
+                    if slot_end(slot, minutes) <= export_end:
+                        slot.confirmed_export_cap_kw = float(watts) / 1000
+        if battery_end is not None and saved_profile is not None:
+            for slot in context.slots:
+                if slot.valid_at >= battery_end:
+                    slot.planned_battery_profile = saved_profile
+        # Establish the tariff setting before valuing the EV, climate and battery
+        # windows. Keep chronological order within each area.
+        order = {"export": 0, "vehicle": 1, "climate": 2, "battery": 3}
+        assets = {"export": ActionAsset.ENPHASE_EXPORT_LIMIT, "vehicle": ActionAsset.EV,
+                  "climate": ActionAsset.DAIKIN, "battery": ActionAsset.ENPHASE}
+        for intent in sorted(schedule.actions, key=lambda item: (order[item.target], item.start)):
+            end = min(intent.end, intent.start + timedelta(minutes=minutes))
+            owned_end = owned_ends.get(intent.target)
+            if (owned_end is not None and not new_response
+                    and intent.end == owned_end and owned_end > context.created_at):
+                previous_end[intent.target] = owned_end
+                if intent.operation == "export_limit":
+                    watts = 0 if intent.setting == "zero" else None
+                    for block in context.export_limit.get("blocks", ()):
+                        if (block["watts"] == watts and block_time(block["start"]) <= intent.start
+                                and intent.end <= block_time(block["end"])):
+                            context.export_limit["scheduled_blocks"].append({
+                                **block, "start": intent.start.isoformat(), "end": intent.end.isoformat(),
+                            })
+                            break
+                continue
+            if end <= context.created_at:
+                if new_response:
+                    raise ScheduleError("ai_execution_window_elapsed")
+                continue
+            if owned_end is not None and intent.start < owned_end:
+                record = (active_windows or {}).get(intent.target)
+                if (record is None or not record.get("intent") or intent.end < owned_end
+                        or owned_end <= context.created_at):
+                    raise ScheduleError("ai_control_window_reserved")
+                continuing[intent] = record
+            if targets.get(intent.operation) != intent.target:
+                raise ScheduleError("ai_target_no_longer_available")
+            dwell = minimum_window(assets[intent.target], options)
+            if intent.target == "export":
+                dwell = timedelta(seconds=export_change_interval(options))
+            prior_end = previous_end.get(intent.target) or (owned_end if intent not in continuing else None)
+            if prior_end is not None and intent.start - prior_end < dwell:
+                raise ScheduleError("ai_action_dwell")
+            previous_end[intent.target] = intent.end
+            if intent.operation == "export_limit":
+                action = _export_action(context, intent, end, minutes, options)
+            else:
+                intervals = _intervals(context, intent, minutes)
+                if intent.end - max(intent.start, context.created_at) < dwell:
+                    raise ScheduleError("ai_ev_dwell" if intent.target == "vehicle" else "ai_action_dwell")
+                if intent.operation == "charge_ev":
+                    action, current_soc, emergency_spend = _ev_action(
+                        context, planner, intent, end, intervals, current_soc, emergency_spend,
+                    )
+                elif intent.operation in {"heat", "cool"}:
+                    climate_windows.append((intent, end, intervals))
+                    continue
+                else:
+                    if context.enphase_self_consumption_profile is None:
+                        context.enphase_self_consumption_profile = context.enphase_arbitrage_profile
+                    for slot, _, _ in intervals:
+                        slot.planned_battery_profile = context.enphase_self_consumption_profile
+                    battery_windows.append((intent, end, intervals))
+                    continue
+            actions.append(_bind_action(context, action, intent, continuing))
+        climate_actions, comfort = _climate_actions(context, planner, climate_windows, retained_climate)
+        if not climate_actions:
+            normal = _project_existing_climate(context, planner, retained_climate)
+            if "climate" not in owned_ends and {"heat", "cool"} & targets.keys():
+                baseline = _comfort_outcome(context, normal)
+                comfort = {"proposed": baseline, "normal_operation": baseline}
+        actions.extend(_bind_action(context, action, row[0], continuing) for action, row in zip(
+            climate_actions, climate_windows, strict=True,
+        ))
+        actions.extend(_bind_action(context, action, row[0], continuing) for action, row in zip(
+            _battery_projection(context, planner, battery_windows, owned_end=battery_end, saved_profile=saved_profile,
+                                continuing=set(continuing)),
+            battery_windows, strict=True,
+        ))
+        for action in actions:
+            if action.asset == ActionAsset.EV:
+                target = action.desired_state["target_soc_percent"]
+                action.desired_state.update(infeasible=current_soc < target, max_attainable_soc_percent=current_soc)
+    else:
+        if retained_climate:
+            _project_existing_climate(context, planner, retained_climate)
+        _battery_projection(
+            context, planner, [], owned_end=battery_end, saved_profile=saved_profile, continuing=set(),
+        )
+    plan = planner.render_plan(context, actions)
+    if (context.current_enphase_profile and context.current_battery_soc_percent is not None
+            and any(slot.projected_battery_soc_percent is None for slot in context.slots)):
+        # A vendor-managed profile can change site energy flows independently.
+        # Pricing and load coverage are still available for area admission.
+        plan.estimated_daily_cost = None
+    validator = ConstraintValidator({**options, CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False})
+    for action in actions:
+        when = max(action.execute_not_before, context.created_at)
+        validating_ownership = ownership
+        if ownership and action.asset == ActionAsset.ENPHASE and AI_CONTINUATION in action.desired_state:
+            validating_ownership = replace(ownership, enphase_profile_changed_at=None)
+        if violations := validator.validate_action(context, plan, action, now=when, ownership=validating_ownership):
+            raise ScheduleError(violations[0])
+    if actions and any(action.asset != ActionAsset.ENPHASE_EXPORT_LIMIT for action in actions):
+        if violations := validator.validate_plan(context, plan):
+            raise ScheduleError(violations[0])
+    if schedule is not None:
+        plan.summary = RATIONALES[schedule.rationale]
+        if options.get(CONF_CLIMATE_CONTROL_ENABLED):
+            plan.device_plans.setdefault("climate", {})["ai_comfort"] = comfort or {
+                "proposed": None, "normal_operation": None,
+            }
+        if (options.get(CONF_EV_CONTROL_ENABLED) and context.current_ev_soc_percent is not None
+                and context.ev_target_soc_percent is not None):
+            plan.device_plans.setdefault("ev", {})["ai_readiness"] = {
+                "projected_soc_percent": round(current_soc, 3),
+                "target_soc_percent": context.ev_target_soc_percent,
+                "shortfall_percent": round(max(float(context.ev_target_soc_percent or 0) - current_soc, 0), 3),
+            }
+    else:
+        plan.status = "unavailable"
+        plan.summary = "Waiting for a valid AI schedule."
+        if ActionAsset.ENPHASE_EXPORT_LIMIT in plan.control_area_health:
+            plan.control_area_health[ActionAsset.ENPHASE_EXPORT_LIMIT]["ready"] = False
+    plan.decision_audit.update({
+        "source": "ai", "ai_status": status, "ai_revision": revision,
+        "ai_rationale": RATIONALES[schedule.rationale] if schedule is not None else None,
+    })
+    return plan, context

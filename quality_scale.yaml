@@ -1058,3 +1058,8 @@ rules:
 # tests/test_repairs.py uses the public Repairs accessor.
 # Compatibility evidence and the Recorder upgrade probe are documented in
 # docs/ha-2026.12-compatibility.md. Full validation remains scripts/docker-validate.sh.
+# AI decision source evidence is indexed in docs/requirements-audit.md and docs/ai-decision-mode.md.
+# tests/test_ai_schedule.py exercises the Core AI Task contract, grid and dwell checks, evidence expiry
+# and local release after reopening durable ownership. Docker smoke validates an accepted AI EV schedule.
+# tests/test_ai_comparison.py verifies projections from both sources on the same fixture.
+# Full validation remains scripts/docker-validate.sh.

@@ -364,9 +364,23 @@ class _ExportProjection(NamedTuple):
 def _export_projection(context: DecisionContext, at: datetime) -> _ExportProjection:
     """Resolve a verified setting or eligible tariff intent for the given interval."""
     evidence = context.export_limit
-    ready = evidence.get("ready") is True
     ownership = evidence.get("ownership", {})
     settled_feedback = evidence.get("feedback_ready") is True and not ownership.get("pending")
+    if "scheduled_blocks" in evidence:
+        for block in evidence["scheduled_blocks"]:
+            if block_time(block["start"]) <= at < block_time(block["end"]):
+                return _ExportProjection(0 if block["watts"] == 0 else None, True)
+        if (owned_until := aware_time(evidence.get("owned_until"))) is not None and at >= owned_until:
+            baseline = ownership.get("baseline", {})
+            watts = baseline.get("watts")
+            if type(watts) is int and watts >= 0:
+                return _ExportProjection(watts, True)
+            return _ExportProjection(None, "watts" in baseline and watts is None)
+        if settled_feedback:
+            watts = evidence.get("feedback", {}).get("watts")
+            return _ExportProjection(None if watts is None else int(watts), True)
+        return _ExportProjection(None, False)
+    ready = evidence.get("ready") is True
     deferred = evidence.get("deferred") is True
     if deferred and settled_feedback:
         eligible = aware_time(evidence.get("next_eligible_change_at"))
@@ -424,7 +438,7 @@ def curtailment_preview(context: DecisionContext, slot: DecisionSlot) -> dict[st
     limit = assumed_export_limit_watts(context, slot.valid_at)
     net_export = (None if slot.pv_forecast_kw is None or slot.baseline_load_forecast_kw is None else
                   max(slot.pv_forecast_kw - slot.baseline_load_forecast_kw
-                      - slot.projected_ev_load_kw - slot.projected_hvac_load_kw, 0.0))
+                      - slot.projected_ev_load_kw - slot.projected_hvac_load_kw - slot.projected_battery_kw, 0.0))
     if net_export is not None and limit is not None:
         net_export = min(net_export, limit / 1000)
     return {"assumed_zero_export": limit == 0,

@@ -67,9 +67,10 @@ cat > "$TMP_DIR/custom_components/fake_planner_test/__init__.py" <<'PY'
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.util import dt as dt_util
@@ -243,6 +244,84 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         if task.cancelled():
             raise RuntimeError("AI explanation was cancelled before completion")
         task.result()
+
+    async def verify_ai_schedule_handoff(call: ServiceCall) -> None:
+        """Switch an armed fixture through AI planning using the local fake provider."""
+        from homeassistant.components.ai_task import AITaskEntityFeature, GenDataTaskResult
+        from homeassistant.components.ai_task.const import DATA_COMPONENT, DATA_PREFERENCES
+
+        entry = next(iter(hass.config_entries.async_entries("ha_energy_planner")))
+        coordinator = entry.runtime_data
+        previous = dict(entry.options)
+        approved = coordinator.store.data["production"]["armed"]
+        core_provider_data = {key: hass.data.get(key) for key in (DATA_COMPONENT, DATA_PREFERENCES)}
+        previous_ready_by = coordinator.ready_by
+        soc = hass.states.get("input_number.ev_soc")
+        target = hass.states.get("input_number.ev_target_soc")
+        assert soc is not None and target is not None
+        await hass.services.async_call(
+            "input_number", "set_value", {"entity_id": target.entity_id, "value": 90}, blocking=True,
+        )
+        await hass.services.async_call(
+            "input_number", "set_value", {"entity_id": soc.entity_id, "value": 20}, blocking=True,
+        )
+        coordinator.ready_by = dt_util.as_local(dt_util.utcnow() + timedelta(hours=3)).strftime("%H:%M")
+
+        async def generate(session, task, context):
+            assert task.name == "Energy Planner schedule"
+            payload = json.loads(task.instructions.split("\n", 1)[1])
+            assert payload["allowed_operations"].get("charge_ev") == "vehicle"
+            assert payload["ev"]["soc_percent"] < payload["ev"]["target_percent"]
+            now = datetime.fromisoformat(payload["now"])
+            start = (now + timedelta(minutes=2)).replace(microsecond=0)
+            end = start + timedelta(minutes=20)
+            data = {
+                "version": 1, "outcome": "schedule", "rationale": "ready_by",
+                "actions": [{"operation": "charge_ev", "target": "vehicle",
+                             "start": start.isoformat(), "end": end.isoformat()}],
+            }
+            return GenDataTaskResult("fake-smoke-schedule", task.structure(data))
+
+        provider = SimpleNamespace(
+            supported_features=AITaskEntityFeature.GENERATE_DATA, internal_async_generate_data=generate,
+        )
+        hass.data[DATA_COMPONENT] = SimpleNamespace(
+            get_entity=lambda entity_id: provider if entity_id == "ai_task.smoke_advisor" else None,
+        )
+        hass.data[DATA_PREFERENCES] = SimpleNamespace(gen_data_entity_id=None)
+        hass.config_entries.async_update_entry(entry, options={
+            **previous, "decision_source": "ai", "ai_planning_provider": "ai_task.smoke_advisor",
+        })
+        try:
+            await coordinator.async_handle_options_update()
+            async with asyncio.timeout(30):
+                await coordinator.ai_planning.async_wait_for_response()
+                await coordinator.async_request_replan()
+                await coordinator.async_wait_for_plan_execution()
+            plan = coordinator.data
+            if (not plan or plan.decision_audit.get("ai_status") != "ai_accepted"
+                    or [action.asset for action in plan.actions] != ["ev"]):
+                status = plan.decision_audit.get("ai_status") if plan else "no_plan"
+                raise RuntimeError(f"The smoke AI Task did not publish a validated EV schedule ({status})")
+            if coordinator.store.data["active_plan"]["actions"][0]["desired_state"].get("ai_end_at") is None:
+                raise RuntimeError("The acknowledged smoke schedule is missing the EV operating deadline")
+            if coordinator.store.data["production"]["armed"] != approved:
+                raise RuntimeError("Selecting AI planning lost the existing production approval")
+        finally:
+            for key, value in core_provider_data.items():
+                if value is None:
+                    hass.data.pop(key, None)
+                else:
+                    hass.data[key] = value
+            for state in (soc, target):
+                await hass.services.async_call(
+                    "input_number", "set_value", {"entity_id": state.entity_id, "value": float(state.state)},
+                    blocking=True,
+                )
+            coordinator.ready_by = previous_ready_by
+            hass.config_entries.async_update_entry(entry, options=previous)
+            await coordinator.async_handle_options_update()
+            await coordinator.async_wait_for_plan_execution()
 
     async def assert_startup_climate_restored(call: ServiceCall) -> None:
         """Check the restored baseline and include actual state on failure."""
@@ -513,6 +592,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.services.async_register(DOMAIN, "assert_unsafe_arm_rejected", assert_unsafe_arm_rejected)
     hass.services.async_register(DOMAIN, "wait_for_planner_idle", wait_for_planner_idle)
     hass.services.async_register(DOMAIN, "wait_for_ai_explanation", wait_for_ai_explanation)
+    hass.services.async_register(DOMAIN, "verify_ai_schedule_handoff", verify_ai_schedule_handoff)
     hass.services.async_register(DOMAIN, "assert_startup_climate_restored", assert_startup_climate_restored)
     hass.services.async_register(DOMAIN, "wait_for_manual_override_clear", wait_for_manual_override_clear)
     hass.services.async_register(DOMAIN, "wait_for_hvac_away_off", wait_for_hvac_away_off)
@@ -1256,6 +1336,7 @@ automation:
         data:
           entity_id: input_number.diagnostics_response_seen
           value: "{{ 1 if hep_diagnostics.plan is defined else 0 }}"
+      - action: fake_planner_test.verify_ai_schedule_handoff
       - action: fake_planner_test.mark_smoke_complete
       - action: homeassistant.stop
 

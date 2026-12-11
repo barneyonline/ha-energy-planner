@@ -974,6 +974,24 @@ def test_price_authority_is_revoked_independently_of_new_commands():
     )
 
 
+def test_ai_ev_premium_requires_accounted_exposure_until_the_operating_end():
+    from custom_components.ha_energy_planner.const import AI_END
+    from custom_components.ha_energy_planner.ev_runtime import price_stop_required
+
+    options = {**DEFAULT_OPTIONS, "ev_price_limit_enabled": True, "ev_max_import_price": 0.3,
+               "ev_price_policy": "departure_priority", "ev_emergency_price": 1, "ev_emergency_budget": 20}
+    charge = action()
+    ends = NOW + timedelta(minutes=30)
+    charge.desired_state[AI_END] = ends.isoformat()
+    assert allocation_deadline(charge, options, {}, NOW, 0.15) == (None, 0, None)
+    assert price_stop_required(options, {}, 0.8, ai_lease_at=NOW)
+    deadline, rate, issue = allocation_deadline(charge, options, {}, NOW, 0.8)
+    assert deadline == ends and rate > 0 and issue is None
+    record = {"lease_until": deadline.isoformat(), "command_exposure": {"cost_per_hour": rate}}
+    assert not price_stop_required(options, record, 0.8, ai_lease_at=NOW)
+    assert price_stop_required(options, record, 0.8, ai_lease_at=ends)
+
+
 def test_restore_stops_before_rejecting_replaced_limit_unit():
     charger = Charger()
     charger.put("switch.charger", "on")

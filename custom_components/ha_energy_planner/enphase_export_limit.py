@@ -16,6 +16,7 @@ from homeassistant.helpers import entity_registry as er
 from .action_limits import EXPORT_ACTION_CAP_REACHED, action_budget, budget_history, has_future_export_attempt
 from .adapter_helpers import DEVICE_SERVICE_TIMEOUT_SECONDS, DeviceTargetUnavailable, async_call_device_service
 from .const import (
+    AI_END,
     CONF_AMBER_EXPORT_PRICE,
     CONF_DRY_RUN,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
@@ -77,6 +78,9 @@ _RECHECK_GATEWAY_AFTER_DEFERRAL = {
     "export_tariff_unavailable",
 }
 RETRY_DEFERRED_REASONS = _RECHECK_GATEWAY_AFTER_DEFERRAL | {
+    "ai_action_dwell",
+    "ai_control_window_reserved",
+    "ai_export_intent_unavailable",
     EXPORT_ACTION_CAP_REACHED,
     "external_export_limit_changed",
     "export_limit_already_desired",
@@ -676,12 +680,13 @@ class ExportLimitControl:
                 service_target=pending["identity"]["entity_id"],
                 desired_state=desired_state if desired_state is not None else {"watts": pending["watts"]},
                 command_sent=command_sent,
+                decision_source=pending.get("decision_source"),
             )
         )
 
     async def record_pending(
         self, state: dict[str, Any], pending: dict[str, Any], observed: dict[str, Any],
-        *, reservation: dict[str, Any] | None = None,
+        *, reservation: dict[str, Any] | None = None, dispatch_observed: bool = False,
     ) -> None:
         """Persist the attempt debit and its receipt in the same Store generation."""
         pending["attempt_recorded"] = True
@@ -691,6 +696,7 @@ class ExportLimitControl:
             await self.audit(
                 pending, OutcomeResult.PENDING, "export_limit_pending",
                 datetime.fromtimestamp(pending["sent_at"], UTC), observed,
+                command_sent=True if dispatch_observed and pending.get("decision_source") == "ai" else None,
             )
             await self.save(state)
 
@@ -1053,6 +1059,8 @@ class ExportLimitControl:
             "pre_state": observed,
             "slew_rate": state["baseline"]["slew_rate"] if restore else None,
         }
+        if AI_END in action.desired_state:
+            pending["decision_source"] = "ai"
         state["pending"] = pending
         reservation = {**timing, "attempted_at": now.timestamp(), "checked_at": now.timestamp(),
                        "interval_seconds": interval(self.options)}
@@ -1144,7 +1152,7 @@ class ExportLimitControl:
             return OutcomeResult.REJECTED, "export_limit_entity_unavailable", False
         except asyncio.CancelledError:
             if dispatch_reached:
-                await self.record_pending(state, pending, latest, reservation=reservation)
+                await self.record_pending(state, pending, latest, reservation=reservation, dispatch_observed=True)
             else:
                 await rollback_reservation("export_limit_retry_not_sent")
             raise
@@ -1210,6 +1218,7 @@ class ExportLimitControl:
                 await self.audit(
                     pending, OutcomeResult.FAILED, reason, datetime.fromtimestamp(pending["sent_at"], UTC), observed,
                     desired_state=None if restore else action.desired_state,
+                    command_sent=True if pending.get("decision_source") == "ai" else None,
                 )
                 await self.save(state)
             if retry is not None:
@@ -1223,7 +1232,7 @@ class ExportLimitControl:
             if not dispatch_reached:
                 await rollback_reservation("export_limit_already_desired")
                 return OutcomeResult.SKIPPED, "export_limit_already_desired", False
-        await self.record_pending(state, pending, latest, reservation=reservation)
+        await self.record_pending(state, pending, latest, reservation=reservation, dispatch_observed=True)
         await self.reconcile(datetime.now(UTC))
         return OutcomeResult.PENDING, "export_limit_pending", True
 

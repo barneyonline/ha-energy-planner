@@ -1,0 +1,322 @@
+"""Bounded Home Assistant AI Task contract for joint energy schedules."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from math import isfinite
+from typing import Any
+
+import probatio
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.selector import selector
+
+from .climate_optimizer import supported_targets
+from .const import (
+    CONF_AI_TIMEOUT_SECONDS,
+    CONF_BATTERY_MAX_CHARGE_KW,
+    CONF_BATTERY_MAX_DISCHARGE_KW,
+    CONF_BATTERY_MIN_SOC_PERCENT,
+    CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
+    CONF_BATTERY_USABLE_CAPACITY_KWH,
+    CONF_DEFAULT_READY_BY,
+    CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
+    CONF_EV_CHARGE_RATE_KW,
+    CONF_EV_EARLIEST_START,
+    CONF_EV_MAX_IMPORT_PRICE,
+    CONF_EV_PRICE_LIMIT_ENABLED,
+    CONF_EV_SOC_PER_KWH,
+    CONF_GRID_EXPORT_LIMIT_KW,
+    CONF_GRID_IMPORT_LIMIT_KW,
+    CONF_HVAC_MIN_CYCLE_MINUTES,
+    CONF_HVAC_PRECONDITION_WHILE_AWAY,
+    CONF_PLANNING_INTERVAL_MINUTES,
+    CONF_PRIORITY_WEIGHTS,
+)
+from .models import DecisionContext, OccupancyState
+from .planner_ev import _ev_earliest_start, _next_ready_by
+from .zone_temperature import temperatures
+
+MAX_ACTIONS = 32
+MAX_REQUEST_BYTES = 196_608
+RATIONALES = {
+    "lower_cost": "The model prioritised lower energy cost.",
+    "use_solar": "The model prioritised available solar generation.",
+    "ready_by": "The model prioritised the vehicle readiness target.",
+    "comfort": "The model prioritised configured comfort.",
+    "battery_reserve": "The model prioritised battery reserve.",
+    "lower_carbon": "The model prioritised lower carbon intensity.",
+    "no_opportunity": "The model found no suitable action.",
+    "limited_evidence": "The model identified limited planning evidence.",
+}
+OPERATIONS = ("charge_ev", "heat", "cool", "battery_profile", "export_limit")
+_ACTION_KEYS = {"operation", "target", "start", "end", "temperature_c", "setting"}
+
+
+class ScheduleError(ValueError):
+    """A response or schedule could not be used. The message is a local code."""
+
+
+@dataclass(frozen=True, slots=True)
+class Intent:
+    """An untrusted action that passed structural checks."""
+
+    operation: str
+    target: str
+    start: datetime
+    end: datetime
+    temperature_c: float | None
+    setting: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Schedule:
+    """A decoded schedule tied locally to its originating request."""
+
+    actions: tuple[Intent, ...]
+    rationale: str
+
+
+def _instant(value: Any) -> datetime:
+    if type(value) is not str or len(value) > 35 or "T" not in value:
+        raise ScheduleError("ai_invalid_time")
+    try:
+        stamp = datetime.fromisoformat(value)
+        if stamp.tzinfo is not None:
+            return stamp.astimezone(UTC)
+    except (ValueError, OverflowError):
+        pass
+    raise ScheduleError("ai_invalid_time")
+
+
+def decode_schedule(
+    response: Any, *, targets: dict[str, str], start: datetime, end: datetime,
+) -> Schedule:
+    """Check types, labels, time coverage and consistency independently of AI Task."""
+    if not isinstance(response, dict) or not isinstance(data := response.get("data"), dict):
+        raise ScheduleError("ai_invalid_response")
+    if data.keys() != {"version", "outcome", "rationale", "actions"}:
+        raise ScheduleError("ai_invalid_response")
+    if type(data["version"]) not in (float, int) or data["version"] != 1:
+        raise ScheduleError("ai_invalid_version")
+    rows = data["actions"]
+    outcome = data["outcome"]
+    rationale = data["rationale"]
+    if type(rationale) is not str or rationale not in RATIONALES:
+        raise ScheduleError("ai_invalid_rationale")
+    if not isinstance(rows, list) or len(rows) > MAX_ACTIONS:
+        raise ScheduleError("ai_invalid_action_count")
+    if outcome != ("schedule" if rows else "no_action"):
+        raise ScheduleError("ai_invalid_outcome")
+    actions: list[Intent] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() - _ACTION_KEYS:
+            raise ScheduleError("ai_invalid_action")
+        operation, target = row.get("operation"), row.get("target")
+        if type(operation) is not str or type(target) is not str or targets.get(operation) != target:
+            raise ScheduleError("ai_unsupported_target")
+        begins, ends = _instant(row.get("start")), _instant(row.get("end"))
+        if not start <= begins < ends <= end:
+            raise ScheduleError("ai_action_outside_horizon")
+        temp, setting = _number(row.get("temperature_c")), row.get("setting")
+        if operation in {"heat", "cool"}:
+            if temp is None or not 5 <= temp <= 40 or setting is not None:
+                raise ScheduleError("ai_invalid_temperature")
+        elif row.get("temperature_c") is not None or setting not in {
+            "charge_ev": (None,),
+            "battery_profile": ("arbitrage",),
+            "export_limit": ("zero", "disabled"),
+        }[operation]:
+            raise ScheduleError("ai_invalid_setting")
+        actions.append(Intent(operation, target, begins, ends, temp, setting))
+    actions.sort(key=lambda item: (item.start, item.target))
+    previous_end: dict[str, datetime] = {}
+    for action in actions:
+        if action.start < previous_end.get(action.target, start):
+            raise ScheduleError("ai_overlapping_actions")
+        previous_end[action.target] = action.end
+    return Schedule(tuple(actions), rationale)
+
+
+def schedule_structure() -> dict[str, Any]:
+    """Describe the service response using Home Assistant selectors."""
+    def choice(options: list[str]) -> dict[str, Any]:
+        return {"select": {"options": options}}
+
+    return {
+        "version": {"required": True, "selector": {"number": {"min": 1, "max": 1}}},
+        "outcome": {"required": True, "selector": choice(["schedule", "no_action"])},
+        "rationale": {"required": True, "selector": choice(list(RATIONALES))},
+        "actions": {"required": True, "selector": {"object": {
+            "multiple": True,
+            "fields": {
+                "operation": {"required": True, "selector": choice(list(OPERATIONS))},
+                "target": {"required": True, "selector": {"text": {}}},
+                "start": {"required": True, "selector": {"text": {}}},
+                "end": {"required": True, "selector": {"text": {}}},
+                "temperature_c": {"selector": {"number": {"min": 5, "max": 40}}},
+                "setting": {"selector": choice(["arbitrage", "zero", "disabled"])},
+            },
+        }}},
+    }
+
+
+def _number(value: Any) -> float | None:
+    return float(value) if type(value) in (int, float) and abs(value) < 1e12 and isfinite(value) else None
+
+
+def ev_power_kw(context: DecisionContext, options: dict[str, Any]) -> float:
+    """Return the same feasible charging rate for authoring and projection."""
+    power = float(options[CONF_EV_CHARGE_RATE_KW])
+    if capability := context.ev_evidence.get("power_capability"):
+        return float(capability.power(power))
+    return 0.0 if context.ev_evidence.get("power_limit_mapped") else power
+
+
+def instructions(context: DecisionContext, options: dict[str, Any], targets: dict[str, str]) -> str:
+    """Build a purpose-limited snapshot with no Home Assistant identifiers."""
+    interval = timedelta(minutes=int(options[CONF_PLANNING_INTERVAL_MINUTES]))
+    series = [
+        [
+            slot.valid_at.isoformat(), (slot.end_at or slot.valid_at + interval).isoformat(),
+            *map(_number, (
+                slot.import_price, slot.export_price, slot.pv_forecast_kw, slot.pv_forecast_lower_kw,
+                slot.baseline_load_forecast_kw, slot.baseline_load_forecast_upper_kw,
+                slot.outdoor_temperature_forecast_c, slot.carbon_intensity_g_per_kwh,
+            )),
+        ]
+        for slot in context.slots
+    ]
+    data: dict[str, Any] = {
+        "now": context.created_at.isoformat(),
+        "allowed_operations": targets,
+        "slot_fields": [
+            "start", "end", "import_price", "export_price", "solar_kw", "solar_lower_kw",
+            "load_kw", "load_upper_kw", "outdoor_c", "carbon_g_per_kwh",
+        ],
+        "forecast": series,
+        "priorities": [
+            key for key in str(options.get(CONF_PRIORITY_WEIGHTS, "")).split(",")
+            if key in {"cost", "comfort", "ev_readiness", "battery_reserve", "solar_self_consumption", "carbon"}
+        ],
+        "site": {
+            "battery_soc_percent": _number(context.current_battery_soc_percent),
+            "battery_floor_percent": _number(options.get(CONF_BATTERY_MIN_SOC_PERCENT)),
+            "import_limit_kw": _number(
+                context.ev_evidence.get("ai_grid_limit_kw", options.get(CONF_GRID_IMPORT_LIMIT_KW))
+            ),
+            "export_limit_kw": _number(options.get(CONF_GRID_EXPORT_LIMIT_KW)),
+            "other_committed_ev_kw": _number(context.ev_evidence.get("ai_other_ev_kw")),
+            "local_committed_ev_kw": _number(context.ev_evidence.get("ai_reserved_ev_kw")),
+        },
+        "owned_until": context.ev_evidence.get("ai_owned_until", {}),
+    }
+    if "battery_profile" in targets:
+        profile = context.current_enphase_profile
+        data["battery"] = {
+            "profile": "self_consumption" if profile and profile == context.enphase_self_consumption_profile
+            else "full_backup" if profile and profile == context.enphase_full_backup_profile else "vendor_control",
+            "usable_capacity_kwh": _number(options.get(CONF_BATTERY_USABLE_CAPACITY_KWH)),
+            "max_charge_kw": _number(options.get(CONF_BATTERY_MAX_CHARGE_KW)),
+            "max_discharge_kw": _number(options.get(CONF_BATTERY_MAX_DISCHARGE_KW)),
+            "round_trip_efficiency_percent": _number(options.get(CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT)),
+            "min_hold_minutes": _number(options.get(CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES)),
+        }
+    if "charge_ev" in targets:
+        ready_by = _next_ready_by(
+            context.created_at, context.ev_ready_by or str(options[CONF_DEFAULT_READY_BY]), context.local_timezone,
+        )
+        data["ev"] = {
+            "soc_percent": _number(context.current_ev_soc_percent),
+            "target_percent": _number(context.ev_target_soc_percent),
+            "ready_by": ready_by.isoformat(),
+            "earliest_start": _ev_earliest_start(
+                context.created_at, ready_by, str(options[CONF_EV_EARLIEST_START]), context.local_timezone,
+            ).isoformat(),
+            "charging": context.ev_charging is True,
+            "power_kw": _number(ev_power_kw(context, options)),
+            "soc_percent_per_kwh": _number(
+                context.ev_evidence.get("ai_soc_per_kwh", options[CONF_EV_SOC_PER_KWH])
+            ),
+            "min_dwell_minutes": _number(options.get("ev_min_dwell_minutes", 15)),
+            "readiness_buffer_minutes": _number(options.get("ev_readiness_buffer_minutes", 30)),
+            "max_import_price": _number(options[CONF_EV_MAX_IMPORT_PRICE])
+            if options[CONF_EV_PRICE_LIMIT_ENABLED] else None,
+            "emergency_price": _number(options.get("ev_emergency_price"))
+            if options.get("ev_price_policy") == "departure_priority" else None,
+        }
+    if {"heat", "cool"} & targets.keys():
+        data["climate"] = {
+            "occupied_comfort_applies": context.occupancy_state == OccupancyState.OCCUPIED,
+            "preconditioning_allowed_while_away": options.get(CONF_HVAC_PRECONDITION_WHILE_AWAY) is True,
+            "min_c": _number(context.occupied_temperature_low_c),
+            "max_c": _number(context.occupied_temperature_high_c),
+            "head_temperature_c": _number(context.current_hvac_temperature_c),
+            "min_cycle_minutes": _number(options.get(CONF_HVAC_MIN_CYCLE_MINUTES)),
+            "supported_targets_c": supported_targets(context),
+            "zone_temperatures_c": [_number(room.get("temperature")) for room in temperatures(context).values()],
+        }
+    if "export_limit" in targets:
+        data["export_intervals"] = [
+            [block["start"], block["end"], "zero" if block["watts"] == 0 else "disabled"]
+            for block in context.export_limit.get("blocks", ())
+        ]
+    message = (
+        "Create one joint energy plan in version 1. Use only listed operation and target pairs. "
+        "Use the supplied absolute times with UTC offsets. The end is when control is released. "
+        "Include temperature_c only for heat or cool. Include setting only for battery_profile "
+        "(arbitrage) or export_limit (zero or disabled, matching a supplied export interval). "
+        "Use no_action and an empty actions array if a supported safe schedule cannot be proposed. "
+        "Respect site limits and do not assume missing evidence. Return only structured data.\n"
+        + json.dumps(data, allow_nan=False, separators=(",", ":"))
+    )
+    if len(message.encode()) > MAX_REQUEST_BYTES:
+        raise ScheduleError("ai_request_too_large")
+    return message
+
+
+def provider_available(hass: HomeAssistant, provider: str) -> bool:
+    """Require a mapped AI Task entity and its registered data capability."""
+    return (
+        provider.startswith("ai_task.")
+        and hass.services.has_service("ai_task", "generate_data")
+        and (state := hass.states.get(provider)) is not None
+        and state.state != "unavailable"
+    )
+
+
+async def async_request_schedule(
+    hass: HomeAssistant, provider: str, context: DecisionContext,
+    options: dict[str, Any], targets: dict[str, str], end: datetime,
+) -> Schedule:
+    """Request a bounded response from the explicitly selected AI Task."""
+    if not provider_available(hass, provider):
+        raise ScheduleError("ai_provider_unavailable")
+    message = instructions(context, options, targets)
+    structure = probatio.Schema({
+        probatio.Required(field): selector(details["selector"])
+        for field, details in schedule_structure().items()
+    }, extra=probatio.PREVENT_EXTRA)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + int(options[CONF_AI_TIMEOUT_SECONDS])
+    try:
+        async with asyncio.timeout_at(deadline) as timeout:
+            # A service call would put the raw prompt on the Recorder event bus.
+            # Entries using deterministic planning do not need the AI Task stack.
+            ai_task = import_module("homeassistant.components.ai_task")
+            result = await ai_task.async_generate_data(
+                hass, entity_id=provider, task_name="Energy Planner schedule", instructions=message,
+                structure=structure,
+            )
+    except TimeoutError as err:
+        raise ScheduleError("ai_timeout") from err
+    except Exception as err:
+        raise ScheduleError("ai_provider_failed") from err
+    if timeout.expired() or loop.time() >= deadline:
+        raise ScheduleError("ai_timeout")
+    return decode_schedule(
+        result.as_dict(), targets=targets, start=context.created_at.replace(microsecond=0), end=end,
+    )

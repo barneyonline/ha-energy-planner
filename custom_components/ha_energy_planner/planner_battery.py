@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import sqrt
 from typing import Any
 
 from .const import (
@@ -19,6 +20,22 @@ from .models import (
 from .planner_values import finite_float as _float_or_none
 from .planner_values import nonnegative_float_or_none as _positive_or_none
 from .planning_grid import slot_hours
+
+
+def self_consumption_step(
+    battery: Mapping[str, float], stored: float, net: float, hours: float, *, discharge: bool,
+) -> tuple[float, float]:
+    """Return stored kWh and remaining net kWh for a bounded battery interval."""
+    efficiency = sqrt(battery["round_trip_efficiency"])
+    if net < 0:
+        charge = min(-net, battery["max_charge_kw"] * hours,
+                     max(battery["capacity_kwh"] - stored, 0) / efficiency)
+        return stored + charge * efficiency, net + charge
+    if discharge:
+        floor = battery["capacity_kwh"] * battery["reserve_soc_percent"] / 100
+        supplied = min(net, battery["max_discharge_kw"] * hours, max(stored - floor, 0) * efficiency)
+        return stored - supplied / efficiency, net - supplied
+    return stored, net
 
 
 def _arbitrage_value(

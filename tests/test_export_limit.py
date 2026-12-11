@@ -23,9 +23,12 @@ from custom_components.ha_energy_planner import enphase_export_limit as runtime
 from custom_components.ha_energy_planner.action_limits import action_budget, budget_history, reanchor_export_attempts
 from custom_components.ha_energy_planner.calendar_history import confirm_calendar_action
 from custom_components.ha_energy_planner.const import (
+    AI_END,
+    CONF_AI_PLANNING_PROVIDER,
     CONF_AMBER_EXPORT_PRICE,
     CONF_BYPASS_SAFETY_GATES,
     CONF_COMMAND_RATE_LIMIT_SECONDS,
+    CONF_DECISION_SOURCE,
     CONF_DRY_RUN,
     CONF_ENPHASE_AI_PROFILE,
     CONF_ENPHASE_CONTROL_ENABLED,
@@ -41,10 +44,12 @@ from custom_components.ha_energy_planner.coordinator import _PlanExecution
 from custom_components.ha_energy_planner.export_limit_policy import (
     EXPORT_ASSET,
     area_safe,
+    assumed_export_limit_watts,
     assumed_zero_export,
     aware_time,
     block_time,
     build_actions,
+    ev_cost_export_limit_watts,
     tariff_blocks,
 )
 from custom_components.ha_energy_planner.models import (
@@ -262,6 +267,55 @@ def context(evidence, now=NOW):
 
 def action(setup):
     return build_actions(context(runtime.evidence(setup.hass, DATA, OPTIONS, setup.clock["now"])))[0]
+
+
+def test_ai_export_projection_outside_plan_has_no_assumed_unconfirmed_cap():
+    evidence = {"scheduled_blocks": [], "feedback_ready": False, "feedback": {"watts": 0}}
+    assert assumed_export_limit_watts(context(evidence), NOW) is None
+
+
+@pytest.mark.parametrize(("baseline", "physical_cap", "priced_cap"), [
+    ({"watts": 500}, 500, 500),
+    ({"watts": None}, None, None),
+    ({}, None, 0),
+])
+def test_ai_export_end_values_the_saved_setting_only_when_known(baseline, physical_cap, priced_cap):
+    ctx = context({"scheduled_blocks": [], "owned_until": NOW.isoformat(), "ownership": {"baseline": baseline}})
+    assert assumed_export_limit_watts(ctx, NOW) == physical_cap
+    assert ev_cost_export_limit_watts(ctx, ctx.slots[0]) == priced_cap
+
+
+def test_recovered_ai_export_reservation_is_not_a_dispatch_receipt(setup, monkeypatch):
+    async def run():
+        at_dispatch = {}
+        send = runtime.async_call_device_service
+
+        async def capture_dispatch(*args, **kwargs):
+            at_dispatch.update(deepcopy(setup.store.data))
+            return await send(*args, **kwargs)
+
+        monkeypatch.setattr(runtime, "async_call_device_service", capture_dispatch)
+        setup.mode["value"] = "pending"
+        proposal = action(setup)
+        proposal.desired_state[AI_END] = proposal.execute_not_after.isoformat()
+        await setup.control.execute(proposal, NOW)
+        receipt = setup.store.data["execution_audit"][0]
+        assert receipt["decision_source"] == "ai"
+        assert receipt["command_sent"] is True
+
+        setup.store.data = at_dispatch
+        pending = at_dispatch["ownership"][EXPORT_ASSET]["pending"]
+        assert pending["confirmation_not_before"] is None
+        assert not pending["attempt_recorded"]
+        restarted = runtime.ExportLimitControl(setup.hass, setup.store, DATA)
+        await restarted.reconcile(NOW)
+        (recovered,) = setup.store.data["execution_audit"]
+        assert recovered["decision_source"] == "ai"
+        assert recovered["command_sent"] is None
+        assert action_budget(budget_history(setup.store.data), OPTIONS, NOW, EXPORT_ASSET)["used"] == 1
+        assert len(setup.calls) == 1
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(
@@ -7280,6 +7334,82 @@ def test_retry_rechecks_planner_authority_at_provider_write(setup, retry_owner, 
             setup.registry[ENTITY].device_id = "gateway-a"
         assert setup.store.data["command_rate_limits"][timing_key]["attempted_at"] == NOW.timestamp()
         assert action_budget(budget_history(setup.store.data), {}, now, EXPORT_ASSET)["used"] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("waiting_for_ai", None),
+    ("retained_ai_plan", "ai_export_intent_unavailable"),
+    ("retired_at_write", "ai_export_intent_unavailable"),
+    ("dwell_at_write", "ai_action_dwell"),
+    ("accepted", None),
+])
+def test_export_retry_requires_an_eligible_ai_schedule_through_gateway_dispatch(setup, retry_owner, case, reason):
+    from custom_components.ha_energy_planner.ai_ownership import active_ends
+    from custom_components.ha_energy_planner.ai_projection import project
+    from custom_components.ha_energy_planner.ai_runtime import Decision
+    from custom_components.ha_energy_planner.ai_schedule import Intent, Schedule
+
+    async def run():
+        owner = retry_owner.create()
+        await owner.executor.async_execute_export_limit(action(setup), NOW)
+        assert len(setup.calls) == 1
+        now = advance_clock(setup)
+        setup.mode["value"] = "confirm"
+        tariff_end = action(setup).execute_not_after
+
+        provider = "ai_task.export_planner"
+        if case != "retained_ai_plan":
+            owner.entry.options.update({CONF_DECISION_SOURCE: "ai", CONF_AI_PLANNING_PROVIDER: provider})
+        if case != "waiting_for_ai":
+            inputs = context(runtime.evidence(setup.hass, DATA, OPTIONS, now), now)
+            schedule = Schedule((Intent("export_limit", "export", now, tariff_end, None, "zero"),), "lower_cost")
+            plan, inputs = project(
+                DryRunPlanner(owner.planner_options), inputs, schedule, status="ai_accepted", revision=1,
+            )
+            owner.data = plan
+            setup.states[provider] = SimpleNamespace(state="ready", attributes={})
+            owner.ai_planning.provider = provider
+            owner.ai_planning.decision = Decision(1, schedule, tariff_end)
+            owner.ai_planning.accepted(1)
+            owner._last_decision_generation = owner._refresh_generation
+            owner._ai_export_admission = _PlanExecution(
+                owner._refresh_generation, plan, inputs, owner.planner_options,
+            )
+
+        original_apply = retry_owner.upstream.async_apply_guarded.side_effect
+
+        async def apply(watts, *, expected, before_write):
+            if case == "retired_at_write":
+                owner.ai_planning.reset("ai_provider_failed")
+            elif case == "dwell_at_write":
+                advance_clock(setup, seconds=1)
+            await original_apply(watts, expected=expected, before_write=before_write)
+
+        retry_owner.upstream.async_apply_guarded.side_effect = apply
+        await owner._async_retry_export_limit()
+
+        if case in {"waiting_for_ai", "retained_ai_plan"}:
+            retry_owner.upstream.async_apply_guarded.assert_not_awaited()
+        else:
+            retry_owner.upstream.async_apply_guarded.assert_awaited_once()
+        writes = len(setup.calls)
+        assert writes == (2 if case == "accepted" else 1)
+        assert action_budget(budget_history(setup.store.data), OPTIONS, now, EXPORT_ASSET)["used"] == writes
+        assert not setup.control.state.get("pending")
+        ownership = setup.store.data["ownership"]
+        if case == "accepted":
+            assert active_ends(ownership) == {"export": tariff_end}
+            assert setup.control.state["expected"]["watts"] == 0
+        else:
+            assert not active_ends(ownership)
+        if reason is None:
+            assert "retry" not in setup.control.state
+            assert "pause" not in setup.control.state
+        else:
+            assert setup.control.state["retry"]["state"] == "scheduled"
+            assert setup.control.state["retry"]["reason"] == reason
 
     asyncio.run(run())
 

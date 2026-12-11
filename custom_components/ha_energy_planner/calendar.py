@@ -13,13 +13,16 @@ from homeassistant.core import HomeAssistant, State, StateMachine
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
-from .calendar_history import update_calendar_history
+from .ai_ownership import control_windows
+from .calendar_history import calendar_records, update_calendar_history
 from .climate_inputs import hvac_feedback_is_assumed
 from .const import (
+    AI_END,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_DAIKIN_CLIMATE,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
+    CONF_ENPHASE_PROFILE,
     CONF_EV_CHARGING,
     CONF_EV_CONTROL_ENABLED,
 )
@@ -106,7 +109,7 @@ def _events_with_history(
     # but HA need not validate/deepcopy a CalendarEvent for every elapsed record
     # on each of its state, attributes and alarm-scheduling property reads.
     records = [
-        record for record in [*state["history"], *state["pending"]]
+        record for record in [*state["history"], *state["pending"], *_ai_attempt_records(coordinator)]
         if (start_date is None or datetime.fromisoformat(record["end"]) > start_date)
         and (end_date is None or datetime.fromisoformat(record["start"]) < end_date)
     ]
@@ -118,6 +121,28 @@ def _events_with_history(
             summary=record["summary"], uid=record["uid"],
             description=record.get("description"), location=record.get("location"),
         ) for record in records]
+
+
+def _ai_attempt_records(coordinator: EnergyPlannerCoordinator) -> list[dict[str, str]]:
+    """Show recent sent commands while confirmation or recovery is outstanding."""
+    events = []
+    for item in coordinator.store.data.get("execution_audit", [])[-20:]:
+        if (not isinstance(item, dict) or item.get("command_sent") is not True
+                or item.get("result") not in {"pending", "failed"}
+                or item.get("decision_source") != "ai"
+                or not isinstance(uid := item.get("action_id"), str)
+                or (start := _calendar_datetime(item.get("attempted_at"))) is None):
+            continue
+        asset = item.get("asset")
+        if not isinstance(asset, str) or asset not in _CONTROL_OPTION_BY_ASSET:
+            continue
+        label = asset_name(ActionAsset(asset))
+        events.append({
+            "start": start.isoformat(), "end": (start + timedelta(seconds=1)).isoformat(),
+            "uid": recorder_safe_identifier(f"{uid}-attempt-{start.isoformat()}", max_bytes=255),
+            "location": label, "summary": f"{label}: Command attempted",
+        })
+    return events
 
 
 class _CalendarPlanView:
@@ -181,6 +206,7 @@ def _calendar_windows(
     confirmed_only = confirmed_only or feedback_asset is not None
     events: list[tuple[CalendarEvent, datetime | None]] = []
     states = dict(state_overrides or {})
+    owned = control_windows(coordinator.store.data.get("ownership", {}))
     now = dt_util.utcnow()
     for action in plan.actions:
         if action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT:
@@ -190,6 +216,12 @@ def _calendar_windows(
         if not _calendar_control_enabled(coordinator, action.asset):
             continue
         actual_start = _actual_start(coordinator, action, now, state_overrides=states)
+        if actual_start is not None and AI_END in action.desired_state:
+            target = "vehicle" if action.asset == ActionAsset.EV else "climate"
+            owned_end = _calendar_datetime(owned.get(target, {}).get("end"))
+            planned_end = _calendar_datetime(action.desired_state[AI_END])
+            if owned_end is None or planned_end is None or planned_end > owned_end:
+                actual_start = None
         if confirmed_only and actual_start is None:
             continue
         candidates = (
@@ -239,10 +271,11 @@ def _calendar_windows(
                 )
             if not confirmed_only or confirmed_start is not None:
                 events.append((event, confirmed_start))
+    events.extend(_owned_ai_windows(coordinator, now, states, events, feedback_asset))
     if not confirmed_only and _calendar_control_enabled(coordinator, ActionAsset.ENPHASE_EXPORT_LIMIT):
         export = export_limit_status(coordinator)
         windows: list[list[dict[str, Any]]] = []
-        for block in export.get("blocks", []):
+        for block in export.get("scheduled_blocks", export.get("blocks", [])):
             if (windows and windows[-1][-1]["watts"] == block["watts"]
                     and block_time(windows[-1][-1]["end"]) == block_time(block["start"])):
                 windows[-1].append(block)
@@ -275,6 +308,71 @@ def _calendar_windows(
                     f"{coordinator.entry.entry_id}-export-limit-{first['start']}", max_bytes=255),
             ), None))
     return sorted(events, key=lambda item: item[0].start)
+
+
+def _owned_ai_windows(
+    coordinator: EnergyPlannerCoordinator, now: datetime, states: dict[str, State | None],
+    events: list[tuple[CalendarEvent, datetime | None]], feedback_asset: ActionAsset | None,
+) -> list[tuple[CalendarEvent, datetime]]:
+    """Keep confirmed activity visible while AI ownership has a live deadline."""
+    ownership = coordinator.store.data.get("ownership", {})
+    windows = control_windows(ownership)
+    if not windows:
+        return []
+    history = coordinator.store.data.get("calendar_history")
+    previous = calendar_records(history.get("pending") if isinstance(history, dict) else None)
+    entries = []
+    for asset, target in (
+        (ActionAsset.EV, "vehicle"), (ActionAsset.DAIKIN, "climate"), (ActionAsset.ENPHASE, "battery"),
+    ):
+        record = windows.get(target)
+        if (record is None or (feedback_asset is not None and asset != feedback_asset)
+                or not _calendar_control_enabled(coordinator, asset)
+                or (end := _calendar_datetime(record.get("end"))) is None or end <= now):
+            continue
+        label = asset_name(asset)
+        if any(event.location == label and started is not None and event.end > now for event, started in events):
+            continue
+        started, summary = _owned_ai_start(coordinator, ownership, asset, record, states)
+        reserved = _calendar_datetime(record.get("reserved_at"))
+        if started is None or started > now or reserved is None or started < reserved:
+            continue
+        uid = recorder_safe_identifier(f"{coordinator.entry.entry_id}-{asset}-{started.isoformat()}", max_bytes=255)
+        saved = next((item for item in previous if item["uid"] == uid), {})
+        entries.append((CalendarEvent(
+            start=started, end=end, summary=saved.get("summary", summary), location=label,
+            description=saved.get("description", "Confirmed device activity with a scheduled release."),
+            uid=uid,
+        ), started))
+    return entries
+
+
+def _owned_ai_start(
+    coordinator: EnergyPlannerCoordinator, ownership: dict[str, Any], asset: ActionAsset,
+    record: dict[str, Any], observed: dict[str, State | None],
+) -> tuple[datetime | None, str]:
+    states = coordinator.hass.states
+    mapping = coordinator.entry_data
+    if asset == ActionAsset.EV:
+        state = _read_calendar_state(states, mapping.get(CONF_EV_CHARGING), observed)
+        start = state.last_changed if state is not None and ev_charging_state(state.state) is True else None
+        return start, "EV: Charging window"
+    if asset == ActionAsset.DAIKIN:
+        state = _read_calendar_state(states, mapping.get(CONF_DAIKIN_CLIMATE), observed)
+        control = ownership.get("hvac_control", {})
+        expected = record.get("intent", {}).get("hvac_mode")
+        started = _calendar_datetime(control.get("phase_started_at")) if (
+            control.get("main_state_committed") and not control.get("required_evidence_lost")
+            and state is not None and state.state == expected and not hvac_feedback_is_assumed(state)
+        ) else None
+        return started, "Climate: Conditioning (confirmed)"
+    entity = mapping.get(CONF_ENPHASE_PROFILE)
+    state = _read_calendar_state(states, entity, observed)
+    start = state.last_changed if (
+        record.get("confirmed") is True and record.get("entity_id") == entity
+        and state is not None and state.state == record.get("profile")
+    ) else None
+    return start, "Enphase: Profile active (confirmed)"
 
 
 def _read_calendar_state(
@@ -567,6 +665,8 @@ def _calendar_event(action: PlanAction, coordinator: EnergyPlannerCoordinator) -
             forecast_details,
         )
     start, end = action.execute_not_before, action.execute_not_after
+    if (ai_end := _calendar_datetime(action.desired_state.get(AI_END))) is not None and ai_end > start:
+        end = ai_end
     summary = f"{asset_name(action.asset)}: {details['action']}"
     phase = action.desired_state.get("phase")
     if action.asset == ActionAsset.DAIKIN:
@@ -595,13 +695,16 @@ def _calendar_event(action: PlanAction, coordinator: EnergyPlannerCoordinator) -
             f"From {_local_datetime_text(action.execute_not_before)} to "
             f"{_local_datetime_text(action.execute_not_after)}. This is not the operating duration.",
         ])
+    uid = action.action_id
+    if action.asset == ActionAsset.ENPHASE and AI_END in action.desired_state:
+        uid = f"{uid}-window"
     return CalendarEvent(
         start=start,
         end=end,
         summary=recorder_safe_text(summary, max_bytes=255),
         description=recorder_safe_text("\n".join(description_lines), max_bytes=4_096),
         location=recorder_safe_text(asset_name(action.asset), max_bytes=255),
-        uid=recorder_safe_identifier(action.action_id, max_bytes=255),
+        uid=recorder_safe_identifier(uid, max_bytes=255),
     )
 
 

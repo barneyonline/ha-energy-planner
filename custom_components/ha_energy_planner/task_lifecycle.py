@@ -95,6 +95,12 @@ def _begin_shutdown(self: EnergyPlannerCoordinator) -> None:
     if ai_task is not None and not ai_task.done():
         ai_task.cancel()
     self._ai_advice_task = None
+    if (ai_planning := self.__dict__.get("ai_planning")) is not None:
+        # Provider work has no command authority after stop. Device shutdown
+        # must still complete if an integration suppresses task cancellation.
+        if (provider_task := ai_planning.stop()) is not None:
+            self._listener_tasks.discard(provider_task)
+    self._ai_export_admission = None
     # Device execution may already have changed external state and still be
     # confirming, rolling back, or persisting ownership. Let that single
     # transaction reach its safe boundary; lifecycle cleanup explicitly

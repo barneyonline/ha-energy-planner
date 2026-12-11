@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .action_limits import action_budget, counted_attempt
+from .const import AI_END
 from .ev import ev_charging_state_proves_active
 from .ev_policy import finite
 from .vehicles import connection
@@ -232,7 +233,7 @@ def allocation_deadline(
         return min(charge_now_until, fallback_until or charge_now_until), 0.0, None
     evidence = action.desired_state.get("optimization", {})
     completion = timestamp(evidence.get("conservative_completion"))
-    end = action.execute_not_after
+    end = timestamp(action.desired_state.get(AI_END)) or action.execute_not_after
     deadline = completion if completion is not None and now < completion < end else None
     if fallback_until is not None:
         deadline = min(deadline or fallback_until, fallback_until)
@@ -269,7 +270,9 @@ def allocation_deadline(
     return deadline, cost_rate, None
 
 
-def price_stop_required(options: dict[str, Any], record: dict[str, Any], price: float | None) -> bool:
+def price_stop_required(
+    options: dict[str, Any], record: dict[str, Any], price: float | None, *, ai_lease_at: datetime | None = None,
+) -> bool:
     """Revoke existing cost authority independently of the next start action."""
     if not options.get("ev_price_limit_enabled"):
         return False
@@ -278,6 +281,12 @@ def price_stop_required(options: dict[str, Any], record: dict[str, Any], price: 
     if price <= float(options.get("ev_max_import_price", 1)):
         return False
     if options.get("ev_price_policy") != "departure_priority":
+        return True
+    exposure = record.get("command_exposure")
+    if ai_lease_at is not None and (
+        (expires := timestamp(record.get("lease_until"))) is None or expires <= ai_lease_at
+        or not isinstance(exposure, dict) or (finite(exposure.get("cost_per_hour")) or 0) <= 0
+    ):
         return True
     return bool(
         record.get("budget_uncertain")

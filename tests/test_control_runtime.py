@@ -27,22 +27,37 @@ from custom_components.ha_energy_planner import (
     PLATFORMS,
     _rehydrate_ev_grid_reservation,
     adapter_helpers,
+    ai_runtime,
     async_remove_entry,
     async_setup_entry,
     async_unload_entry,
     ev_adapter,
     startup_recovery,
 )
+from custom_components.ha_energy_planner.ai_ownership import (
+    active_ends,
+    async_confirm_enphase_end,
+    async_finish_ends,
+    async_reserve_end,
+)
+from custom_components.ha_energy_planner.ai_schedule import Schedule
 from custom_components.ha_energy_planner.config_flow import INPUT_STEP_CLIMATE, OptionsFlow
 from custom_components.ha_energy_planner.const import (
+    AI_CONTINUATION,
+    AI_END,
+    AI_WINDOW,
     CONF_AMBER_IMPORT_PRICE,
+    CONF_BATTERY_SOC,
     CONF_CLIMATE_AUTOMATIONS,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_CLIMATE_MANUAL_OVERRIDE,
     CONF_CLIMATE_SCHEDULER_GUARD_TIMER,
+    CONF_CLIMATE_TARGET_HIGH,
+    CONF_CLIMATE_TARGET_LOW,
     CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
+    CONF_DAIKIN_POWER,
     CONF_ENPHASE_AI_PROFILE,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
     CONF_ENPHASE_PROFILE,
@@ -53,6 +68,7 @@ from custom_components.ha_energy_planner.const import (
     CONF_EV_SOC,
     CONF_HOUSEHOLD_LOAD,
     CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY,
+    CONF_HVAC_ZONE_MAPPINGS,
     DEFAULT_OPTIONS,
     DOMAIN,
     EV_RESERVATION_EXTERNAL_BASELINE,
@@ -250,6 +266,369 @@ def test_owned_ev_safety_stop_preserves_hvac_release_for_current_plan(tmp_path, 
             else:
                 assert calls[1:] == [("automation", "turn_on", {"entity_id": "automation.climate"})]
                 assert "hvac_control" not in store.data["ownership"]
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["review", "automatic", "superseded_during_save", "routine_refresh_pending"])
+def test_ai_ev_start_uses_durable_end_and_current_authority(tmp_path, monkeypatch, mode) -> None:
+    """Reach real service dispatch only after recording an owned end condition."""
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        calls = _devices(hass)
+        store = PlannerStore(hass, "runtime")
+        executor = _executor(hass, store)
+        _arm(store, executor)
+        plan, context = _command("ev")
+        action = plan.actions[0]
+        end = plan.created_at + timedelta(minutes=30)
+        action.desired_state.update({AI_END: end.isoformat(), AI_WINDOW: action.execute_not_before.isoformat()})
+        current = True
+        runtime = None
+        provider_finished = asyncio.Event()
+        provider_task = None
+        coordinator = None
+        if mode == "routine_refresh_pending":
+            provider = "ai_task.planner"
+            hass.states.async_set(provider, "unknown")
+            hass.services.async_register("ai_task", "generate_data", lambda _: None)
+            options = {**executor.options, "decision_source": "ai", "ai_planning_provider": provider}
+            coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+            coordinator.hass = hass
+            coordinator.entry = SimpleNamespace(options=options)
+            runtime = ai_runtime.AIPlanningRuntime(hass, asyncio.create_task, lambda: None)
+            coordinator.__dict__["ai_planning"] = runtime
+            runtime.provider, runtime.identity = provider, "steady"
+            runtime.decision = ai_runtime.Decision(1, Schedule((), "ready_by"), plan.created_at + timedelta(minutes=5))
+            runtime.accepted(1)
+            plan.decision_audit.update(source="ai", ai_revision=1)
+
+            async def generate(*_):
+                await provider_finished.wait()
+                return Schedule((), "no_opportunity")
+
+            monkeypatch.setattr(ai_runtime, "async_request_schedule", generate)
+            runtime.consider("steady", context, options, {"charge_ev": "vehicle"}, end, plan.created_at)
+            provider_task = runtime._task
+            await asyncio.sleep(0)
+            assert runtime.pending and coordinator._ai_plan_current(plan)
+        if mode == "review":
+            plan.mode = PlannerMode.DRY_RUN
+        save = store.async_save_ownership
+
+        async def save_and_check(ownership):
+            nonlocal current
+            await save(ownership)
+            if mode == "superseded_during_save" and active_ends(ownership):
+                assert not calls
+                current = False
+
+        monkeypatch.setattr(store, "async_save_ownership", save_and_check)
+
+        async def charge(call):
+            reopened = PlannerStore(hass, "runtime")
+            await reopened.async_load()
+            assert active_ends(reopened.data["ownership"]) == {"vehicle": end}
+            assert reopened.data["ownership"]["ev_smart_charging_command_entity_id"] == "switch.charger"
+            calls.append((call.domain, call.service, dict(call.data)))
+            hass.states.async_set("switch.charger", "on", context=call.context)
+
+        hass.services.async_register("switch", "turn_on", charge)
+        try:
+            await executor.async_evaluate(
+                plan, context, plan_is_current=lambda: (
+                    coordinator._ai_plan_current(plan) if coordinator is not None else current
+                ),
+            )
+            if mode in {"automatic", "routine_refresh_pending"}:
+                assert [call[1] for call in calls] == ["turn_on"]
+                await async_finish_ends(executor, end)
+                assert [call[1] for call in calls] == ["turn_on", "turn_off"]
+                assert not active_ends(store.data["ownership"])
+            else:
+                assert not calls
+                assert not store.data["ownership"].get("ev_smart_charging_state")
+        finally:
+            provider_finished.set()
+            if provider_task is not None:
+                await provider_task
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_due_ai_ev_start_reserves_the_tariff_covering_dispatch_time(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        calls = _devices(hass)
+        try:
+            store = PlannerStore(hass, "runtime")
+            executor = _executor(hass, store)
+            executor.options.update(ev_price_limit_enabled=True, ev_price_policy="departure_priority",
+                                    ev_max_import_price=0.3, ev_emergency_price=1.0, ev_emergency_budget=20)
+            _arm(store, executor)
+            plan, context = _command("ev")
+            assert context is not None
+            action = plan.actions[0]
+            start = plan.created_at + timedelta(minutes=5)
+            end = start + timedelta(minutes=30)
+            action.execute_not_before, action.execute_not_after = start, start + timedelta(minutes=5)
+            action.desired_state.update({AI_END: end.isoformat(), AI_WINDOW: start.isoformat()})
+            context.slots.append(replace(context.slots[0], valid_at=start, import_price=0.50))
+            monkeypatch.setattr(dt_util, "utcnow", lambda: start + timedelta(seconds=1))
+            deadlines = []
+            executor.ev_allocation_deadline_callback = deadlines.append
+            await executor.async_evaluate(plan, context, plan_is_current=lambda: True)
+            assert any(service == "turn_on" for _, service, _ in calls)
+            assert deadlines == [end]
+            assert store.data["ev_telemetry"]["command_exposure"]["cost_per_hour"] > 0
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_ai_hvac_guard_accounts_for_live_household_load_rise(tmp_path) -> None:
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        try:
+            store = PlannerStore(hass, "runtime")
+            executor = _executor(hass, store)
+            executor.entry_data[CONF_HOUSEHOLD_LOAD] = "sensor.load"
+            executor.options["grid_import_limit_kw"] = 6.5
+            _, context = _command("ev")
+            assert context is not None
+            context.ev_evidence["ai_load_at_capture_kw"] = 4.0
+            context.slots[0] = replace(context.slots[0], baseline_load_forecast_kw=4, projected_ev_load_kw=0,
+                                       projected_hvac_load_kw=2)
+            hass.states.async_set("sensor.load", "4000", {"unit_of_measurement": "W"})
+            assert executor._ai_hvac_grid_available(context, context.created_at)
+            hass.states.async_set("sensor.load", "4960", {"unit_of_measurement": "W"})
+            assert not executor._ai_hvac_grid_available(context, context.created_at)
+            context.ev_evidence["ai_load_at_capture_kw"] = 5.5
+            hass.states.async_set("sensor.load", "5500", {"unit_of_measurement": "W"})
+            assert not executor._ai_hvac_grid_available(context, context.created_at)
+            executor.entry_data[CONF_DAIKIN_POWER] = "sensor.hvac_power"
+            house_at = (context.created_at - timedelta(seconds=10)).isoformat()
+            hvac_at = (context.created_at - timedelta(seconds=5)).isoformat()
+            hass.states.async_set("sensor.load", "5500", {"unit_of_measurement": "W", "sampled_at_utc": house_at})
+            hass.states.async_set("sensor.hvac_power", "2000", {"unit_of_measurement": "W", "sampled_at_utc": hvac_at})
+            assert not executor._ai_hvac_grid_available(context, context.created_at)
+            hass.states.async_set("sensor.load", "5500", {"unit_of_measurement": "W", "sampled_at_utc": hvac_at})
+            assert executor._ai_hvac_grid_available(context, context.created_at)
+            hass.states.async_set("sensor.hvac_power", "2000", {"unit_of_measurement": "W", "sampled_at_utc": house_at})
+            assert not executor._ai_hvac_grid_available(context, context.created_at)
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_ai_profile_recovery_preserves_manual_edits_and_uncertain_writes(tmp_path, confirmed) -> None:
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        calls = _devices(hass)
+        try:
+            store = PlannerStore(hass, "runtime")
+            executor = _executor(hass, store)
+            plan, _ = _command("enphase")
+            action = plan.actions[0]
+            now = plan.created_at
+            end = now + timedelta(minutes=35)
+            action.desired_state.update({AI_END: end.isoformat(), AI_WINDOW: action.execute_not_before.isoformat()})
+            assert await async_reserve_end(executor, action, now)
+            await store.async_save_ownership({**store.data["ownership"], "enphase_profile": "Original profile"})
+            if confirmed:
+                await async_confirm_enphase_end(executor, action, now)
+                hass.states.async_set("select.profile", "Operator profile")
+            await store.async_flush()
+
+            reopened = PlannerStore(hass, "runtime")
+            await reopened.async_load()
+            executor = _executor(hass, reopened)
+            await async_finish_ends(executor, end)
+            assert not calls
+            if confirmed:
+                assert not active_ends(reopened.data["ownership"])
+                assert "enphase_profile" not in reopened.data["ownership"]
+                assert hass.states.get("select.profile").state == "Operator profile"
+            else:
+                assert active_ends(reopened.data["ownership"]) == {"battery": end}
+                hass.states.async_set("select.profile", "Self Consumption")
+                await async_finish_ends(executor, end + timedelta(seconds=1))
+                assert len(calls) == 1
+                assert hass.states.get("select.profile").state == "Original profile"
+                assert not active_ends(reopened.data["ownership"])
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_ai_ev_continuation_extends_confirmed_session_without_a_device_write(tmp_path) -> None:
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        calls = _devices(hass)
+        try:
+            store = PlannerStore(hass, "runtime")
+            executor = _executor(hass, store)
+            executor.entry_data[CONF_EV_CHARGING] = "binary_sensor.charging"
+            executor.entry_data["ev_power_limit_entity"] = "number.limit"
+            _arm(store, executor)
+            plan, context = _command("ev")
+            now = plan.created_at
+            old_end = now + timedelta(minutes=30)
+            new_end = now + timedelta(minutes=40)
+            action = plan.actions[0]
+            action.desired_state.update({AI_END: old_end.isoformat(), AI_WINDOW: action.execute_not_before.isoformat()})
+            action.desired_state["power_limit"] = {
+                "entity_id": "number.limit", "value": 7, "unit": "kW", "physical_power_kw": 7,
+            }
+            executor._ev_grid_reservations()["runtime"] = {"load_kw": 7, "limit_kw": 10}
+            assert await async_reserve_end(executor, action, now)
+            await store.async_save_ownership({
+                **store.data["ownership"],
+                "ev_smart_charging_command_entity_id": "switch.charger",
+                "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
+            })
+            action.desired_state.update({AI_CONTINUATION: old_end.isoformat(), AI_END: new_end.isoformat()})
+            hass.states.async_set("binary_sensor.charging", "off")
+            assert await executor.async_evaluate(plan, context, plan_is_current=lambda: True) is action
+            assert active_ends(store.data["ownership"]) == {"vehicle": old_end}
+            hass.states.async_set("binary_sensor.charging", "on")
+            hass.states.async_set("number.limit", "8", {"unit_of_measurement": "kW"})
+            assert await executor.async_evaluate(plan, context, plan_is_current=lambda: True) is action
+            assert active_ends(store.data["ownership"]) == {"vehicle": old_end}
+            hass.states.async_set("number.limit", "7", {"unit_of_measurement": "kW"})
+            assert await executor.async_evaluate(plan, context, plan_is_current=lambda: True) is action
+            assert active_ends(store.data["ownership"]) == {"vehicle": new_end}
+            assert not calls
+            reopened = PlannerStore(hass, "runtime")
+            await reopened.async_load()
+            assert active_ends(reopened.data["ownership"]) == {"vehicle": new_end}
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_ai_hvac_continuation_requires_matching_live_zone_settings_and_thermal_need(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        calls = _devices(hass)
+        try:
+            store = PlannerStore(hass, "runtime")
+            executor = _executor(hass, store)
+            pairs = {"switch.zone": "climate.living", "switch.bedroom": "climate.bedroom"}
+            registration = SimpleNamespace(platform="daikin", config_entry_id="daikin", device_id="controller")
+            registry = dict.fromkeys(["climate.home", *pairs, *pairs.values()], registration)
+            monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
+            executor.entry_data.update({
+                CONF_CLIMATE_ZONES: [*pairs, *pairs.values()],
+                CONF_CLIMATE_TARGET_LOW: "input_number.comfort_low",
+                CONF_CLIMATE_TARGET_HIGH: "input_number.comfort_high",
+                CONF_HVAC_ZONE_MAPPINGS: {
+                    "switch.zone": {"temperature": "sensor.living"},
+                    "switch.bedroom": {"temperature": "sensor.bedroom"},
+                },
+                "hvac_zone_control": {"pairs": pairs, "safe_open_sets": [list(pairs), ["switch.zone"]]},
+            })
+            _arm(store, executor)
+            hass.states.async_set("input_number.comfort_low", "21")
+            hass.states.async_set("input_number.comfort_high", "24")
+            hass.states.async_set("climate.home", "cool", {"temperature": 21})
+            hass.states.async_set("climate.living", "cool", {"temperature": 21})
+            hass.states.async_set("climate.bedroom", "off", {"temperature": 21})
+            hass.states.async_set("switch.zone", "on")
+            hass.states.async_set("switch.bedroom", "off")
+            degrees = {"unit_of_measurement": "°C"}
+            hass.states.async_set("sensor.living", "23", degrees)
+            hass.states.async_set("sensor.bedroom", "21", degrees)
+
+            plan, _ = _command("hvac")
+            _, context = _command("ev")
+            assert context is not None
+            context.slots[0] = replace(context.slots[0], projected_ev_load_kw=0, projected_hvac_load_kw=2)
+            action = plan.actions[0]
+            now = plan.created_at
+            old_end, new_end = now + timedelta(minutes=30), now + timedelta(minutes=50)
+            intent = {
+                "version": 1, "supported": True, "pairs": pairs,
+                "power": {"switch.zone": "on", "switch.bedroom": "off"},
+                "targets": {entity: 21 for entity in pairs.values()},
+            }
+            action.desired_state = {
+                AI_END: old_end.isoformat(), AI_WINDOW: action.execute_not_before.isoformat(),
+                "hvac_mode": "cool", "mode": "cool", "target_temperature": 21, "precondition_target": 21,
+                "phase": "preconditioning", "configured_zones_only": True, "zone_intent": intent,
+            }
+            assert await async_reserve_end(executor, action, now)
+            await store.async_save_ownership({
+                **store.data["ownership"], "hvac_control": {"main_state_committed": True, "zone_intent": intent},
+            })
+            action.desired_state.update({AI_CONTINUATION: old_end.isoformat(), AI_END: new_end.isoformat()})
+
+            for entity, state, attrs, expected, expected_attrs in (
+                ("switch.zone", "unavailable", {}, "on", {}),
+                ("switch.bedroom", "on", {}, "off", {}),
+                ("climate.living", "cool", {"temperature": 22}, "cool", {"temperature": 21}),
+                ("sensor.living", "21", degrees, "23", degrees),
+            ):
+                hass.states.async_set(entity, state, attrs)
+                await executor.async_evaluate(plan, context, plan_is_current=lambda: True)
+                assert store.data["execution_audit"][-1]["reason"] == "ai_control_continuation_unverified", entity
+                assert active_ends(store.data["ownership"]) == {"climate": old_end}
+                hass.states.async_set(entity, expected, expected_attrs)
+
+            await executor.async_evaluate(plan, context, plan_is_current=lambda: True)
+            assert store.data["execution_audit"][-1]["reason"] == "ai_control_continued"
+            assert not calls
+            reopened = PlannerStore(hass, "runtime")
+            await reopened.async_load()
+            assert active_ends(reopened.data["ownership"]) == {"climate": new_end}
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_ai_profile_continuation_keeps_original_end_when_live_reserve_or_profile_changes(tmp_path) -> None:
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        calls = _devices(hass)
+        try:
+            store = PlannerStore(hass, "runtime")
+            executor = _executor(hass, store)
+            executor.entry_data[CONF_BATTERY_SOC] = "sensor.battery_charge"
+            _arm(store, executor)
+            plan, _ = _command("enphase")
+            action = plan.actions[0]
+            now = plan.created_at
+            old_end, new_end = now + timedelta(minutes=30), now + timedelta(minutes=45)
+            action.desired_state.update({AI_END: old_end.isoformat(), AI_WINDOW: action.execute_not_before.isoformat()})
+            assert await async_reserve_end(executor, action, now)
+            await store.async_save_ownership({**store.data["ownership"], "enphase_profile": "Original profile"})
+            await async_confirm_enphase_end(executor, action, now)
+            action.desired_state.update({AI_CONTINUATION: old_end.isoformat(), AI_END: new_end.isoformat()})
+
+            for soc, profile in [("unavailable", "Self Consumption"), ("5", "Self Consumption"),
+                                 ("60", "Operator profile")]:
+                hass.states.async_set("sensor.battery_charge", soc)
+                hass.states.async_set("select.profile", profile)
+                await executor.async_evaluate(plan, plan_is_current=lambda: True)
+                assert store.data["execution_audit"][-1]["reason"] == "ai_control_continuation_unverified"
+                assert active_ends(store.data["ownership"]) == {"battery": old_end}
+
+            hass.states.async_set("select.profile", "Self Consumption")
+            await executor.async_evaluate(plan, plan_is_current=lambda: True)
+            assert store.data["execution_audit"][-1]["reason"] == "ai_control_continued"
+            assert not calls
+            reopened = PlannerStore(hass, "runtime")
+            await reopened.async_load()
+            assert active_ends(reopened.data["ownership"]) == {"battery": new_end}
         finally:
             await hass.async_stop(force=True)
 

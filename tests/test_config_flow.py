@@ -47,6 +47,9 @@ from custom_components.ha_energy_planner.config_flow import (
 from custom_components.ha_energy_planner.const import (
     CONF_AI_ADVISOR_SERVICE,
     CONF_AI_ENABLED,
+    CONF_AI_PLANNING_MIN_INTERVAL,
+    CONF_AI_PLANNING_PROVIDER,
+    CONF_AI_PLANNING_REFRESH_INTERVAL,
     CONF_AI_TASK_ENTITY,
     CONF_AMBER_EXPORT_PRICE,
     CONF_AMBER_IMPORT_PRICE,
@@ -62,6 +65,7 @@ from custom_components.ha_energy_planner.const import (
     CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
     CONF_DAIKIN_POWER,
+    CONF_DECISION_SOURCE,
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
     CONF_ENPHASE_AI_PROFILE,
@@ -1089,6 +1093,44 @@ def test_options_flow_sections_prefill_saved_policy_values() -> None:
 
     assert fields[CONF_PLANNING_HORIZON_HOURS].default() == 36
     assert fields[CONF_PLANNING_INTERVAL_MINUTES].default() == 10
+
+
+@pytest.mark.parametrize("provider", [None, "ai_task.missing", "sensor.import_price", "ai_task.planner"])
+def test_ai_decision_settings_require_a_selected_ai_task_and_preserve_it_on_reopen(provider) -> None:
+    entry = SimpleNamespace(data={}, options={})
+    flow = OptionsFlow(entry)
+    flow.hass = SimpleNamespace(
+        states=FakeStates({"ai_task.planner", "sensor.import_price"}), config_entries=FakeConfigEntries(),
+    )
+    choices = {CONF_DECISION_SOURCE: "ai"}
+    if provider is not None:
+        choices[CONF_AI_PLANNING_PROVIDER] = provider
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_AI: choices}))
+
+    if provider != "ai_task.planner":
+        assert result["type"] == "form"
+        assert result["errors"] == {"base": "ai_planning_provider_required"}
+        assert entry.options == {}
+        return
+
+    assert result["type"] == "create_entry"
+    entry.options = result["data"]
+    reopened = _settings_submission(OptionsFlow(entry))[INPUT_STEP_AI]
+    assert reopened[CONF_DECISION_SOURCE] == "ai"
+    assert reopened[CONF_AI_PLANNING_PROVIDER] == provider
+
+
+@pytest.mark.parametrize("choices,reason", [
+    ({CONF_DECISION_SOURCE: "unknown"}, "invalid_decision_source"),
+    ({CONF_AI_PLANNING_MIN_INTERVAL: 20, CONF_AI_PLANNING_REFRESH_INTERVAL: 10}, "invalid_ai_planning_cadence"),
+    ({CONF_AI_PLANNING_REFRESH_INTERVAL: 11.5}, "invalid_ai_planning_cadence"),
+])
+def test_ai_decision_options_reject_unsupported_source_and_invalid_cadence(choices, reason) -> None:
+    flow = OptionsFlow(SimpleNamespace(data={}, options={}))
+    flow.hass = SimpleNamespace(config_entries=FakeConfigEntries())
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_AI: choices}))
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": reason}
 
 
 _CONDITIONAL_EV_FIELDS = (

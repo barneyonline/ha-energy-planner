@@ -237,11 +237,12 @@ def confirm_calendar_action(saved: Any, outcome: dict[str, Any]) -> dict[str, An
     # Charging windows need physical charging feedback, and HVAC phases need
     # committed ownership plus matching live mode, rather than service acceptance.
     confirmed = outcome.get("result") == "applied" or (
-        outcome.get("kind") in {"release_hvac", "restore_export_limit"} and outcome.get("result") == "restored"
+        outcome.get("kind") in {"release_hvac", "restore_export_limit", "restore_ai", "restore_ai_control"}
+        and outcome.get("result") == "restored"
     )
     if not confirmed or outcome.get("kind") not in {
         "set_profile", "restore_ai", "ev_stop", "release_hvac", "set_export_limit", "disable_export_limit",
-        "restore_export_limit",
+        "restore_export_limit", "restore_ai_control",
     }:
         return state
     start = _timestamp(outcome.get("attempted_at"))
@@ -288,12 +289,16 @@ def _outcome_record(outcome: dict[str, Any], start: datetime) -> dict[str, str] 
         ("enphase", "set_profile"): ("Enphase", "Set Enphase profile"),
         ("enphase", "restore_ai"): ("Enphase", "Restore Enphase AI profile"),
         ("ev", "ev_stop"): ("EV", "Stop EV charging"),
+        ("ev", "restore_ai_control"): ("EV", "Released charger control (confirmed)"),
         ("daikin", "release_hvac"): ("Climate", "Release climate control"),
+        ("daikin", "restore_ai_control"): ("Climate", "Restored climate settings (confirmed)"),
     }
     asset, kind = outcome.get("asset"), outcome.get("kind")
     if not isinstance(asset, str) or not isinstance(kind, str) or (asset, kind) not in labels:
         return None
     location, summary = labels[(asset, kind)]
+    if kind == "restore_ai" and outcome.get("result") == "restored":
+        summary = "Restore Enphase profile (confirmed)"
     return calendar_records([{
         "uid": action_id, "summary": f"{location}: {summary}", "location": location,
         "start": start.isoformat(), "end": (start + timedelta(seconds=1)).isoformat(),

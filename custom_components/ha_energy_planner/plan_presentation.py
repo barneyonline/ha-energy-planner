@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED, CONF_ENPHASE_EXPORT_LIMIT_ENTITY
+from .climate_inputs import instant
+from .const import CONF_DECISION_SOURCE, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED, CONF_ENPHASE_EXPORT_LIMIT_ENTITY
 from .enphase_export_limit import (
     COMPANION_UPGRADE_REQUIRED,
     EXPORT_IDENTITY_ISSUES,
@@ -25,7 +26,7 @@ from .enphase_export_limit import (
 )
 from .export_limit_cooldown import cooldown_status
 from .export_limit_policy import EXPORT_LIMIT_UNCONFIRMED, confirmed_setting_label
-from .models import ActionAsset, ActionKind, InputHealth, PlanAction, to_jsonable
+from .models import ActionAsset, ActionKind, EnergyPlan, InputHealth, PlanAction, to_jsonable
 from .preflight import _current_plan_report
 from .safety import control_pause_reason
 
@@ -50,6 +51,33 @@ def planning_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
         if stalled else "Planning is current.",
         "next_step": "Replan; if it continues waiting, restart Home Assistant and inspect planner diagnostics."
         if stalled else None,
+    }
+
+
+def decision_source_attrs(plan: EnergyPlan, coordinator: EnergyPlannerCoordinator | None = None) -> dict[str, Any]:
+    """Expose bounded provenance without publishing a provider prompt or response."""
+    audit = plan.decision_audit
+    source = audit.get("source", "deterministic")
+    selected = getattr(coordinator, "options", {}).get(CONF_DECISION_SOURCE, "deterministic")
+    attrs: dict[str, Any] = {"decision_source": source}
+    if coordinator is not None and "ai" in {selected, source}:
+        attrs["selected_decision_source"] = selected
+        check = getattr(coordinator, "_ai_plan_current", None)
+        valid_until = instant(audit.get("ai_valid_until"))
+        attrs["ai_schedule_authority"] = (
+            "source_changed" if selected != source else
+            "valid" if callable(check) and check(plan) else
+            "expired" if valid_until is not None and valid_until <= dt_util.utcnow() else "unavailable"
+        )
+    if source != "ai":
+        return attrs
+    return {**attrs,
+        "ai_schedule_status": audit.get("ai_status"),
+        "ai_schedule_rationale": audit.get("ai_rationale"),
+        "ai_schedule_valid_until": audit.get("ai_valid_until"),
+        "ai_schedule_refresh_pending": audit.get("ai_refresh_pending", False),
+        "ai_ev_readiness": plan.device_plans.get("ev", {}).get("ai_readiness"),
+        "ai_climate_comfort": plan.device_plans.get("climate", {}).get("ai_comfort"),
     }
 
 

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from math import sqrt
 from typing import Any
 
 from .climate_inputs import finite
 from .climate_models import SiteCost
 from .const import CONF_GRID_EXPORT_LIMIT_KW, CONF_GRID_IMPORT_LIMIT_KW, CONF_PLANNING_INTERVAL_MINUTES
+from .export_limit_policy import assumed_export_limit_watts
 from .models import DecisionContext
-from .planner_battery import _battery_model
+from .planner_battery import _battery_model, self_consumption_step
 from .planning_grid import slot_end
 
 
@@ -23,14 +23,11 @@ def site_cost(
         return None
     battery = _battery_model(context, options)
     has_battery = context.current_battery_soc_percent is not None
-    profile = context.current_enphase_profile
-    if has_battery and profile not in {context.enphase_self_consumption_profile, context.enphase_full_backup_profile}:
-        return None
-    if has_battery and (not profile or battery["capacity_kwh"] <= 0):
+    self_consumption = context.enphase_self_consumption_profile
+    if has_battery and battery["capacity_kwh"] <= 0:
         return None
     stored = battery["capacity_kwh"] * float(context.current_battery_soc_percent or 0) / 100
-    floor = battery["capacity_kwh"] * battery["reserve_soc_percent"] / 100
-    efficiency = sqrt(battery["round_trip_efficiency"])
+    other_ev_kw = float(context.ev_evidence.get("ai_other_ev_kw", 0))
     total = imported = exported = hvac = 0.0
     for index, (slot, power) in enumerate(zip(context.slots, powers, strict=True)):
         end = slot.end_at or (context.slots[index + 1].valid_at if index + 1 < len(context.slots)
@@ -52,24 +49,24 @@ def site_cost(
         assert pv is not None and load is not None and slot.import_price is not None and slot.export_price is not None
         if min(pv, load, power) < 0:
             return None
-        net = (load + slot.projected_ev_load_kw + power - pv) * duration
+        net = (load + slot.projected_ev_load_kw + other_ev_kw + power - pv) * duration
         if has_battery:
-            if net < 0:
-                charge = min(
-                    -net, battery["max_charge_kw"] * duration, max(battery["capacity_kwh"] - stored, 0) / efficiency
-                )
-                stored += charge * efficiency
-                net += charge
-            elif profile == context.enphase_self_consumption_profile:
-                discharge = min(net, battery["max_discharge_kw"] * duration, max(stored - floor, 0) * efficiency)
-                stored -= discharge / efficiency
-                net -= discharge
+            profile = slot.planned_battery_profile or context.current_enphase_profile
+            if not profile or profile not in {self_consumption, context.enphase_full_backup_profile}:
+                return None
+            stored, net = self_consumption_step(
+                battery, stored, net, duration, discharge=profile == self_consumption,
+            )
         if net / duration > float(options[CONF_GRID_IMPORT_LIMIT_KW]) or -net / duration > float(
             options[CONF_GRID_EXPORT_LIMIT_KW]
         ):
             return None
         imported += max(net, 0)
-        exported += max(-net, 0)
+        exported_in_slot = max(-net, 0)
+        if "scheduled_blocks" in context.export_limit:
+            if (watts := assumed_export_limit_watts(context, slot.valid_at)) is not None:
+                exported_in_slot = min(exported_in_slot, watts / 1000 * duration)
+        exported += exported_in_slot
         hvac += power * duration
-        total += max(net, 0) * slot.import_price - max(-net, 0) * slot.export_price
+        total += max(net, 0) * slot.import_price - exported_in_slot * slot.export_price
     return SiteCost(total, imported, exported, hvac, stored)

@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    AI_PLANNING_OPTIONS,
     CONF_AI_ADVISOR_SERVICE,
     CONF_AMBER_EXPORT_PRICE,
     CONF_BYPASS_SAFETY_GATES,
@@ -54,6 +55,7 @@ from .storage import audit_records
 
 _SERVICE_KEYS = (CONF_AI_ADVISOR_SERVICE,)
 _EVIDENCE_OPTION_EXCLUSIONS = {
+    *AI_PLANNING_OPTIONS,
     CONF_AI_ADVISOR_SERVICE,
     CONF_DEFAULT_READY_BY,
     "ai_enabled",

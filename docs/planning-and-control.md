@@ -21,6 +21,7 @@ Energy Planner reads existing Home Assistant entities and calls their integratio
 - Current state, next actions, a plan calendar with confirmed history and redacted diagnostics.
 - Review mode, per-area controls and guarded Automatic control, with Armed showing actual command authority.
 - Optional on-demand AI Task explanations that remain advisory.
+- Optional [AI decision source](ai-decision-mode.md) for Review and Automatic control.
 
 **Current state** includes the temperature unit reported by Home Assistant
 alongside live climate readings and setpoints. When the thermostat reports a

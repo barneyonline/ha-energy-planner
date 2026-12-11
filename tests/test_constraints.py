@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from custom_components.ha_energy_planner.const import DEFAULT_OPTIONS
-from custom_components.ha_energy_planner.constraints import ConstraintValidator
+from custom_components.ha_energy_planner.constraints import ConstraintValidator, _projected_grid_flows_kw
 from custom_components.ha_energy_planner.models import (
     ActionAsset,
     ActionKind,
@@ -20,6 +20,11 @@ from custom_components.ha_energy_planner.models import (
     PlannerMode,
 )
 from custom_components.ha_energy_planner.ownership import OwnershipState
+
+
+def test_projected_export_cannot_exceed_confirmed_physical_cap():
+    slot = DecisionSlot(datetime(2026, 12, 11, tzinfo=UTC), 0.15, 0.05, 6, 2, confirmed_export_cap_kw=0.5)
+    assert _projected_grid_flows_kw(slot) == (0, 0.5)
 
 
 def _context(now: datetime) -> DecisionContext:

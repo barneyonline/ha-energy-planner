@@ -43,17 +43,14 @@ def simulate(
     conservative: bool = False,
     demand_direction: int = 1,
     cache: dict[Any, Any] | None = None,
+    fixed_windows: dict[int, tuple[str, float]] | None = None,
 ) -> ClimateTrajectory | None:
-    """Follow learned normal operation outside a single bounded intervention."""
+    """Carry thermal state through normal operation and bounded interventions."""
     temperature = context.current_hvac_temperature_c
     low, high = context.occupied_temperature_low_c, context.occupied_temperature_high_c
     if temperature is None or low is None or high is None:
         return None
     physical = model.get("physical", {})
-    fit = physical.get(mode)
-    if not fit:
-        return None
-    residual = float(model.get("validation", {}).get(mode, {}).get("temperature_p90", 0))
     temperatures: list[float] = []
     lower_temperatures: list[float] = []
     upper_temperatures: list[float] = []
@@ -73,6 +70,13 @@ def simulate(
     cache = {} if cache is None else cache
     device_targets = supported_targets(context)
     for index, slot in enumerate(context.slots):
+        fixed = fixed_windows.get(index) if fixed_windows is not None else None
+        active_mode = fixed[0] if fixed is not None else mode
+        fit = physical.get(active_mode)
+        if not fit:
+            return None
+        validation = model.get("validation", {}).get(active_mode, {})
+        residual = float(validation.get("temperature_p90", 0))
         hours = (slot_end(context, index, options) - slot.valid_at).total_seconds() / 3600
         if slot.outdoor_temperature_forecast_c is None:
             return None
@@ -82,7 +86,7 @@ def simulate(
             "outdoor": slot.outdoor_temperature_forecast_c,
             "occupied": str(context.occupancy_state),
             "low": low,
-            "mode": mode,
+            "mode": active_mode,
             "zones": context.climate_inputs.get("zones", {}),
         }
         arrival = instant(context.climate_inputs.get("arrival"))
@@ -104,26 +108,26 @@ def simulate(
         if conservative:
             error = float(model.get("validation", {}).get(mode, {}).get("energy_error", 0))
             power *= max(0.0, 1 + demand_direction * error)
-        in_preconditioning = start <= index < stop and start >= 0
+        in_preconditioning = fixed is not None or start <= index < stop and start >= 0
         in_coast = stop <= index < release and start >= 0
         if (in_preconditioning or in_coast) and not device_targets:
             return None
         thermostat_target = (
-            target
+            (fixed[1] if fixed is not None else target)
             if in_preconditioning
             else (device_targets[0] if mode == "heat" else device_targets[-1])
             if device_targets
             else target
         )
-        needs_active = temperature < thermostat_target if mode == "heat" else temperature > thermostat_target
+        needs_active = temperature < thermostat_target if active_mode == "heat" else temperature > thermostat_target
         if in_preconditioning or (in_coast and needs_active):
-            demand_key = ("demand", mode, row["outdoor"])
+            demand_key = ("demand", active_mode, row["outdoor"])
             if demand_key not in cache:
                 cache[demand_key] = electrical_power(
                     model.get("normal", []),
-                    mode,
+                    active_mode,
                     float(row["outdoor"]),
-                    context.climate_inputs.get("cop_table", {}).get(mode, []),
+                    context.climate_inputs.get("cop_table", {}).get(active_mode, []),
                 )
             active_power = cache[demand_key]
             if active_power is None:
@@ -131,13 +135,13 @@ def simulate(
             power = active_power if needs_active else 0.0
             if conservative:
                 power *= max(
-                    0.0, 1 + demand_direction * float(model.get("validation", {}).get(mode, {}).get("energy_error", 0))
+                    0.0, 1 + demand_direction * float(validation.get("energy_error", 0))
                 )
         elif in_coast:
             power = 0.0
-        row["mode"] = mode if start <= index < release and start >= 0 else prediction.mode
+        row["mode"] = active_mode if in_preconditioning or in_coast else prediction.mode
         row["power_kw"] = power
-        if start <= index < release and start >= 0:
+        if in_preconditioning or in_coast:
             row["zones"] = {
                 entity: {
                     **zone,
@@ -181,7 +185,8 @@ def simulate(
                 return None
             room_temperatures[entity] = predicted_room
             room_results[entity].append(predicted_room)
-            room_residual = float(room_model.get("validation", {}).get(mode, {}).get("temperature_p90", residual))
+            validation_room = room_model.get("validation", {}).get(active_mode, {})
+            room_residual = float(validation_room.get("temperature_p90", residual))
             room_lower[entity].append(predicted_room - (room_residual if conservative else 0))
             room_upper[entity].append(predicted_room + (room_residual if conservative else 0))
             if room.get("maximum_humidity") is not None:
@@ -203,7 +208,9 @@ def simulate(
                 room_humidities[entity] = rh
         lower_temperatures.append(temperature - (residual if conservative else 0))
         upper_temperatures.append(temperature + (residual if conservative else 0))
-        temperatures.append(temperature + (residual if mode == "cool" else -residual) if conservative else temperature)
+        temperatures.append(
+            temperature + (residual if active_mode == "cool" else -residual) if conservative else temperature
+        )
         powers.append(power)
     return ClimateTrajectory(
         tuple(temperatures),
@@ -555,6 +562,50 @@ def candidate_summary(context: DecisionContext, candidate: ClimateCandidate) -> 
         "identity": identity,
         "arrival": context.climate_inputs.get("arrival"),
     }
+
+
+def revalidate_fixed_windows(
+    context: DecisionContext, options: dict[str, Any], model: dict[str, Any],
+    windows: dict[int, tuple[str, float]],
+    *, retained_windows: dict[int, tuple[str, float]] | None = None,
+) -> tuple[ClimateTrajectory, ClimateTrajectory, float] | None:
+    """Evaluate one continuous trajectory with exact release at each window end."""
+    targets = supported_targets(context)
+    modes = {mode for mode, _ in windows.values()}
+    if not windows or any(
+        not mode_allowed(options, mode)
+        or model.get("validation", {}).get(mode, {}).get("blockers", ["model_unavailable"])
+        or temperatures(context) and comfort_breached(context, mode, coasting=False)
+        for mode in modes
+    ) or any(target not in targets for _, target in windows.values()):
+        return None
+    normal_mode = context.current_hvac_mode
+    if normal_mode not in {"heat", "cool"}:
+        normal_mode = next(iter(windows.values()))[0]
+    assert normal_mode is not None
+    cache: dict[Any, Any] = {}
+    baseline = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=retained_windows)
+    candidate = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=windows)
+    upper = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=windows, conservative=True)
+    lower = simulate(
+        context, model, options, mode=normal_mode, cache=cache, fixed_windows=windows,
+        conservative=True, demand_direction=-1,
+    )
+    if (baseline is None or candidate is None or upper is None or lower is None
+            or not all(comfort_valid(context, run, baseline, options) for run in (candidate, upper, lower))
+            or not recovery_valid(candidate, baseline)):
+        return None
+    baseline_cost = site_cost(context, baseline.powers_kw, options)
+    candidate_cost = site_cost(context, candidate.powers_kw, options)
+    bounds = conservative_comparison(context, model, normal_mode, baseline, upper, lower, options)
+    if baseline_cost is None or candidate_cost is None or bounds is None or not bounds[1]:
+        return None
+    saving = baseline_cost.cost - candidate_cost.cost
+    if (saving < float(options.get(CONF_HVAC_MIN_SAVING, 0.25)) or min(saving, bounds[0]) <= 0
+            or candidate_cost.terminal_battery_kwh + TERMINAL_BATTERY_TOLERANCE_KWH
+            < baseline_cost.terminal_battery_kwh):
+        return None
+    return candidate, baseline, saving
 
 
 def revalidate_schedule(

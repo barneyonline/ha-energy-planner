@@ -76,17 +76,26 @@ def ev_grid_headroom_reason(
     load_kw: float, configured_limit_kw: float,
 ) -> str | None:
     """Check fresh shared capacity without modifying an existing reservation."""
-    others = [item for key, item in reservations.items() if key != entry_id and isinstance(item, dict)]
-    other_load_kw = sum(_positive_float(item.get("load_kw")) for item in others)
+    other_load_kw, household_limit_kw = other_ev_capacity(reservations, entry_id, configured_limit_kw)
     slot = context.slots[0]
     projected_import_kw, _projected_export_kw = _projected_grid_flows_kw(slot)
     if projected_import_kw is None:
         return "multi_ev_grid_projection_unavailable" if other_load_kw > 0 else "ev_grid_projection_unavailable"
     additional_requested_load_kw = max(load_kw - _positive_float(slot.projected_ev_load_kw), 0.0)
-    household_limit_kw = min([configured_limit_kw, *(_positive_float(item.get("limit_kw")) for item in others)])
     if projected_import_kw + additional_requested_load_kw + other_load_kw > household_limit_kw + 1e-6:
         return "multi_ev_grid_import_limit_exceeded"
     return None
+
+
+def other_ev_capacity(
+    reservations: Mapping[str, dict[str, Any]], entry_id: str, configured_limit_kw: float,
+) -> tuple[float, float]:
+    """Return the already reserved load and the strictest known household limit."""
+    others = [item for key, item in reservations.items() if key != entry_id and isinstance(item, dict)]
+    return (
+        sum(_positive_float(item.get("load_kw")) for item in others),
+        min([configured_limit_kw, *(_positive_float(item.get("limit_kw")) for item in others)]),
+    )
 
 
 def _ev_action_wants_power(action: ControlAction) -> bool:

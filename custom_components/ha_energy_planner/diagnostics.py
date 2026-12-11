@@ -21,7 +21,7 @@ from .climate_models import (
 from .const import DEFAULT_OPTIONS
 from .entry_data import combined_entry_data
 from .models import to_jsonable
-from .plan_presentation import built_in_load_forecast_attrs, export_limit_status, planning_status
+from .plan_presentation import built_in_load_forecast_attrs, decision_source_attrs, export_limit_status, planning_status
 from .preconditioning import current_status
 from .safety import control_pause_status
 from .storage import audit_records, climate_audit_records
@@ -81,6 +81,7 @@ async def async_get_config_entry_diagnostics(
             "mode": str(plan.mode),
             "confidence": plan.confidence,
             "summary": plan.summary,
+            **decision_source_attrs(plan, coordinator),
             "estimated_daily_cost": plan.estimated_daily_cost,
             "estimated_cost_horizon_hours": plan.estimated_cost_horizon_hours,
             "action_count": len(plan.actions),
