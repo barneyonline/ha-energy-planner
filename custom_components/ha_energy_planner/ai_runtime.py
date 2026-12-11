@@ -113,8 +113,17 @@ class AIPlanningRuntime:
         targets: dict[str, str], end: datetime, now: datetime, *, evidence_until: datetime | None = None,
     ) -> Decision | None:
         """Start eligible work and return a still-valid decision for projection."""
-        if identity is None or not targets or end <= now or self.closed:
+        if self.closed:
+            self.reset("ai_disabled")
+            return None
+        if not targets:
             self.reset("ai_no_eligible_inputs")
+            return None
+        if identity is None:
+            self.reset("ai_input_fingerprint_unavailable")
+            return None
+        if end <= now:
+            self.reset("ai_forecast_horizon_expired")
             return None
         if self.identity != identity:
             self.reset("ai_waiting")

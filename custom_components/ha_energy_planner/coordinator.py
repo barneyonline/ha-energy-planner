@@ -199,6 +199,7 @@ from .export_limit_policy import (
 from .forecast_calibration import FORECAST_CALIBRATION_VERSION, ForecastCalibrationIndex, update_forecast_calibration
 from .forecasts import (
     MAX_FORECAST_SOURCE_ROWS,
+    MAX_TARIFF_FIELD_DEPTH,
     TARIFF_VALUE_KEYS,
     TariffSnapshotBudget,
     TariffSnapshotMatch,
@@ -3566,7 +3567,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 }) if decision_fingerprint is not None else None
             )
             evidence_deadline = getattr(manager, "ai_evidence_deadline", None)
-            if targets and not provider_available(self.hass, planning_provider):
+            if not options[CONF_PLANNER_ENABLED]:
+                self.ai_planning.reset("ai_disabled")
+            elif targets and not provider_available(self.hass, planning_provider):
                 self.ai_planning.reset("ai_provider_unavailable")
             else:
                 decision = self.ai_planning.consider(
@@ -7641,7 +7644,9 @@ def _bounded_material_value(value: Any, *, depth: int = 0, budget: TariffSnapsho
     ordered = budget is not None
     if budget is not None and not budget.consume(value):
         raise _IncompleteTariffFingerprint
-    if depth >= 6:
+    # Field depth in the tariff snapshot starts at one. This traversal starts
+    # at zero for the same fields, including the outermost attribute values.
+    if depth >= (MAX_TARIFF_FIELD_DEPTH if ordered else 6):
         if ordered:
             raise _IncompleteTariffFingerprint
         return None
@@ -7673,7 +7678,11 @@ def _bounded_material_value(value: Any, *, depth: int = 0, budget: TariffSnapsho
         return None
     if ordered and value is not None:
         if type(value) is datetime:
-            return ["datetime", value.isoformat()]
+            try:
+                return ["datetime", value.isoformat()]
+            except Exception as error:
+                # A provider timezone can fail while resolving the UTC offset.
+                raise _IncompleteTariffFingerprint from error
         if type(value) not in (str, bool, int, float):
             # JSON can erase subclass identity that native tariff validation requires.
             raise _IncompleteTariffFingerprint

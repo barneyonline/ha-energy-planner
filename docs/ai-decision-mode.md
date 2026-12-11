@@ -28,6 +28,13 @@ See the [offline comparison with deterministic planning](ai-decision-comparison.
 
 ## Troubleshooting Review and Recovery
 
+- Check the **Next actions** sensor’s `ai_schedule_status` attribute if no schedule
+  was requested. `ai_disabled` means planning is off or the scheduler has stopped.
+  `ai_no_eligible_inputs` means no enabled control area can currently
+  be offered to the provider. `ai_input_fingerprint_unavailable` means Planner could
+  not establish a stable identity for the current inputs. `ai_forecast_horizon_expired`
+  means the forecast window has elapsed. Planner continues to recheck its inputs
+  during Recovery.
 - If Next actions shows an unavailable provider or an invalid response, verify that the selected AI planning provider is available in Home Assistant and supports structured AI Task generation. Restore or replace the provider and use **Replan** in Review. The minimum request interval still applies. An accepted no-action result means the provider supplied a valid empty schedule.
 - After changing the source or provider, check the selected decision source and schedule authority in Next actions. Wait for a newly accepted schedule from the selected source before judging the calendar or expecting Automatic to issue a new action. If authority expires repeatedly, inspect the input health and forecast coverage for stale or missing readings.
 - If Automatic stays in Review or Recovery after a valid schedule arrives, check the **Mode** and **Recovery** sensors for the current blocking input, ownership recovery, or production approval. Follow the regular arming workflow if approval is required. If Recovery reports an unconfirmed closeout, check the device's actual state and the configured feedback entity before handing it back to Automatic.

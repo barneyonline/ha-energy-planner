@@ -1078,6 +1078,26 @@ def test_startup_cannot_accept_a_published_plan_retired_while_waiting_for_ai() -
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("closed", "identity", "targets", "end", "reason"), [
+    (True, "steady", _TARGETS, _NOW + timedelta(hours=1), "ai_disabled"),
+    (False, "steady", {}, _NOW + timedelta(hours=1), "ai_no_eligible_inputs"),
+    (False, None, _TARGETS, _NOW + timedelta(hours=1), "ai_input_fingerprint_unavailable"),
+    (False, "steady", _TARGETS, _NOW, "ai_forecast_horizon_expired"),
+])
+def test_ai_admission_reports_why_it_skips_a_schedule(closed, identity, targets, end, reason) -> None:
+    spawn = Mock()
+    runtime = ai_runtime.AIPlanningRuntime(None, spawn, Mock())
+    runtime.closed = closed
+    runtime.published = runtime.decision = ai_runtime.Decision(
+        1, _decode(_reply()), _NOW + timedelta(minutes=15),
+    )
+
+    assert runtime.consider(identity, _context(), _OPTIONS, targets, end, _NOW) is None
+    assert runtime.status == reason
+    assert not runtime.valid(1, _NOW)
+    spawn.assert_not_called()
+
+
 def test_pending_refresh_preserves_valid_decision_until_failure(monkeypatch) -> None:
     async def run() -> None:
         clock = [_NOW, 0]

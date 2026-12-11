@@ -910,6 +910,17 @@ use throughout; the Docker and pull-request gates enforce that result.
   exceeds the household limit. `tests/test_ai_comparison.py` checks the
   results recorded in the [offline comparison](ai-decision-comparison.md) for
   favorable tariffs, poor tariff data, provider outage, and explicit no action.
+  The tariff fingerprint covers the field depth supported by the detached input
+  snapshot and skips reuse when a provider timestamp cannot be serialized.
+  `tests/test_export_limit.py` verifies that Recovery requests one AI schedule
+  after an export cooldown clears with either direct or nested tariff rows and
+  only arms after validation. The nested shape also passes the live-schema
+  validator. `tests/test_export_limit.py` verifies that Next actions reports
+  disabled planning and that export preflight rejects unreadable tariff issue
+  times while still using valid native rows beside an unreadable convenience
+  forecast. `tests/test_ai_schedule.py` verifies distinct admission
+  reasons for an unavailable fingerprint, no eligible controls, an expired
+  forecast window, and a stopped scheduler.
   See [AI decision mode](ai-decision-mode.md).
 - Replay fixtures cover stale inputs, battery floor rejection, EV infeasible
   ready-by evidence, negative-price EV scheduling, HVAC occupancy/manual
