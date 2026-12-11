@@ -22,6 +22,29 @@
 
 - None
 
+## 1.8.2 - 2026-12-11
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Resume AI scheduling after the Enphase Export Limit cooldown when native tariff data is valid and an attribute exceeds the refresh cache limits. Automatic control re-arms after the usual safety checks.
+- Reject AI replies when a tariff price, unit, or forecast issue time changes during planning. Keep Automatic control disarmed when Planner cannot verify a provider value used for tariff evidence.
+
+### 🔧 Improvements
+
+- Show the tariff entity, field, native type, and reason in **Next actions** and integration diagnostics when the refresh fingerprint cannot be built.
+
+### 🔄 Other changes
+
+- None
+
 ## 1.8.1 - 2026-12-11
 
 ### 🚧 Breaking changes

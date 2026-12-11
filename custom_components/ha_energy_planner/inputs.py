@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field, fields
 from datetime import UTC, date, datetime, timedelta
 from math import isfinite
 from types import SimpleNamespace
@@ -80,6 +82,7 @@ from .forecasts import (
     normalize_scalar_value,
     parse_forecast_source,
     tariff_intervals_from_source,
+    tariff_snapshot_has_native_values,
     tariff_snapshot_matches,
     tariff_source_attributes,
 )
@@ -186,6 +189,8 @@ class _InputReadCache:
     tariff_payloads: dict[str, TariffForecast] = field(default_factory=dict)
     tariff_sources: dict[str, ForecastSource] = field(default_factory=dict)
     export_tariffs: dict[str, ExportTariffSource | None] = field(default_factory=dict)
+    ai_tariff_digests: dict[str, str] = field(default_factory=dict)
+    point_tariff_prices: dict[str, float] = field(default_factory=dict)
     secondary_forecast_status: dict[tuple[str, tuple[str, ...], datetime, int], str] = field(default_factory=dict)
 
 
@@ -208,6 +213,7 @@ def _tariff_age_band(age: timedelta, timeout: timedelta) -> str:
 
 def _prepare_tariff_sources(
     inputs: dict[str, _TariffInput], interval: int, export_entity: str | None,
+    incomplete_tariff_fingerprint_entities: Collection[str] = (),
 ) -> _InputReadCache:
     """Validate full tariff sources before sampling any planning horizon."""
     cache = _InputReadCache()
@@ -222,7 +228,31 @@ def _prepare_tariff_sources(
             parse_export_tariff(export.attributes, export.export_last_updated)
             if export is not None and export.export_last_updated is not None else None
         )
+    for entity_id in inputs.keys() & incomplete_tariff_fingerprint_entities:
+        source = inputs[entity_id]
+        if not tariff_snapshot_has_native_values(source.attributes):
+            # Do not grant AI authority on a provider object that can change in place.
+            continue
+        export_tariff = cache.export_tariffs.get(entity_id)
+        evidence = {
+            "boundaries": _forecast_source_evidence(cache.tariff_sources[entity_id]),
+            "prices": [
+                (keys, _forecast_source_evidence(cache.forecast_sources[entity_id, keys, "price"]))
+                for keys in sorted(source.price_columns)
+            ],
+            "export": (
+                export_tariff.rows, export_tariff.confidence, export_tariff.issue,
+                export_tariff_issued_at(source.attributes),
+            ) if export_tariff else None,
+        }
+        encoded = json.dumps(evidence, separators=(",", ":"), default=str).encode()
+        cache.ai_tariff_digests[entity_id] = hashlib.sha256(encoded).hexdigest()
     return cache
+
+
+def _forecast_source_evidence(source: ForecastSource) -> dict[str, Any]:
+    """Include the parsed rows and cadence independent of the moving planning grid."""
+    return {member.name: getattr(source, member.name) for member in fields(source)}
 
 
 class InputManager:
@@ -243,6 +273,7 @@ class InputManager:
         read_cache: _InputReadCache | None = None,
         observe_export_limit: bool = False,
         fingerprint_tariffs: Mapping[str, dict[str, Any] | None] | None = None,
+        incomplete_tariff_fingerprint_entities: Collection[str] = (),
     ) -> None:
         """Initialize input manager."""
         self.hass = hass
@@ -269,6 +300,7 @@ class InputManager:
         self._tariff_inputs: dict[str, tuple[State | None, _TariffInput | None]] = {}
         self._tariff_context_at: datetime | None = None
         self._fingerprint_tariffs = fingerprint_tariffs or {}
+        self._incomplete_tariff_fingerprint_entities = tuple(sorted(incomplete_tariff_fingerprint_entities))
 
     def build_context(self, overrides: list[Override] | None = None) -> DecisionContext:
         """Build planner inputs synchronously for offline callers."""
@@ -310,6 +342,7 @@ class InputManager:
         if captured or export_entity is not None:
             cache = await self.hass.async_add_executor_job(
                 _prepare_tariff_sources, captured, int(self.options[CONF_PLANNING_INTERVAL_MINUTES]), export_entity,
+                self._incomplete_tariff_fingerprint_entities,
             )
             if not self.tariff_inputs_current():
                 return None
@@ -350,6 +383,28 @@ class InputManager:
         if matched_fingerprint_entity_ids is not None:
             matched_fingerprint_entity_ids.update(matched_ids)
         return True
+
+    def ai_tariff_identity(self) -> dict[str, Any] | None:
+        """Tie AI to parsed tariff evidence when the raw refresh fingerprint is unavailable."""
+        sampled_at = self._tariff_context_at
+        assert sampled_at is not None
+        timeout = timedelta(minutes=int(self.options[CONF_PRICE_FRESHNESS_MINUTES]))
+        identity = {}
+        for entity_id in self._incomplete_tariff_fingerprint_entities:
+            if (digest := self._read_cache.ai_tariff_digests.get(entity_id)) is None:
+                return None
+            state, _ = self._tariff_inputs[entity_id]
+            assert state is not None
+            export_tariff = self._read_cache.export_tariffs.get(entity_id)
+            identity[entity_id] = {
+                "digest": digest,
+                "state": state.state,
+                "point_price": self._read_cache.point_tariff_prices.get(entity_id),
+                "freshness": _tariff_age_band(sampled_at - state.last_updated, timeout),
+                "export_fresh": export_tariff_is_fresh(export_tariff.updated_at, sampled_at, self.options)
+                if export_tariff is not None else None,
+            }
+        return identity
 
     def ai_evidence_deadline(self, context: DecisionContext, targets: dict[str, str]) -> datetime | None:
         """Bound AI authority by the freshness of evidence used for offered areas."""
@@ -461,6 +516,7 @@ class InputManager:
         tariffs = []
         import_intervals = None
         self._tariff_source_details: dict[str, dict[str, Any]] = {}
+        self._read_cache.point_tariff_prices.clear()
         for key in _TARIFF_VALUE_KEYS_BY_CONFIG:
             entity = self.entry_data.get(key)
             state = self._state(entity)
@@ -918,6 +974,8 @@ class InputManager:
         attributes = getattr(state, "attributes", {}) or {}
         unit = str(_attribute_value(attributes, "unit_of_measurement", "unit") or "")
         value = normalize_scalar_value(value, value_kind=value_kind, value_key=value_keys[0], unit=unit)
+        if config_key in _TARIFF_VALUE_KEYS_BY_CONFIG:
+            self._read_cache.point_tariff_prices[str(entity_id)] = value
         if config_key in _REQUIRED_FORECAST_CONFIGS:
             point_series = [value, *([None] * max(slot_count - 1, 0))]
             coverage_details = forecast_coverage_details(point_series, starts_at=now, interval_minutes=interval,

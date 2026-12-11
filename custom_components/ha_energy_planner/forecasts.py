@@ -15,6 +15,7 @@ from math import copysign, isfinite, isnan
 from operator import itemgetter
 from sys import float_info
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .models import ForecastPoint
 
@@ -176,6 +177,29 @@ def tariff_mapping_items(attributes: Mapping[str, Any], *, nested: bool) -> Iter
     for key, value in attributes.items():
         if key in _TARIFF_NESTED_KEYS or _canonical_key(key) in _TARIFF_NESTED_KEYS or _parse_datetime_or_none(key):
             yield key, value
+
+
+def tariff_fingerprint_field(key: Any) -> str:
+    """Return a schema field name without exposing time-map keys or provider data."""
+    if not isinstance(key, str):
+        return "<key>"
+    if type(key) is str and (key in _TARIFF_SOURCE_ATTRIBUTE_KEYS or key in _TARIFF_NESTED_KEYS) and key.islower():
+        return key
+    canonical = _canonical_key(key)
+    return canonical if canonical in _TARIFF_SOURCE_ATTRIBUTE_KEYS or canonical in _TARIFF_NESTED_KEYS else "<key>"
+
+
+def tariff_snapshot_has_native_values(value: Any) -> bool:
+    """Require tariff evidence whose effective values can be compared independently."""
+    value_type = type(value)
+    if value_type is dict:
+        return all(tariff_snapshot_has_native_values(key) and tariff_snapshot_has_native_values(item)
+                   for key, item in value.items())
+    if value_type in (list, tuple):
+        return all(tariff_snapshot_has_native_values(item) for item in value)
+    if value_type is datetime:
+        return value.tzinfo is None or type(value.tzinfo) in (timezone, ZoneInfo)
+    return value is None or value_type in (str, bool, int, float, Decimal)
 
 
 def _tariff_value_type(value: Any) -> type[Any]:
