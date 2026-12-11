@@ -673,8 +673,9 @@ def test_climate_uses_an_independent_trajectory_for_the_selected_window(monkeypa
     }), targets={"cool": "climate"}, start=_NOW, end=_NOW + timedelta(hours=1))
     calls = []
 
-    def simulate(projected, options, model, intent):
+    def simulate(projected, options, model, intent, *, retained_windows):
         calls.append(intent)
+        assert not retained_windows
         trajectory = ClimateTrajectory((22.0,) * len(projected.slots), (1.0,) * len(projected.slots))
         return trajectory, trajectory, 0.42
 

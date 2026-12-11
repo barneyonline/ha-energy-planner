@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from ai_schedule_test_helpers import mixed_site_snapshot
 
+from custom_components.ha_energy_planner import ai_projection
 from custom_components.ha_energy_planner.ai_ownership import control_signature
 from custom_components.ha_energy_planner.ai_projection import _comfort_outcome, _ev_action, permitted_targets, project
 from custom_components.ha_energy_planner.ai_schedule import Schedule, ScheduleError, decode_schedule
@@ -19,6 +20,7 @@ from custom_components.ha_energy_planner.const import (
     CONF_EV_CONTROL_ENABLED,
     CONF_EV_MAX_IMPORT_PRICE,
     CONF_EV_PRICE_LIMIT_ENABLED,
+    CONF_GRID_IMPORT_LIMIT_KW,
 )
 from custom_components.ha_energy_planner.models import ActionAsset, ActionKind, OccupancyState
 from custom_components.ha_energy_planner.ownership import OwnershipState
@@ -228,6 +230,98 @@ def test_owned_export_preview_is_kept_only_for_matching_tariff_evidence(site, ma
     assert len(projected.export_limit["scheduled_blocks"]) == int(matching_tariff_still_present)
     if matching_tariff_still_present:
         assert projected.export_limit["scheduled_blocks"][0]["end"] == intent.end.isoformat()
+
+
+def test_routine_reprojection_keeps_owned_climate_demand_when_the_compressor_is_idle(site, monkeypatch):
+    context, options, _, _ = site
+    (heat,) = _schedule(site, "heat").actions
+    (charging,) = _schedule(site, "charge_ev").actions
+    charging = replace(charging, start=_NOW + timedelta(minutes=15), end=_NOW + timedelta(minutes=40))
+    context.created_at = _NOW + timedelta(minutes=10)
+    context.current_hvac_power_kw = 0
+    ownership = {"climate": {"intent": {"hvac_mode": "heat", "target_temperature": heat.temperature_c}}}
+    schedule = Schedule((heat, charging), "lower_cost")
+    projected_ends = {"climate": heat.end}
+
+    def simulate(state, *_args, fixed_windows=None, **_kwargs):
+        powers = tuple(3.0 if index in fixed_windows else 0.0 for index in range(len(state.slots)))
+        assert all(setting == ("heat", heat.temperature_c) for setting in fixed_windows.values())
+        return ClimateTrajectory((21.0,) * len(powers), powers)
+
+    monkeypatch.setattr(ai_projection, "simulate", simulate)
+    planner = DryRunPlanner(options)
+    plan, projected = project(
+        planner, context, schedule, status="ai_accepted", active_ends=projected_ends, active_windows=ownership,
+    )
+    assert {action.asset for action in plan.actions} == {ActionAsset.EV}
+    during = [slot for slot in projected.slots if context.created_at <= slot.valid_at < heat.end]
+    assert {slot.projected_hvac_load_kw for slot in during} == {3}
+    assert {slot.projected_hvac_load_kw for slot in projected.slots if slot.valid_at >= heat.end} == {0}
+    narrow_grid = DryRunPlanner({**options, CONF_GRID_IMPORT_LIMIT_KW: options[CONF_EV_CHARGE_RATE_KW] + 2})
+    assert project(narrow_grid, context, Schedule((charging,), "ready_by"), status="ai_accepted")[0].actions
+    with pytest.raises(ScheduleError, match="^grid_import_limit_exceeded$"):
+        project(narrow_grid, context, schedule, status="ai_accepted", active_ends=projected_ends,
+                active_windows=ownership)
+
+
+@pytest.mark.parametrize(("intent", "projected_kw"), [
+    ({"hvac_mode": "heat", "target_temperature": 22}, 2.0),
+    ({"hvac_mode": "heat"}, HVAC_PRECONDITION_PROJECTED_LOAD_KW),
+    (None, HVAC_PRECONDITION_PROJECTED_LOAD_KW),
+])
+def test_unavailable_schedule_keeps_owned_climate_load_until_release(site, monkeypatch, intent, projected_kw):
+    context, options, _, _ = site
+    until = context.created_at + timedelta(minutes=20)
+    context.current_hvac_mode = "off"
+    context.current_hvac_power_kw = 0
+    def simulate(state, *_args, mode, fixed_windows=None, **_kwargs):
+        assert mode == "heat"
+        assert set(fixed_windows.values()) == {("heat", 22)}
+        powers = tuple(2.0 if index in fixed_windows else 0.0 for index in range(len(state.slots)))
+        return ClimateTrajectory((21.0,) * len(powers), powers)
+
+    monkeypatch.setattr(ai_projection, "simulate", simulate)
+    plan, projected = project(DryRunPlanner(options), context, None, status="ai_provider_unavailable",
+                              active_ends={"climate": until}, active_windows={"climate": {"intent": intent}})
+    assert not plan.actions
+    assert projected.slots[0].projected_hvac_load_kw == projected_kw
+    assert {slot.projected_hvac_load_kw for slot in projected.slots if slot.valid_at >= until} == {0}
+
+
+def test_expired_climate_end_does_not_extend_demand_forecast(site, monkeypatch):
+    context, options, _, _ = site
+    context.current_hvac_mode = "off"
+    monkeypatch.setattr(ai_projection, "simulate", lambda *_a, **_kw: pytest.fail("expired window was modeled"))
+    _, projected = project(DryRunPlanner(options), context, None, status="ai_provider_unavailable",
+                           active_ends={"climate": context.created_at})
+    assert all(slot.projected_hvac_load_kw == 0 for slot in projected.slots)
+
+
+def test_new_climate_action_values_only_changes_after_held_window(site, monkeypatch):
+    context, options, _, _ = site
+    (heat,) = _schedule(site, "heat").actions
+    next_heat = replace(heat, start=_NOW + timedelta(minutes=60), end=_NOW + timedelta(minutes=85))
+    context.created_at = _NOW + timedelta(minutes=10)
+    ownership = {"climate": {"intent": {"hvac_mode": "heat", "target_temperature": 22}}}
+
+    def check_revalidation(state, _options, _model, fixed_windows, *, retained_windows):
+        assert {state.slots[index].valid_at for index in retained_windows} == {
+            _NOW + timedelta(minutes=offset) for offset in (10, 15, 20)
+        }
+        assert {fixed_windows[index] for index in retained_windows} == {("heat", 22)}
+        assert {fixed_windows[index] for index in set(fixed_windows) - set(retained_windows)} == {
+            ("heat", next_heat.temperature_c)
+        }
+        trajectory = ClimateTrajectory((21.0,) * len(state.slots), (1.0,) * len(state.slots))
+        return trajectory, trajectory, 0.42
+
+    monkeypatch.setattr(ai_projection, "revalidate_fixed_windows", check_revalidation)
+    plan, _ = project(DryRunPlanner(options), context, Schedule((next_heat,), "lower_cost"), status="ai_accepted",
+                      active_ends={"climate": heat.end}, active_windows=ownership)
+    (action,) = plan.actions
+    assert action.asset == ActionAsset.DAIKIN
+    assert action.execute_not_before == next_heat.start
+    assert action.expected_cost_delta == 0.42
 
 
 def test_battery_hold_applies_to_acquisition_but_not_identical_continuation(site) -> None:

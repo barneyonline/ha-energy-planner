@@ -567,6 +567,7 @@ def candidate_summary(context: DecisionContext, candidate: ClimateCandidate) -> 
 def revalidate_fixed_windows(
     context: DecisionContext, options: dict[str, Any], model: dict[str, Any],
     windows: dict[int, tuple[str, float]],
+    *, retained_windows: dict[int, tuple[str, float]] | None = None,
 ) -> tuple[ClimateTrajectory, ClimateTrajectory, float] | None:
     """Evaluate one continuous trajectory with exact release at each window end."""
     targets = supported_targets(context)
@@ -583,7 +584,7 @@ def revalidate_fixed_windows(
         normal_mode = next(iter(windows.values()))[0]
     assert normal_mode is not None
     cache: dict[Any, Any] = {}
-    baseline = simulate(context, model, options, mode=normal_mode, cache=cache)
+    baseline = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=retained_windows)
     candidate = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=windows)
     upper = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=windows, conservative=True)
     lower = simulate(

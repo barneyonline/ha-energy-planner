@@ -9,7 +9,7 @@ from typing import Any
 
 from .ai_ownership import control_signature, ev_load_evidence_usable, minimum_window
 from .ai_schedule import RATIONALES, Intent, Schedule, ScheduleError, ev_power_kw
-from .climate_inputs import instant
+from .climate_inputs import finite, instant
 from .climate_models import ClimateTrajectory
 from .climate_optimizer import revalidate_fixed_windows, simulate
 from .const import (
@@ -214,11 +214,12 @@ def _ev_action(
 
 def _climate_actions(
     context: DecisionContext, planner: DryRunPlanner, windows: list[_Window],
+    retained: dict[int, tuple[str, float]],
 ) -> tuple[list[PlanAction], dict[str, Any]]:
     if not windows:
         return [], {}
     indices = {slot.valid_at: index for index, slot in enumerate(context.slots)}
-    fixed: dict[int, tuple[str, float]] = {}
+    fixed = dict(retained)
     actions = []
     minimum = timedelta(minutes=int(planner.options[CONF_HVAC_MIN_CYCLE_MINUTES]))
     minutes = int(planner.options[CONF_PLANNING_INTERVAL_MINUTES])
@@ -241,7 +242,9 @@ def _climate_actions(
                 slot.projected_hvac_load_kw, action.desired_state["projected_hvac_load_kw"],
             )
         actions.append(action)
-    result = revalidate_fixed_windows(context, dict(planner.options), context.climate_engine.get("model", {}), fixed)
+    result = revalidate_fixed_windows(
+        context, dict(planner.options), context.climate_engine.get("model", {}), fixed, retained_windows=retained,
+    )
     if result is None:
         raise ScheduleError("ai_hvac_trajectory_unproven")
     trajectory, baseline, saving = result
@@ -276,15 +279,42 @@ def _comfort_outcome(context: DecisionContext, trajectory: ClimateTrajectory | N
     return result
 
 
-def _project_unmanaged_climate(context: DecisionContext, planner: DryRunPlanner) -> ClimateTrajectory | None:
-    """Carry normal HVAC demand even when the model leaves the thermostat alone."""
+def _retained_climate_windows(
+    context: DecisionContext, planner: DryRunPlanner, *, end: datetime | None, record: dict[str, Any],
+) -> dict[int, tuple[str, float]]:
+    """Carry an owned setting and its active demand through the recorded end."""
+    if end is None or end <= context.created_at:
+        return {}
+    settings = record.get("intent")
+    setting = None
+    if isinstance(settings, dict):
+        mode = settings.get("hvac_mode")
+        if mode in ("heat", "cool") and (target := finite(settings.get("target_temperature"))) is not None:
+            setting = (mode, target)
+    minutes = int(planner.options[CONF_PLANNING_INTERVAL_MINUTES])
+    load = thermal_hvac_load_kw(planner.hvac_policy.thermal_model, HVAC_PRECONDITION_PROJECTED_LOAD_KW)
+    fixed = {}
+    for index, slot in enumerate(context.slots):
+        if slot.valid_at < end and slot_end(slot, minutes) > context.created_at:
+            slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, load)
+            if setting is not None:
+                fixed[index] = setting
+    return fixed
+
+
+def _project_existing_climate(
+    context: DecisionContext, planner: DryRunPlanner, retained: dict[int, tuple[str, float]],
+) -> ClimateTrajectory | None:
+    """Carry normal HVAC demand and any held thermostat settings."""
     mode = context.current_hvac_mode
+    if retained and mode not in {"heat", "cool"}:
+        mode = next(iter(retained.values()))[0]
     if mode is None or mode not in {"heat", "cool"} or not context.climate_inputs.get("load_excludes_hvac"):
         return None
     model = context.climate_engine.get("model", {})
     options = dict(planner.options)
-    expected = simulate(context, model, options, mode=mode)
-    upper = simulate(context, model, options, mode=mode, conservative=True)
+    expected = simulate(context, model, options, mode=mode, fixed_windows=retained)
+    upper = simulate(context, model, options, mode=mode, conservative=True, fixed_windows=retained)
     if upper is None:
         estimate = thermal_hvac_load_kw(planner.thermal_model, HVAC_PRECONDITION_PROJECTED_LOAD_KW)
         powers = (estimate,) * len(context.slots)
@@ -455,6 +485,9 @@ def project(
     if context.current_hvac_mode not in {None, "off"} and context.current_hvac_power_kw:
         for slot in context.slots:
             slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, context.current_hvac_power_kw)
+    retained_climate = _retained_climate_windows(
+        context, planner, end=owned_ends.get("climate"), record=(active_windows or {}).get("climate", {}),
+    )
     if schedule is not None:
         current_soc = float(context.current_ev_soc_percent or 0)
         if ev_end is not None and context.ev_charging is True:
@@ -542,9 +575,9 @@ def project(
                     battery_windows.append((intent, end, intervals))
                     continue
             actions.append(_bind_action(context, action, intent, continuing))
-        climate_actions, comfort = _climate_actions(context, planner, climate_windows)
+        climate_actions, comfort = _climate_actions(context, planner, climate_windows, retained_climate)
         if not climate_actions:
-            normal = _project_unmanaged_climate(context, planner)
+            normal = _project_existing_climate(context, planner, retained_climate)
             if "climate" not in owned_ends and {"heat", "cool"} & targets.keys():
                 baseline = _comfort_outcome(context, normal)
                 comfort = {"proposed": baseline, "normal_operation": baseline}
@@ -561,6 +594,8 @@ def project(
                 target = action.desired_state["target_soc_percent"]
                 action.desired_state.update(infeasible=current_soc < target, max_attainable_soc_percent=current_soc)
     else:
+        if retained_climate:
+            _project_existing_climate(context, planner, retained_climate)
         _battery_projection(
             context, planner, [], owned_end=battery_end, saved_profile=saved_profile, continuing=set(),
         )
