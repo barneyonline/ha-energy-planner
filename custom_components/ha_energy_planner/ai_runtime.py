@@ -22,6 +22,7 @@ from .const import (
 from .models import DecisionContext, InputHealth
 
 # Provider failures, arbitrary exception text and device-specific errors stay local.
+_TRANSIENT_FAILURES = {"ai_provider_unavailable", "ai_provider_failed", "ai_timeout"}
 _REJECTIONS = {
     "ai_action_forecast_gap", "ai_ev_outside_charging_window", "ai_ev_power_unavailable",
     "ai_ev_target_reached_or_invalid", "ai_ev_price_limit", "ai_hvac_recovery_coverage",
@@ -46,6 +47,10 @@ class Decision:
     schedule: Schedule
     expires: datetime
 
+    def for_revalidation(self, revision: int, *deadlines: datetime) -> Decision:
+        """Reissue the schedule without extending its original expiry."""
+        return Decision(revision, self.schedule, min((self.expires, *deadlines)))
+
 
 class AIPlanningRuntime:
     """Keep provider waits and admission separate from the command and planner locks."""
@@ -63,6 +68,7 @@ class AIPlanningRuntime:
         self._health: InputHealth | None = None
         self.decision: Decision | None = None
         self.published: Decision | None = None
+        self._revalidating: Decision | None = None
         self._previous: Schedule | None = None
         self._last_rejection: str | None = None
         self.pending = False
@@ -88,17 +94,42 @@ class AIPlanningRuntime:
             self._task.cancel()
         return self._task
 
+    @property
+    def revalidation_pending(self) -> bool:
+        """A previously published schedule still needs a new local commit."""
+        return self._revalidating is not None and self._revalidating.expires > dt_util.utcnow()
+
+    @property
+    def _revalidation_source(self) -> Decision | None:
+        """Only a previously published schedule can be checked again."""
+        return self.published or self._revalidating
+
+    def _clear_decisions(self) -> None:
+        self.decision = None
+        self.published = None
+        self._revalidating = None
+
     def reset(self, status: str) -> None:
         """Retire authority and ignore any outstanding request's result."""
         self.identity = None
         self._projection_identity = None
-        self.decision = None
-        self.published = None
+        self._clear_decisions()
         if status == "ai_disabled":
             self._previous = self._last_rejection = None
         self.status = status
         self._next_attempt = float("inf")
         self._sequence += 1
+
+    def discard_tariff_capture(self) -> None:
+        """Fence stale work but retain the schedule for a fresh comparison."""
+        source = self._revalidation_source
+        strict_identity = self._projection_identity
+        self.reset("ai_waiting")
+        if source is not None:
+            # The request identity stays unset, forcing consider() to compare
+            # the full policy, eligibility and expiry before another projection.
+            self._projection_identity = strict_identity
+            self._revalidating = source.for_revalidation(self._sequence)
 
     def request_replan(self) -> None:
         """Let Replan request the next call within the configured limit."""
@@ -112,8 +143,7 @@ class AIPlanningRuntime:
 
     def reject(self, reason: str, *, retry_after_minutes: int | None = None) -> None:
         """Discard authority and use the minimum retry interval for a locally rejected proposal."""
-        self.decision = None
-        self.published = None
+        self._clear_decisions()
         self._last_rejection = reason if reason in _REJECTIONS else None
         self.status = reason
         if retry_after_minutes is None:
@@ -123,16 +153,32 @@ class AIPlanningRuntime:
         self.request_replan()
         self._next_attempt = self._last_call + retry_after_minutes * 60
 
+    def reject_projection(
+        self, decision: Decision | None, reason: str, *, retry_after_minutes: int | None = None,
+    ) -> None:
+        """Discard a failed local check without rejecting a newer provider reply."""
+        if self.decision is decision:
+            if self._failures and decision is self._revalidation_source:
+                # A local rejection must not shorten an existing outage backoff.
+                self._clear_decisions()
+            else:
+                self.reject(reason, retry_after_minutes=retry_after_minutes)
+            return
+        self._revalidating = None
+        if self.published is decision:
+            self.published = None
+
     def _request_failed(self, reason: str) -> None:
-        """Keep a published schedule only for its original input identity and lease."""
-        previous = self.published
+        """Keep the original lease and publication state through transient failures."""
+        published, draft = self.published, self._revalidating
+        previous = self._revalidation_source
         self.reject(reason)
-        if (reason in {"ai_provider_unavailable", "ai_provider_failed", "ai_timeout"}
-                and previous is not None and previous.expires > dt_util.utcnow()):
-            self.decision = self.published = previous
+        if reason in _TRANSIENT_FAILURES and previous is not None and previous.expires > dt_util.utcnow():
+            self.decision = previous
+            self.published, self._revalidating = published, draft
 
     def valid(self, revision: Any, now: datetime, *, published_only: bool = False) -> bool:
-        decisions = (self.published,) if published_only else (self.published, self.decision)
+        decisions = (self.published,) if published_only else (self.published, self.decision, self._revalidating)
         return any(result is not None and result.revision == revision and now < result.expires for result in decisions)
 
     def wake_at(self, now: datetime) -> datetime | None:
@@ -180,14 +226,17 @@ class AIPlanningRuntime:
         if end <= now:
             self.reset("ai_forecast_horizon_expired")
             return None
-        previous = self.published
-        has_current_publication = previous is not None and self.decision is previous and not self.pending
+        if self._revalidating is not None and self._revalidating.expires <= now:
+            self._revalidating = None
+        # A newer reading can supersede a local check before its Store commit.
+        # Its schedule came from a publication, but the draft cannot dispatch.
+        previous = self._revalidation_source
+        has_current_publication = self.published is not None and self.decision is self.published and not self.pending
         if self.identity != identity:
             reproject = (
                 projection_identity is not None and projection_identity == self._projection_identity
                 and self.eligibility_matches(targets, context.input_health)
                 and context.input_health == InputHealth.HEALTHY
-                and has_current_publication
                 and self.provider == options[CONF_AI_PLANNING_PROVIDER]
             )
             self.reset("ai_waiting")
@@ -195,9 +244,9 @@ class AIPlanningRuntime:
             if reproject and previous is not None:
                 # Retire the old revision before projection. Only a new, fully
                 # validated commit can authorize a command, within the old lease.
-                expires = min(previous.expires, end, evidence_until or end)
-                if expires > now:
-                    self.decision = Decision(self._sequence, previous.schedule, expires)
+                draft = previous.for_revalidation(self._sequence, end, evidence_until or end)
+                if draft.expires > now:
+                    self.decision = self._revalidating = draft
                     self.request_replan()
         elif self._targets and not self.eligibility_matches(targets, context.input_health):
             # A newly available export control cannot authorize an export
@@ -310,9 +359,19 @@ class AIPlanningRuntime:
 
     def accepted(self, revision: int) -> None:
         """Record successful local validation of the current response."""
-        if self.decision is not None and self.decision.revision == revision:
-            self.published = self.decision
-            self._previous = self.decision.schedule
-            self._last_rejection = None
-            self.status = "ai_accepted"
+        checked = self.decision
+        if checked is None or checked.revision != revision:
+            # A successful provider reply may have arrived during local validation.
+            checked = self._revalidating
+            if checked is None or checked.revision != revision:
+                return
+        # Rechecking a saved schedule cannot clear provider backoff.
+        if checked is not self._revalidation_source:
             self._failures = 0
+        self.published = checked
+        self._revalidating = None
+        if checked is not self.decision or self.status in _TRANSIENT_FAILURES:
+            return
+        self._previous = checked.schedule
+        self._last_rejection = None
+        self.status = "ai_accepted"

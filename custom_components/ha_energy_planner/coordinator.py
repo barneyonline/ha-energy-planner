@@ -2528,6 +2528,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             elif has_entry:
                 self._admit_export_reconciliation()
             retried_export_preflight = False
+            retried_ai_revalidation = False
             deferred_execution: _PlanExecution | None = None
             ev_request: object | None = None
             while True:
@@ -2618,6 +2619,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         raise
                     finally:
                         self._pending_plan_commit = None
+                # Do not notify listeners with the retired plan between two
+                # readings. Bound the inline retry so continuous changes still
+                # report recovery and yield to the normal follow-up refresh.
+                if (timing.superseded and not retried_ai_revalidation
+                        and not getattr(self, "_tearing_down", False)
+                        and (runtime := self.__dict__.get("ai_planning")) is not None
+                        and runtime.revalidation_pending):
+                    retried_ai_revalidation = True
+                    timing.superseded = False
+                    continue
                 break
             timing.stage("post_refresh_ms")
             if getattr(self, "_tearing_down", False):
@@ -3403,7 +3414,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         tariff_fingerprints: dict[str, _TariffFingerprint] = {}
         ai_mode = options.get(CONF_DECISION_SOURCE) == "ai"
         tariff_fingerprint_issues: dict[str, dict[str, str]] = {}
-        market_and_load: dict[str, Any] = {}
+        refreshable_readings: dict[str, Any] = {}
         anchors = self.__dict__.setdefault("_ai_material_values", {})
         decision_fingerprint = _decision_input_fingerprint(
             self.hass,
@@ -3420,7 +3431,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             dry_takeover_revision=getattr(self, "_dry_takeover_revision", 0),
             dry_during_provisional_off_start=dry_during_provisional_off_start,
             include_time_bucket=not ai_mode,
-            market_and_load=market_and_load if ai_mode else None,
+            refreshable_readings=refreshable_readings if ai_mode else None,
         )
         self._last_tariff_fingerprints = tariff_fingerprints
         if (
@@ -3498,7 +3509,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             export_entity=entry_data.get(CONF_AMBER_EXPORT_PRICE),
         ):
             # An early fingerprint must describe the same tariffs as the detached context.
-            self.ai_planning.reset("ai_waiting")
+            self.ai_planning.discard_tariff_capture()
             self._mark_replan_requested(force=True)
             self._discard_superseded_refresh()
             return self.data
@@ -3693,15 +3704,15 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # A confirmed zero-export hold has no discretionary change to make.
             # Preserve the exact request digest, but unrelated room and weather
             # observations need not withdraw an already validated hold.
-            projection_inputs = decision_fingerprint
+            strict_input_digest = decision_fingerprint
             if _confirmed_export_hold(context, targets, active_ends):
-                market_and_load["observations"] = decision_fingerprint
-                projection_inputs = _digest_decision_inputs({
+                refreshable_readings["observations"] = decision_fingerprint
+                strict_input_digest = _digest_decision_inputs({
                     "options": _decision_options(options, ai_identity=True), "overrides": self.overrides,
                 })
             projection_identity = (
                 _digest_decision_inputs({
-                    "inputs": projection_inputs, "parsed_tariffs": parsed_tariffs,
+                    "inputs": strict_input_digest, "parsed_tariffs": parsed_tariffs,
                     "export_policy": [(block["start"], block["end"], block["watts"])
                                       for block in context.export_limit.get("blocks", ())],
                     "vehicle": context.ev_vehicle_id,
@@ -3719,7 +3730,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 }) if decision_fingerprint is not None and parsed_tariffs is not None else None
             )
             ai_input_identity = _digest_decision_inputs({
-                "projection": projection_identity, "market_and_load": market_and_load,
+                "projection": projection_identity, "refreshable_readings": refreshable_readings,
             }) if projection_identity is not None else None
             evidence_deadline = getattr(manager, "ai_evidence_deadline", None)
             if not options[CONF_PLANNER_ENABLED]:
@@ -3769,13 +3780,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if not ai_mode:
                 raise
             locally_rejected = isinstance(error, ScheduleError)
+            if locally_rejected and self.ai_planning.revalidation_pending and not is_current():
+                # The worker checked superseded evidence. Keep dispatch fenced
+                # until the bounded retry validates the latest snapshot.
+                self._discard_superseded_refresh()
+                return self.data
             reason = str(error) if locally_rejected else "ai_projection_failed"
-            if self.ai_planning.decision is decision:
-                self.ai_planning.reject(
-                    reason,
-                    retry_after_minutes=int(options[CONF_AI_PLANNING_MIN_INTERVAL])
-                    if locally_rejected else None,
-                )
+            self.ai_planning.reject_projection(
+                decision, reason,
+                retry_after_minutes=int(options[CONF_AI_PLANNING_MIN_INTERVAL]) if locally_rejected else None,
+            )
             plan, context = await self.hass.async_add_executor_job(
                 partial(project_ai_schedule, planner, planning_context, None, status=reason,
                         ownership=ownership, active_ends=active_ends, active_windows=active_windows)
@@ -6400,7 +6414,7 @@ def _decision_input_fingerprint(
     dry_takeover_revision: int = 0,
     dry_during_provisional_off_start: bool = False,
     include_time_bucket: bool = True,
-    market_and_load: dict[str, Any] | None = None,
+    refreshable_readings: dict[str, Any] | None = None,
 ) -> str | None:
     """Fingerprint decision state and optionally retain its tariff evidence."""
     interval_seconds = max(int(options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)), 1) * 60
@@ -6430,10 +6444,10 @@ def _decision_input_fingerprint(
                 continue
             if tariff_fingerprints is not None:
                 tariff_fingerprints[entity_id] = fingerprint
-            if market_and_load is None:
+            if refreshable_readings is None:
                 states[entity_id] = fingerprint.digest
             else:
-                market_and_load[entity_id] = fingerprint.digest
+                refreshable_readings[entity_id] = fingerprint.digest
                 states[entity_id] = {
                     "unit": (fingerprint.attributes or {}).get("unit_of_measurement"),
                     "freshness": (fingerprint.evidence or {}).get("freshness"),
@@ -6454,17 +6468,27 @@ def _decision_input_fingerprint(
                     else:
                         evidence["state"] = _ai_material_value(ai_material_values, entity_id, value, options)
             states[entity_id] = evidence
-    if market_and_load is not None:
+    if refreshable_readings is not None:
         # Rebuild the projection with the latest measurements. Keep availability,
         # units, confidence and the fetched weather forecast in the strict key.
-        keys = (CONF_HOUSEHOLD_LOAD, CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY, CONF_WEATHER)
+        # A measured temperature can change independently of the thermostat
+        # target. Keep mode, setpoint, units and missing readings in the strict key.
+        for entity_id, sample in states.items():
+            if not entity_id.startswith("climate.") or not isinstance(sample, dict):
+                continue
+            attributes = sample.get("attributes", {})
+            if finite(attributes.get("current_temperature")) is not None:
+                refreshable_readings[entity_id] = {"current_temperature": attributes["current_temperature"]}
+                attributes["current_temperature"] = {"measured": True}
+        keys = (CONF_HOUSEHOLD_LOAD, CONF_DAIKIN_POWER, CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY, CONF_WEATHER)
         for source in dict.fromkeys(str(entry_data.get(key) or "") for key in keys):
             weather = source == entry_data.get(CONF_WEATHER)
             sample = states.get(source)
             if (source in tariffs or not isinstance(sample, dict)
+                    or (source == entry_data.get(CONF_DAIKIN_POWER) and finite(sample["state"]) is None)
                     or sample["state"] in (None, "unknown", "unavailable")):
                 continue
-            market_and_load[source] = sample
+            refreshable_readings[source] = sample
             states[source] = {
                 "state": sample["state"] if weather else "available",
                 "attributes": {k: v for k, v in sample["attributes"].items()

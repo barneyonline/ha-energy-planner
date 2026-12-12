@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -54,6 +56,7 @@ from custom_components.ha_energy_planner.const import (
     CONF_BATTERY_SOC,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_COMMAND_RATE_LIMIT_SECONDS,
+    CONF_DAIKIN_POWER,
     CONF_DECISION_SOURCE,
     CONF_DRY_RUN,
     CONF_ENPHASE_AI_PROFILE,
@@ -671,7 +674,9 @@ def test_material_identity_survives_clock_tick_and_explain_activity() -> None:
     assert _decision_input_fingerprint(hass, entry_data, _OPTIONS, [], now=later, include_time_bucket=False) != first
 
 
-@pytest.mark.parametrize("source", [CONF_HOUSEHOLD_LOAD, CONF_PV_FORECAST, "weather_entity", "shared"])
+@pytest.mark.parametrize("source", [
+    CONF_HOUSEHOLD_LOAD, CONF_DAIKIN_POWER, CONF_PV_FORECAST, "weather_entity", "shared",
+])
 def test_measurement_changes_request_but_allows_fresh_projection(source) -> None:
     meter = SimpleNamespace(state="600", attributes={"unit_of_measurement": "W"})
     hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: meter))
@@ -682,7 +687,7 @@ def test_measurement_changes_request_but_allows_fresh_projection(source) -> None
     def identities():
         readings = {}
         projection = _decision_input_fingerprint(
-            hass, mapping, _OPTIONS, [], now=_NOW, include_time_bucket=False, market_and_load=readings,
+            hass, mapping, _OPTIONS, [], now=_NOW, include_time_bucket=False, refreshable_readings=readings,
         )
         return projection, readings
 
@@ -696,6 +701,9 @@ def test_measurement_changes_request_but_allows_fresh_projection(source) -> None
     assert before["sensor.load"] != after["sensor.load"]
     meter.state = "unavailable"
     assert identities()[0] != current
+    if source == CONF_DAIKIN_POWER:
+        meter.state = "invalid"
+        assert identities()[0] != current
 
 
 def test_unchanged_tariff_reporting_time_keeps_ai_material_identity() -> None:
@@ -1304,6 +1312,182 @@ def _provider_runtime(monkeypatch, provider, now=lambda: _NOW):
     return ai_runtime.AIPlanningRuntime(None, asyncio.create_task, Mock())
 
 
+async def _publish_initial_response(runtime: ai_runtime.AIPlanningRuntime) -> ai_runtime.Decision:
+    assert await runtime.async_wait_for_response()
+    original = runtime.decision
+    assert original is not None
+    runtime.accepted(original.revision)
+    return original
+
+
+class _MarketRevalidation(NamedTuple):
+    runtime: ai_runtime.AIPlanningRuntime
+    candidate: ai_runtime.Decision
+    consider: Callable[..., ai_runtime.Decision | None]
+
+
+def _consider_market(runtime, identity, *, options, now):
+    return runtime.consider(
+        identity, _context(), options, _TARGETS, _NOW + timedelta(hours=1), now, projection_identity="same",
+    )
+
+
+async def _start_market_revalidation(monkeypatch, replacement) -> _MarketRevalidation:
+    """Start a replacement request while checking a published schedule locally."""
+    provider = AsyncMock(side_effect=[_decode(_reply()), replacement])
+    runtime = _provider_runtime(monkeypatch, provider)
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(ai_runtime, "monotonic", clock)
+
+    def consider(identity, *, advance_monotonic_minutes=0):
+        clock.return_value += advance_monotonic_minutes * 60
+        return _consider_market(runtime, identity, options=_OPTIONS, now=_NOW)
+
+    consider("initial")
+    original = await _publish_initial_response(runtime)
+    candidate = consider("changed", advance_monotonic_minutes=_OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL])
+    assert candidate.expires == original.expires
+    assert runtime.pending
+    return _MarketRevalidation(runtime, candidate, consider)
+
+
+def test_expiry_between_interruption_and_retry_retires_the_draft(monkeypatch) -> None:
+    async def run():
+        check = await _start_market_revalidation(monkeypatch, _decode(_reply()))
+        runtime = check.runtime
+        assert runtime.revalidation_pending
+        expires = check.candidate.expires
+        monkeypatch.setattr(ai_runtime.dt_util, "utcnow", lambda: expires)
+        assert not runtime.revalidation_pending
+        assert _consider_market(runtime, "changed", options=_OPTIONS, now=expires) is None
+        runtime.accepted(check.candidate.revision)
+        assert runtime.published is None
+        assert runtime.status == "ai_expired"
+        runtime.reset("ai_disabled")
+        assert not await runtime.async_wait_for_response()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reply_ready", [False, True])
+@pytest.mark.parametrize("committed", [False, True])
+def test_pending_market_refresh_keeps_a_revalidatable_schedule(monkeypatch, reply_ready, committed) -> None:
+    async def run():
+        check = await _start_market_revalidation(monkeypatch, _decode(_reply()))
+        if committed:
+            check.runtime.accepted(check.candidate.revision)
+        if reply_ready:
+            assert await check.runtime.async_wait_for_response()
+            assert check.runtime.decision is not check.candidate
+        latest = check.consider("changed again")
+        assert latest is not None
+        assert latest.expires == check.candidate.expires
+        assert not check.runtime.valid(check.candidate.revision, _NOW)
+        assert check.runtime.published is None
+        check.runtime.accepted(latest.revision)
+        assert await check.runtime.async_wait_for_response()
+        assert check.runtime.decision is check.runtime.published is latest
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_rejected_revalidation_cannot_displace_or_outlive_a_fast_reply(monkeypatch, published) -> None:
+    async def run():
+        check = await _start_market_revalidation(monkeypatch, _decode(_reply()))
+        if published:
+            check.runtime.accepted(check.candidate.revision)
+        assert await check.runtime.async_wait_for_response()
+        reply = check.runtime.decision
+        check.runtime.reject_projection(check.candidate, "ai_ev_price_limit")
+        assert not check.runtime.valid(check.candidate.revision, _NOW)
+        assert check.runtime.decision is reply
+        assert check.runtime.status == "ai_response_ready"
+        assert check.consider("newer") is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("commit_first", [False, True])
+@pytest.mark.parametrize("failure", ["ai_timeout", "ai_provider_failed", "ai_invalid_version"])
+def test_revalidation_survives_only_temporary_outages(monkeypatch, commit_first, failure) -> None:
+    async def run():
+        transient = failure != "ai_invalid_version"
+        error = ScheduleError(failure) if transient else ai_runtime.InvalidScheduleReply(failure)
+        check = await _start_market_revalidation(monkeypatch, error)
+        if commit_first:
+            check.runtime.accepted(check.candidate.revision)
+        assert await check.runtime.async_wait_for_response() is transient
+        assert check.runtime.valid(check.candidate.revision, _NOW, published_only=True) is (commit_first and transient)
+        if not commit_first:
+            check.runtime.accepted(check.candidate.revision)
+        assert check.runtime.valid(check.candidate.revision, _NOW, published_only=True) is transient
+        assert not check.runtime.valid(check.candidate.revision, check.candidate.expires)
+        assert check.runtime.status == failure
+        if transient:
+            minimum = _OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL]
+            assert check.consider("another reading", advance_monotonic_minutes=minimum) is not None
+            assert not check.runtime.pending
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("timeout_first", [True, False])
+def test_revalidation_rejection_preserves_outage_backoff(monkeypatch, timeout_first) -> None:
+    async def run():
+        check = await _start_market_revalidation(monkeypatch, ScheduleError("ai_timeout"))
+        if timeout_first:
+            assert await check.runtime.async_wait_for_response()
+        check.runtime.reject_projection(
+            check.candidate, "ai_ev_price_limit", retry_after_minutes=_OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL],
+        )
+        assert not await check.runtime.async_wait_for_response()
+        assert not check.runtime.valid(check.candidate.revision, _NOW)
+        minimum = _OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL]
+        assert check.consider("changed", advance_monotonic_minutes=minimum) is None
+        assert not check.runtime.pending
+        remaining = _OPTIONS[CONF_AI_PLANNING_REFRESH_INTERVAL] - _OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL]
+        assert check.runtime.wake_at(_NOW) == _NOW + timedelta(minutes=remaining)
+
+    asyncio.run(run())
+
+
+def test_superseded_retry_reply_cannot_mark_an_old_schedule_as_new(monkeypatch) -> None:
+    async def run():
+        elapsed = 0
+        monkeypatch.setattr(ai_runtime, "monotonic", lambda: elapsed)
+        options = {**_OPTIONS, CONF_AI_PLANNING_MIN_INTERVAL: 1, CONF_AI_PLANNING_REFRESH_INTERVAL: 5,
+                   CONF_AI_TIMEOUT_SECONDS: 120}
+        provider = AsyncMock(side_effect=[_decode(_reply(_action())), ScheduleError("ai_timeout"), _decode(_reply())])
+        runtime = _provider_runtime(monkeypatch, provider, lambda: _NOW + timedelta(seconds=elapsed))
+
+        def consider(identity):
+            return _consider_market(runtime, identity, options=options, now=_NOW + timedelta(seconds=elapsed))
+
+        consider("initial")
+        original = await _publish_initial_response(runtime)
+        elapsed = 60
+        candidate = consider("changed")
+        runtime.accepted(candidate.revision)
+        assert await runtime.async_wait_for_response()
+        assert runtime.status == "ai_timeout"
+        elapsed = 360
+        consider("changed")
+        assert await runtime.async_wait_for_response()
+        assert runtime.status == "ai_response_ready"
+        elapsed = 361
+        checked = consider("new reading")
+        assert checked.schedule is original.schedule
+        assert runtime.status != "ai_response_ready"
+        runtime.accepted(checked.revision)
+        elapsed = 420
+        assert consider("new reading") is None
+        assert not runtime.pending
+        assert provider.await_count == 3
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("expired", [True, False])
 def test_changed_market_requires_new_commit_within_original_lease(monkeypatch, expired) -> None:
     async def run():
@@ -1317,9 +1501,7 @@ def test_changed_market_requires_new_commit_within_original_lease(monkeypatch, e
                                     projection_identity="same", evidence_until=deadline)
 
         consider("initial", end)
-        assert await runtime.async_wait_for_response()
-        original = runtime.decision
-        runtime.accepted(original.revision)
+        original = await _publish_initial_response(runtime)
         if expired:
             assert consider("expired", _NOW) is None
             assert runtime.published is None
@@ -1338,6 +1520,7 @@ def test_changed_market_requires_new_commit_within_original_lease(monkeypatch, e
         with pytest.raises(ScheduleError, match="ai_ev_price_limit"):
             project(DryRunPlanner({**_OPTIONS, CONF_EV_PRICE_LIMIT_ENABLED: True, CONF_EV_MAX_IMPORT_PRICE: 0.1}),
                     context, refreshed.schedule, status="ai_accepted")
+        runtime.reject_projection(refreshed, "ai_ev_price_limit")
         assert runtime.published is None
         assert consider("newer", end) is None
         provider.assert_awaited_once()

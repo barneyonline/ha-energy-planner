@@ -1013,6 +1013,21 @@ use throughout; the Docker and pull-request gates enforce that result.
   Confirmed zero and disabled settings suppress redundant export windows, while
   an unrelated wattage is kept distinct from both settings in the request.
   Meter, solar and weather tests distinguish updated readings from unavailable sensors.
+  With healthy inputs and unchanged eligibility, Daikin power and measured
+  thermostat temperature updates trigger local revalidation of the last published
+  AI schedule. A replacement request in progress or awaiting validation cannot
+  displace that fallback when another reading arrives. The old revision retires,
+  and the new revision needs a successful commit within the original expiry.
+  If a provider reply arrives while a price update is being checked, the local
+  validation can finish. The reply must then pass its own validation and commit.
+  If a reading interrupts this check, the coordinator retries once before
+  reporting recovery. Repeated interruptions keep dispatch blocked and queue
+  the normal follow-up refresh. A superseding measurement or temporary request
+  failure during the check cannot grant authority before commit. Climate plans
+  require unchanged thermostat targets, available measurements and matching
+  eligibility. A confirmed zero-export hold with no other eligible controls
+  can ignore unrelated room observations.
+  See `tests/test_ai_schedule.py` and `tests/test_export_limit.py`.
   Export hold tests require confirmed zero watts and revoke authority on a tariff sign change in either direction.
   The AI request tests verify independent heating and cooling readiness and continued export eligibility.
   The advanced settings test verifies the default minimum AI request interval can be edited.
