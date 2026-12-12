@@ -26,10 +26,10 @@ from .ai_ownership import (
     async_continue_end,
     async_discard_unsent_end,
     async_reserve_end,
+    configured_window,
     enphase_end_record,
 )
 from .ai_ownership import has_end as has_ai_end
-from .ai_ownership import minimum_window as ai_minimum_window
 from .climate_inputs import hvac_feedback_is_observed, temperature_targets_match
 from .climate_runtime import command_rejection
 from .command_models import ControlAction, ManualControlAction
@@ -2781,7 +2781,7 @@ class Executor:
                         settled_baseline = False
                         if (feedback is not None and feedback.state == saved_enphase_profile
                                 and (reserved := timestamp(record.get("reserved_at"))) is not None):
-                            settled_baseline = feedback.last_reported >= reserved + ai_minimum_window(
+                            settled_baseline = feedback.last_reported >= reserved + configured_window(
                                 ActionAsset.ENPHASE, self.options,
                             )
                         if (feedback is None or target != record.get("entity_id") or service != record.get("service")
@@ -3543,16 +3543,16 @@ class Executor:
 
     async def async_notify_startup_recovery_unsafe(self, reason: str) -> None:
         """Notify once when startup safety disarms retained automatic intent."""
-        if reason == HVAC_DRY_ZONE_TARGETS_ABSENT:
+        if self._in_notification_grace_period():
+            return
+        if reason in {HVAC_DRY_ZONE_TARGETS_ABSENT, "control_paused"}:
             await self.async_dismiss_startup_recovery_notification()
             return
         await self._async_create_plan_fallback_notification(
-            title=self._notification_title("automatic control paused after startup"),
+            title=self._notification_title("automatic control waiting for dependencies"),
             message=(
-                "Automatic control remains requested, but command authority was disarmed because "
-                f"the startup safety check was not healthy ({reason}). Energy Planner restored its "
-                "owned devices toward safe state and will retry automatically every 30 seconds. "
-                "It will re-arm after a fresh healthy plan passes the recovery safety checks."
+                f"Automatic control is waiting for {reason}. Ready areas can continue operating. "
+                "Energy Planner will retry when inputs change and every 30 seconds."
             ),
             notification_id=self._notification_id(_STARTUP_RECOVERY_NOTIFICATION_ID),
         )

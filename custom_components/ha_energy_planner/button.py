@@ -36,6 +36,11 @@ class PlannerButtonDescription(ButtonEntityDescription):
     available_fn: Callable[[EnergyPlannerCoordinator], bool] = lambda coordinator: True
 
 
+async def _force_active(coordinator: EnergyPlannerCoordinator) -> None:
+    await coordinator.async_force_active()
+    coordinator.async_update_listeners()
+
+
 async def _replan(coordinator: EnergyPlannerCoordinator) -> None:
     await coordinator.async_request_replan()
 
@@ -121,6 +126,12 @@ async def _resume(coordinator: EnergyPlannerCoordinator) -> None:
 
 
 BUTTONS: tuple[PlannerButtonDescription, ...] = (
+    PlannerButtonDescription(
+        key="force_active",
+        translation_key="force_active",
+        entity_category=EntityCategory.CONFIG,
+        press_fn=_force_active,
+    ),
     PlannerButtonDescription(
         key="replan",
         translation_key="replan",

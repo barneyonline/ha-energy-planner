@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from math import floor, isfinite
 from typing import Any
+
+from .safety import forced
 
 EV_INPUTS = ("ev_power_entity", "ev_energy_entity", "ev_power_limit_entity")
 EV_CURRENT_EXPORT_PROJECTION = "ev_current_export_projection"
@@ -26,6 +29,13 @@ EV_DEFAULTS = {
     "ev_voltage": 250.0,
     "ev_phases": 1,
 }
+
+
+def ev_dwell(options: Mapping[str, Any]) -> timedelta:
+    """Apply the same planner dwell to deterministic and AI charging."""
+    if forced(options, "ev"):
+        return timedelta(0)
+    return timedelta(minutes=float(options.get("ev_min_dwell_minutes", EV_DEFAULTS["ev_min_dwell_minutes"])))
 
 
 def finite(value: Any) -> float | None:

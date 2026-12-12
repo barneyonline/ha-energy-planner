@@ -688,7 +688,11 @@
         "name": "Mode",
         "state": {
           "review": "Review",
-          "recovery": "Recovery",
+          "recovery": "Recovering",
+          "recovery_forced": "Recovering (Forced)",
+          "active_partial": "Active (Partial)",
+          "active_forced": "Active (Forced)",
+          "active_forced_partial": "Active (Forced, Partial)",
           "active": "Active"
         }
       },
@@ -735,6 +739,9 @@
     "button": {
       "replan": {
         "name": "Advanced: Replan now"
+      },
+      "force_active": {
+        "name": "Force Active"
       },
       "restore_safe_state": {
         "name": "Restore safe state"

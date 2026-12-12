@@ -93,13 +93,21 @@ def _mode_state(coordinator: EnergyPlannerCoordinator) -> str:
     recovery = production.raw.get("startup_auto_recovery")
     recovery_status = str(recovery.get("status", "")) if isinstance(recovery, dict) else ""
     automatic_control_requested = bool(getattr(coordinator, "automatic_control_requested", coordinator.active_control))
+    forced = bool(getattr(coordinator, "forced_areas", ()))
+    if (automatic_control_requested and not coordinator.effective_control
+            and bool(getattr(coordinator, "pending_areas", ()))):
+        return "recovery_forced" if forced else "recovery"
     if (
         automatic_control_requested
         and getattr(getattr(coordinator, "hass", None), "state", None) == CoreState.running
         and recovery_status in STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES
     ):
-        return "recovery"
-    return "active" if coordinator.effective_control else "review"
+        return "recovery_forced" if forced else "recovery"
+    if not coordinator.effective_control:
+        return "recovery_forced" if forced and automatic_control_requested else "review"
+    if getattr(coordinator, "pending_areas", ()):
+        return "active_forced_partial" if forced else "active_partial"
+    return "active_forced" if forced else "active"
 
 
 async def async_setup_entry(
@@ -157,8 +165,7 @@ class RecoverySensor(PlannerSensor):
         "source_state",
         "sampled_at",
         "sample_age_seconds",
-        "first_sample_age_seconds",
-        "sample_advance_seconds",
+        "elapsed_seconds",
     })
 
 
@@ -272,7 +279,8 @@ SENSORS: tuple[PlannerSensorDescription, ...] = (
         key="mode",
         translation_key="mode",
         device_class=SensorDeviceClass.ENUM,
-        options=["review", "recovery", "active"],
+        options=["review", "recovery", "active", "active_partial", "active_forced",
+                 "active_forced_partial", "recovery_forced"],
         value_fn=lambda coordinator: _mode_state(coordinator),
     ),
     PlannerSensorDescription(

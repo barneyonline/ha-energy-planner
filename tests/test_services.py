@@ -311,7 +311,7 @@ def test_run_preflight_reports_production_gate_reasons() -> None:
     coordinator.entry.options["ev_control_enabled"] = False
     coordinator.store.data["production"] = {
         "armed": False,
-        "dry_run_ready_cycles": 1,
+        "dry_run_ready_cycles": 0,
     }
     hass = FakeHass(coordinator)
     asyncio.run(async_setup(hass, {}))
@@ -322,7 +322,7 @@ def test_run_preflight_reports_production_gate_reasons() -> None:
     checks = {check["check"]: check for check in response["checks"]}
     assert response["ok"] is False
     assert checks["dry_run_evidence_complete"]["ok"] is False
-    assert "1/3 healthy dry-run cycles" in checks["dry_run_evidence_complete"]["message"]
+    assert "0/1 healthy dry-run cycles" in checks["dry_run_evidence_complete"]["message"]
     assert checks["production_control_armed"]["ok"] is False
     assert "has not been armed" in checks["production_control_armed"]["message"]
 

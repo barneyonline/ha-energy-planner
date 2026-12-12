@@ -92,6 +92,14 @@ class AIPlanningRuntime:
         self.status = reason
         self._failures = min(self._failures + 1, 5)
 
+    def _request_failed(self, reason: str) -> None:
+        """Keep a published schedule only for its original input identity and lease."""
+        previous = self.published
+        self.reject(reason)
+        if (reason in {"ai_provider_unavailable", "ai_provider_failed", "ai_timeout"}
+                and previous is not None and previous.expires > dt_util.utcnow()):
+            self.decision = self.published = previous
+
     def valid(self, revision: Any, now: datetime, *, published_only: bool = False) -> bool:
         decisions = (self.published,) if published_only else (self.published, self.decision)
         return any(result is not None and result.revision == revision and now < result.expires for result in decisions)
@@ -171,7 +179,7 @@ class AIPlanningRuntime:
             timed_out = True
             ready.set()
             if revision == self._sequence and not self.closed:
-                self.reject("ai_timeout")
+                self._request_failed("ai_timeout")
                 self.refresh()
 
         deadline = loop.call_at(expires_at, retire_at_timeout)
@@ -181,11 +189,11 @@ class AIPlanningRuntime:
             )
         except ScheduleError as error:
             if revision == self._sequence and not self.closed and not timed_out:
-                self.reject(str(error))
+                self._request_failed(str(error))
                 changed = True
         except Exception:
             if revision == self._sequence and not self.closed and not timed_out:
-                self.reject("ai_request_failed")
+                self._request_failed("ai_request_failed")
                 changed = True
         else:
             if not timed_out and loop.time() >= expires_at:

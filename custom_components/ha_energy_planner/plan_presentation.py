@@ -710,7 +710,7 @@ def plain_reason(value: Any) -> str:
         TARGET_CHANGED: "Export Limit ownership belongs to a different mapped control.",
         GATEWAY_UNVERIFIED: "Waiting for Export Limit readback verified against the active gateway.",
         "ev_load_fallback_continue": "Consumption unavailable; continuing with conservative forecast limits.",
-        "ev_load_fallback_waiting": "Consumption unavailable; waiting for stable readings before starting.",
+        "ev_load_fallback_waiting": "Waiting for a fresh consumption reading before starting.",
         "ev_load_fallback_capacity_pause": "Charging paused: conservative household capacity is insufficient.",
         "away_hvac_policy": "Nobody is home, so climate control can be reduced.",
         "occupied_comfort_within_bounds": "The home is occupied and temperature is already within the comfort range.",

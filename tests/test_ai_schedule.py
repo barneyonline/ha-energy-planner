@@ -707,7 +707,7 @@ def test_provider_change_revokes_plan_authority_without_changing_the_arming_cont
     changed = {**options, CONF_AI_PLANNING_PROVIDER: "ai_task.other"}
     assert coordinator._ai_plan_current(plan)
     provider.state = "unavailable"
-    assert not coordinator._ai_plan_current(plan)
+    assert coordinator._ai_plan_current(plan)
     provider.state = "ready"
     assert production_evidence_fingerprint({}, changed) == production_evidence_fingerprint({}, options)
     coordinator.entry.options = changed
@@ -1028,7 +1028,8 @@ def test_routine_response_does_not_replace_authority_until_publication(monkeypat
     asyncio.run(run())
 
 
-def test_provider_deadline_retires_published_authority_while_late_work_drains(monkeypatch) -> None:
+def test_provider_deadline_keeps_unexpired_published_authority_while_late_work_drains(monkeypatch) -> None:
+    monkeypatch.setattr(ai_runtime.dt_util, "utcnow", lambda: _NOW)
     async def run() -> None:
         finish = asyncio.Event()
         notified = asyncio.Event()
@@ -1047,11 +1048,11 @@ def test_provider_deadline_retires_published_authority_while_late_work_drains(mo
         task = runtime._task
         await asyncio.wait_for(notified.wait(), timeout=3)
         assert runtime.pending and runtime.status == "ai_timeout"
-        assert not runtime.valid(3, _NOW, published_only=True)
-        assert not await asyncio.wait_for(runtime.async_wait_for_response(), timeout=0.1)
+        assert runtime.valid(3, _NOW, published_only=True)
+        assert await asyncio.wait_for(runtime.async_wait_for_response(), timeout=0.1)
         finish.set()
         await task
-        assert not runtime.pending and runtime.decision is None
+        assert not runtime.pending and runtime.decision is runtime.published
 
     asyncio.run(run())
 
@@ -1098,7 +1099,17 @@ def test_ai_admission_reports_why_it_skips_a_schedule(closed, identity, targets,
     spawn.assert_not_called()
 
 
-def test_pending_refresh_preserves_valid_decision_until_failure(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("failure", "expected", "retained"),
+    [
+        (ScheduleError("ai_timeout"), "ai_timeout", True),
+        (ScheduleError("ai_provider_failed"), "ai_provider_failed", True),
+        (AttributeError("bad response"), "ai_request_failed", False),
+    ],
+)
+def test_pending_refresh_retains_decision_only_for_outages(
+    monkeypatch, failure, expected, retained,
+) -> None:
     async def run() -> None:
         clock = [_NOW, 0]
         monkeypatch.setattr(ai_runtime, "monotonic", lambda: clock[1])
@@ -1112,7 +1123,7 @@ def test_pending_refresh_preserves_valid_decision_until_failure(monkeypatch) -> 
             if len(calls) == 1:
                 return _decode(_reply(_action()))
             await pending.wait()
-            raise ScheduleError("ai_timeout")
+            raise failure
 
         def spawn(job):
             task = asyncio.create_task(job)
@@ -1132,8 +1143,9 @@ def test_pending_refresh_preserves_valid_decision_until_failure(monkeypatch) -> 
         assert runtime.pending and runtime.valid(decision.revision, clock[0])
         pending.set()
         await calls[1]
-        assert not runtime.valid(decision.revision, clock[0])
-        assert runtime.status == "ai_timeout"
+        assert runtime.valid(decision.revision, clock[0]) is retained
+        assert not runtime.valid(decision.revision, decision.expires)
+        assert runtime.status == expected
         assert len(calls) == len(notice) == 2
 
     asyncio.run(run())

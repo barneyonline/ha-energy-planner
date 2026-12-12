@@ -182,6 +182,7 @@ def test_manual_can_be_selected_before_guest_plugs_in() -> None:
 
 def make_coordinator(hass: Any, data: dict) -> EnergyPlannerCoordinator:
     coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    coordinator.async_add_listener = Mock(return_value=Mock())
     coordinator.hass = hass
     coordinator.entry = SimpleNamespace(data=data, options={}, subentries={}, entry_id="entry", title="House")
     coordinator.vehicle_session = VehicleSession()
@@ -592,7 +593,9 @@ def test_ready_by_updates_selected_profile_only() -> None:
         hass.config_entries = SimpleNamespace(
             async_update_entry=Mock(side_effect=update_entry), async_reload=AsyncMock(),
         )
+        coordinator.forced_areas = ("ev",)
         await coordinator.async_set_ready_by("06:15")
+        assert not coordinator.forced_areas
         await _async_update_listener(hass, coordinator.entry)
         assert coordinator.entry.data[VEHICLES][0][CONF_DEFAULT_READY_BY] == "06:15"
         assert coordinator.entry.data[VEHICLES][1][CONF_DEFAULT_READY_BY] == "07:00"

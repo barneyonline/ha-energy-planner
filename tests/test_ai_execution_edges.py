@@ -406,3 +406,31 @@ def test_ai_export_rechecks_execution_window_at_final_dispatch(request, monkeypa
         assert not gateway.control.state.get("pending")
 
     asyncio.run(run())
+
+
+def test_force_active_keeps_unconfirmed_profile_after_early_baseline_report(tmp_path) -> None:
+    from custom_components.ha_energy_planner.safety import FORCED_AREAS
+
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        calls = _devices(hass)
+        store = PlannerStore(hass, "runtime")
+        executor = _executor(hass, store)
+        executor.options[FORCED_AREAS] = ("enphase",)
+        plan, _ = _command("enphase")
+        reported = hass.states.get("select.profile").last_reported
+        reserved = reported - timedelta(minutes=2)
+        end = reported - timedelta(minutes=1)
+        action = plan.actions[0]
+        action.desired_state.update({AI_END: end.isoformat(), AI_WINDOW: reserved.isoformat()})
+        try:
+            assert await async_reserve_end(executor, action, reserved)
+            await store.async_save_ownership({**store.data["ownership"], "enphase_profile": "Original profile"})
+            await async_finish_ends(executor, reported)
+            assert active_ends(store.data["ownership"]) == {"battery": end}
+            assert store.data["ownership"]["enphase_profile"] == "Original profile"
+            assert not calls
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())

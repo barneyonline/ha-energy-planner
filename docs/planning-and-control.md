@@ -118,6 +118,14 @@ When mapping an Enphase profile selector, Planner reads the offered profiles. Co
 
 **Advanced settings** contains device action budgets and applicable equipment overrides. Existing non-default tuning for planner timing, freshness, confidence, and cost thresholds carries forward and remains editable. **Automatic control** runs preflight and arms eligible equipment. A planner that previously used the safety bypass returns to Review on upgrade. The Mode and Recovery sensors show remaining blockers and outstanding restoration.
 
+## Startup and Force Active
+
+Turn on **Automatic control** once. Each selected area resumes when its required inputs and a fresh safe plan are ready. A valid reading already present at startup counts. If an area is blocked, **Mode** shows **Recovering** or **Active (Partial)**. Check **Recovery** for pending areas, affected entities, AI schedule status and elapsed time. Planner retries on input changes and every 30 seconds. It warns after 30 minutes and keeps trying.
+
+Press **Force Active** under **Configuration** to request immediate activation. This also turns on **Automatic control**. Eligible areas can use a shorter usable forecast and bypass confidence thresholds, Recorder history availability, EV scheduling dwell and Enphase profile hold. Manual overrides, fresh required inputs, a valid AI schedule in AI mode, electrical and equipment limits, command rate limits and device confirmations still apply.
+
+**Mode** shows when control is forced. Each area returns to normal checks as soon as it qualifies. Turn **Automatic control** off to cancel. A restart, reload or planning configuration change clears the override.
+
 ## Compatibility
 
 - Home Assistant **2026.11.0** or newer, using Python **3.14+**.

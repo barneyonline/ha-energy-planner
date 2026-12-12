@@ -93,15 +93,21 @@ def test_real_config_entry_awaits_coordinator_unload_callbacks(tmp_path: Path) -
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
         entry = ConfigEntry(
-            domain=DOMAIN, title="Runtime contract", data={}, options={},
+            domain=DOMAIN, title="Runtime contract", data={},
+            options={"planner_enabled": True, "dry_run": False, "ev_control_enabled": True},
             source="user", unique_id=None, version=5, minor_version=1,
             discovery_keys=MappingProxyType({}), subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, PlannerStore(hass, entry.entry_id))
         entry.runtime_data = coordinator
+        coordinator._startup_auto_recovery_authorized = True
         coordinator.async_start_listeners()
         entry.async_on_unload(coordinator.async_shutdown)
         try:
+            assert coordinator.pending_areas == ("ev",)
+            coordinator.pending_areas = ()
+            coordinator.async_update_listeners()
+            assert coordinator.pending_areas == ("ev",)
             # Run HA's actual callback scheduler. A fake that simply calls a
             # coroutine function would never exercise the base shutdown flag.
             await entry._async_process_on_unload(hass)
@@ -281,6 +287,43 @@ def test_cancelled_setup_cleans_real_runtime_resources(tmp_path: Path, monkeypat
             if not setup_task.done():
                 setup_task.cancel()
                 await asyncio.gather(setup_task, return_exceptions=True)
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_first_unchanged_live_meter_report_wakes_recovery(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        meter = "sensor.house"
+        entry = ConfigEntry(
+            domain=DOMAIN, title="Meter recovery", data={"household_load_entity": meter, "ev_soc_entity": "sensor.soc"},
+            options={}, source="user", unique_id=None, version=5, minor_version=1,
+            discovery_keys=MappingProxyType({}), subentries_data=[],
+        )
+        store = PlannerStore(hass, entry.entry_id)
+        owner = EnergyPlannerCoordinator(hass, entry, store)
+        owner._load_forecast_training_attempted = True
+        owner._schedule_debounced_refresh = Mock()
+        attrs = {"unit_of_measurement": "kW"}
+        hass.states.async_set(meter, "1", attrs)
+        owner.async_start_listeners()
+        try:
+            hass.states.async_set(meter, "1", attrs)
+            owner._schedule_debounced_refresh.assert_not_called()
+            store.data["load_source_outage"] = {"entity_id": meter, "started_at": dt_util.utcnow().isoformat()}
+            owner._startup_auto_recovery_authorized = True
+            hass.states.async_set(meter, "1", attrs)
+            await hass.async_block_till_done()
+            assert owner._startup_recovery_wakeup.is_set()
+            owner._startup_auto_recovery_authorized = False
+            hass.states.async_set(meter, "2", attrs)
+            await hass.async_block_till_done()
+            assert owner._schedule_debounced_refresh.call_args.args == ("meter_recovered",)
+        finally:
+            await owner.async_shutdown()
             await hass.async_stop(force=True)
 
     asyncio.run(run())

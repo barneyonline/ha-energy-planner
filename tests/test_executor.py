@@ -2467,15 +2467,23 @@ def test_startup_recovery_notification_is_deduplicated_and_dismissed() -> None:
         entry_title="Garage EV",
     )
 
+    executor.notification_grace_until = datetime.now(UTC) + timedelta(minutes=30)
+    asyncio.run(executor.async_notify_startup_recovery_unsafe("entity_unavailable"))
+    assert not hass.services.calls
+    executor.notification_grace_until = None
     asyncio.run(executor.async_notify_startup_recovery_unsafe("entity_unavailable"))
     asyncio.run(executor.async_notify_startup_recovery_unsafe("entity_unavailable"))
-    asyncio.run(executor.async_notify_startup_recovery_unsafe(HVAC_DRY_ZONE_TARGETS_ABSENT))
+    from custom_components.ha_energy_planner.startup_recovery import dependency_reason
+
+    dry = dependency_reason(SimpleNamespace(pending_areas=("hvac",)), HVAC_DRY_ZONE_TARGETS_ABSENT)
+    asyncio.run(executor.async_notify_startup_recovery_unsafe(dry))
+    asyncio.run(executor.async_notify_startup_recovery_unsafe("control_paused"))
     asyncio.run(executor.async_notify_startup_recovery_unsafe(HVAC_DRY_ZONE_TARGETS_ABSENT))
 
     create_calls = [call for call in hass.services.calls if call[1] == "create"]
     assert len(create_calls) == 1
     assert create_calls[0][2]["notification_id"] == ("ha_energy_planner_startup_recovery_entry-1")
-    assert "retry automatically every 30 seconds" in create_calls[0][2]["message"]
+    assert "retry when inputs change and every 30 seconds" in create_calls[0][2]["message"]
     assert hass.services.calls[-1] == (
         "persistent_notification",
         "dismiss",

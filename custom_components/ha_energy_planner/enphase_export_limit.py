@@ -41,6 +41,7 @@ from .export_limit_policy import (
     ExportTariffCache,
     aware_time,
     confirmed_feedback,
+    export_state_unavailable,
     tariff_blocks,
 )
 from .export_limit_policy import (
@@ -49,6 +50,7 @@ from .export_limit_policy import (
 from .models import ActionAsset, ActionKind, ActionOutcome, OutcomeResult, PlanAction
 from .safety import parse_production_state
 
+EXPORT_SERVICES = ("set_export_limit", "disable_export_limit")
 UNAVAILABLE_REJECTION = "export_limit_service_rejected:installer_or_gateway_unavailable"
 UPSTREAM_CONTROLS_DISABLED = "export_limit_upstream_controls_disabled"
 INSTALLER_FORM_MISMATCH = "export_limit_service_rejected:installer_form_mismatch"
@@ -365,7 +367,7 @@ def feedback(hass: HomeAssistant, entity: str | None, now: datetime) -> tuple[di
     if not entity:
         return {}, "export_limit_entity_unavailable"
     state = hass.states.get(entity)
-    target_unavailable = state is None or state.state in {"unknown", "unavailable"}
+    target_unavailable = export_state_unavailable(state)
     identity = target_identity(hass, entity)
     if identity is None:
         return {}, "export_limit_entity_unavailable" if target_unavailable else "export_limit_target_invalid"
@@ -406,7 +408,7 @@ def evidence_for_tariff(
     feedback_ready = feedback_issue is None and not observed.get("pending")
     blocks, tariff_issue = tariff
     service_issue = None
-    if not all(hass.services.has_service("enphase_ev", name) for name in ("set_export_limit", "disable_export_limit")):
+    if not all(hass.services.has_service("enphase_ev", name) for name in EXPORT_SERVICES):
         service_issue = "export_limit_services_unavailable"
     issue = feedback_issue or tariff_issue or service_issue
     if observed.get("pending"):

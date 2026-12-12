@@ -100,10 +100,10 @@ def test_planner_sensor_history_omits_live_refresh_evidence(tmp_path, monkeypatc
     owner = _full_presentation(monkeypatch)
     owner.last_update_success = True
     owner.entry_data[CONF_HOUSEHOLD_LOAD] = "sensor.home_load"
-    first_sample = NOW - timedelta(seconds=5)
+    owner.recovery_since = NOW - timedelta(seconds=5)
     owner.store.data["load_source_outage"] = {
         "entity_id": "sensor.home_load", "started_at": NOW - timedelta(minutes=10),
-        "recovery_first_sample": first_sample, "recovery_stage": "bounded_degraded",
+        "recovery_stage": "waiting_for_sample",
     }
     charge_now_deadline = NOW + timedelta(minutes=15)
     owner.overrides = [Override("manual_ev_charging", "user", charge_now_deadline, "charge_now")]
@@ -124,7 +124,7 @@ def test_planner_sensor_history_omits_live_refresh_evidence(tmp_path, monkeypatc
     live_only_fields = {
         "recovery": {
             "evaluated_at", "source_state", "sampled_at", "sample_age_seconds",
-            "first_sample_age_seconds", "sample_advance_seconds",
+            "elapsed_seconds",
         },
         "current_load_forecast": {
             "plan_id", "valid_at", "model_age_hours", "recent_correction_factor", "live_source_outage_seconds",
@@ -207,7 +207,7 @@ def test_planner_sensor_history_omits_live_refresh_evidence(tmp_path, monkeypatc
             assert "required_threshold_percent" in json.loads(recorded)
 
             _, recorded = publish("recovery")
-            assert json.loads(recorded)["first_sample_at"] == first_sample.isoformat()
+            assert json.loads(recorded)["waiting_since"] == owner.recovery_since.isoformat()
             _, recorded = publish("ev_charging_status")
             assert json.loads(recorded)["charge_now_until"] == charge_now_deadline.isoformat()
 

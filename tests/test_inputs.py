@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
@@ -132,7 +134,7 @@ class FakeState:
 
     state: str
     attributes: dict[str, Any] = field(default_factory=dict)
-    last_updated: datetime = field(default_factory=lambda: datetime.now(UTC))
+    last_updated: datetime = field(default_factory=lambda: inputs_module.dt_util.utcnow())
     last_changed: datetime | None = None
 
 
@@ -626,6 +628,25 @@ def test_input_manager_applies_forecast_coverage_health_thresholds(
     ).build_context()
 
     assert context.input_health == expected_health
+    if covered_hours == 7:
+        from custom_components.ha_energy_planner.safety import FORCED_AREAS
+
+        options = {**DEFAULT_OPTIONS, "planning_horizon_hours": 24, "planning_interval_minutes": 60,
+                   FORCED_AREAS: ("ev",)}
+        forced = InputManager(hass, entry_data, options).build_context()
+        assert forced.input_health != InputHealth.UNSAFE
+        assert any(issue.endswith("_incomplete_horizon") for issue in forced.input_issues)
+        for entity in ("sensor.import", "sensor.export", "sensor.pv"):
+            series = hass.states.values[entity].attributes["forecast"]
+            first = series.pop(0)
+            missing = InputManager(hass, entry_data, options).build_context()
+            assert missing.input_health == InputHealth.UNSAFE, entity
+            series.insert(0, first)
+        manager = InputManager(hass, entry_data, options)
+        monkeypatch.setattr(manager, "_built_in_load_series", lambda *_: ([None] + [1.0] * 23, None))
+        assert manager.build_context().input_health == InputHealth.UNSAFE
+        hass.states.values["sensor.import"].attributes["restored"] = True
+        assert InputManager(hass, entry_data, options).build_context().input_health == InputHealth.UNSAFE
 
 
 def test_twelve_hour_coverage_in_longer_context_never_schedules_in_missing_tail(monkeypatch: Any) -> None:
@@ -2340,6 +2361,43 @@ def test_default_outage_covers_six_hours_with_added_capacity_margin_and_expires(
     assert manager.load_forecast_details["fallback_reason"] == "grace_expired"
 
 
+def test_restored_reading_requires_live_report_even_when_load_is_unchanged() -> None:
+    from homeassistant.core import State
+
+    from custom_components.ha_energy_planner.coordinator import _updated_load_source_outage
+
+    fixture = Path(__file__).parent / "fixtures/load_forecast/restored_then_live.json"
+    restored, live = (State.from_dict(row) for row in json.loads(fixture.read_text()))
+    entry = {CONF_HOUSEHOLD_LOAD: "sensor.house"}
+    hass = FakeHass({"sensor.house": restored})
+    outage = _updated_load_source_outage(hass, entry, {}, now=restored.last_reported)
+    assert outage["started_at"] == restored.last_reported.isoformat()
+    assert _RawInputManager(hass, entry, DEFAULT_OPTIONS).sampled_household_power_kw() is None
+    hass.states.values["sensor.house"] = live
+    now = live.last_reported
+    assert _updated_load_source_outage(hass, entry, outage, now=now) == {}
+    manager = _RawInputManager(hass, entry, DEFAULT_OPTIONS,
+                               load_forecast_model=_constant_load_model("sensor.house", 1.0, now))
+    assert manager._built_in_load_series(now, 1, 15)[1] is None
+    assert manager._freshness_issues(now) == []
+    assert manager.sampled_household_power_kw() == 1.2
+    assert manager.ai_evidence_deadline(SimpleNamespace(created_at=now), {"charge_ev": "vehicle"}) == (
+        now + timedelta(minutes=15)
+    )
+
+
+def test_meter_sample_bounds_ai_authority_despite_newer_ha_reports() -> None:
+    now = datetime(2026, 10, 17, 4, tzinfo=UTC)
+    sample = now - timedelta(minutes=9)
+    state = FakeState("1200", {"unit_of_measurement": "W", "sampled_at_utc": sample.isoformat()}, last_updated=now)
+    hass = FakeHass({"sensor.house": state, "sensor.pv": FakeState("1", last_updated=now - timedelta(days=1))})
+    manager = _RawInputManager(hass, {CONF_HOUSEHOLD_LOAD: "sensor.house", CONF_PV_FORECAST: "sensor.pv"},
+                               {**DEFAULT_OPTIONS, "load_recovery_max_age_minutes": 10})
+    assert manager.ai_evidence_deadline(SimpleNamespace(created_at=now), {"charge_ev": "vehicle"}) == (
+        now + timedelta(minutes=1)
+    )
+
+
 @pytest.mark.parametrize("sample_kind", ["missing", "invalid", "future"])
 def test_numeric_source_without_a_valid_clock_keeps_original_fallback_deadline(sample_kind):
     from custom_components.ha_energy_planner.coordinator import _updated_load_source_outage
@@ -2389,7 +2447,7 @@ def test_six_hour_fallback_survives_stale_publications_and_reload(monkeypatch, s
         assert outage["started_at"] == started.isoformat()
 
 
-def test_numeric_sample_does_not_end_fallback_before_stable_recovery() -> None:
+def test_unconfirmed_numeric_sample_keeps_fallback_until_freshness_is_verified() -> None:
     now = datetime(2026, 9, 22, tzinfo=UTC)
     manager = _RawInputManager(
         FakeHass({"sensor.house": FakeState("1", attributes={"unit_of_measurement": "kW"})}),
@@ -2404,7 +2462,7 @@ def test_numeric_sample_does_not_end_fallback_before_stable_recovery() -> None:
     assert manager.load_forecast_details["current_correction_applied"] is False
 
 
-def test_single_sample_recovery_keeps_original_capacity_deadline_and_expiry():
+def test_single_sample_recovery_ends_fallback_immediately():
     from custom_components.ha_energy_planner.ev_resilience import recovering_load_source
 
     now = datetime(2026, 9, 22, tzinfo=UTC)
@@ -2412,25 +2470,18 @@ def test_single_sample_recovery_keeps_original_capacity_deadline_and_expiry():
     prior = {"entity_id": "sensor.house", "started_at": (now-timedelta(minutes=20)).isoformat(),
              "fallback_eligible": True, "ev_power_ceiling_kw": 4.6}
     first = recovering_load_source(state, prior, "sensor.house", now)
-    later = now+timedelta(seconds=90)
-    stable = recovering_load_source(state, first, "sensor.house", later)
+    assert first == {}
     manager = _RawInputManager(FakeHass({"sensor.house": state}), {CONF_HOUSEHOLD_LOAD: "sensor.house"},
                               {**DEFAULT_OPTIONS, CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES: 30},
                               load_forecast_model=_constant_load_model("sensor.house", 1, now),
-                              load_source_outage=stable)
-    _, issue = manager._built_in_load_series(later, 1, 15)
-    assert issue == "household_load_model_fallback_active"
+                              load_source_outage=first)
+    _, issue = manager._built_in_load_series(now, 1, 15)
+    assert issue is None
     details = manager.load_forecast_details
-    assert details["recovery_stage"] == "bounded_degraded"
-    assert details["fallback_remaining_seconds"] == 510
-    assert details["uncertainty_margin_kw"] == 1
-    assert details["current_correction_applied"] is False
-    assert details["cost_estimates_degraded"] is True
-    _, issue = manager._built_in_load_series(now+timedelta(minutes=10), 1, 15)
-    assert issue == "household_load_entity_unavailable"
-    assert manager.load_forecast_details["fallback_reason"] == "grace_expired"
-    assert manager.load_forecast_details["recovery_stage"] == "waiting_for_capacity"
-    assert manager.load_forecast_details["fallback_remaining_seconds"] == 0
+    assert details["recovery_stage"] == "normal"
+    assert details["fallback_remaining_seconds"] is None
+    assert details["uncertainty_margin_kw"] == 0
+    assert not details["cost_estimates_degraded"]
 
 
 def test_native_grid_retains_partial_intervals_and_exact_horizon(monkeypatch):
@@ -3203,3 +3254,15 @@ def test_async_tariff_worker_samples_current_block_and_fresh_export_readback(mon
         assert context.slots[0].export_price is None
         assert context.export_limit["reason"] == "export_tariff_unavailable"
         assert not parsed
+
+
+def test_future_pv_issue_time_never_calibrates_negative_lead_time() -> None:
+    now = datetime(2026, 7, 12, tzinfo=UTC)
+    state = FakeState("1.0", {
+        "forecast_issued_at": now + timedelta(minutes=1),
+        "forecast": [{"period_start": now.isoformat(), "power": 1.0}],
+    }, last_updated=now)
+    manager = InputManager(FakeHass({"sensor.pv": state}), {CONF_PV_FORECAST: "sensor.pv"}, dict(DEFAULT_OPTIONS))
+    series, _ = manager._required_series(CONF_PV_FORECAST, ("power", "value"), "power", now, 1, 60)
+    assert series == [1.0]
+    assert "pv_forecast_kw" not in manager._conservative_forecast_series

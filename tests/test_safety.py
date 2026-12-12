@@ -20,7 +20,7 @@ def test_production_state_parser_is_strict_bounded_and_fail_closed() -> None:
     assert parse_production_state({"armed": 1, "dry_run_ready_cycles": True}).dry_run_ready_cycles == 0
     assert parse_production_state({"dry_run_ready_cycles": -1}).dry_run_ready_cycles == 0
     assert parse_production_state({"dry_run_ready_cycles": 10_001}).dry_run_ready_cycles == 0
-    assert parse_production_state({"dry_run_ready_cycles": 42}).dry_run_ready_cycles == 3
+    assert parse_production_state({"dry_run_ready_cycles": 42}).dry_run_ready_cycles == 1
     assert parse_production_state(
         {"dry_run_evidence_fingerprint": 123}
     ).dry_run_evidence_fingerprint is None
