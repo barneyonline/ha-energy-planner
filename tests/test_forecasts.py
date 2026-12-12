@@ -20,7 +20,6 @@ from custom_components.ha_energy_planner.forecasts import (
     _energy_items_as_average_power,
     _energy_to_kwh,
     _items_from_value,
-    _parse_datetime_or_none,
     cacheable_tariff_snapshot,
     capture_tariff_source_attributes,
     constant_forecast,
@@ -982,9 +981,6 @@ def test_forecast_helpers_cover_nested_and_rejected_shapes() -> None:
     assert _items_from_value({"2026-06-27T00:00:00+00:00": {"value": 1}}, ("value",)) == [
         {"value": 1, "valid_at": "2026-06-27T00:00:00+00:00"}
     ]
-    assert _parse_datetime_or_none(datetime(2026, 6, 27, tzinfo=UTC)) == datetime(2026, 6, 27, tzinfo=UTC)
-    assert _parse_datetime_or_none(123) is None
-    assert _parse_datetime_or_none("bad") is None
 
 
 def test_forecast_energy_conversion_keeps_unconvertible_buckets() -> None:

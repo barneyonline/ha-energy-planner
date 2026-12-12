@@ -37,11 +37,11 @@ def test_package_is_repeatable_complete_and_version_checked(tmp_path):
 def test_support_matrix_uses_the_public_minimum_and_pinned_baseline():
     policy = module("support_policy").support_policy(ROOT)
     minimum = json.loads((ROOT / "hacs.json").read_text())["homeassistant"]
-    assert minimum == "2026.11.0"
-    assert policy["matrix"] == ["2026.11.0", "stable"]
-    assert policy["matrix"][0] == minimum
-    assert policy["baseline"] in policy["matrix"]
-    assert policy["matrix"][-1] == "stable"
+    assert minimum == "2026.12.0"
+    assert policy["baseline"] == minimum
+    assert policy["matrix"] == [minimum, "stable"]
+    assert f"ARG HA_IMAGE={policy['image']}" in (ROOT / "Dockerfile.dev").read_text().splitlines()
+    assert f"image: ${{HEP_HA_IMAGE:-{policy['image']}}}" in (ROOT / "docker-compose.yml").read_text()
 
 
 def test_operating_record_requires_complete_real_duration_and_matching_revision():

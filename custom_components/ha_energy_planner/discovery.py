@@ -42,6 +42,7 @@ from .enphase_profiles import enphase_profile_roles_valid, native_profile_option
 from .ev_policy import power_capability
 from .models import ActionAsset
 from .planner_values import finite_float
+from .planner_values import split_entity_values as _split_entity_values
 from .zone_control import read_topology, shares_registered_controller
 
 
@@ -448,14 +449,6 @@ def _has_main_temperature_target(state: State, synchronize_targets: bool) -> boo
         finite_float(climate_storage_value(attributes.get("target_temp_low"))) is not None
         and finite_float(climate_storage_value(attributes.get("target_temp_high"))) is not None
     )
-
-
-def _split_entity_values(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    return []
 
 
 def _evidence_dict(evidence: CapabilityEvidence) -> dict[str, Any]:

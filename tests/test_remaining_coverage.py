@@ -38,7 +38,6 @@ from custom_components.ha_energy_planner.diagnostics import (
     _store_summary,
 )
 from custom_components.ha_energy_planner.discovery import CapabilityEvidence, DiscoveryReport
-from custom_components.ha_energy_planner.discovery import _split_entity_values as discovery_split_entities
 from custom_components.ha_energy_planner.entity import planner_device_identifier
 from custom_components.ha_energy_planner.ev_adapter import EVChargerAdapter, _time_parts
 from custom_components.ha_energy_planner.executor import Executor, _profile_control_service_for_target
@@ -67,10 +66,6 @@ from custom_components.ha_energy_planner.preflight import (
     _entity_report,
     _production_gate_message,
     _service_report,
-    _split_entities,
-)
-from custom_components.ha_energy_planner.preflight import (
-    _datetime_or_none as preflight_datetime_or_none,
 )
 from custom_components.ha_energy_planner.replay import ReplayActionResult, ReplayResult
 from custom_components.ha_energy_planner.subentry_migration import (
@@ -85,9 +80,6 @@ from custom_components.ha_energy_planner.thermal_model import (
     _aligned_datetimes,
     thermal_hvac_load_kw,
     update_thermal_model,
-)
-from custom_components.ha_energy_planner.thermal_model import (
-    _parse_datetime_or_none as thermal_parse_datetime,
 )
 
 
@@ -186,8 +178,6 @@ def test_remaining_preflight_helpers() -> None:
         missing=["sensor.missing"],
         unavailable=["sensor.unavailable"],
     ) == "Configured references are not ready; missing: sensor.missing; unavailable: sensor.unavailable."
-    assert _split_entities(["sensor.a", "bad"]) == ["sensor.a"]
-    assert _split_entities(123) == []
     assert _audit_report({"execution_audit": ["bad", {"plan_id": "plan-1", "secret": "drop"}]})["recent_outcomes"] == [
         {"plan_id": "plan-1"},
     ]
@@ -236,8 +226,6 @@ def test_current_plan_report_defensive_and_status_branches() -> None:
     assert _current_plan_report(zero_confidence, now=now, last_refresh_metadata=refresh)["message"] == (
         "Current plan confidence is zero."
     )
-    assert preflight_datetime_or_none(123) is None
-    assert preflight_datetime_or_none("bad") is None
 
 
 def test_remaining_thermal_and_input_branches() -> None:
@@ -258,8 +246,6 @@ def test_remaining_thermal_and_input_branches() -> None:
         thermal_hvac_load_kw({"enabled": True, "active_hvac_load_kw": {"sample_count": 12, "average": "bad"}}, 1.5)
         == 1.5
     )
-    assert thermal_parse_datetime(123) is None
-    assert thermal_parse_datetime("bad") is None
     assert _aligned_datetimes(None, now) == (None, now)
     assert _aligned_datetimes(now.replace(tzinfo=None), now)[0].tzinfo == UTC
     assert _aligned_datetimes(now, now.replace(tzinfo=None))[1].tzinfo == UTC
@@ -557,8 +543,6 @@ def test_final_exact_remaining_branches(monkeypatch: pytest.MonkeyPatch) -> None
     )
     assert report.for_asset("bad") == CapabilityEvidence(False, ["unknown_asset"])
     assert set(report.as_dict()) == {"ev", "hvac", "enphase", "enphase_export_limit", "ai"}
-    assert discovery_split_entities(["sensor.a", " bad "]) == ["sensor.a", "bad"]
-    assert discovery_split_entities(123) == []
     registered: list[Any] = []
     system_health_module.async_register(
         SimpleNamespace(), SimpleNamespace(async_register_info=lambda fn: registered.append(fn))

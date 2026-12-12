@@ -1,17 +1,19 @@
 # Home Assistant 2026.11.0 compatibility review
 
-The new minimum lets Energy Planner use Home Assistant's conditional form markers
+This historical review describes the former minimum. See the [current support policy](stable-release.md) for installation requirements.
+
+Home Assistant 2026.11 lets Energy Planner use Home Assistant's conditional form markers
 directly for EV price settings. This source review compares the release and
 contributor notes with the Core `2026.11.0` tag and Energy Planner source.
 [Core release tag](https://github.com/home-assistant/core/releases/tag/2026.11.0) · [Release notes](https://www.home-assistant.io/blog/2026/11/04/release-202611/) · [Contributor changes](https://www.home-assistant.io/blog/2026/11/04/release-202611/#backward-incompatible-changes)
 
-The 2026.11 minimum enables config-entry ownership and native refresh for migration
+The 2026.11 minimum enabled config-entry ownership and native refresh for migration
 repairs. [Repair ownership and refresh PR #164](https://github.com/barneyonline/ha-energy-planner/pull/164).
 
 ## Minimum-version changes
 
-- `hacs.json` and the pinned support policy declare `2026.11.0`. The runtime
-  matrix covers that exact minimum and floating stable. Home Assistant 2026.11
+- `hacs.json` and the pinned support policy originally declared `2026.11.0`. The runtime
+  matrix covered that exact minimum and floating stable. Home Assistant 2026.11
   moves distribution to the built-in Marketplace and migrates installed HACS
   repositories and update entities at startup. The tagged Marketplace installer
   reads `hacs.json` and checks the selected release's `homeassistant` minimum.

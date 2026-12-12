@@ -92,7 +92,6 @@ from custom_components.ha_energy_planner.coordinator import (
     _seconds_until_next_interval_boundary,
     _snapshot_action_load_forecasts,
     _snapshot_actions,
-    _split_entity_values,
     _startup_auto_recovery_prerequisites,
     _startup_auto_recovery_successful_runs,
     _startup_auto_recovery_validation_ready,
@@ -5661,8 +5660,6 @@ def test_latest_ai_service_call_and_datetime_helpers_cover_edge_cases() -> None:
     assert _latest_ai_service_call_at("bad") is None
     assert _latest_ai_service_call_at([{"created_at": now, "service_called": "ai_task.generate_data"}]) == now
     assert _latest_ai_service_call_at([{"created_at": "bad", "service_called": "ai_task.generate_data"}]) is None
-    assert _split_entity_values([" sensor.a ", "bad", "binary_sensor.b"]) == ["sensor.a", "binary_sensor.b"]
-    assert _split_entity_values(123) == []
     assert _parse_datetime_or_none(now) is now
     assert _parse_datetime_or_none(None) is None
     assert _parse_datetime_or_none(123) is None

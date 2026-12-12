@@ -4,7 +4,7 @@
 
 ### 🚧 Breaking changes
 
-- None
+- Energy Planner now requires Home Assistant 2026.12.0 or newer. Upgrade Home Assistant first.
 
 ### ✨ New features
 
@@ -12,7 +12,7 @@
 
 ### 🐛 Bug fixes
 
-- None
+- Ignore oversized numeric readings and keep the original forecast when a stored calibration factor overflows.
 
 ### 🔧 Improvements
 

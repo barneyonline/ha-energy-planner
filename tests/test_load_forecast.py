@@ -20,7 +20,6 @@ from custom_components.ha_energy_planner.load_forecast import (
     _finite_sample_upper_quantile,
     _HistoricalDay,
     _leave_one_out_buffer,
-    _parse_datetime,
     _percentile,
     _power_events,
     _profile_interval_average,
@@ -773,8 +772,6 @@ def test_corrupt_model_variants_and_small_helpers_fail_closed() -> None:
     assert _profile_value(long_gap, now) is None
     assert _distance_to_profile_value([None] * BUCKETS_PER_DAY, 0, 1) == BUCKETS_PER_DAY
     assert str(_timezone("Not/A_Timezone")) == "UTC"
-    assert _parse_datetime(now) == now
-    assert _parse_datetime("not-a-date") is None
     assert _percentile([], 0.9) == 0.0
 
 

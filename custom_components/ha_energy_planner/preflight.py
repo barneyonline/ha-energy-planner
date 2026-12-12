@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Collection
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -51,6 +51,8 @@ from .export_limit_policy import EXPORT_ASSET, ExportTariffCache, area_safe
 from .load_forecast import FORECAST_CONTRACT_VERSION
 from .models import ActionAsset
 from .planner import confidence_eligible_control_areas
+from .planner_values import as_utc as _as_utc
+from .planner_values import parse_utc_datetime, split_entity_ids
 from .safety import (
     DRY_RUN_READY_CYCLES_REQUIRED,
     FORCED_AREAS,
@@ -184,7 +186,7 @@ def evaluate_preflight(
             (ActionAsset.EV, getattr(context, "ev_evidence", {}).get("last_transition_at")),
             (ActionAsset.ENPHASE, ownership.get("enphase_profile_changed_at")),
         ):
-            transition = _datetime_or_none(changed)
+            transition = parse_utc_datetime(changed)
             if (asset in forced_areas and transition
                     and now < transition + minimum_window(asset, normal_options)):
                 normal_ready = [area for area in normal_ready if area != asset]
@@ -462,11 +464,11 @@ def _current_plan_report(
     confidence = float(getattr(plan, "confidence", 0.0) or 0.0)
     interval_minutes = max(int(getattr(plan, "interval_minutes", 5) or 5), 1)
     max_age = timedelta(minutes=max(interval_minutes * 2, 15))
-    created_at = _datetime_or_none(getattr(plan, "created_at", None))
+    created_at = parse_utc_datetime(getattr(plan, "created_at", None))
     plan_age = None if created_at is None else now - created_at
     fresh = bool(plan_age is not None and timedelta(0) <= plan_age <= max_age)
     refresh = dict(last_refresh_metadata) if isinstance(last_refresh_metadata, dict) else {}
-    refresh_completed_at = _datetime_or_none(refresh.get("completed_at"))
+    refresh_completed_at = parse_utc_datetime(refresh.get("completed_at"))
     refresh_age = None if refresh_completed_at is None else now - refresh_completed_at
     last_refresh_succeeded = bool(
         refresh.get("succeeded") is True and refresh_age is not None and timedelta(0) <= refresh_age <= max_age
@@ -710,21 +712,6 @@ def production_evidence_fingerprint(entry_data: dict[str, Any], options: dict[st
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _datetime_or_none(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return _as_utc(value)
-    if not isinstance(value, str):
-        return None
-    try:
-        return _as_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
-    except ValueError:
-        return None
-
-
-def _as_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
 def _control_area_report(entry_data: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
     """Return configured, enabled, and required control surfaces."""
     configured = {
@@ -944,7 +931,7 @@ def _configured_entities(
         if required_areas is not None and control_area is not None and control_area not in required_areas:
             continue
         if key.endswith("_entity") or key in {CONF_CLIMATE_AUTOMATIONS, CONF_CLIMATE_ZONES, CONF_PERSON_ENTITIES}:
-            entity_ids.update(_split_entities(value))
+            entity_ids.update(split_entity_ids(value))
     return sorted(entity_ids)
 
 
@@ -963,14 +950,6 @@ def _entity_control_area(config_key: str) -> str | None:
     if config_key.startswith("enphase_"):
         return "enphase"
     return None
-
-
-def _split_entities(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if "." in item and item.strip()]
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if "." in str(item)]
-    return []
 
 
 def _bounded_audit_entry(entry: dict[str, Any]) -> dict[str, Any]:

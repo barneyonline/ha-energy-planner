@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from .planner_values import as_utc as _as_utc
+from .planner_values import parse_utc_datetime
+
 DRY_RUN_READY_CYCLES_REQUIRED = 1
 # Internal projection only. Never read authority from persisted configuration.
 FORCED_AREAS = "_runtime_forced_areas"
@@ -95,7 +98,7 @@ def _single_pause_reason(value: Any, now: datetime, asset: str | None) -> str | 
             return None
     elif active is not True:
         return "planner_paused"
-    until = _datetime_or_none(value.get("until"))
+    until = parse_utc_datetime(value.get("until"))
     if value.get("until") is not None and until is None:
         return "planner_paused"
     if until is not None and _as_utc(now) >= until:
@@ -142,7 +145,7 @@ def _active_scopes(value: Any, now: datetime) -> list[dict[str, Any]]:
 
 def _latest_pause_expiry(records: list[dict[str, Any]]) -> datetime | None:
     """An indefinite hold outlasts every timed one."""
-    ends = [_datetime_or_none(record.get("until")) for record in records]
+    ends = [parse_utc_datetime(record.get("until")) for record in records]
     return None if None in ends else max((end for end in ends if end is not None), default=None)
 
 
@@ -175,9 +178,9 @@ def update_control_pause(
             if resume in ("all", asset) or not _single_pause_reason(record, now, asset):
                 continue
             key = (asset, record.get("safety_stop_failure") is True)
-            end = _datetime_or_none(record.get("until"))
+            end = parse_utc_datetime(record.get("until"))
             previous = retained.get(key)
-            if previous and (end or forever) <= (_datetime_or_none(previous["until"]) or forever):
+            if previous and (end or forever) <= (parse_utc_datetime(previous["until"]) or forever):
                 continue
             retained[key] = {**record, "active": True, "assets": [asset], "until": end}
     if not retained:
@@ -220,7 +223,7 @@ def control_pause_status(value: Any, now: datetime) -> dict[str, Any]:
         "off",
         "0",
     }
-    until = _datetime_or_none(value.get("until"))
+    until = parse_utc_datetime(value.get("until"))
     expired = bool(
         not explicitly_inactive
         and until is not None
@@ -251,18 +254,3 @@ def partition_control_areas_by_pause(
         else:
             available.append(area)
     return available, paused
-
-
-def _datetime_or_none(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return _as_utc(value)
-    if not isinstance(value, str):
-        return None
-    try:
-        return _as_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
-    except ValueError:
-        return None
-
-
-def _as_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
