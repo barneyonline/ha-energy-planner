@@ -1836,6 +1836,10 @@ tariffs, per-room arrival/recovery, zone activation prediction, observation-only
 legacy restoration, arrival beyond release, learned normal target selection and
 successful candidate selection on a covered 12-hour forecast. Normal-operation
 lookup uses the same 0.25°C grid in validation and runtime simulation.
+Runtime simulation indexes normal history by local weekday class and hour, then
+applies the same chronological, weather and neighbour rules in source order.
+AI projection shares those lookups across expected and conservative trajectories.
+Climate and AI projection tests compare complete trajectories and projected load.
 
 ### EV scheduling extension
 
