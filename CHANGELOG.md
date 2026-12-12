@@ -4,6 +4,28 @@
 
 ### 🚧 Breaking changes
 
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- None
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- None
+
+## 1.9.1 - 2026-12-13
+
+### 🚧 Breaking changes
+
 - Energy Planner now requires Home Assistant 2026.12.0 or newer. Upgrade Home Assistant first.
 
 ### ✨ New features
