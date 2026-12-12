@@ -18,6 +18,7 @@ from .const import (
     CONF_AI_ADVISOR_SERVICE,
     CONF_AI_PLANNING_PROVIDER,
     CONF_AMBER_EXPORT_PRICE,
+    CONF_BATTERY_NET_POWER,
     CONF_BYPASS_SAFETY_GATES,
     CONF_CLIMATE_AUTOMATIONS,
     CONF_CLIMATE_CONTROL_ENABLED,
@@ -34,6 +35,7 @@ from .const import (
     CONF_EV_CONTROL_ENABLED,
     CONF_EV_KEEP_CHARGER_ON,
     CONF_EV_SMART_CHARGING,
+    CONF_GRID_NET_POWER,
     CONF_HOUSEHOLD_LOAD,
     CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
     CONF_PERSON_ENTITIES,
@@ -76,7 +78,9 @@ _EVIDENCE_OPTION_EXCLUSIONS = {
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
 }
+_AI_SNAPSHOT_ONLY = {CONF_GRID_NET_POWER, CONF_BATTERY_NET_POWER}
 _EVIDENCE_ENTRY_EXCLUSIONS = {
+    *_AI_SNAPSHOT_ONLY,
     CONF_AI_ADVISOR_SERVICE,
     "ai_task_entity",
     "haeo_config_entry_id",
@@ -932,6 +936,8 @@ def _configured_entities(
 ) -> list[str]:
     entity_ids: set[str] = set()
     for key, value in entry_data.items():
+        if key in _AI_SNAPSHOT_ONLY:
+            continue
         control_area = _entity_control_area(key)
         if required_areas is not None and control_area is None and not include_shared:
             continue

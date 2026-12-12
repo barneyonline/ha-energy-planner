@@ -373,3 +373,18 @@ def test_matching_cooling_subset_extends_fallback_preparation_without_closed_roo
         c, c.created_at, c.created_at + timedelta(minutes=5),
     )
     assert actions[0].desired_state["projected_precondition_end_temperature"] is None
+
+
+def test_supported_zones_preserve_fallback_lead_without_explicit_target(monkeypatch):
+    from custom_components.ha_energy_planner import thermal_learning
+
+    ctx, _, model = trained_idle()
+
+    def with_passive_gain(model, zone, mode, now, **kwargs):
+        return 2 if mode == "passive" else rate(model, zone, mode, now, **kwargs)
+
+    monkeypatch.setattr(thermal_learning, "rate", with_passive_gain)
+    fallback = timing(ctx, DEFAULT_OPTIONS, "heat", model, deadline_minutes=180)
+    candidate = timing(ctx, DEFAULT_OPTIONS, "heat", model, deadline_minutes=180, target=24)
+    assert 100 <= fallback["effective_lead_minutes"] <= 101
+    assert candidate["required_minutes"] == 0

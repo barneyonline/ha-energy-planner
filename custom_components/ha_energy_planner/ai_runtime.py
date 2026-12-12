@@ -21,6 +21,22 @@ from .const import (
 )
 from .models import DecisionContext
 
+# Provider failures, arbitrary exception text and device-specific errors stay local.
+_REJECTIONS = {
+    "ai_action_forecast_gap", "ai_ev_outside_charging_window", "ai_ev_power_unavailable",
+    "ai_ev_target_reached_or_invalid", "ai_ev_price_limit", "ai_hvac_recovery_coverage",
+    "ai_hvac_trajectory_unproven", "ai_export_cooldown", "grid_export_limit_exceeded",
+    "grid_import_limit_exceeded", "ai_export_tariff_mismatch", "ai_battery_takeover_unproven",
+    "ai_control_window_reserved", "ai_target_no_longer_available", "ai_action_dwell", "ai_ev_dwell",
+    "ai_execution_window_elapsed", "ai_overlapping_actions", "ai_action_outside_horizon",
+    "ai_invalid_temperature", "ai_invalid_setting", "ai_unsupported_target", "ai_invalid_time",
+    "ai_invalid_response", "ai_invalid_action_count", "ai_invalid_action", "ai_invalid_version",
+    "ai_invalid_rationale", "ai_invalid_outcome", "hvac_min_cycle_active", "hvac_comfort_not_valid_for_suppression",
+    "hvac_equipment_compensation_invalid", "hvac_comfort_bounds_unavailable", "hvac_target_outside_comfort_bounds",
+    "hvac_cooling_need_unproven", "hvac_heating_need_unproven", "hvac_action_not_allowed_while_away",
+    "manual_hvac_override_active", "ai_hvac_release_hold", "ai_hvac_maximum_lead",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class Decision:
@@ -44,6 +60,8 @@ class AIPlanningRuntime:
         self.identity: str | None = None
         self.decision: Decision | None = None
         self.published: Decision | None = None
+        self._previous: Schedule | None = None
+        self._last_rejection: str | None = None
         self.pending = False
         self.closed = False
         self.provider = ""
@@ -72,6 +90,8 @@ class AIPlanningRuntime:
         self.identity = None
         self.decision = None
         self.published = None
+        if status == "ai_disabled":
+            self._previous = self._last_rejection = None
         self.status = status
         self._next_attempt = float("inf")
         self._sequence += 1
@@ -89,6 +109,7 @@ class AIPlanningRuntime:
     def reject(self, reason: str) -> None:
         self.decision = None
         self.published = None
+        self._last_rejection = reason if reason in _REJECTIONS else None
         self.status = reason
         self._failures = min(self._failures + 1, 5)
 
@@ -140,6 +161,7 @@ class AIPlanningRuntime:
         if self.provider != provider:
             self._failures = 0
             self.provider = provider
+            self._previous = self._last_rejection = None
         if self.decision and not self.valid(self.decision.revision, now):
             self.decision = self.published if self.published and now < self.published.expires else None
             self.status = "ai_expired"
@@ -157,6 +179,13 @@ class AIPlanningRuntime:
             self._sequence += 1
             self.pending = True
             ready = self._response_ready = asyncio.Event()
+            context.ai_last_rejection = self._last_rejection
+            context.ai_previous_windows = [
+                {"operation": action.operation, "start": action.start.isoformat(), "end": action.end.isoformat(),
+                 "temperature_c": action.temperature_c, "setting": action.setting}
+                for action in (self._previous.actions if self._previous else ())
+                if action.end > now and targets.get(action.operation) == action.target
+            ]
             self._task = self.spawn(self._async_run(
                 self._sequence, context, options, targets, end, interval, evidence_until, ready,
             ))
@@ -186,6 +215,7 @@ class AIPlanningRuntime:
         try:
             result = await async_request_schedule(
                 self.hass, str(options[CONF_AI_PLANNING_PROVIDER]), context, options, targets, end,
+                expires_at, lambda: revision == self._sequence and not self.closed,
             )
         except ScheduleError as error:
             if revision == self._sequence and not self.closed and not timed_out:
@@ -220,5 +250,7 @@ class AIPlanningRuntime:
         """Record successful local validation of the current response."""
         if self.decision is not None and self.decision.revision == revision:
             self.published = self.decision
+            self._previous = self.decision.schedule
+            self._last_rejection = None
             self.status = "ai_accepted"
             self._failures = 0

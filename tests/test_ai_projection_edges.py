@@ -13,7 +13,7 @@ from custom_components.ha_energy_planner import ai_projection, climate_optimizer
 from custom_components.ha_energy_planner.ai_ownership import control_signature
 from custom_components.ha_energy_planner.ai_projection import _comfort_outcome, _ev_action, permitted_targets, project
 from custom_components.ha_energy_planner.ai_schedule import Schedule, ScheduleError, decode_schedule
-from custom_components.ha_energy_planner.climate_models import ClimateTrajectory
+from custom_components.ha_energy_planner.climate_models import ClimateSetting, ClimateTrajectory
 from custom_components.ha_energy_planner.const import (
     AI_CONTINUATION,
     CONF_BATTERY_USABLE_CAPACITY_KWH,
@@ -240,7 +240,7 @@ def test_existing_climate_shares_lookup_cache_without_changing_trajectories_or_l
 ) -> None:
     context, options, _, _ = site
     context.current_hvac_mode = mode
-    retained = {0: (mode, target), 1: (mode, target)} if hold else {}
+    retained = dict.fromkeys((0, 1), ClimateSetting(mode, target)) if hold else {}
     context.slots[2].projected_hvac_load_kw = 3
     for slot in context.slots:
         slot.outdoor_temperature_forecast_c = outdoor
@@ -291,7 +291,7 @@ def test_routine_reprojection_keeps_owned_climate_demand_when_the_compressor_is_
 
     def simulate(state, *_args, fixed_windows=None, **_kwargs):
         powers = tuple(3.0 if index in fixed_windows else 0.0 for index in range(len(state.slots)))
-        assert all(setting == ("heat", heat.temperature_c) for setting in fixed_windows.values())
+        assert all(setting == ClimateSetting("heat", heat.temperature_c) for setting in fixed_windows.values())
         return ClimateTrajectory((21.0,) * len(powers), powers)
 
     monkeypatch.setattr(ai_projection, "simulate", simulate)
@@ -322,7 +322,7 @@ def test_unavailable_schedule_keeps_owned_climate_load_until_release(site, monke
     context.current_hvac_power_kw = 0
     def simulate(state, *_args, mode, fixed_windows=None, **_kwargs):
         assert mode == "heat"
-        assert set(fixed_windows.values()) == {("heat", 22)}
+        assert set(fixed_windows.values()) == {ClimateSetting("heat", 22)}
         powers = tuple(2.0 if index in fixed_windows else 0.0 for index in range(len(state.slots)))
         return ClimateTrajectory((21.0,) * len(powers), powers)
 
@@ -351,12 +351,15 @@ def test_new_climate_action_values_only_changes_after_held_window(site, monkeypa
     ownership = {"climate": {"intent": {"hvac_mode": "heat", "target_temperature": 22}}}
 
     def check_revalidation(state, _options, _model, fixed_windows, *, retained_windows):
+        proposed = set(fixed_windows)
+        assert proposed.isdisjoint(retained_windows)
+        assert {fixed_windows[i].requested_target for i in proposed} == {next_heat.temperature_c}
         assert {state.slots[index].valid_at for index in retained_windows} == {
             _NOW + timedelta(minutes=offset) for offset in (10, 15, 20)
         }
-        assert {fixed_windows[index] for index in retained_windows} == {("heat", 22)}
-        assert {fixed_windows[index] for index in set(fixed_windows) - set(retained_windows)} == {
-            ("heat", next_heat.temperature_c)
+        assert set(retained_windows.values()) == {ClimateSetting("heat", 22)}
+        assert {fixed_windows[index] for index in proposed} == {
+            ClimateSetting("heat", next_heat.temperature_c)
         }
         trajectory = ClimateTrajectory((21.0,) * len(state.slots), (1.0,) * len(state.slots))
         return trajectory, trajectory, 0.42

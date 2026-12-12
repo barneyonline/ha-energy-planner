@@ -5795,6 +5795,7 @@ def test_update_data_locked_records_dry_run_comparison(
             forecast_training_slots=[],
             forecast_calibration={},
             sampled_household_power_kw=capture_load,
+            ai_power_snapshot=lambda at: {"solar": 2.5, "grid": -1.5} if capture_load else {},
         ),
     )
     monkeypatch.setattr(
@@ -5948,6 +5949,7 @@ def test_update_data_locked_records_dry_run_comparison(
     unavailable = asyncio.run(refresh_and_train())
     assert unavailable.decision_audit["ai_revision"] is None
     runtime.reset.assert_called_once_with("ai_provider_unavailable")
+    assert context.ai_power_kw == {"solar": 2.5, "grid": -1.5}
     assert context.ev_evidence["ai_load_at_capture_kw"] == 1.0
     assert context.ev_evidence["ai_grid_limit_kw"] == 10.0
     assert context.ev_evidence["ai_soc_per_kwh"] > 0

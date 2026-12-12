@@ -23,6 +23,7 @@ from .climate_inputs import hvac_feedback_is_observed, read_climate_inputs
 from .const import (
     CONF_AMBER_EXPORT_PRICE,
     CONF_AMBER_IMPORT_PRICE,
+    CONF_BATTERY_NET_POWER,
     CONF_BATTERY_SOC,
     CONF_CARBON_INTENSITY_FORECAST,
     CONF_CLIMATE_TARGET_HIGH,
@@ -43,6 +44,7 @@ from .const import (
     CONF_EV_SMART_CHARGING_TARGET_SOC,
     CONF_EV_SOC,
     CONF_FORECAST_FRESHNESS_MINUTES,
+    CONF_GRID_NET_POWER,
     CONF_HOUSEHOLD_LOAD,
     CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
     CONF_PERSON_ENTITIES,
@@ -60,7 +62,7 @@ from .const import (
 )
 from .enphase_profiles import profile_name as _profile_name
 from .ev import ev_charger_control_entity, ev_charging_state, ev_vehicle_suspended
-from .ev_resilience import load_sample_deadline, stale_load_source_since
+from .ev_resilience import load_sample_deadline, load_sample_timestamp, stale_load_source_since
 from .ev_telemetry import measured
 from .export_limit_policy import (
     ExportTariffSource,
@@ -455,6 +457,28 @@ class InputManager:
                 if (weather_deadline := dt_util.parse_datetime(str(expires))) is not None and weather_deadline.tzinfo:
                     deadlines.append(weather_deadline)
         return min(deadlines, default=None)
+
+    def ai_power_snapshot(self, now: datetime) -> dict[str, float | None]:
+        """Read optional telemetry without changing input health or dispatch evidence."""
+        def power(key: str, *, signed: bool = False) -> float | None:
+            state = self._state(self.entry_data.get(key))
+            if not self._valid_state(state):
+                return None
+            reported = load_sample_timestamp(state)
+            if reported is None or not timedelta(0) <= now - reported <= timedelta(minutes=5):
+                return None
+            value = _finite_float_or_none(state.state)
+            if value is None or (not signed and value < 0):
+                return None
+            unit = _attribute_value(state.attributes, "unit_of_measurement", "unit")
+            magnitude = normalize_power_kw(abs(value), str(unit or ""))
+            return -magnitude if magnitude is not None and value < 0 else magnitude
+
+        return {
+            "household": power(CONF_HOUSEHOLD_LOAD), "solar": power(CONF_PV_OBSERVED),
+            "grid": power(CONF_GRID_NET_POWER, signed=True), "battery": power(CONF_BATTERY_NET_POWER, signed=True),
+            "hvac": power(CONF_DAIKIN_POWER),
+        }
 
     def sampled_household_power_kw(self) -> float | None:
         """Return the same raw load sample used to build this refresh."""

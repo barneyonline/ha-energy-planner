@@ -8,6 +8,9 @@
 
 ### ✨ New features
 
+- AI climate planning now compares deeper and shallower preconditioning before a price rise and reports how close rooms came to their targets on the previous observed run.
+- AI schedules now consider live power, forecast accuracy, learned climate behaviour and recent decisions. The planner explains how to compare import costs and export credits. Optional net grid and battery power sensors can be mapped under Energy.
+
 - Added **Force Active** under Configuration. Recovery shows pending areas, missing inputs and temporary overrides.
 
 ### 🐛 Bug fixes

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -11,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from ai_schedule_test_helpers import mixed_site_snapshot
+from ai_schedule_test_helpers import mixed_site_snapshot, request_snapshot
 from homeassistant.components.ai_task import AITaskEntityFeature, GenDataTaskResult, services
 from homeassistant.components.ai_task.const import DATA_COMPONENT, DATA_PREFERENCES
 from homeassistant.const import EVENT_CALL_SERVICE
@@ -41,7 +40,7 @@ from custom_components.ha_energy_planner.ai_schedule import (
     instructions,
 )
 from custom_components.ha_energy_planner.calendar import _ev_charging_events
-from custom_components.ha_energy_planner.climate_models import ClimateTrajectory
+from custom_components.ha_energy_planner.climate_models import ClimateSetting, ClimateTrajectory
 from custom_components.ha_energy_planner.const import (
     AI_CONTINUATION,
     AI_END,
@@ -193,8 +192,10 @@ def test_request_shares_only_allowlisted_evidence() -> None:
     payload = instructions(context, _OPTIONS, _TARGETS)
     assert "private" not in payload
     assert "ai_task.test" not in payload
-    captured = json.loads(payload.split("\n")[-1])
+    captured = request_snapshot(payload)
     assert captured["ev"]["soc_percent"] == 40
+    assert "net electricity cost" in payload
+    assert captured["forecast_quality"]["overall_confidence"] == context.forecast_confidence
     assert captured["ev"]["ready_by"] == "2026-12-11T07:00:00+00:00"
     assert "climate" not in captured
     assert len(captured["forecast"]) == len(context.slots)
@@ -207,7 +208,7 @@ def test_climate_and_export_request_share_only_bounded_aggregate_values(monkeypa
     }
     context.export_limit = {"blocks": [{"start": _NOW.isoformat(), "end": _action()["end"], "watts": 0}]}
     payload = instructions(context, _OPTIONS, {"cool": "climate", "export_limit": "export"})
-    captured = json.loads(payload.split("\n")[-1])
+    captured = request_snapshot(payload)
     assert "private" not in payload
     assert captured["climate"]["zone_temperatures_c"] == [23]
     assert captured["export_intervals"][0][-1] == "zero"
@@ -229,6 +230,10 @@ def test_core_ai_task_schedule_round_trip(tmp_path, no_action) -> None:
 
         async def request(session, task, context):
             assert task.name == "Energy Planner schedule"
+            snapshot = request_snapshot(task.instructions)
+            assert ("climate" in snapshot) == no_action
+            assert snapshot["live_kw"]["grid"] is None
+            assert snapshot["continuity"]["previous_windows"] == []
             assert task.structure(response["data"]) == response["data"]
             assert task.llm_api is None
             return GenDataTaskResult("fake-session", response["data"])
@@ -244,7 +249,8 @@ def test_core_ai_task_schedule_round_trip(tmp_path, no_action) -> None:
         events = []
         hass.bus.async_listen(EVENT_CALL_SERVICE, lambda event: events.append(event.data))
         result = await async_request_schedule(
-            hass, "ai_task.test", _context(), _OPTIONS, _TARGETS, _NOW + timedelta(hours=1),
+            hass, "ai_task.test", _context(), _OPTIONS, {"cool": "climate"} if no_action else _TARGETS,
+            _NOW + timedelta(hours=1),
         )
         assert len(result.actions) == (0 if no_action else 2)
         await hass.async_block_till_done()
@@ -676,6 +682,7 @@ def test_climate_uses_an_independent_trajectory_for_the_selected_window(monkeypa
     calls = []
 
     def simulate(projected, options, model, intent, *, retained_windows):
+        assert {setting.requested_target for setting in intent.values()} == {22}
         calls.append(intent)
         assert not retained_windows
         trajectory = ClimateTrajectory((22.0,) * len(projected.slots), (1.0,) * len(projected.slots))
@@ -684,10 +691,54 @@ def test_climate_uses_an_independent_trajectory_for_the_selected_window(monkeypa
     monkeypatch.setattr(ai_projection, "revalidate_fixed_windows", simulate)
     plan, projected = project(DryRunPlanner(options), context, schedule, status="ai_accepted")
     assert plan.actions[0].kind == ActionKind.SET_HVAC
-    assert set(calls[0].values()) == {("cool", 22)}
+    assert set(calls[0].values()) == {ClimateSetting("cool", 22)}
     assert plan.actions[0].expected_cost_delta == 0.42
     assert plan.device_plans["climate"]["ai_comfort"]["proposed"]["occupied_shortfall_c"] == 0
     assert projected.slots[1].projected_hvac_load_kw > 0
+
+    from custom_components.ha_energy_planner import ai_climate, planner_hvac
+
+    with monkeypatch.context() as future:
+        main = "switch.main"
+        context.climate_inputs = {
+            "zone_topology": {"supported": True, "pairs": {main: "climate.main"}, "safe_open_sets": [[main]]},
+            "zones": {main: {"temperature": 22, "temperature_entity": "sensor.main", "low": 22, "high": 25,
+                             "temperature_source": {"fresh": True}, "cooling_equipment_offset_c": -1}},
+        }
+        trajectory = ClimateTrajectory((23.0,) * 12, (1.0,) * 12, zones={main: (23.0,) * 12})
+        future.setattr(ai_climate, "simulate", lambda *args, **kwargs: trajectory)
+        future.setitem(options, "hvac_preconditioning_mode", "cooling_only")
+        plan, projected = project(DryRunPlanner(options), context, schedule, status="ai_accepted")
+        assert plan.actions[0].desired_state["zone_power"] == {main: "on"}
+        assert plan.actions[0].desired_state["target_temperature"] == 21
+        assert projected.climate_inputs["zones"][main]["temperature"] == 22
+    context.climate_inputs = {}
+    monkeypatch.setattr(planner_hvac, "desired_fields", lambda *_: {"target_temperature": 21})
+    project(DryRunPlanner(options), context, schedule, status="ai_accepted")
+    assert set(calls[-1].values()) == {ClimateSetting("cool", 21)}
+    for reason in ("zone_control_blocked", "zone_stop"):
+        monkeypatch.setattr(planner_hvac, "desired_fields", lambda *_, key=reason: {key: True})
+        with pytest.raises(ScheduleError, match="ai_hvac_trajectory_unproven"):
+            project(DryRunPlanner(options), context, schedule, status="ai_accepted")
+    with pytest.raises(ScheduleError, match="ai_hvac_maximum_lead"):
+        project(DryRunPlanner(options), context, schedule, status="ai_accepted",
+                active_ends={"climate": _NOW + timedelta(minutes=20)},
+                active_windows={"climate": {"start": (_NOW - timedelta(minutes=150)).isoformat(),
+                                             "intent": {"hvac_mode": "cool", "target_temperature": 22}}})
+    with pytest.raises(ScheduleError, match="ai_hvac_maximum_lead"):
+        project(DryRunPlanner({**options, "hvac_precondition_max_lead_minutes": 25,
+                              "hvac_precondition_lead_minutes": 20}), context, schedule, status="ai_accepted")
+    context.hvac_control = {"released_until": (_NOW + timedelta(minutes=10)).isoformat()}
+    with pytest.raises(ScheduleError, match="ai_hvac_release_hold"):
+        project(DryRunPlanner(options), context, schedule, status="ai_accepted",
+                active_ends={"climate": _NOW + timedelta(minutes=20)},
+                active_windows={"climate": {"start": _NOW.isoformat(),
+                                             "intent": {"hvac_mode": "cool", "target_temperature": 22}}})
+    context.hvac_control = {}
+    context.climate_inputs["zone_topology"] = {"supported": True}
+    with pytest.raises(ScheduleError, match="ai_hvac_trajectory_unproven"):
+        project(DryRunPlanner(options), context, schedule, status="ai_accepted")
+    assert len(calls) == 3
 
 
 def test_provider_change_revokes_plan_authority_without_changing_the_arming_contract(monkeypatch) -> None:
@@ -1679,5 +1730,125 @@ def test_local_safety_releases_ai_ownership_before_scheduled_end(
         restore.assert_awaited_once_with(asset, "ai_control_window_ended")
         assert active_ends(store.data["ownership"])
         await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_request_includes_only_qualified_thermal_and_forecast_metrics() -> None:
+    from custom_components.ha_energy_planner.ai_schedule import forecast_errors
+
+    context = _context()
+    context.current_hvac_mode = "private"
+    context.occupied_temperature_low_c = 19
+    context.occupied_temperature_high_c = 24
+    context.current_hvac_temperature_c = 18
+    context.ai_power_kw = {"grid": -2, "battery": 1, "hvac": 1.4, "private": 123}
+    context.ai_forecast_errors = forecast_errors({"pv_forecast_kw": {"buckets": {
+        "0": {"enabled": True, "calibrated_abs_pct_error_sum": 0.3, "holdout_sample_count": 3},
+        "1": {"raw_abs_pct_error_sum": 0.5, "holdout_sample_count": 1},
+        "2": {},
+    }}}, {"status": "ready", "validation": {"mae_kw": 0.4}})
+    context.climate_inputs["thermal_model"] = {"sources": {"head": {"buckets": {
+        "heat": {"last_at": _NOW.isoformat(), "count": 15, "minutes": 100, "rate_c_per_hour": 2},
+    }}}}
+    context.climate_engine = {"modes": {"heat": {"ready": True}}, "model": {
+        "physical": {"heat": {"active_power": 1.5}, "cool": {"active_power": 4}},
+    }}
+    payload = instructions(context, _OPTIONS, {"heat": "climate", "cool": "climate"})
+    assert "private" not in payload
+    data = request_snapshot(payload)
+    assert data["live_kw"]["grid"] == -2
+    assert data["forecast_quality"]["solar_holdout_mape_percent"] == 20
+    assert data["forecast_quality"]["load_validation_mae_kw"] == 0.4
+    assert data["climate"]["live_kw"] == 1.4
+    assert data["climate"]["learned"]["heat"]["mean_active_kw"] == 1.5
+    assert data["climate"]["learned"]["heat"]["zones"][0]["rate_c_per_hour"] == 2
+    assert data["climate"]["learned"]["cool"]["mean_active_kw"] is None
+
+
+def _runtime_with_history(monkeypatch):
+    request = AsyncMock(return_value=_decode(_reply()))
+    monkeypatch.setattr(ai_runtime.dt_util, "utcnow", lambda: _NOW)
+    monkeypatch.setattr(ai_runtime, "async_request_schedule", request)
+    runtime = ai_runtime.AIPlanningRuntime(None, asyncio.create_task, lambda: None)
+    runtime.provider = "ai_task.test"
+    runtime.decision = ai_runtime.Decision(1, _decode(_reply(_action())), _NOW + timedelta(minutes=1))
+    runtime.accepted(1)
+    runtime.reject("ai_ev_price_limit")
+    return runtime, request
+
+
+def test_ai_continuity_is_advisory_and_excludes_raw_history(monkeypatch) -> None:
+    from custom_components.ha_energy_planner.ai_schedule import recent_results
+
+    async def run() -> None:
+        runtime, _ = _runtime_with_history(monkeypatch)
+        context = _context()
+        record = {"decision_source": "ai", "kind": "ev_start", "attempted_at": _NOW.isoformat(),
+                  "result": "applied", "reason": "private", "service_target": "switch.private"}
+        context.ai_results = recent_results([
+            record, {**record, "result": "private"}, {**record, "decision_source": "deterministic"},
+            {**record, "attempted_at": (_NOW - timedelta(days=2)).isoformat()}, {**record, "attempted_at": "bad"},
+        ], _NOW)
+        assert runtime.consider("changed", context, _OPTIONS, _TARGETS, _NOW + timedelta(hours=1), _NOW) is None
+        await runtime._task
+        payload = instructions(context, _OPTIONS, _TARGETS)
+        assert "private" not in payload
+        history = request_snapshot(payload)["continuity"]
+        assert history["last_rejection"] == "ai_ev_price_limit"
+        assert history["previous_windows"][0]["operation"] == "charge_ev"
+        assert history["recent_results"] == [{"kind": "ev_start", "result": "applied", "at": _NOW.isoformat()}]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["disable", "provider"])
+def test_ai_continuity_clears_windows_and_rejections(monkeypatch, change: str) -> None:
+    async def run() -> None:
+        runtime, request = _runtime_with_history(monkeypatch)
+        options = dict(_OPTIONS)
+        if change == "disable":
+            runtime.reset("ai_disabled")
+        else:
+            options[CONF_AI_PLANNING_PROVIDER] = "ai_task.other"
+        runtime.consider("new", _context(), options, _TARGETS, _NOW + timedelta(hours=1), _NOW)
+        await runtime._task
+        request.assert_awaited_once()
+        sent = request.await_args.args[2]
+        history = request_snapshot(instructions(sent, options, _TARGETS))["continuity"]
+        assert history["last_rejection"] is None
+        assert history["previous_windows"] == []
+
+    asyncio.run(run())
+
+
+def test_invalid_optional_errors_do_not_break_planning() -> None:
+    from custom_components.ha_energy_planner.ai_schedule import forecast_errors
+
+    assert forecast_errors({"pv_forecast_kw": {"buckets": {"0": None}}}, {"validation": None}) == {
+        "solar_holdout_mape_percent": None, "load_validation_mae_kw": None,
+    }
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_ai_preparation_does_not_send_expired_or_obsolete_requests(monkeypatch, expired: bool) -> None:
+    from homeassistant.components import ai_task
+
+    async def run() -> None:
+        generate = AsyncMock()
+        monkeypatch.setattr(ai_task, "async_generate_data", generate)
+        prepare = AsyncMock(return_value="prepared")
+        hass = SimpleNamespace(
+            states=SimpleNamespace(get=lambda _: SimpleNamespace(state="ready")),
+            services=SimpleNamespace(has_service=lambda *_: True), async_add_executor_job=prepare,
+        )
+        deadline = asyncio.get_running_loop().time() + (-1 if expired else 10)
+        with pytest.raises(ScheduleError, match="ai_timeout" if expired else "ai_provider_unavailable"):
+            await async_request_schedule(
+                hass, "ai_task.test", _context(), _OPTIONS, {"heat": "climate"},
+                _NOW + timedelta(hours=1), deadline, lambda: False,
+            )
+        prepare.assert_awaited_once()
+        generate.assert_not_awaited()
 
     asyncio.run(run())
