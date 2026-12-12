@@ -12,15 +12,18 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+from .ai_ownership import minimum_window
 from .const import (
     AI_PLANNING_OPTIONS,
     CONF_AI_ADVISOR_SERVICE,
+    CONF_AI_PLANNING_PROVIDER,
     CONF_AMBER_EXPORT_PRICE,
     CONF_BYPASS_SAFETY_GATES,
     CONF_CLIMATE_AUTOMATIONS,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
+    CONF_DECISION_SOURCE,
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
     CONF_ENPHASE_CONTROL_ENABLED,
@@ -38,16 +41,19 @@ from .const import (
     CONF_PRECONDITION_RESUME_LEAD_MINUTES,
 )
 from .discovery import CapabilityDiscovery
-from .enphase_export_limit import EXPORT_IDENTITY_ISSUES, current_tariff_blocks
+from .enphase_export_limit import EXPORT_IDENTITY_ISSUES, EXPORT_SERVICES, current_tariff_blocks
 from .entry_data import combined_entry_data, remove_retired_config_keys
 from .ev_policy import EV_DEFAULTS
 from .export_limit_cooldown import same_control
 from .export_limit_policy import EXPORT_ASSET, ExportTariffCache, area_safe
 from .load_forecast import FORECAST_CONTRACT_VERSION
+from .models import ActionAsset
 from .planner import confidence_eligible_control_areas
 from .safety import (
     DRY_RUN_READY_CYCLES_REQUIRED,
+    FORCED_AREAS,
     control_pause_status,
+    is_restored_state,
     parse_production_state,
     partition_control_areas_by_pause,
     strict_bool,
@@ -96,6 +102,11 @@ class PreflightEvidence:
     safe_to_activate_now: bool
     active_control_ready: bool
 
+    @property
+    def authorized_areas(self) -> list[str]:
+        """Only armed control can use the currently operational areas."""
+        return list(self.control_areas["operational"]) if self.active_control_ready else []
+
 
 def evaluate_preflight(
     hass: HomeAssistant,
@@ -109,6 +120,9 @@ def evaluate_preflight(
     """Evaluate live authority and per-area readiness from the same evidence."""
     entry_data = combined_entry_data(coordinator.entry)
     options = coordinator.options if options_override is None else {**coordinator.options, **options_override}
+    forced_areas = getattr(coordinator, "forced_areas", ())
+    if forced_areas:
+        options = {**options, FORCED_AREAS: tuple(forced_areas)}
     now = dt_util.utcnow() if now is None else now
     plan = getattr(coordinator, "data", None)
     if plan is not None and export_limit_override is not None:
@@ -146,12 +160,54 @@ def evaluate_preflight(
     export_safe = (EXPORT_ASSET in control_areas["confidence_eligible"]
                    and area_safe(plan)
                    and current_plan["fresh"] and current_plan["last_refresh_succeeded"])
-    recorder_required = recorder_required and not export_safe
+    # An override cannot make an unsafe, stale or empty plan usable. Export
+    # retains its separate tariff, gateway and readback requirements.
+    forced_ready = [
+        area for area in control_areas["confidence_eligible"]
+        if area in forced_areas and area != EXPORT_ASSET
+        and current_plan.get("current") and current_plan.get("input_health_safe")
+        and current_plan["fresh"] and current_plan["last_refresh_succeeded"]
+        and (current_plan.get("usable_optimization_horizon_hours") or 0) > 0
+    ]
+    normal_ready = control_areas["confidence_eligible"]
+    if forced_areas:
+        normal_options = {key: value for key, value in options.items() if key != FORCED_AREAS}
+        normal_ready = confidence_eligible_control_areas(plan, control_areas["available"], normal_options)
+        # Only the overridden asset's own hold can delay retiring its exception.
+        context = getattr(coordinator, "_last_decision_context", None)
+        ownership = coordinator.store.data.get("ownership", {})
+        for asset, changed in (
+            (ActionAsset.EV, getattr(context, "ev_evidence", {}).get("last_transition_at")),
+            (ActionAsset.ENPHASE, ownership.get("enphase_profile_changed_at")),
+        ):
+            transition = _datetime_or_none(changed)
+            if (asset in forced_areas and transition
+                    and now < transition + minimum_window(asset, normal_options)):
+                normal_ready = [area for area in normal_ready if area != asset]
+    general_ready = current_plan["safe"] and (not recorder_required or recorder["available"])
+    control_areas["normal_ready"] = [
+        area for area in normal_ready if (export_safe if area == EXPORT_ASSET else general_ready)
+    ]
+    control_areas["operational"] = [
+        area for area in control_areas["confidence_eligible"]
+        if area in control_areas["normal_ready"] or area in forced_ready
+    ]
+    recorder_required = recorder_required and not export_safe and not forced_ready
+    current_plan["forced_ready"] = forced_ready
+    if forced_ready and not general_ready:
+        current_plan["safe"] = True
+        current_plan["message"] = "Force Active permits a fresh plan with limited planning evidence."
     current_plan["legacy_safe"] = current_plan["safe"]
     current_plan["export_limit_safe"] = bool(export_safe)
     if export_safe:
         current_plan["safe"] = True
         current_plan["message"] = "Export Limit has fresh tariff and gateway readback evidence."
+    if options.get(CONF_DECISION_SOURCE) == "ai" and (plan is None or not coordinator._ai_plan_current(plan)):
+        current_plan["safe"] = False
+        current_plan["waiting_for_ai"] = True
+        current_plan["message"] = "Waiting for a valid AI schedule."
+        control_areas["operational"] = []
+        control_areas["normal_ready"] = []
     control_paused = bool(control_areas["ready"] and not control_areas["available"])
     control_area_blocking = bool(control_areas["required"] and not control_areas["ready"])
     safe_to_activate_now = (
@@ -192,7 +248,11 @@ def build_preflight_report(
         require_export_write_gate=require_export_write_gate,
     )
     control_areas, current_plan, production = evidence.control_areas, evidence.current_plan, evidence.production
-    entity_report = _entity_report(hass, evidence.entry_data, required_areas=control_areas["required"])
+    entity_report = _entity_report(
+        hass, evidence.entry_data, required_areas=control_areas["required"],
+        planning_provider=(evidence.options.get(CONF_AI_PLANNING_PROVIDER)
+                           if current_plan.get("waiting_for_ai") else None),
+    )
     service_report = _service_report(hass, control_areas["required"])
     safety = _safety_report(evidence.options)
     confidence_eligible_areas = control_areas["confidence_eligible"]
@@ -421,7 +481,7 @@ def _current_plan_report(
     adequate_coverage = bool(
         usable_horizon is not None
         and usable_horizon >= required_horizon
-        and not any("incomplete_horizon" in issue for issue in issues)
+        and not any("incomplete_horizon" in issue for issue in issues if not issue.startswith("advisory_"))
     )
     safe = input_health_safe and current and confidence > 0 and adequate_coverage and fresh and last_refresh_succeeded
     if safe:
@@ -473,12 +533,15 @@ def _entity_report(
     *,
     required_areas: list[str] | None = None,
     include_shared: bool = True,
+    planning_provider: str | None = None,
 ) -> dict[str, Any]:
     configured = _configured_entities(
         entry_data,
         required_areas=required_areas,
         include_shared=include_shared,
     )
+    if planning_provider and planning_provider not in configured:
+        configured.append(planning_provider)
     advisory_entities: set[str] = set()
     missing: list[str] = []
     unavailable: list[str] = []
@@ -489,7 +552,8 @@ def _entity_report(
         if state is None:
             target = advisory_missing if entity_id in advisory_entities else missing
             target.append(entity_id)
-        elif _entity_unavailable(entity_id, getattr(state, "state", "")):
+        elif (is_restored_state(state)
+              or _entity_unavailable(entity_id, getattr(state, "state", ""))):
             target = (
                 advisory_unavailable
                 if entity_id in advisory_entities
@@ -524,7 +588,7 @@ def _entity_unavailable(entity_id: str, state_value: Any) -> bool:
 
 def _service_report(hass: HomeAssistant, required_areas: list[str]) -> dict[str, Any]:
     configured = (
-        ["enphase_ev.set_export_limit", "enphase_ev.disable_export_limit"] if EXPORT_ASSET in required_areas else []
+        [f"enphase_ev.{name}" for name in EXPORT_SERVICES] if EXPORT_ASSET in required_areas else []
     )
     unavailable: list[str] = []
     for service_name in configured:
@@ -579,13 +643,13 @@ def _production_report(
     }
     required_control_areas = list(control_areas.get("required", []))
     dry_run_ready_cycles = production_state.dry_run_ready_cycles
-    required_areas_configured = all(
+    any_required_area_configured = any(
         bool(control_areas.get("details", {}).get(area, {}).get("configured")) for area in required_control_areas
     )
     dry_run_evidence_complete = (
         dry_run_ready_cycles >= DRY_RUN_READY_CYCLES_REQUIRED
         and bool(required_control_areas)
-        and required_areas_configured
+        and any_required_area_configured
         and bool(expected_evidence_fingerprint)
         and production_state.dry_run_evidence_fingerprint == expected_evidence_fingerprint
     )
@@ -634,7 +698,8 @@ def production_evidence_fingerprint(entry_data: dict[str, Any], options: dict[st
         "details": {area: {"configured": True} for area in configured},
         "entry_data": {key: entry_data[key] for key in sorted(entry_data) if key not in _EVIDENCE_ENTRY_EXCLUSIONS},
         "load_forecast_contract_version": FORECAST_CONTRACT_VERSION,
-        "options": {key: options[key] for key in sorted(options) if key not in _EVIDENCE_OPTION_EXCLUSIONS
+        "options": {key: options[key] for key in sorted(options) if key != FORCED_AREAS
+                    and key not in _EVIDENCE_OPTION_EXCLUSIONS
                     and not (key in EV_DEFAULTS and options[key] == EV_DEFAULTS[key])},
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)

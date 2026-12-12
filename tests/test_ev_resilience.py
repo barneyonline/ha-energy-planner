@@ -11,6 +11,7 @@ from custom_components.ha_energy_planner.ev_resilience import (
     fallback_charging_decision,
     fallback_power,
     recovering_load_source,
+    stale_load_source_since,
 )
 from custom_components.ha_energy_planner.ev_runtime import allocation_deadline
 from custom_components.ha_energy_planner.models import (
@@ -41,22 +42,21 @@ def state(at, **attrs):
     return SimpleNamespace(state="1200", attributes={"sampled_at_utc": at.isoformat(), **attrs})
 
 
-def test_recovery_requires_distinct_fresh_samples_and_retains_original_outage():
+@pytest.mark.parametrize("clock", [None, NOW + timedelta(seconds=1), NOW.replace(tzinfo=None)])
+def test_missing_or_invalid_ha_clock_starts_outage_without_prior_failure(clock) -> None:
+    reading = SimpleNamespace(state="1200", attributes={}, last_reported=clock)
+    assert stale_load_source_since(reading, NOW, OPTIONS) == NOW
+    reading.attributes["sampled_at_utc"] = NOW.isoformat()
+    assert stale_load_source_since(reading, NOW, OPTIONS) is None
+
+
+def test_first_fresh_sample_clears_outage_without_stabilisation():
     prior = {"entity_id": "sensor.load", "started_at": (NOW-timedelta(minutes=18)).isoformat()}
-    first = recovering_load_source(state(NOW), prior, "sensor.load", NOW)
-    assert first["started_at"] == prior["started_at"]
-    assert first["recovering"]
-    same = recovering_load_source(state(NOW), first, "sensor.load", NOW+timedelta(minutes=2))
-    assert same["recovering"]  # Re-reading permits bounded operation, never full recovery.
-    assert same["recovery_stage"] == "bounded_degraded"
-    assert same["recovery_first_sample"] == first["recovery_first_sample"]
-    assert recovering_load_source(state(NOW+timedelta(seconds=60)), first, "sensor.load",
-                                  NOW+timedelta(seconds=60)) == {}
-    stale = recovering_load_source(state(NOW-timedelta(minutes=16)), first, "sensor.load", NOW)
-    assert stale["recovery_first_sample"] == first["recovery_first_sample"]
-    assert "recovery_observed_since" not in stale
-    future = recovering_load_source(state(NOW+timedelta(seconds=1)), first, "sensor.load", NOW)
-    assert future["recovery_first_sample"] == first["recovery_first_sample"]
+    assert recovering_load_source(state(NOW), prior, "sensor.load", NOW) == {}
+    for invalid in (state(NOW, restored=True), state(NOW-timedelta(minutes=16)), state(NOW+timedelta(seconds=1))):
+        pending = recovering_load_source(invalid, prior, "sensor.load", NOW)
+        assert pending["started_at"] == prior["started_at"]
+        assert pending["recovery_stage"] == "waiting_for_sample"
     assert recovering_load_source(state(NOW), {}, "sensor.load", NOW) == {}
 
 
@@ -122,7 +122,7 @@ def test_status_distinguishes_recovery_estimates_and_override():
     assert charging_status(None, [], NOW)["summary"].startswith("Waiting")
     assert charging_status(ctx, [], NOW)["cost_estimates_degraded"]
     ctx.ev_evidence["load_fallback"]["recovery_pending"] = True
-    assert "recovering" in charging_status(ctx, [], NOW)["summary"]
+    assert "fresh consumption reading" in charging_status(ctx, [], NOW)["summary"]
     ctx.ev_evidence["load_fallback"] = {"live_source_status": "unavailable"}
     assert "blocked" in charging_status(ctx, [], NOW)["summary"]
     ctx.ev_evidence = {}
@@ -146,15 +146,10 @@ def test_outage_power_ceiling_survives_replans_external_increases_and_reload():
     assert retain_outage_power_ceiling({}, 7.36) == 7.36
 
 
-def test_recovery_rejects_sample_before_outage_and_resets_old_recovery_pair():
+def test_recovery_rejects_sample_before_outage():
     prior = {"entity_id": "sensor.load", "started_at": NOW.isoformat()}
-    rejected = recovering_load_source(state(NOW-timedelta(seconds=1)), prior, "sensor.load", NOW)
-    assert "recovery_first_sample" not in rejected
-    first = recovering_load_source(state(NOW), prior, "sensor.load", NOW)
-    later = NOW+timedelta(minutes=31)
-    restarted = recovering_load_source(state(later), first, "sensor.load", later)
-    assert restarted["recovery_first_sample"] == later.isoformat()
-    assert restarted["started_at"] == prior["started_at"]
+    assert recovering_load_source(state(NOW-timedelta(seconds=1)), prior, "sensor.load", NOW)["recovering"]
+    assert recovering_load_source(state(NOW), prior, "sensor.load", NOW) == {}
 
 
 def test_variable_manual_fallback_uses_enforceable_setpoint_and_normal_lease_expires():
@@ -187,31 +182,12 @@ def test_cost_uncertainty_does_not_block_valid_ev_evidence_but_real_faults_do():
     assert not asset_meets_confidence_threshold(ActionAsset.EV, ctx, options)
 
 
-def test_recovery_pairs_older_sample_with_fresh_newest_without_resetting_outage():
-    prior = {"entity_id": "sensor.load", "started_at": (NOW-timedelta(minutes=5)).isoformat()}
-    first = recovering_load_source(state(NOW), prior, "sensor.load", NOW)
-    # The first sample has aged out of the freshness window, but remains valid
-    # evidence for pairing. Only the newest source sample needs to be fresh.
-    later = NOW+timedelta(minutes=20)
-    assert recovering_load_source(state(later-timedelta(minutes=5)), first, "sensor.load", later) == {}
-    assert recovering_load_source(state(NOW), first, "sensor.load", later)["recovering"]
-
-
 def test_configured_cloud_freshness_and_single_sample_observation_are_independent():
     prior = {"entity_id": "sensor.load", "started_at": (NOW-timedelta(minutes=20)).isoformat()}
     sample = state(NOW-timedelta(minutes=11))
     strict = recovering_load_source(sample, prior, "sensor.load", NOW, {"load_recovery_max_age_minutes": 10})
     assert strict["recovery_stage"] == "waiting_for_sample"
-    first = recovering_load_source(sample, prior, "sensor.load", NOW)
-    assert first["recovery_stage"] == "stabilizing"
-    assert recovering_load_source(sample, first, "sensor.load", NOW+timedelta(seconds=89))["recovery_stage"] == (
-        "stabilizing")
-    stable = recovering_load_source(sample, first, "sensor.load", NOW+timedelta(seconds=90))
-    assert stable["recovery_degraded_ready"]
-    assert stable["started_at"] == prior["started_at"]
-    expired = recovering_load_source(sample, stable, "sensor.load", NOW+timedelta(minutes=5))
-    assert not expired["recovery_degraded_ready"]
-    assert "recovery_observed_since" not in expired
+    assert recovering_load_source(sample, prior, "sensor.load", NOW) == {}
 
 
 def test_stabilizing_return_cannot_start_charge_now_or_extend_original_deadline():
@@ -221,6 +197,8 @@ def test_stabilizing_return_cannot_start_charge_now_or_extend_original_deadline(
     action = SimpleNamespace(desired_state={})
     assert cap_manual_fallback(action, ctx, OPTIONS) == "ev_load_recovery_stabilizing"
     fallback.update(recovery_degraded_ready=True, recovery_stage="bounded_degraded")
+    assert cap_manual_fallback(action, ctx, OPTIONS) == "ev_load_recovery_stabilizing"
+    fallback["recovery_pending"] = False
     assert cap_manual_fallback(action, ctx, OPTIONS) is None
     assert action.desired_state["load_fallback_until"] == (NOW+timedelta(minutes=15)).isoformat()
     assert "Limited recovery" in charging_status(ctx, [], NOW)["summary"]
@@ -228,16 +206,11 @@ def test_stabilizing_return_cannot_start_charge_now_or_extend_original_deadline(
     assert not fallback_charging_decision(ctx, OPTIONS, None)[0]
 
 
-def test_recovery_timestamp_rollback_restarts_observation_without_renewing_budget():
-    prior = {"entity_id": "sensor.load", "started_at": (NOW-timedelta(minutes=10)).isoformat()}
-    first = recovering_load_source(state(NOW), prior, "sensor.load", NOW)
-    rolled = recovering_load_source(state(NOW-timedelta(seconds=30)), first, "sensor.load",
-                                   NOW+timedelta(seconds=90))
-    assert not rolled["recovery_degraded_ready"]
-    assert rolled["started_at"] == prior["started_at"]
-    future_observation = {**first, "recovery_observed_since": (NOW+timedelta(minutes=1)).isoformat()}
-    assert recovering_load_source(state(NOW), future_observation, "sensor.load", NOW)["recovery_observed_since"] == (
-        NOW.isoformat())
+def test_existing_recovery_observation_is_ignored_on_upgrade():
+    prior = {"entity_id": "sensor.load", "started_at": (NOW-timedelta(minutes=10)).isoformat(),
+             "recovery_first_sample": NOW.isoformat(), "recovery_observed_since": NOW.isoformat()}
+    assert recovering_load_source(state(NOW), prior, "sensor.load", NOW) == {}
+
 
 def test_scheduled_start_uses_conservative_capacity_during_extended_fallback():
     ctx = context()
@@ -253,7 +226,7 @@ def test_scheduled_start_uses_conservative_capacity_during_extended_fallback():
     ctx.ev_evidence["load_fallback"].update(recovery_pending=True, recovery_degraded_ready=False)
     assert fallback_charging_decision(ctx, OPTIONS, None, scheduled=True)[0] is False
     ctx.ev_evidence["load_fallback"]["recovery_degraded_ready"] = True
-    assert fallback_charging_decision(ctx, OPTIONS, None, scheduled=True)[0] is True
+    assert fallback_charging_decision(ctx, OPTIONS, None, scheduled=True)[0] is False
 
 
 def test_vehicle_refusal_status_keeps_unmet_soc_separate():
@@ -266,3 +239,11 @@ def test_vehicle_refusal_status_keeps_unmet_soc_separate():
     assert status["charging_observed"] is False
     context.current_ev_soc_percent = None
     assert charging_status(context, [], NOW)["soc_target_met"] is None
+
+
+def test_legacy_outage_without_start_requires_a_new_sample():
+    prior = {"entity_id": "sensor.load", "started_at": None}
+    pending = recovering_load_source(state(NOW - timedelta(seconds=1)), prior, "sensor.load", NOW)
+    assert pending["started_at"] == NOW.isoformat()
+    assert not pending["fallback_eligible"]
+    assert recovering_load_source(state(NOW), pending, "sensor.load", NOW) == {}

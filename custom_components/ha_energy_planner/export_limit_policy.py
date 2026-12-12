@@ -29,6 +29,7 @@ from .forecasts import (
     tariff_source_attributes,
 )
 from .models import ActionAsset, ActionKind, DecisionContext, DecisionSlot, PlanAction
+from .safety import is_restored_state
 
 EXPORT_ASSET = "enphase_export_limit"
 GATEWAY_UNVERIFIED = "export_limit_gateway_identity_unavailable"
@@ -50,9 +51,14 @@ def confirmed_setting_label(feedback: dict[str, Any]) -> str:
     return "Disabled" if watts is None else f"Enabled — {watts} W"
 
 
+def export_state_unavailable(state: Any) -> bool:
+    """Only live tariffs, selectors and gateway reports can authorize export."""
+    return state is None or state.state in {"unknown", "unavailable"} or is_restored_state(state)
+
+
 def confirmed_feedback(state: Any, now: datetime) -> tuple[dict[str, Any], str | None]:
     """Validate the public Enphase sensor contract without importing its internals."""
-    if state is None or state.state in {"unknown", "unavailable"}:
+    if export_state_unavailable(state):
         return {}, "export_limit_entity_unavailable"
     attributes = state.attributes
     readback: Any = attributes.get("last_successful_readback")
@@ -164,7 +170,7 @@ class ExportTariffCache:
 
     def blocks(self, state: Any, now: datetime, options: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
         """Reuse validation while checking current freshness and payload mutations."""
-        if state is None or state.state in {"unknown", "unavailable"}:
+        if export_state_unavailable(state):
             self._clear()
             return [], "export_tariff_unavailable"
         raw_attributes = tariff_source_attributes(state.attributes or {})
@@ -218,7 +224,7 @@ def tariff_blocks(
     state: Any, now: datetime, options: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Preserve real half-hour source intervals without extrapolating scalar prices."""
-    if state is None or state.state in {"unknown", "unavailable"}:
+    if export_state_unavailable(state):
         return [], "export_tariff_unavailable"
     raw_attributes = state.attributes or {}
     attributes = _with_canonical_keys(raw_attributes)

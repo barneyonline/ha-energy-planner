@@ -7,7 +7,26 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-DRY_RUN_READY_CYCLES_REQUIRED = 3
+DRY_RUN_READY_CYCLES_REQUIRED = 1
+# Internal projection only. Never read authority from persisted configuration.
+FORCED_AREAS = "_runtime_forced_areas"
+
+
+def is_restored_state(state: Any) -> bool:
+    """A restored HA value is not evidence of live device state."""
+    return bool((getattr(state, "attributes", {}) or {}).get("restored"))
+
+
+def control_area(asset: str) -> str:
+    """Map a planner asset to its operator control area."""
+    return "hvac" if asset == "daikin" else asset
+
+
+def forced(options: Mapping[str, Any], asset: str) -> bool:
+    """Only in-memory tuples created by the entry coordinator grant an override."""
+    areas = options.get(FORCED_AREAS)
+    return isinstance(areas, tuple) and control_area(asset) in areas
+
 _MAX_REASONABLE_LEGACY_READY_CYCLES = 10_000
 _CONTROL_AREA_ASSETS = {
     "ev": "ev", "hvac": "daikin", "enphase": "enphase", "enphase_export_limit": "enphase_export_limit",

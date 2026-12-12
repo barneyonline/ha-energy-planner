@@ -40,10 +40,10 @@ def coordinator():
     ({"sample": NOW + timedelta(seconds=1)}, "sample_in_future"),
     ({"sample": NOW - timedelta(minutes=16)}, "sample_too_old"),
     ({"sample": NOW - timedelta(minutes=5), "started": NOW}, "sample_before_outage"),
-    ({}, "waiting_for_next_sample"),
-    ({"first": None}, "waiting_for_next_sample"),
-    ({"first": NOW + timedelta(minutes=1)}, "waiting_for_next_sample"),
-    ({"first": NOW - timedelta(minutes=31)}, "waiting_for_next_sample"),
+    ({}, "waiting_for_plan"),
+    ({"first": None}, "waiting_for_plan"),
+    ({"first": NOW + timedelta(minutes=1)}, "waiting_for_plan"),
+    ({"first": NOW - timedelta(minutes=31)}, "waiting_for_plan"),
     ({"first": NOW - timedelta(minutes=5)}, "waiting_for_plan"),
 ])
 def test_exact_consumption_blocker(changes, reason):
@@ -59,8 +59,7 @@ def test_exact_consumption_blocker(changes, reason):
     assert details["load_recovery_pending"]
     assert details["plan_issues"] == ["household_load_entity_unavailable"]
     assert details["sample_max_age_seconds"] == 900
-    assert details["required_sample_advance_seconds"] == 60
-    assert details["sample_pair_window_seconds"] == 1800
+    assert "required_sample_advance_seconds" not in details
     assert len(details["summary"]) < 255
     assert recorder_safe_attributes(details)["evaluated_at"] == NOW.isoformat()
 
@@ -73,8 +72,7 @@ def test_delayed_cloud_samples_remain_explainable_until_healthy_plan_commits():
     details = recovery_details(c, NOW)
     assert details["reason"] == "waiting_for_plan"
     assert details["sample_age_seconds"] == 360
-    assert details["first_sample_age_seconds"] == 660
-    assert details["sample_advance_seconds"] == 300
+    assert "sample_advance_seconds" not in details
     c.options[CONF_LOAD_RECOVERY_MAX_AGE_MINUTES] = 5
     assert recovery_details(c, NOW)["reason"] == "sample_too_old"
     c.options.clear()

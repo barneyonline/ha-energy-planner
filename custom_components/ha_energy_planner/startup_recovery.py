@@ -4,8 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
-from time import monotonic
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant, async_noop, callback
@@ -38,12 +37,14 @@ from .models import (
     InputHealth,
 )
 from .preflight import (
+    _control_area_report,
     build_preflight_report,
     production_evidence_fingerprint,
 )
 from .safety import (
     DRY_RUN_READY_CYCLES_REQUIRED,
     parse_production_state,
+    partition_control_areas_by_pause,
 )
 from .task_lifecycle import async_finish_runtime_cleanup
 from .vehicles import connection
@@ -127,16 +128,14 @@ async def _async_prepare_startup_recovery(self: EnergyPlannerCoordinator) -> boo
             store_data.get("production") if isinstance(store_data, dict) else None
         )
         try:
+            self.executor.notification_grace_until = dt_util.utcnow() + timedelta(
+                seconds=STARTUP_AUTO_RECOVERY_TIMEOUT_SECONDS
+            )
             if production.armed:
-                self._startup_auto_recovery_deadline = monotonic() + STARTUP_AUTO_RECOVERY_TIMEOUT_SECONDS
-                self.executor.notification_grace_until = dt_util.utcnow() + timedelta(
-                    seconds=STARTUP_AUTO_RECOVERY_TIMEOUT_SECONDS
-                )
                 await self._async_update_startup_auto_recovery(
                     "grace", successful_runs=0, required_runs=1, reason="startup_grace_in_progress", started=True,
                 )
             else:
-                self._startup_auto_recovery_deadline = None
                 await self._async_update_startup_auto_recovery(
                     "waiting_for_safe", successful_runs=0, reason="startup_safe_recovery_resumed",
                 )
@@ -149,6 +148,7 @@ async def _async_prepare_startup_recovery(self: EnergyPlannerCoordinator) -> boo
             return False
         if failure is None:
             if not production.armed:
+                _wake_startup_auto_recovery(self)
                 self._export_retry_startup_blocked = False
                 self._schedule_export_retry()
             return True
@@ -160,7 +160,6 @@ async def _async_prepare_startup_recovery(self: EnergyPlannerCoordinator) -> boo
 async def _async_fail_startup_recovery(self: EnergyPlannerCoordinator) -> None:
     """Revoke unsupervised authority and release temporary startup guards."""
     self._startup_auto_recovery_authorized = False
-    self._startup_auto_recovery_deadline = None
     self._export_retry_startup_blocked = False
     self.executor.notification_grace_until = None
     operator_disarm = getattr(self, "_operator_disarm_request", None)
@@ -468,9 +467,7 @@ def _scheduler_timer_usable(state: State | None) -> bool:
 @callback
 def _wake_startup_auto_recovery(self: EnergyPlannerCoordinator) -> None:
     """Wake a recovery task waiting for startup dependencies."""
-    event = getattr(self, "_startup_auto_recovery_wakeup", None)
-    if event is not None:
-        event.set()
+    self._startup_recovery_wakeup.set()
 
 
 async def async_cancel_startup_auto_recovery(
@@ -494,7 +491,6 @@ async def async_cancel_startup_auto_recovery(
         or (isinstance(recovery, dict) and recovery.get("status") in STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES)
     )
     self._startup_auto_recovery_authorized = False
-    self._startup_auto_recovery_deadline = None
     self._export_retry_startup_blocked = False
     if hasattr(self, "executor"):
         self.executor.notification_grace_until = None
@@ -591,12 +587,12 @@ async def async_cancel_startup_auto_recovery(
 
 
 async def _async_run_startup_auto_recovery(self: EnergyPlannerCoordinator) -> None:
-    """Apply the armed startup grace, then recover indefinitely if unsafe."""
+    """Validate armed startup immediately and retry while control is requested."""
     try:
         production = parse_production_state(self.store.data.get("production"))
         if production.armed:
-            grace_safe, reason = await self._async_complete_startup_grace()
-            if grace_safe or not self._startup_auto_recovery_authorized:
+            startup_safe, reason = await self._async_validate_armed_startup()
+            if startup_safe or not self._startup_auto_recovery_authorized:
                 return
             await self._async_enter_startup_safe_recovery(reason)
         await self._async_retry_startup_safe_recovery()
@@ -630,12 +626,9 @@ async def _async_run_startup_auto_recovery(self: EnergyPlannerCoordinator) -> No
             )
 
 
-async def _wait_for_load_recovery(self: EnergyPlannerCoordinator, delay: float) -> None:
-    """A committed full load recovery wakes validation without granting authority."""
-    event = getattr(self, "_load_recovery_ready", None)
-    if event is None:
-        await asyncio.sleep(delay)
-        return
+async def _wait_for_recovery_wakeup(self: EnergyPlannerCoordinator, delay: float) -> None:
+    """Wait for a dependency or AI response, with a periodic retry as fallback."""
+    event = self._startup_recovery_wakeup
     try:
         await asyncio.wait_for(event.wait(), timeout=delay)
     except TimeoutError:
@@ -643,21 +636,10 @@ async def _wait_for_load_recovery(self: EnergyPlannerCoordinator, delay: float) 
     event.clear()
 
 
-async def _async_complete_startup_grace(self: EnergyPlannerCoordinator) -> tuple[bool, str]:
-    """Wait for grace or confirmed load recovery, then validate a fresh plan."""
-    deadline = self._startup_auto_recovery_deadline
-    if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
-        deadline = monotonic() + STARTUP_AUTO_RECOVERY_TIMEOUT_SECONDS
-        self._startup_auto_recovery_deadline = deadline
-    remaining = max(deadline - monotonic(), 0.0)
-    if remaining:
-        await _wait_for_load_recovery(self, remaining)
+async def _async_validate_armed_startup(self: EnergyPlannerCoordinator) -> tuple[bool, str]:
+    """Validate immediately. Only notifications observe a grace period."""
     if not self._startup_auto_recovery_authorized:
         return False, "startup_recovery_cancelled"
-    # Keep ordinary transient fallback notifications suppressed while the
-    # awaited deadline refresh is in flight. The result below either clears
-    # this suppression silently or replaces it with one recovery warning.
-    self.executor.notification_grace_until = datetime.max.replace(tzinfo=UTC)
     validation_ok, reason = await self._async_run_startup_auto_recovery_validation()
     if not self._startup_auto_recovery_authorized:
         return False, "startup_recovery_cancelled"
@@ -675,13 +657,35 @@ async def _async_complete_startup_grace(self: EnergyPlannerCoordinator) -> tuple
     self._export_retry_startup_blocked = False
     self._schedule_export_retry()
     await self.executor.async_dismiss_startup_recovery_notification()
+    # Validation suppresses commands. A schedule or dependency may have
+    # arrived during validation, so run the normal guarded dispatch now.
+    if self.active_control:
+        self._mark_forced_refresh("startup_auto_recovery_activation")
+        await self.async_refresh()
     return True, "startup_grace_completed_healthy"
+
+
+def dependency_reason(self: EnergyPlannerCoordinator, reason: str = "") -> str:
+    """Identify unresolved devices for the delayed recovery warning."""
+    if reason == HVAC_DRY_ZONE_TARGETS_ABSENT:
+        return reason
+    if pause := self.store.data.get("control_pause"):
+        required = _control_area_report(self.entry_data, self.options)["required"]
+        monitored, paused = partition_control_areas_by_pause(pause, dt_util.utcnow(), required)
+        if paused and not monitored:
+            return "control_paused"
+    if not getattr(self, "pending_areas", ()):
+        return reason
+    report = build_preflight_report(self.hass, self)
+    entities = report["entities"]
+    pending = [*self.pending_areas, *entities["missing"], *entities["unavailable"]]
+    details = ", ".join(pending)
+    return f"{reason} ({details})" if reason else details
 
 
 async def _async_enter_startup_safe_recovery(self: EnergyPlannerCoordinator, reason: str) -> None:
     """Disarm an unsafe startup while preserving automatic-control intent."""
     self._startup_auto_recovery_authorized = True
-    self._startup_auto_recovery_deadline = None
     # Persist a restart-resumable transition before the first operation
     # that changes command authority. If shutdown cancels the subsequent
     # restore, the next process must still recognize this as disarmed
@@ -707,8 +711,7 @@ async def _async_enter_startup_safe_recovery(self: EnergyPlannerCoordinator, rea
         successful_runs=0,
         reason=restore_reason or reason,
     )
-    await self.executor.async_notify_startup_recovery_unsafe(restore_reason or reason)
-    self.executor.notification_grace_until = None
+    await self.executor.async_notify_startup_recovery_unsafe(dependency_reason(self, restore_reason or reason))
     self._export_retry_startup_blocked = False
     self._schedule_export_retry()
 
@@ -717,7 +720,7 @@ async def _async_retry_startup_safe_recovery(self: EnergyPlannerCoordinator) -> 
     """Retry until one complete fresh safety validation can reactivate control."""
     successful_runs = 0
     while self._startup_auto_recovery_authorized and self.automatic_control_requested:
-        await _wait_for_load_recovery(self, STARTUP_AUTO_RECOVERY_VALIDATION_INTERVAL_SECONDS)
+        await _wait_for_recovery_wakeup(self, STARTUP_AUTO_RECOVERY_VALIDATION_INTERVAL_SECONDS)
         if not self._startup_auto_recovery_authorized or not self.automatic_control_requested:
             return
         await self._async_update_startup_auto_recovery(
@@ -735,7 +738,7 @@ async def _async_retry_startup_safe_recovery(self: EnergyPlannerCoordinator) -> 
                 successful_runs=0,
                 reason=reason,
             )
-            await self.executor.async_notify_startup_recovery_unsafe(reason)
+            await self.executor.async_notify_startup_recovery_unsafe(dependency_reason(self, reason))
         else:
             successful_runs += 1
             await self._async_update_startup_auto_recovery(
@@ -754,7 +757,7 @@ async def _async_retry_startup_safe_recovery(self: EnergyPlannerCoordinator) -> 
                 successful_runs=0,
                 reason=reason,
             )
-            await self.executor.async_notify_startup_recovery_unsafe(reason)
+            await self.executor.async_notify_startup_recovery_unsafe(dependency_reason(self, reason))
 
 
 async def _async_reactivate_after_startup_recovery(
@@ -844,6 +847,7 @@ async def _async_reactivate_after_startup_recovery(
         reason="automatic_control_reactivated",
         completed=True,
     )
+    self.executor.notification_grace_until = None
     self._export_startup_activation_pending = False
     self._schedule_export_retry()
     if self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True:
@@ -948,7 +952,6 @@ async def _async_update_startup_auto_recovery(
         recovery.pop("completed_at", None)
     if completed:
         self._startup_auto_recovery_authorized = False
-        self._startup_auto_recovery_deadline = None
         recovery["completed_at"] = now
     if status == "recovered":
         production.pop("startup_activation_pending", None)
@@ -992,7 +995,8 @@ def _startup_auto_recovery_prerequisites(
         return False, "no_confidence_eligible_control_area"
     if (entry_data.get(CONF_HOUSEHOLD_LOAD)
             and not bool(dict(report.get("recorder", {})).get("available"))
-            and not bool(dict(report.get("current_plan", {})).get("export_limit_safe"))):
+            and not bool(dict(report.get("current_plan", {})).get("export_limit_safe"))
+            and not dict(report.get("current_plan", {})).get("forced_ready")):
         return False, "recorder_unavailable"
     return True, "startup_dependencies_ready"
 
