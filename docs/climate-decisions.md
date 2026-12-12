@@ -867,7 +867,15 @@ For estimated-power tariff preparation with a running head, Planner can
 synchronize already-running thermostats in the same mode while leaving
 every zone switch unchanged. This requires consistent counts of open
 switches and active thermostats, observed feedback and reversible targets.
-Closed thermostats are excluded from writes and saved restoration targets.
+In Shared mode only the head receives a new target. With synchronized
+targets, active thermostats also receive the target. Closed thermostats
+are excluded from writes and saved restoration targets. Inconsistent
+feedback blocks the takeover before Planner saves a restoration baseline.
 A change during acquisition stops the takeover. Explicit zone commands and
 verified airflow policies retain their own checks. Head-off and mode-changing
 starts still require their existing restoration evidence.
+
+For an owned estimated-power window with explicit zone intent, Planner
+rechecks the requested settings against the saved command. If a room needs
+to close, the intent changes or airflow proof is lost, Planner releases the
+window and restores normal control instead of continuing the old demand.

@@ -67,7 +67,7 @@ from .ai_ownership import active_ends as ai_active_ends
 from .ai_projection import permitted_targets
 from .ai_projection import project as project_ai_schedule
 from .ai_runtime import AIPlanningRuntime
-from .ai_schedule import ScheduleError, ev_power_kw, provider_available
+from .ai_schedule import ScheduleError, confirmed_export_setting, ev_power_kw, provider_available
 from .availability import AvailabilityIdentity, availability_details
 from .calendar_history import calendar_feedback_recheck_delay
 from .climate_inputs import climate_identity, finite, hvac_feedback_is_assumed, hvac_feedback_is_observed
@@ -3373,6 +3373,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         ai_mode = options.get(CONF_DECISION_SOURCE) == "ai"
         tariff_fingerprint_issues: dict[str, dict[str, str]] = {}
         market_and_load: dict[str, Any] = {}
+        anchors = self.__dict__.setdefault("_ai_material_values", {})
         decision_fingerprint = _decision_input_fingerprint(
             self.hass,
             _decision_mapping(entry_data),
@@ -3383,10 +3384,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             tariff_fingerprints=tariff_fingerprints,
             tariff_fingerprint_issues=tariff_fingerprint_issues if ai_mode else None,
             previous_tariff_fingerprints=getattr(self, "_last_tariff_fingerprints", {}),
-            ai_material_values=(
-                self.__dict__.setdefault("_ai_material_values", {})
-                if ai_mode else None
-            ),
+            ai_material_values=anchors if ai_mode else None,
             dry_hvac=dry_hvac,
             dry_takeover_revision=getattr(self, "_dry_takeover_revision", 0),
             dry_during_provisional_off_start=dry_during_provisional_off_start,
@@ -3637,7 +3635,6 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 context.ev_evidence.update(ai_reserved_ev_kw=own, ai_other_ev_kw=other, ai_grid_limit_kw=limit)
                 # Filter small readings in identity while keeping exact loads
                 # and the configured limit for projection and live checks.
-                anchors = self.__dict__.setdefault("_ai_material_values", {})
                 reservation_identity = (
                     _ai_material_value(anchors, "ai_reserved_ev_kw", own, options),
                     _ai_material_value(anchors, "ai_other_ev_kw", other, options),
@@ -3666,7 +3663,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if _confirmed_export_hold(context, targets, active_ends):
                 market_and_load["observations"] = decision_fingerprint
                 projection_inputs = _digest_decision_inputs({
-                    "options": _decision_options(options), "overrides": self.overrides,
+                    "options": _decision_options(options, ai_identity=True), "overrides": self.overrides,
                 })
             projection_identity = (
                 _digest_decision_inputs({
@@ -3694,12 +3691,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if not options[CONF_PLANNER_ENABLED]:
                 self.ai_planning.reset("ai_disabled")
             elif targets and not provider_available(self.hass, planning_provider):
-                published = self.ai_planning.published
-                if (published is not None and published.expires > dt_util.utcnow()
-                        and ai_input_identity and self.ai_planning.identity == ai_input_identity
-                        and self.ai_planning.provider == planning_provider):
-                    decision = published
-                else:
+                decision = self.ai_planning.offline_decision(
+                    ai_input_identity, planning_provider, targets, context.input_health, dt_util.utcnow(),
+                )
+                if decision is None:
                     self.ai_planning.reset("ai_provider_unavailable")
             else:
                 decision = self.ai_planning.consider(
@@ -6428,18 +6423,19 @@ def _decision_input_fingerprint(
     if market_and_load is not None:
         # Rebuild the projection with the latest measurements. Keep availability,
         # units, confidence and the fetched weather forecast in the strict key.
-        for key in (CONF_HOUSEHOLD_LOAD, CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY, CONF_WEATHER):
-            source = str(entry_data.get(key) or "")
+        keys = (CONF_HOUSEHOLD_LOAD, CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY, CONF_WEATHER)
+        for source in dict.fromkeys(str(entry_data.get(key) or "") for key in keys):
+            weather = source == entry_data.get(CONF_WEATHER)
             sample = states.get(source)
             if (source in tariffs or not isinstance(sample, dict)
                     or sample["state"] in (None, "unknown", "unavailable")):
                 continue
             market_and_load[source] = sample
             states[source] = {
-                "state": sample["state"] if key == CONF_WEATHER else "available",
+                "state": sample["state"] if weather else "available",
                 "attributes": {k: v for k, v in sample["attributes"].items()
                                if k not in {"temperature", "native_temperature", "current_temperature"}
-                               and (key == CONF_WEATHER or "unit" in k or "confidence" in k or "interval" in k)},
+                               and (weather or "unit" in k or "confidence" in k or "interval" in k)},
             }
     payload = {
         "interval_bucket": int(now.timestamp()) // interval_seconds if include_time_bucket else None,
@@ -6461,8 +6457,8 @@ def _confirmed_export_hold(
     export = context.export_limit
     blocks = export.get("blocks")
     return bool(
-        targets == {"export_limit": "export"} and not active_ends and export.get("feedback_ready")
-        and export.get("feedback", {}).get("watts") == 0 and blocks
+        targets == {"export_limit": "export"} and not active_ends
+        and confirmed_export_setting(context) == "zero" and blocks
         and all(block["watts"] == 0 and block["price"] < 0 for block in blocks)
     )
 
@@ -6481,8 +6477,7 @@ def _ai_request_targets(context: DecisionContext, options: dict[str, Any]) -> di
 def _ai_material_value(anchors: dict[str, float], key: str, value: float, options: dict[str, Any]) -> float:
     """Retain the last material value so small reports can accumulate."""
     previous = anchors.get(key)
-    threshold = float(options.get(CONF_MATERIAL_CHANGE_THRESHOLD_PERCENT, 0))
-    if previous and abs(value - previous) * 100 < abs(previous) * threshold:
+    if previous is not None and not _material_numeric_change(previous, value, options):
         return previous
     anchors[key] = float(value)
     return anchors[key]

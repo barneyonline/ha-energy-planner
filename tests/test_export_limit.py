@@ -2383,6 +2383,24 @@ def _track_initial_plan_commit(owner, monkeypatch):
     return committed
 
 
+async def _activate_ai_export_owner(setup, monkeypatch, owner):
+    from homeassistant.components import ai_task
+
+    from custom_components.ha_energy_planner import ai_runtime
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    provider = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", {
+        "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
+    }))
+    monkeypatch.setattr(ai_task, "async_generate_data", provider)
+    monkeypatch.setattr(ai_runtime, "monotonic", lambda: setup.clock["now"].timestamp())
+    advance_clock(setup)
+    assert await owner._async_run_startup_auto_recovery_validation() == (True, "validation_succeeded")
+    assert await owner._async_reactivate_after_startup_recovery(1) == (True, "automatic_control_reactivated")
+    assert _mode_state(owner) == "active"
+    return provider
+
+
 @pytest.mark.parametrize(("reply_delay", "reply_version"), [
     pytest.param(3, 1, id="fresh-weather"),
     pytest.param(61, 1, id="weather-refresh-due"),
@@ -2391,7 +2409,7 @@ def _track_initial_plan_commit(owner, monkeypatch):
 def test_ai_reply_respects_weather_cache_freshness(setup, monkeypatch, reply_delay, reply_version):
     from homeassistant.components import ai_task
 
-    from custom_components.ha_energy_planner import ai_runtime, coordinator
+    from custom_components.ha_energy_planner import coordinator
     from custom_components.ha_energy_planner.sensor import _mode_state, _next_actions_attrs
 
     async def run():
@@ -2406,16 +2424,7 @@ def test_ai_reply_respects_weather_cache_freshness(setup, monkeypatch, reply_del
 
         weather = AsyncMock(return_value=forecast(19))
         monkeypatch.setattr(setup.hass.services, "async_call", weather)
-        reply = ai_task.GenDataTaskResult("fake-session", {
-            "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
-        })
-        provider = AsyncMock(return_value=reply)
-        monkeypatch.setattr(ai_task, "async_generate_data", provider)
-        monkeypatch.setattr(ai_runtime, "monotonic", lambda: setup.clock["now"].timestamp())
-        advance_clock(setup)
-        assert await owner._async_run_startup_auto_recovery_validation() == (True, "validation_succeeded")
-        assert await owner._async_reactivate_after_startup_recovery(1) == (True, "automatic_control_reactivated")
-        assert _mode_state(owner) == "active"
+        provider = await _activate_ai_export_owner(setup, monkeypatch, owner)
 
         provider.return_value = ai_task.GenDataTaskResult("fake-session", {
             "version": reply_version, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
@@ -2466,24 +2475,14 @@ def test_ai_reply_respects_weather_cache_freshness(setup, monkeypatch, reply_del
 @pytest.mark.parametrize("tariff_changed", [False, True], ids=["same-evidence", "changed-evidence"])
 @pytest.mark.parametrize("negative", [False, True])
 def test_ai_state_change_rechecks_accepted_schedule_evidence(setup, monkeypatch, tariff_changed, negative):
-    from homeassistant.components import ai_task
-
-    from custom_components.ha_energy_planner import ai_runtime, coordinator
+    from custom_components.ha_energy_planner import coordinator
     from custom_components.ha_energy_planner.sensor import _mode_state
 
     async def run():
         owner = await _ai_export_startup_owner(setup, None)
         if negative:
             setup.states["sensor.export_price"] = amber_price_state((-0.1,) * 3)
-        provider = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", {
-            "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
-        }))
-        monkeypatch.setattr(ai_task, "async_generate_data", provider)
-        monkeypatch.setattr(ai_runtime, "monotonic", lambda: setup.clock["now"].timestamp())
-        advance_clock(setup)
-        assert await owner._async_run_startup_auto_recovery_validation() == (True, "validation_succeeded")
-        assert await owner._async_reactivate_after_startup_recovery(1) == (True, "automatic_control_reactivated")
-        assert _mode_state(owner) == "active"
+        provider = await _activate_ai_export_owner(setup, monkeypatch, owner)
 
         refreshes = []
         monkeypatch.setattr(coordinator, "async_call_later", lambda _hass, _delay, callback: (
@@ -2517,24 +2516,13 @@ def test_ai_state_change_rechecks_accepted_schedule_evidence(setup, monkeypatch,
 def test_ev_capacity_feedback_replans_without_retiring_ai_for_meter_jitter(
     setup, monkeypatch, readings, expected_modes,
 ):
-    from homeassistant.components import ai_task
-
-    from custom_components.ha_energy_planner import ai_runtime
     from custom_components.ha_energy_planner.sensor import _mode_state
 
     async def run():
         owner = await _ai_export_startup_owner(setup, None)
         reserved_kw = 7.12
         owner.executor.ai_grid_capacity = lambda: (reserved_kw, 0.0, 20.0)
-        provider = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", {
-            "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
-        }))
-        monkeypatch.setattr(ai_task, "async_generate_data", provider)
-        monkeypatch.setattr(ai_runtime, "monotonic", lambda: setup.clock["now"].timestamp())
-        advance_clock(setup)
-        assert await owner._async_run_startup_auto_recovery_validation() == (True, "validation_succeeded")
-        assert await owner._async_reactivate_after_startup_recovery(1) == (True, "automatic_control_reactivated")
-        assert _mode_state(owner) == "active"
+        provider = await _activate_ai_export_owner(setup, monkeypatch, owner)
 
         for reserved_kw, expected_mode in zip(readings, expected_modes, strict=True):
             advance_clock(setup, 3)

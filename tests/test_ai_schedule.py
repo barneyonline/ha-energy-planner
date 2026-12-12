@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from ai_schedule_test_helpers import mixed_site_snapshot
+from ai_schedule_test_helpers import mixed_site_snapshot, powercalc_afternoon
 from homeassistant.components.ai_task import AITaskEntityFeature, GenDataTaskResult, services
 from homeassistant.components.ai_task.const import DATA_COMPONENT, DATA_PREFERENCES
 from homeassistant.const import EVENT_CALL_SERVICE
@@ -197,7 +197,7 @@ def test_request_shares_only_allowlisted_evidence() -> None:
     payload = instructions(context, _OPTIONS, _TARGETS)
     assert "private" not in payload
     assert "ai_task.test" not in payload
-    captured = json.loads(payload.split("\n")[-1])
+    captured = _request_snapshot(payload)
     assert captured["ev"]["soc_percent"] == 40
     assert captured["ev"]["ready_by"] == "2026-12-11T07:00:00+00:00"
     assert "climate" not in captured
@@ -213,7 +213,7 @@ def test_climate_and_export_request_share_only_bounded_aggregate_values(monkeypa
         {"start": (_NOW - timedelta(minutes=5)).isoformat(), "end": _action()["end"], "watts": 0},
     ]}
     payload = instructions(context, _OPTIONS, {"cool": "climate", "export_limit": "export"})
-    captured = json.loads(payload.split("\n")[-1])
+    captured = _request_snapshot(payload)
     assert "private" not in payload
     assert captured["climate"]["zone_temperatures_c"] == [23]
     assert captured["zone_limits"]["climate_offered"] is True
@@ -355,37 +355,35 @@ def test_compares_both_sources_on_a_single_forecast_snapshot() -> None:
     assert projected is not context
 
 
-def _powercalc_afternoon():
-    context = _context()
-    context.current_hvac_mode = "cool"
-    context.current_hvac_power_kw = 4.64
-    context.current_hvac_temperature_c = 22
-    context.occupied_temperature_low_c = 19
-    context.occupied_temperature_high_c = 22
-    context.climate_inputs = {"power_source_type": "estimated", "power_source_reason": "synthetic_source"}
-    context.export_limit = {"ready": True, "feedback_ready": True, "feedback": {"watts": 0}}
-    context.slots = [
-        DecisionSlot(_NOW + timedelta(minutes=i * 5), 0.045 if i < 18 else 0.34,
-                     -0.017 if i < 18 else 0.08, 1.0, 2.0, outdoor_temperature_forecast_c=29)
-        for i in range(48)
-    ]
-    options = {**_OPTIONS, "dry_run": False, "climate_control_enabled": True, "decision_source": "ai",
-               "hvac_precondition_lead_minutes": 240, "ev_control_enabled": False,
-               "enphase_export_limit_control_enabled": True}
-    return context, options
-
-
-def test_estimated_climate_does_not_acquire_an_unrelated_lifecycle_action(monkeypatch) -> None:
-    context, options = _powercalc_afternoon()
+@pytest.mark.parametrize("invalid_mode", [False, True])
+def test_estimated_climate_does_not_acquire_an_unrelated_lifecycle_action(monkeypatch, invalid_mode) -> None:
+    context, options = powercalc_afternoon(_NOW)
     planner = DryRunPlanner(options)
     off = planner.hvac_policy._hvac_away_off_action(context, _NOW, _NOW + timedelta(minutes=5))
+    if invalid_mode:
+        off.desired_state["phase"] = "preconditioning"
     monkeypatch.setattr(planner.hvac_policy, "_hvac_lifecycle_actions", Mock(return_value=[off]))
     plan, _ = project(planner, context, _decode(_reply()), status="ai_accepted")
     assert not plan.actions
 
 
+def test_estimated_climate_alone_cannot_authorize_ai_preparation() -> None:
+    context, options = powercalc_afternoon(_NOW)
+    options[CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED] = False
+    context.export_limit = {}
+    targets = _ai_request_targets(context, options)
+    assert not targets
+    spawn = Mock()
+    runtime = ai_runtime.AIPlanningRuntime(None, spawn, Mock())
+    assert runtime.consider("climate", context, options, targets, _NOW + timedelta(hours=4), _NOW) is None
+    assert runtime.status == "ai_no_eligible_inputs"
+    spawn.assert_not_called()
+    plan, _ = project(DryRunPlanner(options), context, None, status=runtime.status)
+    assert not plan.actions
+
+
 def test_estimated_power_preconditions_locally_with_negative_export_price() -> None:
-    context, options = _powercalc_afternoon()
+    context, options = powercalc_afternoon(_NOW)
     assert _ai_request_targets(context, options) == {"export_limit": "export"}
     plan, projected = project(DryRunPlanner(options), context, _decode(_reply()), status="ai_accepted", revision=5)
     assert len(plan.actions) == 1, plan.device_plans["climate"]["preconditioning"]
@@ -404,7 +402,7 @@ def test_estimated_power_preconditions_locally_with_negative_export_price() -> N
 
 @pytest.mark.parametrize("case", ["manual", "flat", "grid", "dwell", "owned", "measured", "observe", "waiting"])
 def test_estimated_climate_does_not_override_local_guards_or_break_export(case) -> None:
-    context, options = _powercalc_afternoon()
+    context, options = powercalc_afternoon(_NOW)
     if case == "manual":
         context.active_overrides = [Override("manual_hvac", "user", None, "manual")]
     if case == "flat":
@@ -428,14 +426,32 @@ def test_estimated_climate_does_not_override_local_guards_or_break_export(case) 
         assert plan.control_area_health[ActionAsset.ENPHASE_EXPORT_LIMIT]["ready"]
 
 
-@pytest.mark.parametrize("case", ["tariff", "source", "target"])
+def _configure_rooms(context, options, *, bed: int, require_both: bool) -> None:
+    from test_zone_control import room_context
+
+    rooms = room_context(main=23, bed=bed)
+    for room in rooms.climate_inputs["zones"].values():
+        room["temperature_source"]["updated_at"] = _NOW.isoformat()
+    options["hvac_precondition_configured_zones_only"] = True
+    context.climate_inputs = rooms.climate_inputs
+    context.climate_zone_entities = rooms.climate_zone_entities
+    if require_both:
+        context.climate_inputs["zone_topology"]["safe_open_sets"] = [["switch.main", "switch.bed"]]
+
+
+@pytest.mark.parametrize(
+    "case", ["tariff", "price_rise", "no_slots", "source", "target", "room_complete", "airflow_blocked"],
+)
 def test_estimated_climate_rechecks_owned_window(tmp_path, case) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
         store = PlannerStore(hass, "ai-local")
-        context, options = _powercalc_afternoon()
+        context, options = powercalc_afternoon(_NOW)
+        if case in {"room_complete", "airflow_blocked"}:
+            _configure_rooms(context, options, bed=22, require_both=case == "airflow_blocked")
         planner = DryRunPlanner(options)
         plan, _ = project(planner, context, _decode(_reply()), status="ai_accepted")
+        assert plan.actions, plan.device_plans["climate"]["preconditioning"]
         action = plan.actions[0]
         context.hvac_control = dict(action.desired_state)
         await store.async_save_ownership({"hvac_control": {"phase": "preconditioning"}})
@@ -450,11 +466,22 @@ def test_estimated_climate_rechecks_owned_window(tmp_path, case) -> None:
                               active_ends=active_ends(ownership),
                               active_windows={"climate": ownership["ai_control_ends"][ActionAsset.DAIKIN]})
         assert retained.slots[0].projected_hvac_load_kw >= 4.64
-        if case == "tariff":
+        if case in {"tariff", "price_rise"}:
             for slot in context.slots:
-                slot.import_price = 0.045
+                slot.import_price = 0.045 if case == "tariff" else 0.34
+        elif case == "no_slots":
+            context.slots.clear()
         elif case == "source":
             context.climate_inputs.clear()
+        elif case in {"room_complete", "airflow_blocked"}:
+            assert action.desired_state["zone_power"] == {"switch.main": "on", "switch.bed": "on"}
+            context.climate_inputs["zones"]["switch.bed"]["temperature"] = 19
+            updated = planner.hvac_policy.tariff_preparation(deepcopy(context))
+            assert updated is not None
+            if case == "room_complete":
+                assert updated.desired_state["zone_power"]["switch.bed"] == "off"
+            else:
+                assert updated.desired_state["zone_control_blocked"] == "minimum_airflow_unproven"
         else:
             context.current_hvac_temperature_c = 19
         await async_finish_ends(executor, _NOW + timedelta(minutes=2), context)
@@ -462,6 +489,36 @@ def test_estimated_climate_rechecks_owned_window(tmp_path, case) -> None:
         await hass.async_stop(force=True)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_joint_preparation_retains_requested_transition_to_zero_export(blocked) -> None:
+    context, options = powercalc_afternoon(_NOW)
+    if blocked:
+        _configure_rooms(context, options, bed=19, require_both=True)
+    end = (_NOW + timedelta(minutes=30)).isoformat()
+    context.export_limit.update(feedback={"watts": None}, blocks=[{
+        "start": _NOW.isoformat(), "end": end, "watts": 0, "price": -0.017, "confidence": 1,
+    }])
+    row = {"operation": "export_limit", "target": "export", "setting": "zero",
+           "start": _NOW.isoformat(), "end": end}
+    schedule = decode_schedule(_reply(row), targets=_ai_request_targets(context, options),
+                               start=_NOW, end=_NOW + timedelta(hours=4))
+    plan, projected = project(DryRunPlanner(options), context, schedule, status="ai_accepted")
+    expected = {ActionKind.SET_EXPORT_LIMIT}
+    if blocked:
+        preparation = plan.device_plans["climate"]["preconditioning"]
+        assert preparation["status"] == "blocked"
+        assert preparation["reason"] == "minimum_airflow_unproven"
+    else:
+        expected.add(ActionKind.SET_HVAC)
+    assert {action.kind for action in plan.actions} == expected
+    deadlines = {action.kind: action.desired_state[AI_END] for action in plan.actions}
+    assert deadlines[ActionKind.SET_EXPORT_LIMIT] == end
+    if not blocked:
+        assert deadlines[ActionKind.SET_HVAC] == (_NOW + timedelta(minutes=90)).isoformat()
+    assert projected.export_limit["scheduled_blocks"][0]["watts"] == 0
+    assert plan.preview[0]["assumed_zero_export"] is True
 
 
 def test_zero_export_hold_requires_settled_negative_windows_and_no_other_control() -> None:
@@ -608,11 +665,13 @@ def test_material_identity_survives_clock_tick_and_explain_activity() -> None:
     assert _decision_input_fingerprint(hass, entry_data, _OPTIONS, [], now=later, include_time_bucket=False) != first
 
 
-@pytest.mark.parametrize("source", [CONF_HOUSEHOLD_LOAD, CONF_PV_FORECAST, "weather_entity"])
+@pytest.mark.parametrize("source", [CONF_HOUSEHOLD_LOAD, CONF_PV_FORECAST, "weather_entity", "shared"])
 def test_measurement_changes_request_but_allows_fresh_projection(source) -> None:
     meter = SimpleNamespace(state="600", attributes={"unit_of_measurement": "W"})
     hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: meter))
     mapping = {source: "sensor.load"}
+    if source == "shared":
+        mapping = dict.fromkeys((CONF_HOUSEHOLD_LOAD, CONF_PV_FORECAST), "sensor.load")
 
     def identities():
         readings = {}
@@ -661,6 +720,10 @@ def test_battery_telemetry_below_material_threshold_preserves_request_identity()
     assert fingerprint() == original
     battery.state = "47.00"
     assert fingerprint() != original
+    battery.state = "3.11"
+    boundary = fingerprint()
+    battery.state = "3.2655"  # Exactly 5%, also material to the event listener.
+    assert fingerprint() != boundary
     battery.state = "unavailable"
     assert fingerprint() != original
     assert not values
@@ -709,8 +772,12 @@ def test_ai_ev_waits_for_usable_load_evidence(fallback) -> None:
     assert permitted_targets(context, _OPTIONS) == {}
 
 
-@pytest.mark.parametrize("gap_seconds", [300, 600, 1200])
-def test_ai_export_intervals_respect_release_gap(gap_seconds: int) -> None:
+def _request_snapshot(message: str) -> dict:
+    return json.loads(message.split("\n")[-1])
+
+
+@pytest.mark.parametrize(("gap_seconds", "both_negative"), [(300, False), (600, False), (1200, False), (300, True)])
+def test_ai_export_intervals_respect_release_gap(gap_seconds: int, both_negative: bool) -> None:
     context = _context()
     middle = _NOW + timedelta(minutes=30)
     end = middle + timedelta(minutes=30)
@@ -721,10 +788,13 @@ def test_ai_export_intervals_respect_release_gap(gap_seconds: int) -> None:
             {"start": middle.isoformat(), "end": end.isoformat(), "watts": 0, "price": -0.01, "confidence": 1},
         ],
     }
+    if both_negative:
+        context.export_limit["feedback"]["watts"] = None
+        context.export_limit["blocks"][0].update(watts=0, price=-0.03)
     options = {**_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: True,
                CONF_COMMAND_RATE_LIMIT_SECONDS: gap_seconds}
     targets = {"export_limit": "export"}
-    data = json.loads(instructions(context, options, targets).split("\n")[-1])
+    data = _request_snapshot(instructions(context, options, targets))
     assert data["export_min_gap_seconds"] == gap_seconds
     rows = [{"operation": "export_limit", "target": "export", "setting": setting, "start": start, "end": stop}
             for start, stop, setting in data["export_intervals"]]
@@ -735,6 +805,11 @@ def test_ai_export_intervals_respect_release_gap(gap_seconds: int) -> None:
     schedule = decode_schedule(_reply(*rows), targets=targets, start=_NOW, end=end)
     plan, _ = project(DryRunPlanner(options), context, schedule, status="ai_accepted", new_response=True)
     assert len(plan.actions) == len(rows)
+    if both_negative:
+        first, second = plan.actions
+        assert first.desired_state[AI_END] == middle.isoformat()
+        assert second.execute_not_before == middle + timedelta(seconds=gap_seconds)
+        assert first.desired_state["watts"] == second.desired_state["watts"] == 0
 
 
 @pytest.mark.parametrize(("watts", "setting"), [(0, "zero"), (None, "disabled"), (1000, None)])
@@ -744,9 +819,24 @@ def test_export_request_omits_redundant_confirmed_settings(watts, setting) -> No
         "feedback_ready": True, "feedback": {"watts": watts},
         "blocks": [{"start": _NOW.isoformat(), "end": _action()["end"], "watts": watts if setting else 0}],
     }
-    data = json.loads(instructions(context, _OPTIONS, {"export_limit": "export"}).split("\n")[-1])
+    data = _request_snapshot(instructions(context, _OPTIONS, {"export_limit": "export"}))
     assert data["export_confirmed_setting"] == setting
     assert bool(data["export_intervals"]) == (setting is None)
+
+
+def test_confirmed_disabled_does_not_delay_zero_export_at_negative_boundary() -> None:
+    context = _context()
+    middle = _NOW + timedelta(minutes=30)
+    end = middle + timedelta(minutes=30)
+    context.export_limit = {
+        "ready": True, "feedback_ready": True, "feedback": {"watts": None},
+        "blocks": [
+            {"start": _NOW.isoformat(), "end": middle.isoformat(), "watts": None, "price": 0.01},
+            {"start": middle.isoformat(), "end": end.isoformat(), "watts": 0, "price": -0.01},
+        ],
+    }
+    data = _request_snapshot(instructions(context, _OPTIONS, {"export_limit": "export"}))
+    assert data["export_intervals"] == [[middle.isoformat(), end.isoformat(), "zero"]]
 
 
 def test_export_request_leaves_a_gap_after_the_owned_window() -> None:
@@ -763,7 +853,7 @@ def test_export_request_leaves_a_gap_after_the_owned_window() -> None:
     }
     options = {**_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: True}
     targets = {"export_limit": "export"}
-    data = json.loads(instructions(context, options, targets).split("\n")[-1])
+    data = _request_snapshot(instructions(context, options, targets))
     (start, stop, setting), = data["export_intervals"]
     assert start == (release + timedelta(minutes=5)).isoformat()
     row = {"operation": "export_limit", "target": "export", "setting": setting, "start": start, "end": stop}
@@ -1161,13 +1251,17 @@ def test_unexpected_provider_failure_retires_authority(monkeypatch) -> None:
     asyncio.run(run())
 
 
+def _provider_runtime(monkeypatch, provider, now=lambda: _NOW):
+    monkeypatch.setattr(ai_runtime.dt_util, "utcnow", now)
+    monkeypatch.setattr(ai_runtime, "async_request_schedule", provider)
+    return ai_runtime.AIPlanningRuntime(None, asyncio.create_task, Mock())
+
+
 @pytest.mark.parametrize("expired", [True, False])
 def test_changed_market_requires_new_commit_within_original_lease(monkeypatch, expired) -> None:
     async def run():
-        monkeypatch.setattr(ai_runtime.dt_util, "utcnow", lambda: _NOW)
         provider = AsyncMock(return_value=_decode(_reply(_action())))
-        monkeypatch.setattr(ai_runtime, "async_request_schedule", provider)
-        runtime = ai_runtime.AIPlanningRuntime(None, asyncio.create_task, Mock())
+        runtime = _provider_runtime(monkeypatch, provider)
         context = _context()
         end = _NOW + timedelta(hours=1)
 
@@ -1206,14 +1300,12 @@ def test_changed_market_requires_new_commit_within_original_lease(monkeypatch, e
 
 def test_export_cooldown_end_keeps_only_existing_authority_until_refresh(monkeypatch) -> None:
     async def run():
-        monkeypatch.setattr(ai_runtime.dt_util, "utcnow", lambda: _NOW)
         context = _context()
         context.input_health = InputHealth.DEGRADED
         provider = AsyncMock(return_value=_decode(_reply(_action())))
-        monkeypatch.setattr(ai_runtime, "async_request_schedule", provider)
         clock = 0.0
         monkeypatch.setattr(ai_runtime, "monotonic", lambda: clock)
-        runtime = ai_runtime.AIPlanningRuntime(None, asyncio.create_task, Mock())
+        runtime = _provider_runtime(monkeypatch, provider)
         end = _NOW + timedelta(hours=1)
         runtime.consider("same", context, _OPTIONS, _TARGETS, end, _NOW)
         assert await runtime.async_wait_for_response()
@@ -1603,9 +1695,7 @@ def test_expired_provider_evidence_cannot_be_published_and_retries_after_backoff
 def test_in_flight_export_reconciliation_defers_a_new_request(monkeypatch) -> None:
     async def run() -> None:
         provider = AsyncMock(return_value=_decode(_reply()))
-        monkeypatch.setattr(ai_runtime, "async_request_schedule", provider)
-        monkeypatch.setattr(ai_runtime.dt_util, "utcnow", lambda: _NOW)
-        runtime = ai_runtime.AIPlanningRuntime(None, asyncio.create_task, lambda: None)
+        runtime = _provider_runtime(monkeypatch, provider)
         end = _NOW + timedelta(hours=1)
 
         assert runtime.consider(
@@ -1632,9 +1722,7 @@ def test_locally_rejected_proposal_retries_at_the_minimum_interval(monkeypatch) 
             return _NOW + timedelta(seconds=elapsed)
 
         monkeypatch.setattr(ai_runtime, "monotonic", lambda: elapsed)
-        monkeypatch.setattr(ai_runtime.dt_util, "utcnow", now)
-        monkeypatch.setattr(ai_runtime, "async_request_schedule", provider)
-        runtime = ai_runtime.AIPlanningRuntime(None, asyncio.create_task, lambda: None)
+        runtime = _provider_runtime(monkeypatch, provider, now)
         end = _NOW + timedelta(hours=1)
         runtime.consider("same", _context(), _OPTIONS, _TARGETS, end, now())
         assert await runtime.async_wait_for_response()
@@ -2070,16 +2158,24 @@ def test_local_safety_releases_ai_ownership_before_scheduled_end(
     asyncio.run(run())
 
 
-def test_mixed_running_zones_ai_receives_only_anonymous_limits() -> None:
-    context, options = _powercalc_afternoon()
-    context.climate_inputs["zones"] = {
-        "switch.private_main": {"enabled": True},
-        "climate.private_main": {"enabled": True, "temperature": 22},
-        "climate.private_bed": {"enabled": False},
-        "climate.private_unknown": {},
+@pytest.mark.parametrize("as_list", [True, False])
+def test_mixed_running_zones_ai_receives_only_anonymous_limits(as_list) -> None:
+    context, options = powercalc_afternoon(_NOW)
+    from custom_components.ha_energy_planner.climate_inputs import read_climate_inputs
+
+    states = {
+        "climate.private_main": SimpleNamespace(state="cool"),
+        "climate.private_bed": SimpleNamespace(state="off"),
+        "climate.private_unknown": SimpleNamespace(state="cool", attributes={"assumed_state": True}),
     }
+    hass = SimpleNamespace(states=SimpleNamespace(get=states.get), config=SimpleNamespace(currency="AUD"))
+    entities = ["switch.private_main", "", *(f" {entity} " for entity in states)]
+    data = {"climate_zone_entities": entities if as_list else ",".join(entities)}
+    context.climate_inputs.update(read_climate_inputs(hass, data, options, _NOW, _NOW + timedelta(hours=12), {}))
+    context.climate_inputs["power_source_type"] = "estimated"
+    assert context.climate_inputs["zones"] == {}
     message = instructions(context, options, {"export_limit": "export"})
-    data = json.loads(message.split("\n")[-1])
+    data = _request_snapshot(message)
     assert "private" not in message and "climate" not in data
     assert "Never request zone changes" in message
     assert data["zone_limits"] == {

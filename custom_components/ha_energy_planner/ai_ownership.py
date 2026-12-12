@@ -13,14 +13,13 @@ from .climate_inputs import instant
 from .const import (
     AI_CONTINUATION,
     AI_END,
+    AI_ESTIMATED_PRECONDITIONING,
     AI_WINDOW,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_ENPHASE_PROFILE,
     CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
     CONF_HVAC_MIN_CYCLE_MINUTES,
-    CONF_HVAC_POLICY,
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
-    CONF_PLANNING_INTERVAL_MINUTES,
     DEFAULT_OPTIONS,
 )
 from .ev_policy import ev_dwell
@@ -159,7 +158,7 @@ async def async_reserve_end(
         "start": action.desired_state[AI_WINDOW], "end": end.isoformat(),
         "intent": control_signature(action),
     }
-    if action.asset == ActionAsset.DAIKIN and action.desired_state.get("estimated_preconditioning"):
+    if action.asset == ActionAsset.DAIKIN and action.desired_state.get(AI_ESTIMATED_PRECONDITIONING):
         record["estimated_hvac_kw"] = action.desired_state["projected_hvac_load_kw"]
     if action.asset == ActionAsset.ENPHASE and isinstance(profile := action.desired_state.get("profile"), str):
         entity_id = executor.entry_data.get(CONF_ENPHASE_PROFILE)
@@ -245,18 +244,16 @@ async def async_schedule_inherited_release(executor: Executor, now: datetime) ->
         await executor.store.async_flush()
 
 
-def _still_preparing(context: DecisionContext, options: dict[str, Any]) -> bool:
+def _still_preparing(context: DecisionContext, options: dict[str, Any], record: dict[str, Any]) -> bool:
     """Recheck tariff, room targets and overrides before retaining local control."""
-    if (context.input_health != InputHealth.HEALTHY or options.get(CONF_HVAC_POLICY) != "automatic"
-            or context.climate_inputs.get("power_source_type") != "estimated"
-            or context.hvac_control.get("phase") != "preconditioning"):
-        return False
-    now = context.created_at
     policy = HVACPlanningPolicy(options, context.climate_inputs.get("thermal_model", {}))
-    actions = policy._hvac_lifecycle_actions(
-        deepcopy(context), now, now + timedelta(minutes=int(options[CONF_PLANNING_INTERVAL_MINUTES])),
+    return (
+        context.hvac_control.get("phase") == "preconditioning"
+        and policy.permits_estimated_preparation(context)
+        and (action := policy.tariff_preparation(deepcopy(context))) is not None
+        and not action.desired_state.get("zone_control_blocked")
+        and control_signature(action) == record.get("intent")
     )
-    return bool(actions and actions[0].desired_state.get("phase") == "preconditioning")
 
 
 def _unsafe(
@@ -318,7 +315,8 @@ async def _async_finish_end(
     if (owned and not manual_ev and deadline is not None and deadline > now
             and (reserved_at is None or reserved_at <= now)
             and (context is None or not _unsafe(asset, context, executor.options))
-            and (context is None or "estimated_hvac_kw" not in record or _still_preparing(context, executor.options))):
+            and (context is None or "estimated_hvac_kw" not in record
+                 or _still_preparing(context, executor.options, record))):
         return
     if owned and not manual_ev:
         await executor.async_restore_device_control(asset, "ai_control_window_ended")

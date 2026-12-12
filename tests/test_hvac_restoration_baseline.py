@@ -452,13 +452,18 @@ def test_failed_owned_refresh_restores_pre_command_targets_without_losing_origin
     asyncio.run(run())
 
 
+def _mixed_preparation() -> dict:
+    request = desired()
+    request.pop("zone_targets")
+    request.update(phase="preconditioning", estimated_preconditioning=True)
+    return request
+
+
 @pytest.mark.parametrize("change", ["before", "during", "intent", "conflicting", "lagging"])
 def test_mixed_running_zones_fail_closed(change):
     hass = RememberedDaikin("cool")
     adapter = DaikinHVACAdapter(hass, entry_data(False))
-    request = desired()
-    request.pop("zone_targets")
-    request.update(phase="preconditioning", estimated_preconditioning=True)
+    request = _mixed_preparation()
     if change == "intent":
         request["zone_targets"] = dict.fromkeys(ZONES, 17)
     if change == "conflicting":
@@ -495,9 +500,7 @@ def test_mixed_running_zones_all_open_keep_synchronized_targets():
     hass.power = dict.fromkeys(PAIRS, "on")
     hass.publish()
     adapter = DaikinHVACAdapter(hass, entry_data(False))
-    request = desired()
-    request.pop("zone_targets")
-    request.update(phase="preconditioning", estimated_preconditioning=True)
+    request = _mixed_preparation()
     adapter.prepare_running_zones(request)
     assert (asyncio.run(adapter.async_execute(_action(request)))).applied
     assert hass.zone_targets["cool"] == [17, 17]

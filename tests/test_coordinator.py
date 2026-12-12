@@ -5913,12 +5913,14 @@ def test_update_data_locked_records_dry_run_comparison(
         "ai_planning_provider": "ai_task.test", "enphase_control_enabled": True,
     })
     response = SimpleNamespace(revision=3, schedule=Schedule((), "no_opportunity"), expires=now + timedelta(hours=1))
-    runtime = SimpleNamespace(
-        pending=True, status="ai_waiting", provider="ai_task.test", decision=None, published=None,
-        reject=Mock(), accepted=Mock(), reset=Mock(),
-        valid=lambda revision, _, **__: runtime.decision is not None and runtime.decision.revision == revision,
-        consider=lambda *_, **__: runtime.decision,
-    )
+    runtime = coordinator_module.AIPlanningRuntime(None, Mock(), Mock())
+    runtime.pending = True
+    runtime.provider = "ai_task.test"
+    runtime.reject = Mock()
+    runtime.accepted = Mock()
+    runtime.reset = Mock()
+    runtime.valid = lambda revision, _, **__: runtime.decision is not None and runtime.decision.revision == revision
+    runtime.consider = lambda *_, **__: runtime.decision
     coordinator.__dict__["ai_planning"] = runtime
     available = False
     targets = {"charge_ev": "vehicle"}
@@ -5972,11 +5974,18 @@ def test_update_data_locked_records_dry_run_comparison(
     runtime.decision = SimpleNamespace(revision=4, schedule=response.schedule, expires=response.expires)
     runtime.valid = lambda revision, *_args, **_kwargs: revision in {3, 4}
     runtime.identity = "same"
+    runtime._targets = dict(targets)
+    runtime._health = context.input_health
     with monkeypatch.context() as stable:
         stable.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
         stable.setattr(coordinator_module, "_digest_decision_inputs", lambda _: "same")
         assert asyncio.run(refresh_and_train()).decision_audit["ai_revision"] == 3
         assert projected_as_new[-1] is False
+        runtime._targets = {**targets, "cool": "climate"}
+        assert asyncio.run(refresh_and_train()).decision_audit["ai_revision"] is None
+        runtime._targets = dict(targets)
+        runtime._health = InputHealth.DEGRADED
+        assert asyncio.run(refresh_and_train()).decision_audit["ai_revision"] is None
     runtime.decision = response
     available = True
     for problem, reason in ((ScheduleError("ai_bad_action"), "ai_bad_action"), (OSError(), "ai_projection_failed")):
@@ -6020,6 +6029,18 @@ def test_update_data_locked_records_dry_run_comparison(
     context.export_limit = {"ready": True}
     asyncio.run(refresh_and_train())
     assert runtime.consider.call_args.kwargs["request_allowed"] is True
+
+    targets = {"export_limit": "export"}
+    context.export_limit.update(feedback_ready=True, feedback={"watts": 0}, blocks=[{
+        "start": now.isoformat(), "end": (now + timedelta(minutes=30)).isoformat(), "watts": 0, "price": -0.1,
+    }])
+    coordinator.entry.options[CONF_DRY_RUN] = True
+    asyncio.run(refresh_and_train())
+    review_identity = runtime.consider.call_args.args[0]
+    assert review_identity is not None
+    coordinator.entry.options[CONF_DRY_RUN] = False
+    asyncio.run(refresh_and_train())
+    assert runtime.consider.call_args.args[0] == review_identity
 
     coordinator.entry.options["decision_source"] = "deterministic"
     asyncio.run(refresh_and_train())
@@ -14985,6 +15006,9 @@ def test_ai_refresh_callbacks_invalidate_only_when_evidence_changes(monkeypatch:
     assert owner.refresh_requested == 1
     owner._schedule_debounced_refresh("interval_boundary", invalidate=False)
     assert owner._refresh_generation == generation + 2
+    owner._force_next_refresh = False
+    owner._schedule_debounced_refresh("source_freshness", force=True, invalidate=False)
+    assert owner._force_next_refresh and owner._refresh_generation == generation + 2
 
 
 @pytest.mark.parametrize("context_available", [False, True])

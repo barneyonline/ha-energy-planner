@@ -163,6 +163,7 @@ CONF_AI_PLANNING_PROVIDER_INHERITED = "ai_planning_provider_inherited"
 CONF_AI_PLANNING_MIN_INTERVAL = "ai_planning_min_interval"
 CONF_AI_PLANNING_REFRESH_INTERVAL = "ai_planning_refresh_interval"
 AI_END = "ai_end_at"
+AI_ESTIMATED_PRECONDITIONING = "estimated_preconditioning"
 AI_WINDOW = "ai_schedule_window"
 AI_CONTINUATION = "ai_continue_from_end_at"
 AI_PLANNING_OPTIONS = frozenset({

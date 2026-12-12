@@ -184,6 +184,48 @@ def ev_power_kw(context: DecisionContext, options: dict[str, Any]) -> float:
     return 0.0 if context.ev_evidence.get("power_limit_mapped") else power
 
 
+def confirmed_export_setting(context: DecisionContext) -> str | None:
+    """Return the supported setting established by gateway feedback."""
+    feedback = context.export_limit.get("feedback", {})
+    confirmed = None
+    if context.export_limit.get("feedback_ready") and "watts" in feedback:
+        if feedback["watts"] is None:
+            confirmed = "disabled"
+        elif feedback["watts"] == 0:
+            confirmed = "zero"
+    return confirmed
+
+
+def _export_constraints(context: DecisionContext, options: dict[str, Any], owned_until: str | None) -> dict[str, Any]:
+    """Offer feasible tariff windows with the required release gap."""
+    hold = minimum_window(ActionAsset.ENPHASE_EXPORT_LIMIT, options)
+    gap = timedelta(seconds=export_change_interval(options))
+    earliest = context.created_at
+    if owned_until:
+        earliest = max(earliest, block_time(owned_until) + gap)
+    confirmed = confirmed_export_setting(context)
+    previous_end = None
+    export_intervals = []
+    for block in context.export_limit.get("blocks", ()):
+        setting = "zero" if block["watts"] == 0 else "disabled"
+        if previous_end is None and not owned_until and setting == confirmed:
+            # Holding a confirmed setting needs no command or release gap.
+            continue
+        available_from = max(block_time(block["start"]), earliest)
+        end = block_time(block["end"])
+        # Offer adjacent blocks as a usable pair when both holds fit.
+        # Otherwise keep the second block available as an alternative.
+        if previous_end is not None and end - previous_end >= gap + hold:
+            available_from = max(available_from, previous_end + gap)
+        if end - available_from >= hold:
+            export_intervals.append([available_from.isoformat(), end.isoformat(), setting])
+            previous_end = end
+    return {
+        "export_confirmed_setting": confirmed, "export_intervals": export_intervals,
+        "export_min_hold_seconds": hold.total_seconds(), "export_min_gap_seconds": gap.total_seconds(),
+    }
+
+
 def instructions(context: DecisionContext, options: dict[str, Any], targets: dict[str, str]) -> str:
     """Build a purpose-limited snapshot with no Home Assistant identifiers."""
     interval = timedelta(minutes=int(options[CONF_PLANNING_INTERVAL_MINUTES]))
@@ -264,8 +306,7 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
             "individual_control": False,
             "climate_offered": climate_offered,
             "thermostat_enabled": [
-                row.get("enabled") is True for entity, row in context.climate_inputs.get("zones", {}).items()
-                if entity.startswith("climate.")
+                enabled is True for enabled in context.climate_inputs.get("thermostat_enabled", ())
             ],
         }
         zone_rules = (
@@ -286,38 +327,7 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
         }
     export_rules = ""
     if "export_limit" in targets:
-        hold = minimum_window(ActionAsset.ENPHASE_EXPORT_LIMIT, options)
-        gap = timedelta(seconds=export_change_interval(options))
-        owned_until = data["owned_until"].get("export")
-        earliest = context.created_at
-        if owned_until:
-            earliest = max(earliest, block_time(owned_until) + gap)
-        feedback = context.export_limit.get("feedback", {})
-        confirmed = None
-        if context.export_limit.get("feedback_ready") and "watts" in feedback:
-            if feedback["watts"] is None:
-                confirmed = "disabled"
-            elif feedback["watts"] == 0:
-                confirmed = "zero"
-        data["export_confirmed_setting"] = confirmed
-        previous_end = None
-        export_intervals = []
-        for block in context.export_limit.get("blocks", ()):
-            available_from = max(block_time(block["start"]), earliest)
-            end = block_time(block["end"])
-            # Offer adjacent blocks as a usable pair when both holds fit.
-            # Otherwise keep the second block available as an alternative.
-            if previous_end is not None and end - previous_end >= gap + hold:
-                available_from = max(available_from, previous_end + gap)
-            if end - available_from >= hold:
-                setting = "zero" if block["watts"] == 0 else "disabled"
-                export_intervals.append([available_from.isoformat(), end.isoformat(), setting])
-                previous_end = end
-        if not owned_until and all(row[2] == confirmed for row in export_intervals):
-            export_intervals = []
-        data["export_intervals"] = export_intervals
-        data["export_min_hold_seconds"] = hold.total_seconds()
-        data["export_min_gap_seconds"] = gap.total_seconds()
+        data.update(_export_constraints(context, options, data["owned_until"].get("export")))
         export_rules = (
             "For each export action copy the exact start, end and setting from one listed export interval. "
             "Never shorten or merge intervals. Each must last at least export_min_hold_seconds. "

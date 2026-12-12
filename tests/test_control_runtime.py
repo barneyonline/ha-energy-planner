@@ -10171,13 +10171,16 @@ def test_queued_power_event_preserves_peak_but_not_superseded_evidence(tmp_path,
 
 
 @pytest.mark.parametrize("hidden", [True, False])
-def test_mixed_running_zones_precondition_and_restore(tmp_path, hidden, monkeypatch):
+@pytest.mark.parametrize("synchronized", [True, False])
+@pytest.mark.parametrize("conflict", [True, False])
+def test_mixed_running_zones_precondition_and_restore(tmp_path, hidden, synchronized, conflict, monkeypatch):
     """Exercise the real executor, HA service bus, persistence and fresh-adapter release."""
-    from test_ai_schedule import _NOW, _decode, _powercalc_afternoon, _reply
+    from ai_schedule_test_helpers import powercalc_afternoon
 
     from custom_components.ha_energy_planner.ai_projection import project
 
-    monkeypatch.setattr(dt_util, "utcnow", lambda: _NOW)
+    start = datetime.fromisoformat("2026-12-11T00:00:00+00:00")
+    monkeypatch.setattr(dt_util, "utcnow", lambda: start)
 
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -10188,21 +10191,39 @@ def test_mixed_running_zones_precondition_and_restore(tmp_path, hidden, monkeypa
             executor.entry_data[CONF_CLIMATE_ZONES] = "switch.zone,switch.bed,climate.zone,climate.bed"
             hass.states.async_set("climate.home", "cool", {"temperature": 24})
             hass.states.async_set("switch.zone", "on")
-            hass.states.async_set("switch.bed", "off")
+            hass.states.async_set("switch.bed", "on" if conflict else "off")
             hass.states.async_set("climate.zone", "cool", {"temperature": 23})
             hass.states.async_set("climate.bed", "off", {"temperature": None if hidden else 23})
-            context, options = _powercalc_afternoon()
-            options["hvac_precondition_configured_zones_only"] = True
+            context, options = powercalc_afternoon(start)
+            options["hvac_precondition_configured_zones_only"] = synchronized
+            snapshots = []
+            save = store.async_save_ownership
+
+            async def capture(ownership):
+                snapshots.append(set(ownership.get("hvac_control", {}).get("zone_states", {})))
+                await save(ownership)
+
+            monkeypatch.setattr(store, "async_save_ownership", capture)
             executor.options.update(options)
             _arm(store, executor)
-            plan, projected = project(DryRunPlanner(options), context, _decode(_reply()), status="ai_accepted")
+            plan, projected = project(
+                DryRunPlanner(options), context, Schedule((), "no_opportunity"), status="ai_accepted",
+            )
             assert plan.actions[0].desired_state["estimated_preconditioning"]
             result = await executor.async_evaluate(plan, projected, plan_is_current=lambda: True)
-            for entity in ("climate.home", "climate.zone"):
-                assert hass.states.get(entity).attributes["temperature"] == 19, (result, calls)
+            if conflict:
+                assert not calls
+                assert snapshots and not any(snapshots)
+                assert "hvac_control" not in store.data["ownership"]
+                assert not active_ends(store.data["ownership"])
+                return
+            assert hass.states.get("climate.home").attributes["temperature"] == 19, (result, calls)
+            assert hass.states.get("climate.zone").attributes["temperature"] == (19 if synchronized else 23)
+            assert not any("climate.bed" in snapshot for snapshot in snapshots)
             assert hass.states.get("automation.climate").state == "off"
-            assert set(store.data["ownership"]["hvac_control"]["zone_states"]) == {"climate.zone"}
-            end = _NOW + timedelta(minutes=90)
+            expected = {"climate.zone"} if synchronized else set()
+            assert set(store.data["ownership"]["hvac_control"]["zone_states"]) == expected
+            end = start + timedelta(minutes=90)
             assert active_ends(store.data["ownership"]) == {"climate": end}
             await async_finish_ends(executor, end)
             assert hass.states.get("climate.home").attributes["temperature"] == 24

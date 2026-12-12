@@ -126,6 +126,20 @@ class AIPlanningRuntime:
                 deadlines.append(now + timedelta(seconds=remaining))
         return min(deadlines, default=None)
 
+    def eligibility_matches(self, targets: dict[str, str], health: InputHealth) -> bool:
+        """Require unchanged device eligibility even when the provider is offline."""
+        return self._targets == targets and self._health == health
+
+    def offline_decision(
+        self, identity: str | None, provider: str, targets: dict[str, str], health: InputHealth, now: datetime,
+    ) -> Decision | None:
+        """Reuse only an unexpired publication with unchanged authority during an outage."""
+        if (self.published is not None and self.published.expires > now
+                and identity and self.identity == identity and self.provider == provider
+                and self.eligibility_matches(targets, health)):
+            return self.published
+        return None
+
     def consider(
         self, identity: str | None, context: DecisionContext, options: dict[str, Any],
         targets: dict[str, str], end: datetime, now: datetime, *, evidence_until: datetime | None = None,
@@ -145,12 +159,14 @@ class AIPlanningRuntime:
         if end <= now:
             self.reset("ai_forecast_horizon_expired")
             return None
+        previous = self.published
+        has_current_publication = previous is not None and self.decision is previous and not self.pending
         if self.identity != identity:
-            previous = self.published
             reproject = (
                 projection_identity is not None and projection_identity == self._projection_identity
-                and self._targets == targets and self._health == context.input_health == InputHealth.HEALTHY
-                and previous is not None and self.decision is previous and not self.pending
+                and self.eligibility_matches(targets, context.input_health)
+                and context.input_health == InputHealth.HEALTHY
+                and has_current_publication
                 and self.provider == options[CONF_AI_PLANNING_PROVIDER]
             )
             self.reset("ai_waiting")
@@ -162,7 +178,7 @@ class AIPlanningRuntime:
                 if expires > now:
                     self.decision = Decision(self._sequence, previous.schedule, expires)
                     self.request_replan()
-        elif self._targets and (self._targets != targets or self._health != context.input_health):
+        elif self._targets and not self.eligibility_matches(targets, context.input_health):
             # A newly available export control cannot authorize an export
             # command on the old plan. Reproject its original actions only.
             export_returned = (
@@ -170,9 +186,7 @@ class AIPlanningRuntime:
                 and context.input_health == InputHealth.HEALTHY
                 and "export_limit" not in self._targets
                 and targets == {**self._targets, "export_limit": "export"}
-                and self.published is not None
-                and self.decision is self.published
-                and not self.pending
+                and has_current_publication
             )
             if not export_returned:
                 self.reset("ai_waiting")

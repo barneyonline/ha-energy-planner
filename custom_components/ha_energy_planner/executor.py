@@ -36,6 +36,7 @@ from .command_models import ControlAction, ManualControlAction
 from .const import (
     AI_CONTINUATION,
     AI_END,
+    AI_ESTIMATED_PRECONDITIONING,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_SOC,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
@@ -1796,8 +1797,8 @@ class Executor:
                 if self.options.get("hvac_safe_off_start") is True and callable(prepare_off_start):
                     await prepare_off_start(action)
                 ownership_before = deepcopy(dict(self.store.data.get("ownership", {})))
-                if action.desired_state.get("estimated_preconditioning"):
-                    adapter.prepare_running_zones(action.desired_state)
+                if action.desired_state.get(AI_ESTIMATED_PRECONDITIONING):
+                    acquisition_rejection = adapter.prepare_running_zones(action.desired_state)
                 automation_snapshot, zone_snapshot = adapter.takeover_snapshot()
                 main_snapshot = adapter.main_takeover_snapshot()
                 if not action.desired_state.get("enable_zones"):
@@ -1881,7 +1882,7 @@ class Executor:
                 provisional_ownership_data = ownership_transaction.prepare(
                     action.desired_state, automation_snapshot, zone_snapshot, main_snapshot
                 )
-                acquisition_rejection = preparation_rejection()
+                acquisition_rejection = acquisition_rejection or preparation_rejection()
                 if acquisition_rejection is None:
                     try:
                         await self.store.async_save_ownership(provisional_ownership_data)

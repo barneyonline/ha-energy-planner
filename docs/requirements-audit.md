@@ -2591,4 +2591,7 @@ is exercised in `tests/test_control_runtime.py`.
 `hvac_adapter.py` checks zone modes through confirmation and restores only
 acquired targets. See mixed-zone regressions in `tests/test_control_runtime.py`
 and `tests/test_hvac_restoration_baseline.py`. `tests/test_ai_schedule.py`
-verifies the anonymous limits in `ai_schedule.py`.
+verifies the anonymous limits in `ai_schedule.py` using `climate_inputs.py`
+without room mappings. Both Shared and synchronized modes are covered,
+including inspection of persisted snapshots before dispatch.
+Paired-room completion and loss of airflow proof are checked by `test_estimated_climate_rechecks_owned_window`.
