@@ -197,6 +197,14 @@ class AIPlanningRuntime:
         """Require unchanged device eligibility even when the provider is offline."""
         return self._targets == targets and self._health == health
 
+    def publication_change(self, identity: str | None, targets: dict[str, str], health: InputHealth) -> str | None:
+        """Classify the previous publication before the refresh changes its eligibility."""
+        if self.published is None:
+            return None
+        if not self.eligibility_matches(targets, health):
+            return "eligibility_changed"
+        return "inputs_changed" if self.identity != identity else None
+
     def offline_decision(
         self, identity: str | None, provider: str, targets: dict[str, str], health: InputHealth, now: datetime,
     ) -> Decision | None:

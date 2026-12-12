@@ -1,0 +1,6 @@
+{
+  "description": "Synthetic two-room AirBase cooling readback with a retained target after the head changes",
+  "before": {"dt2": "23", "stemp": "23", "lztemp_c": "24;24", "zone_onoff": "1;0"},
+  "after": {"dt2": "19", "stemp": "19", "lztemp_c": "24;24", "zone_onoff": "1;0"},
+  "changed": {"dt2": "19", "stemp": "19", "lztemp_c": "24;23", "zone_onoff": "1;0"}
+}

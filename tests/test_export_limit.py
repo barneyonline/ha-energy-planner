@@ -2850,8 +2850,10 @@ def test_ai_recovery_rejects_reply_when_native_tariff_changes_in_flight(
         async def generate(hass, *, instructions, **kwargs):
             nonlocal change_queued
             prompt = json.loads(instructions.splitlines()[-1])
-            assert prompt["export_intervals"][0][-1] == "disabled"
+            # The export-only fixture lacks load/PV coverage for uncapped export.
+            assert prompt["export_intervals"] == []
             await asyncio.wait_for(initial_plan_committed.wait(), 1)
+            assert owner._last_decision_context.export_limit["blocks"][0]["watts"] is None
             # Change the preferred tariff in place without a State replacement or event.
             if tariff_changed_after_fingerprinting:
                 change_queued = True

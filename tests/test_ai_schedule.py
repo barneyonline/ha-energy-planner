@@ -2516,7 +2516,7 @@ def test_ai_preparation_does_not_send_expired_or_obsolete_requests(monkeypatch, 
     async def run() -> None:
         generate = AsyncMock()
         monkeypatch.setattr(ai_task, "async_generate_data", generate)
-        prepare = AsyncMock(return_value="prepared")
+        prepare = AsyncMock(return_value=("prepared", set()))
         hass = SimpleNamespace(
             states=SimpleNamespace(get=lambda _: SimpleNamespace(state="ready")),
             services=SimpleNamespace(has_service=lambda *_: True), async_add_executor_job=prepare,
@@ -2531,3 +2531,112 @@ def test_ai_preparation_does_not_send_expired_or_obsolete_requests(monkeypatch, 
         generate.assert_not_awaited()
 
     asyncio.run(run())
+
+
+def test_ai_positive_export_pair_keeps_one_deadline_and_checks_both_blocks(tmp_path, monkeypatch):
+    context = _context()
+    middle = _NOW + timedelta(minutes=30)
+    end = middle + timedelta(minutes=30)
+    blocks = [
+        {"start": start.isoformat(), "end": stop.isoformat(), "watts": None, "price": price, "confidence": 1}
+        for start, stop, price in [(_NOW, middle, 0.03), (middle, end, 0.05)]
+    ]
+    context.export_limit = {
+        "ready": True, "feedback_ready": True, "feedback": {"watts": 0}, "blocks": blocks,
+    }
+    options = {**_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: True}
+    targets = {"export_limit": "export"}
+    data = request_snapshot(instructions(context, options, targets))
+    assert data["export_intervals"] == [[_NOW.isoformat(), end.isoformat(), "disabled"]]
+    row = dict(operation="export_limit", target="export", setting="disabled",
+               start=_NOW.isoformat(), end=end.isoformat())
+    async def request_pair():
+        from homeassistant.components import ai_task
+
+        hass = HomeAssistant(str(tmp_path))
+        hass.states.async_set("ai_task.test", "ready")
+        services.async_setup_services(hass)
+        provider = AsyncMock()
+        monkeypatch.setattr(ai_task, "async_generate_data", provider)
+
+        async def reply(action):
+            provider.return_value = GenDataTaskResult("fake", _reply(action)["data"])
+            return await async_request_schedule(hass, "ai_task.test", context, options, targets, end)
+
+        try:
+            with pytest.raises(ScheduleError, match="ai_export_tariff_mismatch"):
+                await reply({**row, "end": middle.isoformat()})
+            context.ev_evidence["ai_owned_until"] = {"export": middle.isoformat()}
+            with pytest.raises(ScheduleError, match="ai_export_tariff_mismatch"):
+                await reply(row)
+            context.ev_evidence.pop("ai_owned_until")
+            return await reply(row)
+        finally:
+            await hass.async_stop(force=True)
+
+    schedule = asyncio.run(request_pair())
+    planner = DryRunPlanner(options)
+    late = replace(context, created_at=middle - timedelta(minutes=10))
+    assert request_snapshot(instructions(late, options, targets))["export_intervals"] == [
+        [late.created_at.isoformat(), end.isoformat(), "disabled"]
+    ]
+    delayed = replace(schedule, actions=(replace(schedule.actions[0], start=late.created_at),))
+    late_plan, _ = project(planner, late, delayed, status="ai_accepted", new_response=True)
+    assert late_plan.actions[0].desired_state[AI_END] == end.isoformat()
+    plan, projected = project(planner, context, schedule, status="ai_accepted", new_response=True)
+    action, = plan.actions
+    assert action.desired_state[AI_END] == end.isoformat()
+    assert action.desired_state["tariff_block"] == blocks[0]
+    assert action.desired_state["next_tariff_block"] == blocks[1]
+    assert control_signature(action)["next_tariff_block"] == blocks[1]
+    record = {"intent": control_signature(action), "end": end.isoformat()}
+    ownership = {"ai_control_ends": {"enphase_export_limit": record},
+                 "enphase_export_limit": {"baseline": {"watts": 0}}}
+    executor = SimpleNamespace(store=SimpleNamespace(data={"ownership": ownership}), options=options,
+                               async_restore_device_control=AsyncMock())
+    asyncio.run(async_finish_ends(executor, _NOW, context))
+    executor.async_restore_device_control.assert_not_called()
+    second_period = replace(context, created_at=middle, export_limit={"blocks": blocks[1:]})
+    asyncio.run(async_finish_ends(executor, middle, second_period))
+    executor.async_restore_device_control.assert_not_called()
+    assert projected.export_limit["scheduled_blocks"] == blocks
+    for current, remaining in ((context, blocks), (second_period, blocks[1:])):
+        retained, snapshot = project(
+            planner, current, schedule, status="ai_accepted", active_ends={"export": end},
+        )
+        assert not retained.actions
+        assert snapshot.export_limit["scheduled_blocks"] == remaining
+    valid = record["intent"]
+    record.update(intent={"tariff_block": blocks[0]}, end=middle.isoformat())
+    asyncio.run(async_finish_ends(executor, _NOW, context))
+    executor.async_restore_device_control.assert_not_called()
+    record["end"] = end.isoformat()
+    for invalid in ({**valid, "next_tariff_block": {}},
+                    {"tariff_block": blocks[0]}, {"next_tariff_block": blocks[1]},
+                    {**valid, "tariff_block": {"end": blocks[0]["end"]}}):
+        record["intent"] = invalid
+        asyncio.run(async_finish_ends(executor, _NOW, context))
+        executor.async_restore_device_control.assert_awaited_once()
+        executor.async_restore_device_control.reset_mock()
+    record["intent"] = valid
+    last_pv = context.slots[-1].pv_forecast_kw
+    for unsafe in (None, 100):
+        context.slots[-1].pv_forecast_kw = unsafe
+        asyncio.run(async_finish_ends(executor, middle, second_period))
+        executor.async_restore_device_control.assert_awaited_once()
+        executor.async_restore_device_control.reset_mock()
+    assert request_snapshot(instructions(context, options, targets))["export_intervals"] == [
+        [_NOW.isoformat(), middle.isoformat(), "disabled"]
+    ]
+    with pytest.raises(ScheduleError, match="grid_export_limit_exceeded"):
+        project(planner, context, schedule, status="ai_accepted", new_response=True)
+    original_pv = context.slots[0].pv_forecast_kw
+    context.slots[0].pv_forecast_kw = None
+    assert not request_snapshot(instructions(context, options, targets))["export_intervals"]
+    context.slots[0].pv_forecast_kw = original_pv
+    context.slots[-1].pv_forecast_kw = last_pv
+    blocks[1].update(price=-0.01, watts=0)
+    asyncio.run(async_finish_ends(executor, _NOW, context))
+    executor.async_restore_device_control.assert_awaited_once()
+    with pytest.raises(ScheduleError, match="ai_export_tariff_mismatch"):
+        project(planner, context, schedule, status="ai_accepted", new_response=True)

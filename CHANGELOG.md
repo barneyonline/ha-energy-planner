@@ -13,11 +13,15 @@
 ### 🐛 Bug fixes
 
 - Prevent unnecessary switches from Active to Recovering in AI mode when Daikin readings change or measurements arrive during a schedule refresh.
+- Fixed Daikin preconditioning when a running system needs another paired room. Both scheduling modes now verify the saved room target, wait for head and room feedback, and restore the original airflow on release.
+- Recognise an active AI charging window when a refreshed plan omits a redundant EV start. Count synchronised EV load increases once when checking available grid capacity.
+- Export diagnostics with JSON-compatible timestamps.
 - Ignore oversized numeric readings and keep the original forecast when a stored calibration factor overflows.
 
 ### 🔧 Improvements
 
-- None
+- Offer a single export window across two adjacent nonnegative feed-in periods, with both tariffs checked before dispatch.
+- Include recent AI decision changes and execution results in diagnostics.
 
 ### 🔄 Other changes
 

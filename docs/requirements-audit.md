@@ -946,6 +946,11 @@ use throughout; the Docker and pull-request gates enforce that result.
   accepted bounded advice and forecast metadata in Store after shutdown.
 - The opt-in AI decision source uses a bounded schedule contract. It uses the Explain
   AI Task provider by default and accepts a separate scheduled provider.
+  `tests/test_coordinator.py` checks retained charging feedback against the active session and deadline.
+  `tests/test_control_runtime.py` and `tests/test_inputs.py` check synchronised EV load changes.
+  `tests/test_ai_schedule.py` and `tests/test_ai_execution_edges.py` verify paired export periods,
+  tariff changes and grid limits. `tests/test_storage.py` and `tests/test_diagnostics.py` cover bounded
+  decision history and JSON export. See [AI decision mode](ai-decision-mode.md).
   `ai_schedule.py` builds the allowlisted input and
   validates the structured reply. The cost objective, observed power, forecast errors,
   anonymous thermal predictions, bounded prior windows and execution feedback are covered by
@@ -2676,3 +2681,25 @@ verifies the anonymous limits in `ai_schedule.py` using `climate_inputs.py`
 without room mappings. Both Shared and synchronized modes are covered,
 including inspection of persisted snapshots before dispatch.
 Paired-room completion and loss of airflow proof are checked by `test_estimated_climate_rechecks_owned_window`.
+
+### Running Daikin with paired rooms
+
+The executor calls `async_prepare_paired_zones` before ownership persistence.
+`hvac_adapter.py` uses verified same-mode AirBase memory for requested
+openings, confirms the shared head and airflow, and checks active thermostat
+bounds before zone writes. `tests/test_daikin_memory.py` covers AI and
+deterministic dispatch with delayed feedback, unavailable memory, stale
+limits, cancellation, airflow transfer, controller replacement and restore.
+The paired-room cases cover both estimated-power local preparation and a
+measured-power AI request with synthetic room trajectories and real comfort,
+recovery and savings validation. They include
+cancellation before opening a room, a changed thermostat step during restore,
+and rejection when a head change could alter an idle room's saved target.
+A deferred paired room can rejoin after the pause and hysteresis checks
+when its original, independently read mode target still matches and its
+switch remains owned. Tests also interrupt the final controller read to
+verify that a paused guard, a cleared flag or an expired lease prevents dispatch.
+The synthetic AirBase replay in `tests/fixtures/hvac/airbase_running_zone_memory.json`
+exercises retained values after a head change. The running-zone tests also cover
+late native head feedback, contradictory active feedback before persistence,
+and explicit AI cooling alongside estimated-power local preparation.

@@ -10310,3 +10310,32 @@ def test_mixed_running_zones_precondition_and_restore(tmp_path, hidden, synchron
             await hass.async_stop(force=True)
 
     asyncio.run(run())
+
+
+def test_ai_joint_dispatch_does_not_count_synchronised_ev_rise_twice(tmp_path) -> None:
+    async def run():
+        hass = HomeAssistant(str(tmp_path))
+        try:
+            executor = _executor(hass, PlannerStore(hass, "joint"))
+            executor.entry_data.update({CONF_HOUSEHOLD_LOAD: "sensor.load", "ev_power_entity": "sensor.ev"})
+            executor.options["grid_import_limit_kw"] = 11
+            _, context = _command("ev")
+            context.slots[0] = replace(context.slots[0], baseline_load_forecast_kw=1,
+                                       baseline_load_forecast_upper_kw=1.5, projected_ev_load_kw=7,
+                                       projected_hvac_load_kw=2, pv_forecast_kw=0, pv_forecast_lower_kw=0)
+            context.ev_evidence.update(ai_load_at_capture_kw=1, ai_ev_at_capture_kw=0)
+            attrs = {"unit_of_measurement": "W", "sampled_at_utc": context.created_at.isoformat()}
+            hass.states.async_set("sensor.ev", "7000", attrs)
+            hass.states.async_set("sensor.load", "8000", attrs)
+            assert executor._ai_hvac_grid_available(context, context.created_at)
+            hass.states.async_set("sensor.load", "6000", attrs)
+            assert not executor._ai_hvac_grid_available(context, context.created_at)
+            hass.states.async_set("sensor.load", "9000", attrs)
+            assert not executor._ai_hvac_grid_available(context, context.created_at)
+            hass.states.async_set("sensor.load", "8000", attrs)
+            context.ev_evidence.pop("ai_ev_at_capture_kw")
+            assert not executor._ai_hvac_grid_available(context, context.created_at)
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())

@@ -6,8 +6,10 @@ import asyncio
 import json
 import logging
 from copy import deepcopy
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import unquote
 
 import pytest
@@ -2058,6 +2060,970 @@ def test_dispatch_requires_all_snapshot_authorities_to_match(system, incompatibl
             control["off_start_identity"]["entry_id"] = "retired-controller"
         with pytest.raises(adapter_module._HVACStateConfirmationError, match="identity"):
             await s.adapter._async_command(s.hass, "switch", "turn_on", {"entity_id": BED})
+        assert not s.hass.services.calls
+
+    asyncio.run(run())
+
+
+def _running_cooling(s, display):
+    s.selected[0] = "cool"
+    s.hass.states.values["climate.head"].state = "cool"
+    s.publish()
+    s.hass.states.values[BED_CLIMATE].attributes["temperature"] = display
+    s.c.current_hvac_mode = "cool"
+    s.c.climate_inputs["zones"][MAIN]["cooling_equipment_offset_c"] = -2
+    s.data["hvac_zone_mappings"][MAIN]["cooling_equipment_offset_c"] = -2
+    s.desired.update(phase="preconditioning", **desired_fields(s.c, "cool", 21, "preconditioning"))
+    assert s.desired["target_temperature"] == 19
+    assert s.desired["zone_power"] == {MAIN: "on", BED: "on"}
+
+
+@pytest.mark.parametrize("display", [None, 26])
+def test_running_cooling_reopens_requested_paired_zone_after_head_confirmation(system, display):
+    """A closed Bedrooms thermostat is not a cooling rollback baseline."""
+    s = system
+    _running_cooling(s, display)
+    action = _action(s.desired)
+
+    async def run():
+        original = deepcopy(s.modes)
+        await s.adapter.async_prepare_paired_zones(action.desired_state)
+        automations, zones = s.adapter.takeover_snapshot()
+        head = s.adapter.main_takeover_snapshot()
+        saved = HVACOwnershipTransaction({}, NOW).prepare(s.desired, automations, zones, head)
+        assert not s.hass.services.calls
+        result = await s.adapter.async_execute(action)
+        assert result.applied, result.reason
+        assert zones[BED_CLIMATE] == {"target_temperature": 24, "baseline_hvac_mode": "cool"}
+        writes = [(name, payload["entity_id"]) for _, name, payload in s.hass.services.calls]
+        assert writes[0] == ("set_temperature", "climate.head")
+        assert writes.index(("turn_on", BED)) < writes.index(("set_temperature", BED_CLIMATE))
+        assert s.modes["cool"] == {"head": 19, "zones": {MAIN_CLIMATE: 19, BED_CLIMATE: 21}}
+        baseline = json.loads(json.dumps(saved, default=str))["hvac_control"]
+        released = await DaikinHVACAdapter(s.hass, s.data).async_restore(
+            {}, baseline["zone_states"], baseline["main_state"],
+        )
+        assert released.applied, released.reason
+        assert s.modes == original
+        assert s.hass.states.get(BED).state == "off" and s.hass.states.get(MAIN).state == "on"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["ai", "deterministic", "measured_ai"])
+@pytest.mark.parametrize("feedback", ["delayed", "bounds", "missing", "superseded", "changed_during_read", "drift"])
+def test_running_zone_dispatch_waits_for_each_readback(system, source, feedback, monkeypatch):
+    from ai_schedule_test_helpers import powercalc_afternoon
+    from test_constraints import _plan
+    from test_executor import FakeStore, _arm_store
+
+    from custom_components.ha_energy_planner.ai_projection import project
+    from custom_components.ha_energy_planner.ai_schedule import Schedule
+    from custom_components.ha_energy_planner.executor import Executor
+    from custom_components.ha_energy_planner.planner import DryRunPlanner
+
+    s = system
+    _running_cooling(s, None)
+    context, options = powercalc_afternoon(NOW)
+    options.update(decision_source="ai" if source == "measured_ai" else source,
+                   hvac_precondition_configured_zones_only=True, battery_usable_capacity_kwh=10)
+    context.climate_inputs = s.c.climate_inputs
+    context.climate_zone_entities = s.c.climate_zone_entities
+    context.occupied_temperature_low_c = 21
+    context.occupied_temperature_high_c = 24
+    context.current_hvac_temperature_c = 25
+    store = FakeStore()
+    executor = Executor(store, hass=s.hass, entry_data=s.data, options=options)
+    _arm_store(store, executor)
+    planner = DryRunPlanner(options)
+    if source == "measured_ai":
+        from custom_components.ha_energy_planner import climate_optimizer
+        from custom_components.ha_energy_planner.ai_schedule import Intent
+        from custom_components.ha_energy_planner.climate_models import ClimateTrajectory
+
+        context.current_enphase_profile = context.enphase_full_backup_profile = "backup"
+        context.climate_inputs.update(power_source_type="measured", load_excludes_hvac=True)
+        context.climate_engine["model"] = {"validation": {"cool": {"blockers": [], "energy_error": 0}}}
+
+        def trajectory(ctx, *args, fixed_windows=None, **kwargs):
+            temperatures = (22.0,) * len(ctx.slots)
+            powers = (1.0 if fixed_windows else 3.0,) * len(ctx.slots)
+            return ClimateTrajectory(temperatures, powers, zones={MAIN: temperatures, BED: temperatures})
+
+        monkeypatch.setattr(climate_optimizer, "simulate", trajectory)
+        request = Intent("cool", "climate", NOW, NOW + timedelta(minutes=30), 21, None)
+        plan, context = project(planner, context, Schedule((request,), "comfort"), status="ai_accepted")
+        assert plan.actions[0].expected_cost_delta > 0
+    elif source == "ai":
+        plan, context = project(planner, context, Schedule((), "no_opportunity"), status="ai_accepted")
+    else:
+        plan = _plan(NOW, planner.hvac_policy.tariff_preparation(context))
+    assert plan.actions[0].desired_state["target_temperature"] == 19
+    original = s.hass.services.async_call
+    events = []
+    if feedback == "drift":
+        read = adapter_module.read_memory
+
+        async def drift(*args, **kwargs):
+            if events == ["climate.head", "head_ready"]:
+                s.modes["cool"]["head"] = 20
+                s.publish()
+            return await read(*args, **kwargs)
+
+        monkeypatch.setattr(adapter_module, "read_memory", drift)
+    if feedback == "changed_during_read":
+        read = adapter_module.read_memory
+        flush = store.async_flush
+
+        async def interrupt(*args, **kwargs):
+            memory = await read(*args, **kwargs)
+            s.hass.states.get(MAIN_CLIMATE).state = "off"
+            s.hass.states.get(MAIN_CLIMATE).attributes["temperature"] = 27
+            return memory
+
+        async def verify_flush():
+            assert "hvac_control" not in store.data["ownership"]
+            await flush()
+
+        store.async_flush = verify_flush
+        monkeypatch.setattr(adapter_module, "read_memory", interrupt)
+
+    async def call(domain, name, payload, **kwargs):
+        entity = payload["entity_id"]
+        state = deepcopy(s.hass.states.get(entity))
+        if not events:
+            assert store.flush_count > 0
+            assert store.data["ownership"]["hvac_control"]["zone_states"][BED_CLIMATE]["target_temperature"] == 24
+        events.append(entity)
+        await original(domain, name, payload, **kwargs)
+        loop = asyncio.get_running_loop()
+        if entity == "climate.head" and payload.get("temperature") == 19:
+            updated = deepcopy(s.hass.states.get(entity))
+            s.hass.states.values[entity] = state
+
+            def settle_head():
+                events.append("head_ready")
+                s.hass.states.values[entity] = updated
+                if feedback == "superseded":
+                    s.hass.states.values["sensor.bed"].state = "20"
+
+            loop.call_soon(settle_head)
+        if entity == BED and name == "turn_on":
+            updated = deepcopy(s.hass.states.get(BED_CLIMATE))
+            s.hass.states.values[BED_CLIMATE].state = "off"
+
+            def settle_zone():
+                events.append("zone_ready")
+                s.hass.states.values[BED_CLIMATE] = updated
+
+            if feedback in {"delayed", "bounds"}:
+                loop.call_soon(settle_zone)
+
+        if feedback == "bounds" and entity == MAIN_CLIMATE and payload.get("temperature") == 19:
+            attrs = s.hass.states.get(BED_CLIMATE).attributes
+            attrs.update(min_temp=22, max_temp=26)
+
+            def settle_bounds():
+                events.append("bounds_ready")
+                attrs.update(min_temp=17, max_temp=21)
+
+            loop.call_soon(settle_bounds)
+
+    s.hass.services.async_call = call
+
+    async def run():
+        await executor.async_evaluate(plan, context, plan_is_current=lambda: True)
+        if feedback == "changed_during_read":
+            assert not events and "hvac_control" not in store.data["ownership"]
+            assert store.data["outcomes"][-1].reason == "climate_zone_baseline_mode_mismatch"
+            return
+        assert events[:2] == ["climate.head", "head_ready"], (events, store.data["outcomes"])
+        if feedback == "drift":
+            assert BED not in events and s.modes["cool"]["head"] == 20, events
+            return
+        if feedback in {"delayed", "bounds"}:
+            expected = ["climate.head", "head_ready", BED, "zone_ready", MAIN_CLIMATE]
+            if feedback == "bounds":
+                expected.append("bounds_ready")
+            assert events == [*expected, BED_CLIMATE]
+            assert s.modes["cool"] == {"head": 19, "zones": {MAIN_CLIMATE: 19, BED_CLIMATE: 21}}
+            await executor.async_release_hvac_control("test")
+        else:
+            assert BED_CLIMATE not in events and MAIN_CLIMATE not in events, events
+            assert feedback != "superseded" or BED not in events
+        assert s.modes["cool"]["head"] == 23
+        assert s.hass.states.get(BED).state == "off"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("issue", ["intent", "missing", "replacement", "renamed", "remapped", "lost", "mode"])
+def test_running_zone_requires_verified_memory(system, issue):
+    s = system
+    _running_cooling(s, 26)
+
+    async def run():
+        if issue == "intent":
+            s.desired["zone_power"] = {MAIN: "on", BED: "off"}
+        if issue == "missing":
+            s.entry.runtime_data.last_update_success = False
+        await s.adapter.async_prepare_paired_zones(s.desired)
+        if issue in {"intent", "missing"}:
+            assert not s.adapter._opening_targets
+            if issue == "missing":
+                assert BED_CLIMATE not in s.adapter.takeover_snapshot()[1]
+                assert not (await s.adapter.async_execute(_action(s.desired))).applied
+        elif issue == "mode":
+            s.adapter._zone_desired = s.desired
+            with pytest.raises(adapter_module._HVACStateConfirmationError, match="bounds"):
+                s.adapter._assert_memory_target("set_temperature", {"entity_id": BED_CLIMATE, "temperature": 21})
+        else:
+            zones = s.adapter.takeover_snapshot()[1]
+            head = s.adapter.main_takeover_snapshot()
+            if issue == "replacement":
+                head["running_zone_source"]["entry_id"] = "retired"
+            elif issue == "renamed":
+                head["running_zone_source"]["head"] = "climate.retired"
+            elif issue == "remapped":
+                # A reused old switch ID must never be addressed by recovery.
+                old = "switch.retired"
+                for key in ("bindings", "pairs"):
+                    pairs = head["running_zone_source"][key]
+                    pairs[old] = pairs.pop(BED)
+                zones[old] = zones.pop(BED)
+                s.hass.states.values[old] = "on"
+            else:
+                s.values.control.pop("dt2")
+            assert not (await DaikinHVACAdapter(s.hass, s.data).async_restore({}, zones, head)).applied
+        assert not s.hass.services.calls
+
+    asyncio.run(run())
+
+
+async def _paired_snapshots(s):
+    await s.adapter.async_prepare_paired_zones(s.desired)
+    return s.adapter.takeover_snapshot()[1], s.adapter.main_takeover_snapshot()
+
+
+@pytest.mark.parametrize("resume", [False, True, "manual", "missing", "restart", "guard"])
+def test_running_zone_transfer_confirms_airflow_before_lowering_head(system, monkeypatch, resume):
+    s = system
+    _running_cooling(s, None)
+    s.hass.states.values[MAIN], s.hass.states.values[BED] = "off", "on"
+    s.publish()
+    s.hass.states.values["sensor.bed"].state = "20"
+    s.c.climate_inputs["zones"][BED]["temperature"] = 20
+    s.desired.update(desired_fields(s.c, "cool", 21, "preconditioning"))
+    assert s.desired["zone_power"] == {MAIN: "on", BED: "off"}
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        tx = HVACOwnershipTransaction({}, NOW)
+        prepared = tx.prepare(s.desired, {}, zones, head)
+        assert prepared["hvac_control"]["paused_targets"][BED_CLIMATE] == 24
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert result.applied, result.reason
+        assert [(name, payload["entity_id"]) for _, name, payload in s.hass.services.calls] == [
+            ("turn_on", MAIN), ("turn_off", BED),
+            ("set_temperature", "climate.head"), ("set_temperature", MAIN_CLIMATE),
+        ]
+        if resume in {"restart", "guard"}:
+            from test_executor import FakeStore
+
+            from custom_components.ha_energy_planner.executor import Executor
+            from custom_components.ha_energy_planner.hvac_control import copy_pending_confirmation
+
+            store = FakeStore()
+            store.data["ownership"] = tx.complete(
+                result, prepared, s.desired, main_state_superseded=False,
+                superseded_zone_entity_ids=set(), confirmed_at=NOW,
+            )
+            executor = Executor(store, hass=s.hass, entry_data=s.data, options={})
+            s.modes["cool"]["zones"][BED_CLIMATE] = 21
+            s.publish()
+            restore = DaikinHVACAdapter(s.hass, s.data)
+            restore.set_zone_control_context({}, store.data["ownership"]["hvac_control"])
+            original = s.hass.services.async_call
+
+            async def interrupt(domain, name, payload, **kwargs):
+                await original(domain, name, payload, **kwargs)
+                if resume == "restart" and payload["entity_id"] == "climate.head":
+                    raise asyncio.CancelledError
+
+            async def save(record):
+                await executor._async_persist_hvac_confirmation(record, restoration=True)
+                if resume == "guard" and record and record["entity_id"] == BED:
+                    s.modes["cool"]["zones"][BED_CLIMATE] = 22
+                    s.publish()
+                    s.hass.states.get(BED_CLIMATE).attributes["temperature"] = None
+
+            s.hass.services.async_call = interrupt
+            restore.set_confirmation_persistence_callback(save)
+            s.hass.services.calls.clear()
+            if resume == "guard":
+                failed = await restore.async_restore({}, zones, head)
+                assert not failed.applied and BED_CLIMATE not in failed.saved_zone_states
+                assert all(payload["entity_id"] != BED for _, _, payload in s.hass.services.calls)
+                assert s.modes["cool"]["zones"][BED_CLIMATE] == 22
+                return
+            with pytest.raises(asyncio.CancelledError):
+                await restore.async_restore({}, zones, head)
+            assert s.modes["cool"]["head"] == 23 and store.flush_count > 0
+            recovered = deepcopy(prepared["hvac_control"])
+            copy_pending_confirmation(recovered, store.data["ownership"]["hvac_control"])
+            assert recovered["restore_closed_targets"][BED_CLIMATE] == 21
+            s.hass.services.async_call = original
+            restart = DaikinHVACAdapter(s.hass, s.data)
+            restart.set_zone_control_context({}, recovered)
+            assert (await restart.async_restore({}, zones, head)).applied
+            assert s.hass.states.get(BED).state == "on" and s.modes["cool"]["zones"][BED_CLIMATE] == 24
+            return
+        if resume in {"manual", "missing"}:
+            restore = DaikinHVACAdapter(s.hass, s.data)
+            restore.set_zone_control_context({}, prepared["hvac_control"])
+            s.hass.services.calls.clear()
+            if resume == "manual":
+                s.modes["cool"]["zones"][BED_CLIMATE] = 20
+                s.publish()
+                s.hass.states.get(BED_CLIMATE).attributes["temperature"] = None
+            else:
+                restore._async_running_readback = AsyncMock(return_value=None)
+            assert not (await restore.async_restore({}, zones, head)).applied
+            assert not s.hass.services.calls
+            return
+        if resume:
+            control = tx.complete(result, prepared, s.desired, main_state_superseded=False,
+                                  superseded_zone_entity_ids=set(), confirmed_at=NOW)["hvac_control"]
+            assert control["paused_targets"][BED_CLIMATE] == 24
+            assert s.modes["cool"]["head"] == 19
+            s.c.hvac_control = control
+            s.c.created_at = NOW + timedelta(minutes=5)
+            monkeypatch.setattr(adapter_module.dt_util, "utcnow", lambda: s.c.created_at)
+            s.desired.update(desired_fields(s.c, "cool", 21, "preconditioning"))
+            refresh = DaikinHVACAdapter(s.hass, s.data)
+            refresh.set_zone_control_context({}, control)
+            assert await refresh.async_prepare_paired_zones(s.desired) is None
+            before = list(s.hass.services.calls)
+            unchanged = await refresh.async_execute(_action(s.desired))
+            assert unchanged.applied or unchanged.reason == "already_in_desired_hvac_state"
+            assert s.hass.services.calls == before
+            s.c.created_at = NOW + timedelta(minutes=11)
+            monkeypatch.setattr(adapter_module.dt_util, "utcnow", lambda: s.c.created_at)
+            s.hass.states.values["sensor.bed"].state = "25"
+            s.c.climate_inputs["zones"][BED]["temperature"] = 25
+            s.desired.update(desired_fields(s.c, "cool", 21, "preconditioning"))
+            s.adapter = DaikinHVACAdapter(s.hass, s.data)
+            s.adapter.set_zone_control_context({}, control)
+            await _paired_snapshots(s)
+            resumed = await s.adapter.async_execute(_action(s.desired))
+            assert resumed.applied, resumed.reason
+            assert s.hass.states.get(BED).state == "on"
+            resumed_tx = HVACOwnershipTransaction({"hvac_control": control}, s.c.created_at)
+            confirmed = resumed_tx.complete(resumed, {"hvac_control": control}, s.desired,
+                                            main_state_superseded=False, superseded_zone_entity_ids=set())
+            assert "paused_targets" not in confirmed["hvac_control"]
+        assert (await DaikinHVACAdapter(s.hass, s.data).async_restore({}, zones, head)).applied
+        assert s.hass.states.get(BED).state == "on" and s.hass.states.get(MAIN).state == "off"
+
+    asyncio.run(run())
+
+
+def test_running_zone_rejects_power_change_before_first_write(system):
+    s = system
+    _running_cooling(s, None)
+
+    async def run():
+        await s.adapter.async_prepare_paired_zones(s.desired)
+        s.hass.states.values[BED] = "on"
+        s.publish()
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert not result.applied and result.reason == "zone_intent_superseded"
+        assert not s.hass.services.calls
+
+    asyncio.run(run())
+
+
+def _idle_bedroom(s, idle_target):
+    s.modes["cool"]["zones"][BED_CLIMATE] = idle_target
+    _running_cooling(s, 26)
+    s.hass.states.values["sensor.bed"].state = "20"
+    s.c.climate_inputs["zones"][BED]["temperature"] = 20
+    s.desired.update(desired_fields(s.c, "cool", 21, "preconditioning"))
+    assert s.desired["zone_power"][BED] == "off"
+
+
+@pytest.mark.parametrize("idle_target", [21, 24])
+def test_running_zone_does_not_cycle_idle_room(system, idle_target):
+    s = system
+    _idle_bedroom(s, idle_target)
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        assert BED_CLIMATE not in zones
+        result = await s.adapter.async_execute(_action(s.desired))
+        if idle_target == 24:
+            assert not result.applied and not s.hass.services.calls
+            return
+        assert result.applied, result.reason
+        s.modes["cool"]["zones"][BED_CLIMATE] = 18
+        s.publish()
+        assert not (await DaikinHVACAdapter(s.hass, s.data).async_restore({}, zones, head)).applied
+        assert s.modes["cool"]["head"] == 19
+        s.modes["cool"]["zones"][BED_CLIMATE] = 21
+        s.publish()
+        assert (await DaikinHVACAdapter(s.hass, s.data).async_restore({}, zones, head)).applied
+        assert all(payload["entity_id"] not in {BED, BED_CLIMATE} for _, _, payload in s.hass.services.calls)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("issue", ["manual_zone", "manual_head", "replacement", "stale_display"])
+def test_running_zone_recovery_preserves_manual_changes_and_controller_identity(system, issue):
+    s = system
+    _running_cooling(s, 26)
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        assert s.adapter._head_before_zone_power(
+            {MAIN: "on", BED: "off", "switch.study": "off"}, {MAIN: "on", BED: "on", "switch.study": "off"},
+        )
+        transaction = HVACOwnershipTransaction({}, NOW)
+        saved = transaction.prepare(s.desired, {}, zones, head)
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert result.applied
+        s.hass.services.calls.clear()
+        restore = DaikinHVACAdapter(s.hass, s.data)
+        if issue == "manual_zone":
+            s.modes["cool"]["zones"][BED_CLIMATE] = 20
+            s.publish()
+            zones.pop(BED)
+            zones.pop(BED_CLIMATE)
+        elif issue == "manual_head":
+            result.applied = result.rollback_succeeded = False
+            pending = transaction.complete(
+                result, saved, s.desired, main_state_superseded=True, superseded_zone_entity_ids=set(),
+            )["hvac_control"]
+            assert pending["running_zone_source"] == head["running_zone_source"]
+            assert "main_state" not in pending
+            restore.set_zone_control_context({}, pending)
+            head = {}
+            s.entry.runtime_data.device.mac = "replacement"
+        elif issue == "replacement":
+            original = s.hass.services.async_call
+
+            async def replace_after_head(domain, name, payload, **kwargs):
+                await original(domain, name, payload, **kwargs)
+                s.entry.runtime_data.device.mac = "replacement"
+
+            s.hass.services.async_call = replace_after_head
+        else:
+            s.modes["cool"]["head"] = 23
+            s.modes["cool"]["zones"][MAIN_CLIMATE] = 24
+            s.hass.states.values[BED] = "off"
+            s.publish()
+            s.hass.states.values[BED_CLIMATE].attributes["temperature"] = 24
+            restore.set_zone_control_context({}, transaction.complete(
+                result, saved, s.desired, main_state_superseded=False, superseded_zone_entity_ids=set(),
+            )["hvac_control"])
+        released = await restore.async_restore({}, zones, head)
+        writes = [payload["entity_id"] for _, _, payload in s.hass.services.calls]
+        if issue == "stale_display":
+            assert released.applied and s.modes["cool"]["zones"][BED_CLIMATE] == 24
+            assert s.hass.states.get(BED).state == "off"
+        else:
+            assert not released.applied
+            assert writes == (["climate.head"] if issue == "replacement" else [])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("manual", [False, True, "low", "during", "lost"])
+def test_running_zone_cancel_between_head_and_damper_recovers_after_restart(system, manual):
+    s = system
+    _running_cooling(s, 26)
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        saved = HVACOwnershipTransaction({}, NOW).prepare(s.desired, {}, zones, head)
+        control = json.loads(json.dumps(saved, default=str))["hvac_control"]
+
+        async def interrupt(states):
+            assert s.hass.states.get("climate.head").attributes["temperature"] == 19
+            raise asyncio.CancelledError
+
+        s.adapter._async_enable_zones = interrupt
+        with pytest.raises(asyncio.CancelledError):
+            await s.adapter.async_execute(_action(s.desired))
+        assert s.modes["cool"]["head"] == 23
+        restore = DaikinHVACAdapter(s.hass, s.data)
+        # A partial recovery can retain the controller binding only at the control level.
+        if manual in {"low", "during", "lost"}:
+            s.modes["cool"]["head"] = 19
+            s.modes["cool"]["zones"][BED_CLIMATE] = 20 if manual == "low" else 21
+            s.publish()
+            original = s.hass.services.async_call
+
+            async def clamp(domain, name, payload, **kwargs):
+                await original(domain, name, payload, **kwargs)
+                if payload["entity_id"] == "climate.head":
+                    s.modes["cool"]["zones"][BED_CLIMATE] = 22 if manual == "during" else 21
+                    s.publish()
+                    if manual == "lost":
+                        s.entry.runtime_data.last_update_success = False
+
+            s.hass.services.async_call = clamp
+        elif manual:
+            s.modes["cool"]["zones"][BED_CLIMATE] = 22
+            s.publish()
+        s.hass.states.get(BED_CLIMATE).attributes["temperature"] = None
+        s.hass.services.calls.clear()
+        control["main_state"].pop("running_zone_source")
+        restore.set_zone_control_context({}, control)
+        result = await restore.async_restore({}, control["zone_states"], control["main_state"])
+        assert result.applied == (not manual)
+        assert all(payload["entity_id"] not in {BED, BED_CLIMATE} for _, _, payload in s.hass.services.calls)
+        if manual == "low":
+            assert not s.hass.services.calls and s.modes["cool"]["zones"][BED_CLIMATE] == 20
+        else:
+            assert s.modes["cool"]["zones"][BED_CLIMATE] == (21 if manual == "lost" else 22 if manual else 24)
+
+    asyncio.run(run())
+
+
+def test_proposal_is_not_evidence_of_dispatch_after_restart(system):
+    s = system
+    _running_cooling(s, None)
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        control = HVACOwnershipTransaction({}, NOW).prepare(s.desired, {}, zones, head)["hvac_control"]
+        s.modes["cool"]["zones"][BED_CLIMATE] = 21
+        s.publish()
+        restore = DaikinHVACAdapter(s.hass, s.data)
+        restore.set_zone_control_context({}, control)
+        assert not (await restore.async_restore({}, zones, head)).applied
+        assert not s.hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_running_zone_rechecks_step_after_persistence(system):
+    s = system
+    _running_cooling(s, 26)
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        assert (await s.adapter.async_execute(_action(s.desired))).applied
+        restore = DaikinHVACAdapter(s.hass, s.data)
+
+        async def change_step(record):
+            if record and record["entity_id"] == BED_CLIMATE:
+                s.hass.states.get(BED_CLIMATE).attributes["target_temp_step"] = 2
+
+        restore.set_confirmation_persistence_callback(change_step)
+        s.hass.services.calls.clear()
+        result = await restore.async_restore({}, zones, head)
+        assert not result.applied and BED_CLIMATE in result.saved_zone_states
+        assert all(payload["entity_id"] != BED_CLIMATE for _, _, payload in s.hass.services.calls)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("switch, thermostat", [("off", "cool"), ("on", "off")])
+def test_running_zone_rejects_inconsistent_switch_and_thermostat(system, switch, thermostat):
+    s = system
+    _running_cooling(s, 24)
+    s.hass.states.values[BED] = switch
+    s.hass.states.values[BED_CLIMATE].state = thermostat
+
+    async def run():
+        await s.adapter.async_prepare_paired_zones(s.desired)
+        assert BED_CLIMATE not in s.adapter.takeover_snapshot()[1]
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert not result.applied and not s.hass.services.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["paused", "flag", "expired"])
+def test_running_zone_guard_must_survive_native_read(system, monkeypatch, change):
+    s = system
+    _idle_bedroom(s, 21)
+    s.data.update(climate_change_from_scheduler_entity="input_boolean.guard",
+                  climate_scheduler_guard_timer_entity="timer.guard")
+    s.hass.states.values["input_boolean.guard"] = "on"
+    s.hass.states.values["timer.guard"] = FakeState("active", {"finishes_at": (NOW + timedelta(minutes=5)).isoformat()})
+
+    async def run():
+        await _paired_snapshots(s)
+        read = adapter_module.read_memory
+
+        async def interrupted(*args, **kwargs):
+            result = await read(*args, **kwargs)
+            if change == "paused":
+                s.hass.states.values["timer.guard"].state = "paused"
+            elif change == "flag":
+                s.hass.states.values["input_boolean.guard"] = "off"
+            else:
+                monkeypatch.setattr(adapter_module.dt_util, "utcnow", lambda: NOW + timedelta(seconds=1))
+            return result
+
+        monkeypatch.setattr(adapter_module, "read_memory", interrupted)
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert not result.applied and not s.hass.services.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["none", "manual", "superseded", "release_override", "pause_again"])
+def test_running_zone_rejoins_after_dwell_using_original_memory(system, monkeypatch, change):
+    s = system
+    baseline = 20 if change == "pause_again" else 21
+    if change == "pause_again":
+        s.modes["cool"]["head"] = 22
+    _idle_bedroom(s, baseline)
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        first = HVACOwnershipTransaction({}, NOW)
+        ownership = first.prepare(s.desired, {}, zones, head)
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert result.applied
+        ownership = first.complete(result, ownership, s.desired, main_state_superseded=False,
+                                   superseded_zone_entity_ids=set(), confirmed_at=NOW)
+        control = s.c.hvac_control = ownership["hvac_control"]
+        assert BED_CLIMATE not in control["zone_states"]
+        s.hass.states.values["sensor.bed"].state = "25"
+        s.c.climate_inputs["zones"][BED]["temperature"] = 25
+        s.c.created_at = NOW + timedelta(minutes=9)
+        assert desired_fields(s.c, "cool", 21, "preconditioning")["zone_power"][BED] == "off"
+        s.c.created_at = NOW + timedelta(minutes=11)
+        monkeypatch.setattr(adapter_module.dt_util, "utcnow", lambda: s.c.created_at)
+        s.desired.update(desired_fields(s.c, "cool", 21, "preconditioning"))
+        assert s.desired["zone_power"][BED] == "on"
+        if change == "manual":
+            s.modes["cool"]["zones"][BED_CLIMATE] = 20
+            s.publish()
+        if change == "superseded":
+            control["zone_states"].pop(BED)
+        s.hass.services.calls.clear()
+        s.adapter = DaikinHVACAdapter(s.hass, s.data)
+        s.adapter.set_zone_control_context({}, control)
+        zones, head = await _paired_snapshots(s)
+        tx = HVACOwnershipTransaction(ownership, s.c.created_at)
+        pending = tx.prepare(s.desired, {}, zones, head)
+        result = await s.adapter.async_execute(_action(s.desired))
+        if change in {"manual", "superseded"}:
+            assert not result.applied and not s.hass.services.calls
+            return
+        assert result.applied, result.reason
+        saved = pending["hvac_control"]
+        assert saved["zone_states"][BED_CLIMATE]["target_temperature"] == baseline
+        assert s.hass.states.get(BED).state == "on"
+        if change == "pause_again":
+            s.c.hvac_control = saved
+            s.hass.states.values["sensor.bed"].state = "20"
+            s.c.climate_inputs["zones"][BED]["temperature"] = 20
+            s.desired.update(desired_fields(s.c, "cool", 21, "preconditioning"))
+            s.adapter = DaikinHVACAdapter(s.hass, s.data)
+            s.adapter.set_zone_control_context({}, saved)
+            zones, head = await _paired_snapshots(s)
+            pause = HVACOwnershipTransaction(pending, s.c.created_at)
+            closing = pause.prepare(s.desired, {}, zones, head)
+            closed = await s.adapter.async_execute(_action(s.desired))
+            assert closed.applied
+            # Feedback failure before rollback must preserve the last observed
+            # active value through recovery, even after discarding the proposal.
+            failed = deepcopy(closed)
+            failed.applied = failed.rollback_succeeded = False
+            retry = pause.complete(failed, closing, s.desired, main_state_superseded=False,
+                                   superseded_zone_entity_ids=set())["hvac_control"]
+            assert retry["paused_targets"][BED_CLIMATE] == 21
+            assert retry["zone_states"][BED_CLIMATE]["target_temperature"] == 20
+            stopped = pause.complete(closed, closing, s.desired, main_state_superseded=False,
+                                     superseded_zone_entity_ids=set(), confirmed_at=s.c.created_at)
+            s.c.hvac_control = stopped["hvac_control"]
+            assert s.hass.states.get(BED).state == "off"
+            s.c.created_at += timedelta(minutes=11)
+            s.hass.states.values["sensor.bed"].state = "25"
+            s.c.climate_inputs["zones"][BED]["temperature"] = 25
+            s.desired.update(desired_fields(s.c, "cool", 21, "preconditioning"))
+            assert s.desired["zone_power"][BED] == "on"
+            s.adapter = DaikinHVACAdapter(s.hass, s.data)
+            s.adapter.set_zone_control_context({}, s.c.hvac_control)
+            zones, head = await _paired_snapshots(s)
+            restart = HVACOwnershipTransaction(stopped, s.c.created_at)
+            reopening = restart.prepare(s.desired, {}, zones, head)
+            saved = reopening["hvac_control"]
+            assert saved["paused_targets"][BED_CLIMATE] == 21
+            assert saved["zone_states"][BED_CLIMATE]["target_temperature"] == 20
+        restore = DaikinHVACAdapter(s.hass, s.data)
+        restore.set_zone_control_context({}, saved)
+        if change == "release_override":
+            manual = set()
+            restore.set_zone_manual_override_check(lambda: manual)
+
+            async def supersede(record):
+                if record and record["entity_id"] == "climate.head":
+                    manual.update({BED, BED_CLIMATE})
+                    s.modes["cool"]["zones"][BED_CLIMATE] = 20
+                    s.publish()
+
+            restore.set_confirmation_persistence_callback(supersede)
+            assert not (await restore.async_restore({}, saved["zone_states"], saved["main_state"])).applied
+            assert s.modes["cool"]["head"] == 19 and s.modes["cool"]["zones"][BED_CLIMATE] == 20
+            return
+        assert (await restore.async_restore({}, saved["zone_states"], saved["main_state"])).applied
+        assert s.hass.states.get(BED).state == "off" and s.modes["cool"]["head"] == baseline + 2
+        assert s.modes["cool"]["zones"][BED_CLIMATE] == baseline
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("first_write", ["head", "damper"])
+def test_running_zone_hidden_change_while_persisting_prevents_dispatch(system, first_write):
+    s = system
+    if first_write == "damper":
+        s.modes["cool"].update(head=19, zones={MAIN_CLIMATE: 19, BED_CLIMATE: 21})
+    _running_cooling(s, None)
+
+    async def run():
+        await _paired_snapshots(s)
+        altered = 20 if first_write == "damper" else 22
+
+        async def alter(record):
+            if record:
+                s.modes["cool"]["zones"][BED_CLIMATE] = altered
+                s.publish()
+                s.hass.states.get(BED_CLIMATE).attributes["temperature"] = None
+
+        s.adapter.set_confirmation_persistence_callback(alter)
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert not result.applied and not s.hass.services.calls
+        assert result.rollback_succeeded and not result.saved_zone_states
+        assert s.modes["cool"]["zones"][BED_CLIMATE] == altered
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["none", "manual", "replacement", "legacy", "missing_pause"])
+def test_running_zone_reopens_previously_active_room_after_pause(system, monkeypatch, change):
+    s = system
+    _running_cooling(s, None)
+    s.hass.states.values[BED] = "on"
+    s.publish()
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        assert head["running_zone_source"]["running_mode"] == "cool"
+        s.hass.states.values[BED] = "off"
+        s.modes["cool"]["head"] = 22
+        s.publish()
+        s.c.created_at = NOW + timedelta(minutes=11)
+        monkeypatch.setattr(adapter_module.dt_util, "utcnow", lambda: s.c.created_at)
+        pause = deepcopy(s.desired)
+        pause["zone_power"][BED] = "off"
+        pause["zone_intent"]["power"][BED] = "off"
+        pause["zone_intent"]["zones"][BED].update(status="paused", paused_at=NOW.isoformat())
+        s.c.hvac_control = HVACOwnershipTransaction({}, NOW).prepare(pause, {}, zones, head)["hvac_control"]
+        assert s.c.hvac_control["paused_targets"][BED_CLIMATE] == 24
+        if change == "replacement":
+            s.entry.runtime_data.device.mac = "replacement"
+        if change == "legacy":
+            s.c.hvac_control.pop("running_zone_source")
+            s.c.hvac_control["main_state"].pop("running_zone_source")
+        if change == "missing_pause":
+            s.c.hvac_control.pop("paused_targets")
+        if change == "manual":
+            s.modes["cool"]["zones"][BED_CLIMATE] = 21
+            s.publish()
+        s.desired.update(desired_fields(s.c, "cool", 21, "preconditioning"))
+        s.adapter = DaikinHVACAdapter(s.hass, s.data)
+        s.adapter.set_zone_control_context({}, s.c.hvac_control)
+        await _paired_snapshots(s)
+        original = s.hass.services.async_call
+        events = []
+
+        async def delayed(domain, name, payload, **kwargs):
+            events.append(payload["entity_id"])
+            await original(domain, name, payload, **kwargs)
+            if payload["entity_id"] == BED:
+                s.hass.states.get(BED_CLIMATE).state = "off"
+
+                def ready():
+                    events.append("ready")
+                    s.publish()
+
+                asyncio.get_running_loop().call_soon(ready)
+
+        s.hass.services.async_call = delayed
+        result = await s.adapter.async_execute(_action(s.desired))
+        if change != "none":
+            assert not result.applied and not events
+            return
+        assert result.applied, result.reason
+        assert events[:3] == ["climate.head", BED, "ready"]
+        assert events[-1] == BED_CLIMATE
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["manual", "clamped", "unavailable"])
+def test_running_zone_native_read_after_head_before_damper(system, change):
+    s = system
+    _running_cooling(s, None)
+
+    async def run():
+        await _paired_snapshots(s)
+        retired = set()
+
+        async def supersede(main, entities):
+            retired.update(entities)
+
+        async def alter(record):
+            if record and record["entity_id"] == BED and record["service"] == "turn_on":
+                assert s.modes["cool"]["head"] == 19
+                if change == "unavailable":
+                    s.values.control.pop("dt2")
+                else:
+                    s.modes["cool"]["zones"][BED_CLIMATE] = 20 if change == "manual" else 21
+                    s.publish()
+                    s.hass.states.get(BED_CLIMATE).attributes["temperature"] = None
+
+        s.adapter.set_manual_supersession_persistence_callback(supersede)
+        s.adapter.set_confirmation_persistence_callback(alter)
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert result.applied == (change == "clamped"), result.reason
+        if change != "clamped":
+            assert s.hass.states.get(BED).state == "off"
+        if change == "manual":
+            assert retired == {BED, BED_CLIMATE}
+            assert not retired.intersection(result.saved_zone_states)
+            assert s.modes["cool"]["zones"][BED_CLIMATE] == 20
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("timing", ["prepare", "persist"])
+def test_running_zone_rejects_disagreement_with_active_thermostat(system, timing):
+    s = system
+    _running_cooling(s, None)
+
+    async def run():
+        async def change(record):
+            if record:
+                s.values.zones["lztemp_c"] = "23;24"
+
+        if timing == "prepare":
+            await change(True)
+        else:
+            s.adapter.set_confirmation_persistence_callback(change)
+        await _paired_snapshots(s)
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert not result.applied and not s.hass.services.calls
+
+    asyncio.run(run())
+
+
+def test_running_zone_native_retention_fixture(system):
+    s = system
+    _running_cooling(s, None)
+    fixture = json.loads((Path(__file__).parent / "fixtures/hvac/airbase_running_zone_memory.json").read_text())
+
+    async def read(name, prior=None):
+        row = fixture[name]
+        s.hass.states.get("climate.head").attributes["temperature"] = float(row["stemp"])
+        s.values.control.update(stemp=row["stemp"], dt2=row["dt2"])
+        s.values.zones.update(lztemp_c=row["lztemp_c"], zone_onoff=row["zone_onoff"])
+        return await read_memory(s.hass, s.data, "cool", allow_active_verification=True, prior_active_targets=prior)
+
+    async def run():
+        prior = (await read("before"))["modes"]["cool"]["zones"]
+        assert await read("after") is None
+        assert (await read("after", prior))["modes"]["cool"]["zones"] == prior
+        assert await read("changed", prior) is None
+
+    asyncio.run(run())
+
+
+def test_running_zone_restart_restores_active_sibling_before_releasing_paused_room(system):
+    s = system
+    _running_cooling(s, None)
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        assert (await s.adapter.async_execute(_action(s.desired))).applied
+        s.hass.states.values[BED] = "off"
+        s.publish()
+        assert s.modes["cool"]["zones"] == {MAIN_CLIMATE: 19, BED_CLIMATE: 21}
+        restore = DaikinHVACAdapter(s.hass, s.data)
+        restore.set_zone_control_context({}, {"main_state_committed": True, "zone_intent": s.desired["zone_intent"]})
+        result = await restore.async_restore({}, zones, head)
+        assert result.applied, result.reason
+        assert s.modes["cool"] == {"head": 23, "zones": {MAIN_CLIMATE: 24, BED_CLIMATE: 24}}
+        assert s.hass.states.get(BED).state == "off"
+
+    asyncio.run(run())
+
+
+def test_running_zone_all_open_cooling_does_not_need_heating_readback(system):
+    s = system
+    _running_cooling(s, None)
+    s.hass.states.values[BED] = "on"
+    s.publish()
+    s.values.control.pop("dt1")
+    s.values.zones["lztemp_h"] = "missing"
+
+    async def run():
+        zones, head = await _paired_snapshots(s)
+        assert zones[BED_CLIMATE]["target_temperature"] == 24
+        assert (await s.adapter.async_execute(_action(s.desired))).applied
+        assert (await DaikinHVACAdapter(s.hass, s.data).async_restore({}, zones, head)).applied
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("lag", [1, 4])
+def test_running_zone_waits_for_native_head_after_entity_confirmation(system, lag):
+    s = system
+    _running_cooling(s, None)
+    device = s.entry.runtime_data.device
+    original = device.update_status
+    reads = []
+
+    async def update(resources, **kwargs):
+        await original(resources, **kwargs)
+        if s.modes["cool"]["head"] == 19 and s.hass.states.get(BED).state == "off":
+            value = "23" if len(reads) < lag else "19"
+            reads.append(value)
+            s.values.control["stemp"] = value
+
+    async def run():
+        await _paired_snapshots(s)
+        device.update_status = update
+        result = await s.adapter.async_execute(_action(s.desired))
+        assert reads == (["23", "19"] if lag == 1 else ["23"] * 4)
+        assert result.applied == (lag == 1)
+        assert s.hass.states.get(BED).state == ("on" if lag == 1 else "off")
+        assert sum(data["entity_id"] == "climate.head" for _, _, data in s.hass.services.calls) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "unbound"])
+def test_running_zone_failed_controller_is_not_an_unsupported_device(system, failure):
+    s = system
+    _running_cooling(s, None)
+    s.hass.states.values[BED] = "on"
+    s.publish()
+    if failure == "unbound":
+        s.hass.zone_registry_entries[BED].unique_id = "wrong"
+    else:
+        s.entry.runtime_data.last_update_success = False
+
+    async def run():
+        assert await s.adapter.async_prepare_paired_zones(s.desired) == "climate_zone_baseline_mode_mismatch"
+        assert not (await s.adapter.async_execute(_action(s.desired))).applied
         assert not s.hass.services.calls
 
     asyncio.run(run())

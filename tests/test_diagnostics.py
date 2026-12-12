@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -70,6 +71,11 @@ def test_diagnostics_redacts_sensitive_keys() -> None:
             data=plan,
             store=FakeStore(
                 {
+                    "ai_decisions": [{"summary": {"status": "ai_accepted", "response": "raw-ai-text"}}],
+                    "execution_audit": [{"decision_source": "ai", "plan_id": "plan-1", "reason": "ai_action_dwell",
+                                         "attempted_at": "2026-12-12T08:00:00+00:00", "occurrence_count": 2,
+                                         "last_attempted_at": "2026-12-12T08:05:00+00:00",
+                                         "command_sent": False, "pre_state": {"unneeded": 42}}],
                     "discovery": {"longitude": 145.1, "status": "ok"},
                     "forecast_snapshots": [{"plan_id": "plan-1", "built_in_load_forecast": {
                         "fallback_status": "active",
@@ -99,6 +105,7 @@ def test_diagnostics_redacts_sensitive_keys() -> None:
                 }
             ),
             weather_forecast_diagnostics={
+                "last_successful_fetch_at": plan.created_at,
                 "fetch_status": "cached_after_error",
                 "cache_age_seconds": 901,
                 "failure_reason": "HomeAssistantError:unavailable",
@@ -107,6 +114,15 @@ def test_diagnostics_redacts_sensitive_keys() -> None:
     )
 
     diagnostics = asyncio.run(async_get_config_entry_diagnostics(None, entry))
+    json.dumps(diagnostics)
+    assert diagnostics["weather_forecast"]["last_successful_fetch_at"] == plan.created_at.isoformat()
+    assert diagnostics["ai_decisions"][0]["summary"]["status"] == "ai_accepted"
+    assert "raw-ai-text" not in str(diagnostics["ai_decisions"])
+    outcome, = diagnostics["ai_execution"]
+    assert outcome["reason"] == "ai_action_dwell" and outcome["command_sent"] is False
+    assert outcome["occurrence_count"] == 2
+    assert outcome["last_attempted_at"] == "2026-12-12T08:05:00+00:00"
+    assert "pre_state" not in outcome
 
     assert diagnostics["load_forecast"]["fallback_remaining_seconds"] == 420
     assert diagnostics["load_forecast"]["fallback_reason"] == "model_covering_outage"

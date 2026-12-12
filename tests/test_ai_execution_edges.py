@@ -354,6 +354,9 @@ def test_ai_export_requires_one_durable_window_bound_to_confirmed_feedback(reque
         result = await executor.async_execute_export_limit(short_window, now)
         assert result == (OutcomeResult.REJECTED, "ai_action_dwell", False)
         assert not gateway.calls
+        changed = replace(action, desired_state={**action.desired_state, "next_tariff_block": {"watts": 0}})
+        assert (await executor.async_execute_export_limit(changed, now))[1] == "export_tariff_changed"
+        assert not gateway.calls
 
         assert (await executor.async_execute_export_limit(action, now))[2]
         assert active_ends(gateway.store.data["ownership"]) == {"export": old_end}

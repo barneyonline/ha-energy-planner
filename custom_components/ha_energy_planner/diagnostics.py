@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -24,7 +24,13 @@ from .models import to_jsonable
 from .plan_presentation import built_in_load_forecast_attrs, decision_source_attrs, export_limit_status, planning_status
 from .preconditioning import current_status
 from .safety import control_pause_status
-from .storage import audit_records, climate_audit_records
+from .storage import (
+    AI_DECISION_HISTORY_LIMIT,
+    EXECUTION_AUDIT_LIMIT,
+    ai_decision_history,
+    audit_records,
+    climate_audit_records,
+)
 from .thermal_learning import summary as thermal_learning_summary
 from .type_defs import EnergyPlannerConfigEntry
 
@@ -120,12 +126,22 @@ async def async_get_config_entry_diagnostics(
             if isinstance(store_data.get("production"), dict)
             else {}
         ),
+        "ai_decisions": _redact(ai_decision_history(
+            _recent_items(store_data, "ai_decisions", limit=AI_DECISION_HISTORY_LIMIT),
+        )),
+        "ai_execution": _redact([
+            {key: row.get(key) for key in (
+                "attempted_at", "last_attempted_at", "occurrence_count", "plan_id",
+                "asset", "kind", "result", "reason", "command_sent",
+            )}
+            for row in audit_records(store_data)[-EXECUTION_AUDIT_LIMIT:] if row.get("decision_source") == "ai"
+        ]),
         "recent_outcomes": _redact(audit_records(store_data)[-10:]),
         "recent_audit": _redact(audit_records(store_data)[-20:]),
         "recent_dry_run_comparisons": _redact(_recent_items(store_data, "dry_run_comparisons", limit=10)),
         "store": _redact(_store_summary(store_data)),
     }
-    return data
+    return cast(dict[str, Any], to_jsonable(data))
 
 
 def climate_diagnostics(store_data: dict[str, Any], plan: Any, options: dict[str, Any] | None = None) -> dict[str, Any]:

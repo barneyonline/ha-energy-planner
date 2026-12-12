@@ -1872,3 +1872,36 @@ def test_vehicle_refusal_and_issued_attempt_survive_store_reload(monkeypatch):
         "suspension_identity": ["vehicle"], "target_soc": 80, "connected": True, "charging": False,
     })["vehicle_suspended"]
     FakeStore.loaded = None
+
+
+def test_ai_decision_history_records_only_bounded_local_changes(monkeypatch):
+    monkeypatch.setattr(storage_module, "Store", FakeStore)
+    store = PlannerStore(object())
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    plan = EnergyPlan("test", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.DRY_RUN,
+                      "summary", 1.0, None, [], [])
+    plan.decision_audit = {"source": "ai", "ai_status": "ai_accepted",
+                           "ai_rationale": "The model prioritised configured comfort.", "raw": "private"}
+    store.record_plan(plan, calendar_events=None)
+    store.record_plan(plan, calendar_events=None)
+    history = store.data["ai_decisions"]
+    assert len(history) == 1 and history[0]["summary"]["rationale"] == "comfort"
+    assert "private" not in str(history)
+    for i in range(105):
+        plan.decision_audit["ai_status"] = "ai_waiting" if i % 2 else "ai_accepted"
+        store.record_plan(plan, calendar_events=None)
+    assert len(store.data["ai_decisions"]) == 100
+    assert storage_module._normalize_loaded_data(store.data)["ai_decisions"] == store.data["ai_decisions"]
+
+
+def test_ai_history_reload_discards_unexpected_fields_and_oversized_actions():
+    from custom_components.ha_energy_planner.ai_schedule import MAX_ACTIONS
+
+    rows = [None, {"prompt": "private", "summary": {
+        "status": {"raw": "private"}, "rationale": "private", "response": "private",
+        "actions": [{"kind": "set_hvac", "raw": "private", "start": "private"}] * (MAX_ACTIONS + 1),
+    }}]
+    row, = storage_module._normalize_loaded_data({"ai_decisions": rows})["ai_decisions"]
+    assert len(row["summary"]["actions"]) == MAX_ACTIONS
+    assert row["summary"]["status"] == "unknown"
+    assert "private" not in str(row)

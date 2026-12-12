@@ -535,6 +535,9 @@ rules:
         - custom_components/ha_energy_planner/enphase_adapter.py
         - custom_components/ha_energy_planner/strings.json
       tests:
+        - tests/test_ai_execution_edges.py
+        - tests/test_ai_schedule.py
+        - tests/test_daikin_memory.py
         - tests/test_services.py
         - tests/test_switch_button.py
         - tests/test_executor.py
@@ -675,9 +678,10 @@ rules:
         - scripts/docker-ha-smoke.sh
   diagnostics:
     status: done
-    comment: Redacted diagnostics include current load-fallback status, reason, explanation and remaining grace, bounded model state, rolling refresh metrics, trigger/coalescing counters, phase timing, usable optimization horizon, detailed dry-run evidence, and current or pending AI advice. Persistent notifications are queued by stable ID until Home Assistant reaches its running state, with queued alerts cancelled on recovery, and the Explain control publishes bounded pending, accepted, rejected, and failure notifications. Every recorder-facing sensor and binary-sensor payload has a tested UTF-8 byte budget below Recorder's hard limit; compaction avoids full mapping copies and iterates only retained nested entries; calendar event metadata is explicitly byte-bounded, grouped into readable sections, and uses local time for embedded timestamps. Calendar publication and range queries select reconciled records before constructing returned HA event objects; current-plan window expansion remains before filtering, and confirmed history within the 365-day/1,000-record retention ceiling participates in reconciliation. Store conversion and normalization share one container walk, preserving existing container/type representation; AI matching hashes the safe current plan once per getter call. Decision Summary thermal diagnostics share freshness filtering within each read. Synthetic repeated-read, expiry, rollover, feedback, historical query and compaction evidence is documented in docs/entity-publication.md. Recorder filters retain health, recovery, charging and forecast history while keeping repeated diagnostic fields available live. The storage benchmark measures all 27 planner entities in disposable Recorder databases.
+    comment: Diagnostics include bounded AI decisions, execution results and JSON-compatible timestamps. Redacted diagnostics include current load-fallback status, reason, explanation and remaining grace, bounded model state, rolling refresh metrics, trigger/coalescing counters, phase timing, usable optimization horizon, detailed dry-run evidence, and current or pending AI advice. Persistent notifications are queued by stable ID until Home Assistant reaches its running state, with queued alerts cancelled on recovery, and the Explain control publishes bounded pending, accepted, rejected, and failure notifications. Every recorder-facing sensor and binary-sensor payload has a tested UTF-8 byte budget below Recorder's hard limit; compaction avoids full mapping copies and iterates only retained nested entries; calendar event metadata is explicitly byte-bounded, grouped into readable sections, and uses local time for embedded timestamps. Calendar publication and range queries select reconciled records before constructing returned HA event objects; current-plan window expansion remains before filtering, and confirmed history within the 365-day/1,000-record retention ceiling participates in reconciliation. Store conversion and normalization share one container walk, preserving existing container/type representation; AI matching hashes the safe current plan once per getter call. Decision Summary thermal diagnostics share freshness filtering within each read. Synthetic repeated-read, expiry, rollover, feedback, historical query and compaction evidence is documented in docs/entity-publication.md. Recorder filters retain health, recovery, charging and forecast history while keeping repeated diagnostic fields available live. The storage benchmark measures all 27 planner entities in disposable Recorder databases.
     references:
       code:
+        - custom_components/ha_energy_planner/storage.py
         - custom_components/ha_energy_planner/coordinator.py
         - custom_components/ha_energy_planner/diagnostics.py
         - custom_components/ha_energy_planner/entity.py
@@ -686,6 +690,7 @@ rules:
         - custom_components/ha_energy_planner/calendar.py
       tests:
         - tests/test_diagnostics.py
+        - tests/test_storage.py
         - tests/test_coordinator.py
         - tests/test_entity.py
         - tests/test_sensor.py
@@ -696,6 +701,7 @@ rules:
         - scripts/benchmark_recorder_storage.py
         - scripts/docker-ha-smoke.sh
       docs:
+        - docs/ai-decision-mode.md
         - docs/entity-publication.md
   discovery-update-info:
     status: exempt
@@ -1124,3 +1130,4 @@ rules:
 # Mixed-zone preparation, restoration and AI limits: tests/test_control_runtime.py, tests/test_hvac_restoration_baseline.py, tests/test_ai_schedule.py.
 # Shared and synchronized control reject inconsistent mixed zones before saving ownership (tests/test_control_runtime.py).
 # AI refresh overlap and HVAC measurement revalidation: tests/test_ai_schedule.py and tests/test_export_limit.py.
+# Paired running AirBase sequencing and rollback in both scheduling modes are covered by tests/test_daikin_memory.py.

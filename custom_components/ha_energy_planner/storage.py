@@ -14,12 +14,13 @@ from homeassistant.core import HomeAssistant
 from .action_limits import budget_history, reanchor_export_attempts, recent_attempts
 from .calendar_history import confirm_calendar_action, normalize_calendar_history, update_calendar_history
 from .climate_inputs import climate_storage_value, instant
-from .const import STORE_KEY, STORE_VERSION
+from .const import AI_END, STORE_KEY, STORE_VERSION
 from .durable_storage import DurableStore as Store
 from .models import ActionOutcome, EnergyPlan, Override, to_jsonable
 from .preconditioning import outcome_capability_issues, record_acquisition, record_outcome, record_plan
 
 _LIST_FIELDS = {
+    "ai_decisions",
     "ai_recommendations",
     "execution_audit",
     "climate_audit",
@@ -55,8 +56,9 @@ _PENDING_PLAN_PUBLICATION = "_pending_plan_publication"
 _PENDING_EV_RELEASE = "_pending_ev_release"
 _PENDING_EV_RELEASE_RECOVERY = "_pending_ev_release_recovery"
 _EV_RELEASE_FIELDS = ("ownership", "ev_grid_reservation", "command_rate_limits", "ev_telemetry")
-_PUBLICATION_HISTORIES = ("forecast_snapshots", "dry_run_comparisons")
-_EXECUTION_AUDIT_LIMIT = 100
+_PUBLICATION_HISTORIES = ("forecast_snapshots", "dry_run_comparisons", "ai_decisions")
+AI_DECISION_HISTORY_LIMIT = 100
+EXECUTION_AUDIT_LIMIT = 100
 _FORECAST_SNAPSHOT_BUCKET_MINUTES = 30
 _FORECAST_SNAPSHOT_HARD_CAP = 128
 _DRY_RUN_COMPARISON_BUCKET_MINUTES = 30
@@ -128,6 +130,23 @@ class PlannerStore:
             self.data.get("ownership", {}).get("hvac_control"),
         )
         self.data["active_plan"] = serialized
+        audit = plan.decision_audit
+        if audit.get("source") == "ai":
+            # Store only local codes and translated contract choices. Never copy a response.
+            from .ai_schedule import MAX_ACTIONS, RATIONALES
+
+            summary = {
+                "status": audit.get("ai_status"),
+                "rationale": next((k for k, v in RATIONALES.items() if v == audit.get("ai_rationale")), None),
+                "health": str(plan.health), "mode": str(plan.mode),
+                "change": audit.get("ai_change"),
+                "actions": [{"kind": str(action.kind), "start": action.execute_not_before.isoformat(),
+                             "end": action.desired_state.get(AI_END)} for action in plan.actions[:MAX_ACTIONS]],
+            }
+            row = _ai_decision_row(plan.created_at.isoformat(), plan.plan_id, summary)
+            history = self.data.get("ai_decisions", [])
+            if not history or history[-1].get("summary") != row["summary"]:
+                self.data["ai_decisions"] = [*history, row][-AI_DECISION_HISTORY_LIMIT:]
         if calendar_events is not None:
             self.data["calendar_history"] = update_calendar_history(
                 self.data.get("calendar_history"), calendar_events, datetime.now(UTC),
@@ -173,7 +192,7 @@ class PlannerStore:
 
     def record_ev_start_dispatch(self, outcome: ActionOutcome) -> None:
         """Stage the issued start before awaiting confirmation or its follow-up work."""
-        self.data["execution_audit"] = [*audit_records(self.data), _audit_entry(outcome)][-_EXECUTION_AUDIT_LIMIT:]
+        self.data["execution_audit"] = [*audit_records(self.data), _audit_entry(outcome)][-EXECUTION_AUDIT_LIMIT:]
         self._mutation_generation += 1
 
     async def async_add_outcome(self, outcome: ActionOutcome) -> None:
@@ -219,7 +238,7 @@ class PlannerStore:
             audit[-1] = previous
         else:
             audit.append(entry)
-        self.data["execution_audit"] = audit[-_EXECUTION_AUDIT_LIMIT:]
+        self.data["execution_audit"] = audit[-EXECUTION_AUDIT_LIMIT:]
         await self._async_save()
 
     def record_climate_event(self, event: dict[str, Any], *, now: datetime | None = None) -> None:
@@ -641,9 +660,49 @@ class PlannerStore:
                 _LOGGER.exception("Error publishing planner ownership state")
 
 
+def ai_decision_history(rows: list[Any]) -> list[dict[str, Any]]:
+    """Allow only bounded local metadata through storage and diagnostics."""
+    return [
+        _ai_decision_row(row.get("at"), row.get("plan_id"), row["summary"])
+        for row in rows[-AI_DECISION_HISTORY_LIMIT:]
+        if isinstance(row, dict) and isinstance(row.get("summary"), dict)
+    ]
+
+
+def _ai_decision_row(at: Any, plan_id: Any, summary: dict[str, Any]) -> dict[str, Any]:
+    from .ai_schedule import MAX_ACTIONS, RATIONALES
+
+    def code(value: Any) -> str | None:
+        return (value if isinstance(value, str) and len(value) <= 96
+                and value.isascii() and value.isidentifier() else None)
+
+    def stamp(value: Any) -> str | None:
+        return value if isinstance(value, str) and len(value) <= 40 and instant(value) is not None else None
+
+    actions = summary.get("actions")
+    rationale = code(summary.get("rationale"))
+    return {
+        "at": stamp(at),
+        "plan_id": plan_id if isinstance(plan_id, str) and len(plan_id) <= 128 else None,
+        "summary": {
+            "status": code(summary.get("status")) or "unknown",
+            "health": code(summary.get("health")), "mode": code(summary.get("mode")),
+            "change": code(summary.get("change")),
+            "rationale": rationale if rationale in RATIONALES else None,
+            "actions": [
+                {"kind": code(action.get("kind")), "start": stamp(action.get("start")),
+                 "end": stamp(action.get("end"))}
+                for action in (actions[:MAX_ACTIONS] if isinstance(actions, list) else [])
+                if isinstance(action, dict)
+            ],
+        },
+    }
+
+
 def _default_data() -> dict[str, Any]:
     return {
         "active_plan": None,
+        "ai_decisions": [],
         "calendar_history": {},
         "execution_audit": [],
         "climate_audit": [],
@@ -682,7 +741,7 @@ def _normalize_loaded_data(loaded: dict[str, Any]) -> dict[str, Any]:
     data.pop(_PENDING_EV_RELEASE_RECOVERY, None)
     data.pop("haeo_runs", None)
     data.pop("trip_history", None)
-    data["execution_audit"] = [_audit_entry(record) for record in audit_records(loaded)][-_EXECUTION_AUDIT_LIMIT:]
+    data["execution_audit"] = [_audit_entry(record) for record in audit_records(loaded)][-EXECUTION_AUDIT_LIMIT:]
     data["action_attempts"] = recent_attempts(
         loaded["action_attempts"] if isinstance(loaded.get("action_attempts"), list) else audit_records(loaded),
         datetime.now(UTC),
@@ -693,6 +752,7 @@ def _normalize_loaded_data(loaded: dict[str, Any]) -> dict[str, Any]:
     for key in _LIST_FIELDS:
         if not isinstance(data.get(key), list):
             data[key] = []
+    data["ai_decisions"] = ai_decision_history(data["ai_decisions"])
     for key in _DICT_FIELDS:
         if not isinstance(data.get(key), dict):
             data[key] = {}

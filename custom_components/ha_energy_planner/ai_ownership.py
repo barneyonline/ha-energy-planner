@@ -25,7 +25,7 @@ from .const import (
 from .ev_policy import ev_dwell
 from .export_limit_cooldown import MIN_CHANGE_SECONDS
 from .export_limit_cooldown import interval as export_change_interval
-from .export_limit_policy import READBACK_MAX_AGE
+from .export_limit_policy import READBACK_MAX_AGE, allows_uncapped_export, tariff_window
 from .hvac_direction import mode_allowed
 from .models import ActionAsset, ActionKind, DecisionContext, InputHealth, OccupancyState, PlanAction
 from .planner_hvac import HVACPlanningPolicy
@@ -73,11 +73,12 @@ def control_windows(ownership: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def control_signature(action: PlanAction) -> dict[str, Any]:
     """Identify the exact device settings a continuation may keep."""
     desired = action.desired_state
+    if action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT:
+        return dict(tariff_window(desired))
     fields = {
         ActionAsset.EV: ("target_soc_percent", "projected_load_kw_now", "power_limit", "ai_vehicle_session"),
         ActionAsset.DAIKIN: ("hvac_mode", "target_temperature", "controlled_zones", "configured_zones_only"),
         ActionAsset.ENPHASE: ("profile",),
-        ActionAsset.ENPHASE_EXPORT_LIMIT: ("tariff_block",),
     }
     signature = {key: desired.get(key) for key in fields[action.asset]}
     if action.asset == ActionAsset.DAIKIN and isinstance(zones := desired.get("zone_intent"), dict):
@@ -256,6 +257,39 @@ def _still_preparing(context: DecisionContext, options: dict[str, Any], record: 
     )
 
 
+def _export_pair_valid(record: dict[str, Any], context: DecisionContext, options: dict[str, Any]) -> bool:
+    """Retire combined authority if either remaining period no longer permits export."""
+    intent = record.get("intent", {})
+    window = tariff_window(intent if isinstance(intent, dict) else {})
+    first = window["tariff_block"]
+    if not isinstance(first, dict):
+        return False
+    if "next_tariff_block" not in window:
+        deadline = instant(record.get("end"))
+        return bool((end := instant(first.get("end"))) and deadline and end >= deadline)
+    blocks = context.export_limit.get("blocks", [])
+    second = window["next_tariff_block"]
+    if (not isinstance(second, dict)
+            or first.get("end") != second.get("start") or instant(second.get("end")) != instant(record.get("end"))):
+        return False
+    from .ai_schedule import uncapped_block_safe
+
+    for expected in (first, second):
+        start, end = instant(expected.get("start")), instant(expected.get("end"))
+        if start is None or end is None or start >= end:
+            return False
+        if end <= context.created_at:
+            continue
+        if not any(
+            block["start"] == expected["start"] and block["end"] == expected["end"]
+            and allows_uncapped_export(block) for block in blocks
+        ):
+            return False
+        if not uncapped_block_safe(context, options, start, end):
+            return False
+    return True
+
+
 def _unsafe(
     asset: str, context: DecisionContext, options: dict[str, Any],
 ) -> bool:
@@ -315,6 +349,8 @@ async def _async_finish_end(
     if (owned and not manual_ev and deadline is not None and deadline > now
             and (reserved_at is None or reserved_at <= now)
             and (context is None or not _unsafe(asset, context, executor.options))
+            and (context is None or asset != ActionAsset.ENPHASE_EXPORT_LIMIT
+                 or _export_pair_valid(record, context, executor.options))
             and (context is None or "estimated_hvac_kw" not in record
                  or _still_preparing(context, executor.options, record))):
         return

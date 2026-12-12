@@ -9,7 +9,15 @@ from typing import Any
 
 from .ai_climate import climate_available_from, maximum_preparation, preparation_context, recovery_boundary
 from .ai_ownership import control_signature, ev_load_evidence_usable, minimum_window
-from .ai_schedule import RATIONALES, Intent, Schedule, ScheduleError, ev_power_kw
+from .ai_schedule import (
+    RATIONALES,
+    Intent,
+    Schedule,
+    ScheduleError,
+    ev_power_kw,
+    schedule_intervals,
+    uncapped_intervals,
+)
 from .climate_inputs import finite, instant
 from .climate_models import ClimateSetting, ClimateTrajectory
 from .climate_optimizer import baseline_mode, revalidate_fixed_windows, simulate
@@ -30,7 +38,6 @@ from .const import (
     CONF_EV_MAX_IMPORT_PRICE,
     CONF_EV_PRICE_LIMIT_ENABLED,
     CONF_EV_SOC_PER_KWH,
-    CONF_GRID_EXPORT_LIMIT_KW,
     CONF_HVAC_POLICY,
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
     CONF_PLANNER_ENABLED,
@@ -41,7 +48,7 @@ from .constraints import ConstraintValidator
 from .ev import effective_ev_soc_per_kwh
 from .ev_runtime import allocation_deadline
 from .export_limit_cooldown import interval as export_change_interval
-from .export_limit_policy import assumed_export_limit_watts, block_time, export_action
+from .export_limit_policy import adjacent_export_pair, assumed_export_limit_watts, block_time, export_action
 from .hvac_direction import mode_allowed
 from .models import (
     ActionAsset,
@@ -120,29 +127,6 @@ def _split_slots(
         slots.extend(replace(slot, valid_at=start, end_at=stop)
                      for start, stop in zip(points, points[1:], strict=False))
     context.slots = slots
-
-
-def _intervals(
-    context: DecisionContext, intent: Intent, minutes: int,
-) -> list[tuple[DecisionSlot, datetime, datetime]]:
-    covered = max(intent.start, context.created_at)
-    intervals = []
-    for slot in context.slots:
-        start = max(intent.start, context.created_at, slot.valid_at)
-        end = min(intent.end, slot_end(slot, minutes))
-        if start >= end:
-            continue
-        if start != covered or any(
-            value is None for value in (
-                slot.import_price, slot.export_price, slot.pv_forecast_kw, slot.baseline_load_forecast_kw,
-            )
-        ):
-            raise ScheduleError("ai_action_forecast_gap")
-        intervals.append((slot, start, end))
-        covered = end
-    if covered < intent.end:
-        raise ScheduleError("ai_action_forecast_gap")
-    return intervals
 
 
 def _ev_action(
@@ -340,30 +324,43 @@ def _project_existing_climate(
     return expected
 
 
+def _export_watts(intent: Intent) -> int | None:
+    return 0 if intent.setting == "zero" else None
+
+
+def _project_export_blocks(context: DecisionContext, intent: Intent) -> None:
+    """Clip both new and retained tariff evidence to the authorized interval."""
+    watts = _export_watts(intent)
+    for block in context.export_limit.get("blocks", ()):
+        start = max(block_time(block["start"]), intent.start)
+        stop = min(block_time(block["end"]), intent.end)
+        if block["watts"] == watts and start < stop and stop > context.created_at:
+            context.export_limit["scheduled_blocks"].append({
+                **block, "start": start.isoformat(), "end": stop.isoformat(),
+            })
+
+
 def _export_action(
     context: DecisionContext, intent: Intent, end: datetime, minutes: int, options: dict[str, Any],
 ) -> PlanAction:
-    watts = 0 if intent.setting == "zero" else None
-    for block in context.export_limit.get("blocks", ()):
+    watts = _export_watts(intent)
+    blocks = context.export_limit.get("blocks", [])
+    hold = minimum_window(ActionAsset.ENPHASE_EXPORT_LIMIT, options)
+    pair = (watts is None and adjacent_export_pair(blocks, max(context.created_at, intent.start), hold)
+            and intent.end == block_time(blocks[1]["end"]))
+    for block in blocks:
         if (block["watts"] == watts and (block["price"] < 0) == (watts == 0)
                 and block_time(block["start"]) <= intent.start
-                and intent.end <= block_time(block["end"])):
-            if intent.end - max(intent.start, context.created_at) < minimum_window(
-                ActionAsset.ENPHASE_EXPORT_LIMIT, options,
-            ):
+                and (pair or intent.end <= block_time(block["end"]))):
+            if intent.end - max(intent.start, context.created_at) < hold:
                 raise ScheduleError("ai_export_cooldown")
             if watts is None:
                 # Removing the cap must be safe even if no other discretionary
                 # action runs. Load from a proposed EV or HVAC start is no guarantee.
-                for slot, _, _ in _intervals(context, intent, minutes):
-                    assert slot.pv_forecast_kw is not None and slot.baseline_load_forecast_kw is not None
-                    if slot.pv_forecast_kw - slot.baseline_load_forecast_kw > float(options[CONF_GRID_EXPORT_LIMIT_KW]):
-                        raise ScheduleError("grid_export_limit_exceeded")
+                for slot, _, _ in uncapped_intervals(context, intent, minutes, options):
                     slot.confirmed_export_cap_kw = None
-            context.export_limit["scheduled_blocks"].append({
-                **block, "start": intent.start.isoformat(), "end": intent.end.isoformat(),
-            })
-            action = export_action(context.plan_id, block)
+            _project_export_blocks(context, intent)
+            action = export_action(context.plan_id, block, blocks[1] if pair else None)
             return replace(action, execute_not_before=intent.start, execute_not_after=end)
     raise ScheduleError("ai_export_tariff_mismatch")
 
@@ -622,14 +619,7 @@ def _project(
                     and intent.end == owned_end and owned_end > context.created_at):
                 previous_end[intent.target] = owned_end
                 if intent.operation == "export_limit":
-                    watts = 0 if intent.setting == "zero" else None
-                    for block in context.export_limit.get("blocks", ()):
-                        if (block["watts"] == watts and block_time(block["start"]) <= intent.start
-                                and intent.end <= block_time(block["end"])):
-                            context.export_limit["scheduled_blocks"].append({
-                                **block, "start": intent.start.isoformat(), "end": intent.end.isoformat(),
-                            })
-                            break
+                    _project_export_blocks(context, intent)
                 continue
             if end <= context.created_at:
                 if authority.new_response:
@@ -657,7 +647,7 @@ def _project(
             if intent.operation == "export_limit":
                 action = _export_action(context, intent, end, minutes, options)
             else:
-                intervals = _intervals(context, intent, minutes)
+                intervals = schedule_intervals(context, intent, minutes)
                 if intent.end - max(intent.start, context.created_at) < dwell:
                     raise ScheduleError("ai_ev_dwell" if intent.target == "vehicle" else "ai_action_dwell")
                 if intent.operation == "charge_ev":
@@ -690,7 +680,7 @@ def _project(
             desired = local.desired_state
             window = Intent(desired["hvac_mode"], "climate", local.execute_not_before,
                             desired["precondition_end"], desired["target_temperature"], None)
-            for slot, _, _ in _intervals(context, window, minutes):
+            for slot, _, _ in schedule_intervals(context, window, minutes):
                 slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, desired["projected_hvac_load_kw"])
             actions.append(local)
         actions.extend(_bind_action(context, action, row[0], continuing) for action, row in zip(

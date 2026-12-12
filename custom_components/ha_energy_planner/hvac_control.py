@@ -11,8 +11,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from .climate_inputs import instant
+from .climate_inputs import finite, instant
 from .const import HVAC_PENDING_AUTOMATION_OFF
+from .daikin_memory import zone_baseline
 from .hvac_adapter import HVACCommandResult
 
 _HVAC_MAIN_STATE_OWNERSHIP_KEY = "main_state"
@@ -52,6 +53,8 @@ def copy_pending_confirmation(control: dict[str, Any], current: Any) -> None:
     """Keep the latest uncertainty, never an ownership snapshot's stale intent."""
     record = current.get("command_confirmation") if isinstance(current, dict) else None
     control.pop("command_confirmation", None)
+    if isinstance(current, dict) and current.get("restore_closed_targets"):
+        control["restore_closed_targets"] = dict(current["restore_closed_targets"])
     if isinstance(record, dict):
         control["command_confirmation"] = deepcopy(record)
 
@@ -113,6 +116,13 @@ def _zone_intent_pause_times(
     return intent
 
 
+def _save_paused_targets(control: dict[str, Any], paused: dict[str, Any]) -> None:
+    if paused:
+        control["paused_targets"] = paused
+    else:
+        control.pop("paused_targets", None)
+
+
 @dataclass(slots=True)
 class HVACOwnershipTransaction:
     """A baseline snapshot and timestamp for one acquisition attempt."""
@@ -129,13 +139,25 @@ class HVACOwnershipTransaction:
             or self.previous.get("planner_hvac_action_expires_at")
         )
 
-    def _can_add_zone_baseline(self, entity_id: str) -> bool:
-        """Never fill a lifecycle's missing target from planner-exposed feedback."""
+    def _can_add_zone_baseline(self, entity_id: str, state: Any) -> bool:
+        """Allow a later opening only against native memory saved before the takeover."""
         previous_control = self.previous.get("hvac_control", {})
+        source = previous_control.get("running_zone_source", {})
+        if entity_id in source.get("idle", {}):
+            return bool(state == zone_baseline(source["running_mode"], source["idle"][entity_id]))
         return not (
             entity_id.startswith("climate.") and previous_control.get("main_state")
             and entity_id not in previous_control.get("zone_states", {})
         )
+
+    def _merge_zone_baselines(
+        self, control: dict[str, Any], captured: dict[str, Any], superseded: set[str],
+    ) -> None:
+        saved = {key: value for key, value in control.get("zone_states", {}).items() if key not in superseded}
+        for entity, state in captured.items():
+            if entity not in superseded and self._can_add_zone_baseline(entity, state):
+                saved.setdefault(entity, state)
+        control["zone_states"] = saved
 
     def prepare(
         self,
@@ -151,12 +173,17 @@ class HVACOwnershipTransaction:
             provisional_automation_states.setdefault(entity_id, state)
         provisional_ownership_data["climate_automations"] = provisional_automation_states
         provisional_hvac_control = dict(provisional_ownership_data.get("hvac_control", {}))
-        provisional_zone_states = dict(provisional_hvac_control.get("zone_states", {}))
-        for entity_id, state in zone_snapshot.items():
-            if self._can_add_zone_baseline(entity_id):
-                provisional_zone_states.setdefault(entity_id, state)
-        provisional_hvac_control["zone_states"] = provisional_zone_states
+        self._merge_zone_baselines(provisional_hvac_control, zone_snapshot, set())
+        # Keep the last active target separately from the lifecycle rollback
+        # target. An Off display cannot establish the expected value on resume.
+        paused = dict(provisional_hvac_control.get("paused_targets", {}))
+        for switch, zone in desired.get("zone_intent", {}).get("pairs", {}).items():
+            if desired.get("zone_power", {}).get(switch) == "off" and zone_snapshot.get(switch) == "on":
+                paused[zone] = finite(zone_snapshot.get(zone, {}).get("target_temperature"))
+        _save_paused_targets(provisional_hvac_control, paused)
         provisional_hvac_control.pop("main_state_committed", None)
+        if source := main_snapshot.get("running_zone_source"):
+            provisional_hvac_control.setdefault("running_zone_source", deepcopy(source))
         if main_snapshot.get("off_start_memory"):
             provisional_hvac_control.setdefault(
                 "off_start_control_data", deepcopy(main_snapshot["off_start_memory"]["control_data"]))
@@ -223,6 +250,8 @@ class HVACOwnershipTransaction:
                 if saved_states:
                     ownership_data["climate_automations"] = saved_states
                 hvac_control = dict(ownership_data.get("hvac_control", {})) if self.had_ownership else {}
+                if source := current.get("hvac_control", {}).get("running_zone_source"):
+                    hvac_control["running_zone_source"] = deepcopy(source)
                 if current.get("hvac_control", {}).get("off_start_control_data"):
                     hvac_control.setdefault("off_start_control_data", deepcopy(
                         current["hvac_control"]["off_start_control_data"]))
@@ -230,14 +259,13 @@ class HVACOwnershipTransaction:
                         current["hvac_control"]["off_start_identity"]))
                 if main_state_superseded:
                     hvac_control.pop(_HVAC_MAIN_STATE_OWNERSHIP_KEY, None)
-                zone_states = dict(hvac_control.get("zone_states", {})) if self.had_ownership else {}
-                for entity_id in superseded_zone_entity_ids:
-                    zone_states.pop(entity_id, None)
-                for entity_id, state in hvac_result.saved_zone_states.items():
-                    if entity_id in superseded_zone_entity_ids or not self._can_add_zone_baseline(entity_id):
-                        continue
-                    zone_states.setdefault(entity_id, state)
-                hvac_control["zone_states"] = zone_states
+                self._merge_zone_baselines(hvac_control, hvac_result.saved_zone_states, superseded_zone_entity_ids)
+                # A closure can succeed before feedback is lost. Retain the
+                # pre-close observation independently of the original baseline.
+                paused = current.get("hvac_control", {}).get("paused_targets", {})
+                _save_paused_targets(hvac_control, {
+                    zone: value for zone, value in paused.items() if zone in hvac_control["zone_states"]
+                })
                 unresolved_main_state = dict(hvac_result.saved_main_state)
                 if unresolved_main_state and not main_state_superseded:
                     hvac_control.setdefault(
@@ -291,13 +319,7 @@ class HVACOwnershipTransaction:
             if (zone_intent and zone_intent.get("power")
                     != self.previous.get("hvac_control", {}).get("zone_intent", {}).get("power")):
                 hvac_control["zone_transition_at"] = confirmed_at or self.now
-            saved_zones = dict(hvac_control.get("zone_states", {}))
-            for entity_id in superseded_zone_entity_ids:
-                saved_zones.pop(entity_id, None)
-            for entity_id, state in hvac_result.saved_zone_states.items():
-                if entity_id not in superseded_zone_entity_ids and self._can_add_zone_baseline(entity_id):
-                    saved_zones.setdefault(entity_id, state)
-            hvac_control["zone_states"] = saved_zones
+            self._merge_zone_baselines(hvac_control, hvac_result.saved_zone_states, superseded_zone_entity_ids)
             # Successful acquisition still owns the original thermostat baseline.
             # Mark it as lifecycle ownership, distinct from failed recovery.
             if main_state_superseded:
@@ -315,6 +337,13 @@ class HVACOwnershipTransaction:
                 if desired.get(key) is not None:
                     hvac_control[key] = desired[key]
             if zone_intent:
+                # A crash before a requested opening must retain the last
+                # active target. Retire it only after confirmed activation.
+                paused = dict(hvac_control.get("paused_targets", {}))
+                for switch, zone in zone_intent.get("pairs", {}).items():
+                    if zone_intent.get("power", {}).get(switch) == "on":
+                        paused.pop(zone, None)
+                _save_paused_targets(hvac_control, paused)
                 # The durable request starts recovery, but the off dwell starts
                 # at confirmed completion, never before a slow closure settles.
                 hvac_control["zone_intent"] = _zone_intent_pause_times(

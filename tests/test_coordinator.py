@@ -5792,6 +5792,7 @@ def test_update_data_locked_records_dry_run_comparison(
             forecast_training_slots=[],
             forecast_calibration={},
             sampled_household_power_kw=capture_load,
+            sampled_ev_power_with_load=(lambda _: 0.5) if capture_load else None,
             ai_power_snapshot=lambda at: {"solar": 2.5, "grid": -1.5} if capture_load else {},
         ),
     )
@@ -5950,6 +5951,7 @@ def test_update_data_locked_records_dry_run_comparison(
     runtime.reset.assert_called_once_with("ai_provider_unavailable")
     assert context.ai_power_kw == {"solar": 2.5, "grid": -1.5}
     assert context.ev_evidence["ai_load_at_capture_kw"] == 1.0
+    assert context.ev_evidence["ai_ev_at_capture_kw"] == 0.5
     assert context.ev_evidence["ai_grid_limit_kw"] == 10.0
     assert context.ev_evidence["ai_soc_per_kwh"] > 0
 
@@ -5980,6 +5982,9 @@ def test_update_data_locked_records_dry_run_comparison(
         stable.setattr(coordinator_module, "_digest_decision_inputs", lambda _: "same")
         assert asyncio.run(refresh_and_train()).decision_audit["ai_revision"] == 3
         assert projected_as_new[-1] is False
+        runtime.identity = "different"
+        assert asyncio.run(refresh_and_train()).decision_audit["ai_change"] == "inputs_changed"
+        runtime.identity = "same"
         runtime._targets = {**targets, "cool": "climate"}
         assert asyncio.run(refresh_and_train()).decision_audit["ai_revision"] is None
         runtime._targets = dict(targets)
@@ -15491,3 +15496,68 @@ def test_native_action_boundary_forces_refresh_inside_fingerprint_bucket(monkeyp
     }
     owner._schedule_next_boundary_refresh()
     assert owner._planning_boundary_at == change + timedelta(seconds=30)
+
+
+def test_ai_owned_ev_feedback_survives_projection_without_a_second_start() -> None:
+    now = dt_util.utcnow()
+    coordinator = _owned_charging_coordinator(now)
+    plan = coordinator.data
+    plan.actions = []
+    plan.decision_audit = {"source": "ai", "ai_status": "ai_accepted"}
+    coordinator._ai_plan_current = lambda plan: True
+    coordinator.entry.data.update({
+        CONF_EV_CONNECTED: "binary_sensor.connected", CONF_EV_SOC: "sensor.soc",
+        CONF_EV_SMART_CHARGING_TARGET_SOC: "sensor.target",
+    })
+    readings = coordinator.hass.states.values
+    readings.update({"binary_sensor.connected": "on", "sensor.soc": "72", "sensor.target": "80"})
+    live_reserved = 7.0
+    coordinator.executor.ai_grid_capacity = lambda: (live_reserved, 0, 10)
+    context = coordinator._last_decision_context = DecisionContext(
+        created_at=now, plan_id=plan.plan_id, current_battery_soc_percent=60, current_ev_soc_percent=72,
+        ev_target_soc_percent=80, ev_connected=True, ev_charging=True,
+        input_health=InputHealth.HEALTHY, occupancy_state=OccupancyState.OCCUPIED,
+        slots=[DecisionSlot(now, 0.045, -0.01, 4, 1, projected_ev_load_kw=7)],
+        ev_evidence={"ai_reserved_ev_kw": 7},
+    )
+    record = {"start": (now - timedelta(minutes=8)).isoformat(), "end": (now + timedelta(minutes=20)).isoformat(),
+              "intent": {"ai_vehicle_session": None, "projected_load_kw_now": 7, "target_soc_percent": 80}}
+    coordinator.store.data["ownership"].update(
+        ev_smart_charging_command_entity_id="switch.ev", ai_control_ends={"ev": record},
+    )
+    assert asyncio.run(coordinator._async_compensate_ev_auto_start(require_unowned=True)) is None
+    assert not coordinator.executor.ev_auto_start_compensations
+    for entity, changed in (("binary_sensor.connected", "off"), ("sensor.soc", "80"), ("sensor.target", "90")):
+        initial = readings[entity]
+        readings[entity] = changed
+        assert not coordinator._ev_charging_matches_owned_plan(now)
+        readings[entity] = initial
+    context.ev_session_generation = record["intent"]["ai_vehicle_session"] = 3
+    coordinator.entry.data["ev_session_generation"] = 3
+    live_reserved = 0
+    assert not coordinator._ev_charging_matches_owned_plan(now)
+    live_reserved = 7.1
+    coordinator.entry.data["ev_session_generation"] = 4
+    assert not coordinator._ev_charging_matches_owned_plan(now)
+    coordinator.entry.data["ev_session_generation"] = 3
+    context.ev_evidence["ai_reserved_ev_kw"] = 7.1
+    assert not coordinator._ev_charging_matches_owned_plan(now)
+    context.slots[0].projected_ev_load_kw = 7.1
+    assert coordinator._ev_charging_matches_owned_plan(now)
+    assert not coordinator._ev_charging_matches_owned_plan(now + timedelta(minutes=6))
+    coordinator._ai_plan_current = lambda plan: False
+    assert not coordinator._ev_charging_matches_owned_plan(now)
+    coordinator._ai_plan_current = lambda plan: True
+    context.ev_session_generation = 4
+    assert not coordinator._ev_charging_matches_owned_plan(now)
+    coordinator.entry.data["ev_session_generation"] = 4
+    context.current_ev_soc_percent = 73
+    assert coordinator._ev_charging_matches_owned_plan(now)
+    coordinator._ev_unplug_generation = 1
+    assert not coordinator._ev_charging_matches_owned_plan(now)
+    coordinator._ev_reconciled_unplug_generation = 1
+    coordinator._ev_restore_allowed = lambda: False
+    assert not coordinator._ev_charging_matches_owned_plan(now)
+    coordinator._ev_restore_allowed = lambda: True
+    record["end"] = now.isoformat()
+    assert not coordinator._ev_charging_matches_owned_plan(now)

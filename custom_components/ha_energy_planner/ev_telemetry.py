@@ -27,6 +27,13 @@ def reported_at(state: Any) -> datetime | None:
     return stamp if isinstance(stamp, datetime) and stamp.tzinfo is not None else None
 
 
+def synchronized_power(state: Any, gross_at: datetime | None, now: datetime) -> float | None:
+    """Only deduct equipment load sampled with household consumption."""
+    if gross_at is None or reported_at(state) != gross_at:
+        return None
+    return measured(state, now, "power")
+
+
 def current_sample_reported_at(
     state: Any, now: datetime, *, received_at: datetime | None = None,
     signal_clock: EVImplicitSignalClock | None = None,
