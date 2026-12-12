@@ -67,7 +67,7 @@ from .ai_ownership import active_ends as ai_active_ends
 from .ai_projection import permitted_targets
 from .ai_projection import project as project_ai_schedule
 from .ai_runtime import AIPlanningRuntime
-from .ai_schedule import ScheduleError, ev_power_kw, provider_available
+from .ai_schedule import ScheduleError, ev_power_kw, forecast_errors, provider_available, recent_results
 from .availability import AvailabilityIdentity, availability_details
 from .calendar_history import calendar_feedback_recheck_delay
 from .climate_inputs import climate_identity, finite, hvac_feedback_is_assumed, hvac_feedback_is_observed
@@ -3629,6 +3629,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if callable(grid_capacity := getattr(self.executor, "ai_grid_capacity", None)):
                 own, other, limit = grid_capacity()
                 context.ev_evidence.update(ai_reserved_ev_kw=own, ai_other_ev_kw=other, ai_grid_limit_kw=limit)
+            context.ai_results = recent_results(self.store.data.get("execution_audit", []), context.created_at)
+            context.ai_forecast_errors = forecast_errors(forecast_calibration, context.ev_evidence["load_fallback"])
+            context.ai_power_kw = manager.ai_power_snapshot(context.created_at)
             if callable(sampled_load := getattr(manager, "sampled_household_power_kw", None)):
                 context.ev_evidence["ai_load_at_capture_kw"] = sampled_load()
             targets = permitted_targets(context, options) if options[CONF_PLANNER_ENABLED] else {}

@@ -304,6 +304,27 @@ def _rebuild_model(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def solar_holdout_mape_percent(model: Mapping[str, Any]) -> float | None:
+    """Weight out-of-sample errors by valid times across solar forecast leads."""
+    solar = model.get("pv_forecast_kw")
+    buckets = solar.get("buckets") if isinstance(solar, Mapping) else None
+    if not isinstance(buckets, Mapping):
+        return None
+    count = 0
+    total = 0.0
+    for bucket in buckets.values():
+        if not isinstance(bucket, Mapping):
+            continue
+        key = "calibrated_abs_pct_error_sum" if bucket.get("enabled") is True else "raw_abs_pct_error_sum"
+        error = bucket.get(key)
+        samples = bucket.get("holdout_sample_count")
+        if (isinstance(error, (int, float)) and not isinstance(error, bool) and 0 <= error < 1e12
+                and type(samples) is int and 0 < samples <= MAX_STORED_SAMPLES):
+            count += samples
+            total += error
+    return round(100 * total / count, 2) if count else None
+
+
 def _rebuild_bucket(samples: list[dict[str, Any]]) -> dict[str, Any]:
     """Train on earlier timestamps and score this lead bucket on a later holdout."""
     by_valid_at: dict[str, list[dict[str, Any]]] = defaultdict(list)

@@ -557,6 +557,8 @@ def test_energy_flow_filters_sensor_selectors_by_expected_units() -> None:
     assert "kWh" not in baseline_filter["unit_of_measurement"]
     assert {"gCO2/kWh", "kgCO₂/kWh"} <= set(carbon_filter["unit_of_measurement"])
     assert pv_observed_filter["unit_of_measurement"] == ["W", "kW", "MW"]
+    for key in ("grid_net_power_entity", "battery_net_power_entity"):
+        assert schema_fields[key].serialize()["selector"]["entity"]["filter"][0] == pv_observed_filter
     assert battery_filter["unit_of_measurement"] == ["%", "percent", "percentage"]
 
 

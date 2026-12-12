@@ -3266,3 +3266,43 @@ def test_future_pv_issue_time_never_calibrates_negative_lead_time() -> None:
     series, _ = manager._required_series(CONF_PV_FORECAST, ("power", "value"), "power", now, 1, 60)
     assert series == [1.0]
     assert "pv_forecast_kw" not in manager._conservative_forecast_series
+
+
+def test_ai_power_snapshot_is_signed_fresh_and_optional() -> None:
+    now = inputs_module.dt_util.utcnow()
+    hass = FakeHass({
+        "sensor.grid": FakeState("-1400", {"unit_of_measurement": "W"}, now),
+        "sensor.battery": FakeState("2", {"unit_of_measurement": "kW"}, now),
+        "sensor.pv": FakeState("6", {"unit_of_measurement": "kW"}, now),
+        "sensor.load": FakeState("1", {"unit_of_measurement": "kW"}, now - timedelta(minutes=6)),
+    })
+    manager = InputManager(hass, {
+        "grid_net_power_entity": "sensor.grid", "battery_net_power_entity": "sensor.battery",
+        "pv_observed_entity": "sensor.pv", "household_load_entity": "sensor.load",
+    }, DEFAULT_OPTIONS)
+    assert manager.ai_power_snapshot(now) == {
+        "grid": -1.4, "battery": 2, "solar": 6, "household": None, "hvac": None,
+    }
+    assert not any(manager.ai_power_snapshot(now - timedelta(minutes=7)).values())
+    hass.states.values["sensor.pv"].state = "-1"
+    hass.states.values["sensor.grid"].state = "NaN"
+    hass.states.values["sensor.battery"].attributes = {"unit_of_measurement": "kWh"}
+    assert not any(manager.ai_power_snapshot(now).values())
+
+
+def test_ai_power_snapshot_checks_source_clock_before_republication() -> None:
+    fixture = json.loads((Path(__file__).parent / "fixtures/ai_schedule/power_snapshot.json").read_text())
+    now = datetime.fromisoformat(fixture["now"])
+    hass = FakeHass({
+        name: SimpleNamespace(state=record["state"], attributes=record["attributes"],
+                              last_updated=datetime.fromisoformat(record.get("last_updated", fixture["now"])),
+                              last_reported=datetime.fromisoformat(record.get("last_reported", fixture["now"])))
+        for name, record in fixture["states"].items()
+    })
+    manager = InputManager(hass, {
+        "grid_net_power_entity": "sensor.grid", "battery_net_power_entity": "sensor.battery",
+        CONF_PV_OBSERVED: "sensor.pv", CONF_HOUSEHOLD_LOAD: "sensor.home", CONF_DAIKIN_POWER: "sensor.hvac",
+    }, DEFAULT_OPTIONS)
+    assert manager.ai_power_snapshot(now) == fixture["expected"]
+    restored = FakeHass({"sensor.grid": FakeState(**fixture["restored"], last_updated=now)})
+    assert InputManager(restored, manager.entry_data, DEFAULT_OPTIONS).ai_power_snapshot(now)["grid"] is None
