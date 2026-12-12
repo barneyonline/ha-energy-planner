@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -1505,6 +1506,27 @@ def test_observation_ignores_forecast_points_after_its_period():
     assert state["comparisons"][-1]["predicted_hvac_kwh"] == pytest.approx(1 / 12)
 
 
+def test_simulator_reads_nonmatching_history_once(monkeypatch) -> None:
+    from custom_components.ha_energy_planner import climate_learning
+
+    ctx = context()
+    model = simulation_model()
+    outside_window = row(NOW - timedelta(days=7, hours=5))
+    model["normal"].append(outside_window)
+    original_instant = climate_learning.instant
+    outside_reads = []
+
+    def count_reads(value):
+        if value == outside_window["at"]:
+            outside_reads.append(value)
+        return original_instant(value)
+
+    monkeypatch.setattr(climate_learning, "instant", count_reads)
+    actual = simulate(ctx, model, DEFAULT_OPTIONS, mode="heat")
+    assert actual is not None
+    assert len(outside_reads) == 1
+
+
 def test_simulation_cache_is_independent_of_candidate_order(monkeypatch):
     from custom_components.ha_energy_planner import climate_optimizer as module
     from custom_components.ha_energy_planner.climate_models import BaselinePrediction
@@ -1677,6 +1699,40 @@ def test_normal_history_pool_requires_absolute_timestamp():
     from custom_components.ha_energy_planner.climate_learning import normal_history_for_slot
 
     assert normal_history_for_slot([], {"at": "invalid"}, "UTC") == []
+
+
+def test_indexed_normal_history_keeps_scan_order_at_midnight_and_dst():
+    from custom_components.ha_energy_planner.climate_learning import NormalHistoryIndex, normal_history_for_slot
+
+    zone = ZoneInfo("Australia/Melbourne")
+    midnight = datetime(2026, 9, 14, 0, 5, tzinfo=zone)
+    dst_end = datetime(2026, 4, 5, 3, 5, tzinfo=zone)
+    first_fold = row(datetime(2026, 4, 5, 2, 30, tzinfo=zone, fold=0), power_kw=1)
+    second_fold = row(datetime(2026, 4, 5, 2, 30, tzinfo=zone, fold=1), power_kw=2)
+    wrap = row(datetime(2026, 9, 11, 22, 35, tzinfo=zone), mode="off", outdoor=15)
+    age_cutoff = row(midnight - timedelta(days=60))
+    duplicate = {**first_fold, "power_kw": 3}
+    rows = [
+        second_fold,
+        row(datetime(2026, 9, 13, 22, 35, tzinfo=zone)),  # Sunday differs from the Monday query.
+        wrap,
+        row(datetime(2026, 9, 11, 22, 34, tzinfo=zone)),
+        duplicate,
+        row(midnight - timedelta(days=60, seconds=1)),
+        first_fold,
+        row(midnight, provenance="intervention"),
+        age_cutoff,
+        row(midnight - timedelta(days=7), occupied="away"),
+        row(midnight - timedelta(days=7), mode="cool"),
+        row(midnight - timedelta(days=7), outdoor=16),
+        {**row(midnight - timedelta(days=7)), "at": "invalid"},
+    ]
+
+    index = NormalHistoryIndex(rows, zone.key)
+    for sample, expected in ((row(midnight), [wrap, age_cutoff]), (row(dst_end), [second_fold, duplicate, first_fold])):
+        scanned = normal_history_for_slot(rows, sample, zone.key)
+        assert normal_history_for_slot(index, sample, zone.key) == scanned == expected
+    assert normal_history_for_slot(index, {"at": "invalid"}, zone.key) == []
 
 
 def test_candidate_target_uses_learned_normal_target_at_start(monkeypatch):

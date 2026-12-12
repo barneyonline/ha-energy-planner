@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from ai_schedule_test_helpers import mixed_site_snapshot
 
-from custom_components.ha_energy_planner import ai_projection
+from custom_components.ha_energy_planner import ai_projection, climate_optimizer
 from custom_components.ha_energy_planner.ai_ownership import control_signature
 from custom_components.ha_energy_planner.ai_projection import _comfort_outcome, _ev_action, permitted_targets, project
 from custom_components.ha_energy_planner.ai_schedule import Schedule, ScheduleError, decode_schedule
@@ -230,6 +231,51 @@ def test_owned_export_preview_is_kept_only_for_matching_tariff_evidence(site, ma
     assert len(projected.export_limit["scheduled_blocks"]) == int(matching_tariff_still_present)
     if matching_tariff_still_present:
         assert projected.export_limit["scheduled_blocks"][0]["end"] == intent.end.isoformat()
+
+
+@pytest.mark.parametrize("mode, target, outdoor", [("heat", 22, 10), ("cool", 20, 30)])
+@pytest.mark.parametrize("hold", [False, True])
+def test_existing_climate_shares_lookup_cache_without_changing_trajectories_or_load(
+    site, monkeypatch, mode, target, outdoor, hold,
+) -> None:
+    context, options, _, _ = site
+    context.current_hvac_mode = mode
+    retained = {0: (mode, target), 1: (mode, target)} if hold else {}
+    context.slots[2].projected_hvac_load_kw = 3
+    for slot in context.slots:
+        slot.outdoor_temperature_forecast_c = outdoor
+    model = context.climate_engine["model"]
+    for row in model["normal"]:
+        row.update(mode=mode, outdoor=outdoor)
+    model["physical"][mode] = model["physical"]["heat"]
+    model["validation"][mode] = {"temperature_p90": 0.35, "energy_error": 0.15}
+    planner = DryRunPlanner(options)
+    simulate = ai_projection.simulate
+
+    with monkeypatch.context() as original:
+        original.setattr(climate_optimizer, "NormalHistoryIndex", lambda rows, timezone: rows)
+        expected = simulate(deepcopy(context), model, options, mode=mode, fixed_windows=retained)
+        upper = simulate(deepcopy(context), model, options, mode=mode, conservative=True, fixed_windows=retained)
+    assert expected is not None and upper is not None and upper != expected
+    trajectories = []
+    caches = []
+
+    def record(*args, cache=None, **kwargs):
+        caches.append(cache)
+        result = simulate(*args, cache=cache, **kwargs)
+        trajectories.append(result)
+        return result
+
+    monkeypatch.setattr(ai_projection, "simulate", record)
+    before = [slot.projected_hvac_load_kw for slot in context.slots]
+    result = ai_projection._project_existing_climate(context, planner, retained)
+
+    assert result == expected
+    assert trajectories == [expected, upper]
+    assert [slot.projected_hvac_load_kw for slot in context.slots] == [
+        max(existing, predicted) for existing, predicted in zip(before, upper.powers_kw, strict=True)
+    ]
+    assert caches[0] is not None and caches[0] is caches[1]
 
 
 def test_routine_reprojection_keeps_owned_climate_demand_when_the_compressor_is_idle(site, monkeypatch):

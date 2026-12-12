@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from math import ceil
@@ -34,6 +35,7 @@ MIN_NEIGHBOURS = 5
 MAX_NEIGHBOURS = 32
 MIN_PHYSICAL_SAMPLES = 20
 NORMAL_TEMPERATURE_RESOLUTION_C = 0.25
+NORMAL_HISTORY_WINDOW_MINUTES = 90
 
 
 def quantile(values: list[float], fraction: float) -> float:
@@ -156,8 +158,7 @@ def neighbours(rows: list[dict[str, Any]], sample: dict[str, Any], timezone: str
         other = instant(row["at"])
         assert other is not None
         other = other.astimezone(ZoneInfo(timezone))
-        minutes = abs((other.hour * 60 + other.minute) - (local.hour * 60 + local.minute))
-        minutes = min(minutes, 1440 - minutes)
+        minutes = _clock_distance_minutes(other, local)
         outdoor = abs(float(row["outdoor"]) - float(sample["outdoor"]))
         relative = abs(
             (float(row["temperature"]) - float(row["low"])) - (float(sample["temperature"]) - float(sample["low"]))
@@ -624,12 +625,29 @@ def normal_temperature(value: float) -> float:
     return round(value / NORMAL_TEMPERATURE_RESOLUTION_C) * NORMAL_TEMPERATURE_RESOLUTION_C
 
 
-def normal_history_for_slot(rows: list[dict[str, Any]], sample: dict[str, Any], timezone: str) -> list[dict[str, Any]]:
+def _minute_of_day(local: datetime) -> int:
+    return local.hour * 60 + local.minute
+
+
+def _clock_distance_minutes(first: datetime, second: datetime) -> int:
+    difference = abs(_minute_of_day(first) - _minute_of_day(second))
+    return min(difference, 1440 - difference)
+
+
+def _is_weekend(local: datetime) -> bool:
+    return local.weekday() >= 5
+
+
+def normal_history_for_slot(
+    rows: list[dict[str, Any]] | NormalHistoryIndex, sample: dict[str, Any], timezone: str,
+) -> list[dict[str, Any]]:
     """Prefilter reusable time/weather/occupancy support before thermal lookup."""
     at = instant(sample.get("at"))
     if at is None:
         return []
     local = at.astimezone(ZoneInfo(timezone))
+    if isinstance(rows, NormalHistoryIndex):
+        rows = rows.candidates(local)
     matches: list[dict[str, Any]] = []
     for row in rows:
         previous = instant(row.get("at"))
@@ -642,12 +660,37 @@ def normal_history_for_slot(rows: list[dict[str, Any]], sample: dict[str, Any], 
             or row.get("mode") not in {sample.get("mode"), "off"}
         ):
             continue
-        other = previous.astimezone(ZoneInfo(timezone))
-        if (other.weekday() >= 5) != (local.weekday() >= 5):
+        other = previous.astimezone(local.tzinfo)
+        if _is_weekend(other) != _is_weekend(local):
             continue
-        minutes = abs((other.hour * 60 + other.minute) - (local.hour * 60 + local.minute))
-        minutes = min(minutes, 1440 - minutes)
+        minutes = _clock_distance_minutes(other, local)
         outdoor = abs(float(row["outdoor"]) - float(sample["outdoor"]))
-        if minutes <= 90 and outdoor <= 5:
+        if minutes <= NORMAL_HISTORY_WINDOW_MINUTES and outdoor <= 5:
             matches.append(row)
     return matches
+
+
+class NormalHistoryIndex:
+    """Select candidate history by local weekday class and hour for one simulation run."""
+
+    def __init__(self, rows: list[dict[str, Any]], timezone: str) -> None:
+        zone = ZoneInfo(timezone)
+        self._buckets: defaultdict[tuple[bool, int], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+        for index, row in enumerate(rows):
+            if row.get("provenance") == "normal" and (at := instant(row.get("at"))) is not None:
+                local = at.astimezone(zone)
+                self._buckets[_is_weekend(local), local.hour].append((index, row))
+
+    def candidates(self, local: datetime) -> list[dict[str, Any]]:
+        """Return the relevant hours in source order for a local slot time."""
+        weekend = _is_weekend(local)
+        minute = _minute_of_day(local)
+        first = (minute - NORMAL_HISTORY_WINDOW_MINUTES) // 60
+        last = (minute + NORMAL_HISTORY_WINDOW_MINUTES) // 60
+        # Overnight lookups still use the sample's weekday class.
+        candidates = sorted(
+            candidate
+            for hour in range(first, last + 1)
+            for candidate in self._buckets.get((weekend, hour % 24), ())
+        )
+        return [row for _, row in candidates]

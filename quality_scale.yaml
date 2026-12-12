@@ -211,6 +211,10 @@
 # that lock on configuration/force races. climate_optimizer.py retains its 500,000
 # slot-evaluation ceiling, covering a dual-mode 24-hour horizon with a 90-minute
 # lead and seven temperature targets.
+# Climate simulations index normal history within each model and context, and AI
+# projection reuses the lookup cache across expected and conservative runs.
+# tests/test_climate_engine.py and tests/test_ai_projection_edges.py assert exact
+# trajectory and projected-load parity while covering the repeated lookups.
 # Focused regressions live in tests/test_forecasts.py,
 # tests/test_coordinator.py, tests/test_refresh_timing.py and tests/test_climate_engine.py.
 # Additional planner regressions: tests/test_climate_engine.py covers every
