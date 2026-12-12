@@ -176,6 +176,15 @@ Departure priority, but above-normal-price charging requires an explicitly enter
 emergency ceiling and positive extra-spending budget. Configurations with no price
 ceiling retain their existing eligibility.
 
+Departure priority first checks whether normal-price intervals can reach the
+target. An active Continuous session pauses when the current price is above
+the normal ceiling and a later normal-price run suffices. Automatic starts
+and increases expire at the earlier of the current tariff boundary and the
+end of the current allocation. The planner reassesses charging at that boundary.
+An independent stop timer allows consecutive normal-price allocations to run
+without interruption. It ends the run before a gap, a lower power limit or
+an unfunded premium interval, including during a household-load outage.
+
 The planning definition of extra spending is grid energy multiplied by the amount
 that the import price exceeds the normal ceiling. Execution conservatively budgets
 commanded energy at the emergency ceiling, without assuming solar credit. Fresh, aligned
@@ -183,7 +192,9 @@ energy-meter intervals at an unchanged observed tariff settle against measured
 EV energy and that tariff; missing, reset, or ambiguous intervals retain the
 commanded upper bound. Premium
 commands have timed stop deadlines and include confirmation/stop latency in their
-budget allowance. An uncertain stop retains ownership, capacity, and spending
+budget allowance. If an owned session moves into premium pricing without a
+valid paid lease and renewal fails, including during a pause, the planner
+requests a safety stop. An uncertain stop retains ownership, capacity, and spending
 exposure. A confirmed disconnect resets the session budget; an unknown connection
 state or restart does not.
 
@@ -212,8 +223,10 @@ spending information, search status, and retained-schedule comparison. These are
 deterministic inputs to explanations; AI cannot authorise commands.
 
 Measured energy settlement uses sensor report timestamps and retains commanded
-spending for the interval after the latest report. Repeated counter values do not
-refund unobserved consumption. Calibration compares delivery with the commanded
+spending for the interval after the latest report. A repeated counter value
+retains commanded spending if either power reading shows draw or SOC rises.
+Fresh aligned readings consistent with zero delivery can settle at zero.
+Calibration compares delivery with the commanded
 setpoint; changing the performance schema invalidates learned estimates while
 preserving session spending. Delayed power feedback can confirm a pending
 reduction on a subsequent update. A confirmed stop with a failed original-limit
@@ -242,9 +255,14 @@ discards incomplete measured intervals; uncertain handoff preserves spending.
 
 ## Bounded operation during household-consumption outages
 
-Known outages use the quality-approved load forecast for the configured grace (default
-30 minutes), with an additional 1 kW upper-load uncertainty allowance. Existing charging
-can continue at no more than the current setpoint; automatic new starts wait for recovery.
+Known outages use the quality-approved load forecast for the configured grace
+(default six hours), with an additional 1 kW upper-load uncertainty allowance.
+Existing charging can continue at no more than the current setpoint. Scheduled
+starts can use the same conservative capacity during the grace period. New
+starts wait while recovery is pending or when the grace period has expired.
+An outage cannot authorise premium charging outside a scheduled allocation.
+If an existing session stops before a continuation is sent, the planner
+requires a fresh start decision.
 Normal import-limit and shared-reservation checks still apply. Variable-power commands
 use confirmed current-limit handling; if safe reduction cannot be established, pause.
 Forecast-only authority expires at an execution deadline and is never renewed by replans.

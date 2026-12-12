@@ -9,6 +9,51 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 ## Covered
 
+- Scoped pauses survive independent operator requests, automatic backoff,
+  partial resume and serialisation. Recovery permits owned HVAC releases
+  without admitting acquisitions. Native EV and HVAC boundaries bypass the
+  interval fingerprint when a fresh decision is due. See `safety.py`,
+  `coordinator.py`, `tests/test_safety.py`, `tests/test_coordinator.py` and
+  `tests/test_force_active.py`.
+- EV authorisation ends at the first applicable tariff or allocation boundary.
+  Scheduled fallback and legacy manual starts obey the same price limits.
+  Uninterrupted ordinary charging
+  stops before an unfunded premium slot. Premium renewal requires funded
+  stop time and a denied renewal cannot bypass a safety stop. Continuous charging considers
+  ordinary prices first and contradictory zero meter deltas cannot refund
+  command exposure. See `tests/test_ev_dispatch.py`, `tests/test_ev_runtime.py`,
+  `tests/test_ev_optimization.py` and [EV scheduling](ev-scheduling.md).
+- Enphase profile compensation respects intervening selections, retains
+  uncertain ownership until readback and unwinds unsent acquisitions. Conflict
+  checks use the preceding observation for the same selector, including
+  confirmed restores. Older records without a selector are a fallback only
+  when no recent record identifies the current selector. The aggregate
+  restore record consumes no additional allowance. A report during
+  persistence cannot resolve a cancelled dispatch. Local refusals consume no
+  rolling allowance. Interruptions after service dispatch count as attempted
+  commands, even if saving the result fails. See `tests/test_enphase_recovery.py`,
+  `tests/test_enphase_adapter.py`, `enphase_profile_select.json` and
+  `tests/test_control_runtime.py`.
+- Climate timing changes invalidate saved work independently of model learning.
+  Missed starts and expired phases cannot authorise delayed commands, even
+  between zone writes (see `tests/test_control_runtime.py`). Discarded
+  projections no longer reserve load in EV or battery decisions and recovery
+  preserves required releases.
+  Weather evidence expires from its original timestamp even on cache hits.
+  See `tests/test_climate_engine.py`, `tests/test_planner.py` and
+  `tests/test_weather_outage.py`.
+- Energy forecasts use declared duration for ordered buckets and stop at
+  invalid timestamped readings. Coarse slots require continuous coverage
+  and average the covered buckets by duration. Sparse readings cannot
+  bridge missing intervals (see `pv_sparse_interval_energy.json`).
+  Export cost, profile value and EV start comparisons account for finite
+  or zero limits over partial holds. EV costs split the charging period
+  at the cooldown boundary, including in battery simulation. See
+  `tests/test_ev_optimization.py`. Uncertain restoration cannot fund a
+  profile change. The next export label follows
+  the earliest transition. See `tests/test_forecasts.py`,
+  `tests/test_export_limit.py` and [planning and control](planning-and-control.md).
+
 - Current state publishes Home Assistant's reported temperature unit alongside
   live climate readings and targets, including low/high targets. The unit is
   omitted when the source lacks a valid unit or supplies no temperature details.
@@ -555,8 +600,10 @@ use throughout; the Docker and pull-request gates enforce that result.
   and uses the first valid alias. An invalid canonical spelling can fall back
   to another spelling of the same field, as covered by
   `pv_cadence_spelling_fallback.json`. Cadence below datetime resolution is skipped
-  for both ordered and timestamped forecasts. It constructs a duration only for
-  timestamped rows. `tests/test_forecasts.py` covers these cases and empty payloads. The live-schema
+  for both ordered and timestamped forecasts. The parser uses durations for
+  timestamped rows and ordered energy buckets with a declared cadence.
+  `pv_ordered_half_hour_energy.json` checks that each 1 kWh bucket produces
+  2 kW for half an hour. `tests/test_forecasts.py` covers these cases and empty payloads. The live-schema
   fixtures `pv_oversized_cadence.json` and `pv_cadence_alias_fallback.json` cover
   timestamped payloads with an oversized cadence and with a valid secondary alias.
   `pv_cadence_end_out_of_range.json` verifies that timestamped cadence also fits

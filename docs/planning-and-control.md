@@ -37,7 +37,39 @@ ID is renamed in the entity registry.
 
 EV charging waits when the vehicle reports `SUSPENDED_EV` / `SuspendedEV`, including after a planner stop or restart. This does not prove the SOC target was reached. Cached charging reports from before a recorded refusal do not reset the wait. See [vehicle suspension and retry rules](ev-scheduling.md#vehicle-suspension-and-waiting).
 
+## Pauses and recovery
+
+Pausing one area leaves other pauses in place. Each area keeps its own expiry
+and reason through a restart. A shorter pause or a device retry delay cannot
+shorten an existing hold. Resuming one area during a site-wide pause leaves
+the other areas paused. An EV safety stop has its own retry delay.
+
+When climate confidence drops, the planner can still restore settings it owns.
+Manual intervention continues to take precedence. A changed Enphase profile
+selection also takes precedence over automatic rollback. If the selector still
+shows the original value after a timeout, recovery waits for a new observation
+before treating the original setting as confirmed. A later report attributed
+to a user takes precedence even if it matches the planner's requested profile.
+
 ## Tariff boundaries and preconditioning timing
+
+The planner checks EV and climate actions at their actual boundaries, even
+inside a longer planning interval. Turning preconditioning off retires pending
+work and keeps the learned model. If preparation never started, its coast
+period cannot trigger a late start for that cycle. If the window closes
+between Daikin commands, the planner restores the zones and automations
+it already changed.
+
+For energy forecasts, a planning slot needs data throughout the interval.
+The planner weights each bucket by the time it covers. A gap leaves the
+slot unavailable, even when a valid reading covers its first few minutes.
+
+The next export setting shows the first planned change or a hold when there
+is no change. Estimated export credit reflects the confirmed limit until a
+cooldown ends and the eligible setting for the rest of the interval.
+An unresolved restoration cannot earn projected credit after the cooldown. Solar
+that cannot be exported can still supply the household or charge the battery.
+
 
 Tariff plans retain the provider's UTC boundaries across refreshes, including partial current intervals. Climate calendar entries show planned preconditioning and coast phases; command deadlines appear in their details. Base preconditioning lead accepts 0–360 minutes (default 90); a four-hour fallback uses base 240 and a learned maximum of at least 240. Raising the learned maximum alone does not extend the fallback. Zero base lead disables preconditioning. Finishing temperatures remain unknown until the relevant heating or cooling rate is ready. HVAC timing and room-feedback edits preserve unrelated controls; changing actuators or global safety settings retains guarded restoration.
 

@@ -21,7 +21,6 @@ from .const import (
     CONF_EV_KEEP_CHARGER_ON,
     CONF_EV_LOW_PRICE_CHARGING_ENABLED,
     CONF_EV_LOW_PRICE_THRESHOLD,
-    CONF_EV_MAX_IMPORT_PRICE,
     CONF_EV_PRICE_LIMIT_ENABLED,
     CONF_EV_SOC_PER_KWH,
     CONF_HVAC_MIN_CYCLE_MINUTES,
@@ -36,16 +35,15 @@ from .const import (
     HVAC_DRY_ZONE_TARGETS_ABSENT,
 )
 from .ev import EVStartAuthorization, allocate_least_cost_charging, effective_ev_soc_per_kwh
-from .ev_optimization import optimise_ev
-from .ev_policy import EV_CONTROL_STILL_ON, EV_CURRENT_EXPORT_PROJECTION, strategy
+from .ev_optimization import charging_run_deadlines, optimise_ev
+from .ev_policy import EV_CONTROL_STILL_ON, EV_CURRENT_EXPORT_PROJECTION, normal_price_ceiling, strategy
 from .export_limit_policy import (
     EXPORT_ASSET,
     EXPORT_LIMIT_UNCONFIRMED,
-    assumed_export_limit_watts,
     build_actions,
-    capped_export,
     confirmed_setting_label,
     curtailment_preview,
+    projected_export_value,
 )
 from .hvac_cycle import cycle_active
 from .models import (
@@ -82,7 +80,7 @@ from .planner_confidence import (
 from .planner_ev import _daylight_preferred_ev_schedule, _ev_earliest_start, _next_ready_by
 from .planner_hvac import HVACPlanningPolicy
 from .planner_presentation import _display_text, _timeline_card_rows, build_device_plans
-from .planning_grid import slot_hours
+from .planning_grid import slot_end, slot_hours
 from .preconditioning import planning_status
 from .safety import strict_bool
 
@@ -136,10 +134,15 @@ class DryRunPlanner:
                              or observed.get("state") == "unconfirmed" else "Pending"
                              if observed.get("pending") or ownership.get("pending") else confirmed_label)
             blocks = context.export_limit.get("scheduled_blocks", context.export_limit.get("blocks", []))
+            transition = min(
+                (action for action in actions if action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT
+                 and action.execute_not_after > context.created_at),
+                key=lambda action: action.execute_not_before, default=None,
+            )
             device_plans[EXPORT_ASSET] = {**context.export_limit,
                 "current_state_label": current_label, "confirmed_setting": confirmed_label,
-                "next_planned_state_label": ("Enabled — 0 W" if blocks[-1]["watts"] == 0 else "Disabled")
-                if blocks else "Hold confirmed setting", "timeline": [
+                "next_planned_state_label": confirmed_setting_label(transition.desired_state)
+                if transition else "Hold confirmed setting", "timeline": [
                 {**block, "state": "Enabled — 0 W" if block["watts"] == 0 else "Disabled",
                  "reason": "Negative export price" if block["watts"] == 0 else "Nonnegative export price"}
                 for block in blocks]}
@@ -260,6 +263,11 @@ class DryRunPlanner:
                 ]
             return []
         baseline_hvac_loads = [slot.projected_hvac_load_kw for slot in context.slots]
+
+        def apply_hvac_projection(powers: list[float]) -> None:
+            for slot, power in zip(context.slots, powers, strict=True):
+                slot.projected_hvac_load_kw = power
+
         actions: list[PlanAction] = []
         execute_not_before = context.created_at
         execute_not_after = context.created_at + timedelta(minutes=int(self.options[CONF_PLANNING_INTERVAL_MINUTES]))
@@ -355,16 +363,30 @@ class DryRunPlanner:
         if fallback_cycle_blocked:
             actions = [action for action in actions if action.kind == ActionKind.RELEASE_HVAC
                        or _is_hvac_away_off_action(action)]
-            for slot, power in zip(context.slots, baseline_hvac_loads, strict=True):
-                slot.projected_hvac_load_kw = power
+            apply_hvac_projection(baseline_hvac_loads)
             context.climate_legacy_decision.update(
                 reason="hvac_min_cycle_active", summary="HVAC minimum cycle/rest period has not elapsed.")
+        hvac_capability_blocked = _hvac_rollback_capability_unavailable(context)
+
+        def eligible(action: PlanAction) -> bool:
+            return action.kind == ActionKind.RELEASE_HVAC or (
+                not (action.asset == ActionAsset.DAIKIN and hvac_capability_blocked)
+                and (_is_hvac_away_off_action(action)
+                     or _action_meets_confidence_threshold(action, context, self.options))
+            )
+
+        def reserves_hvac_power(action: PlanAction) -> bool:
+            return action.kind == ActionKind.SET_HVAC and not _is_hvac_away_off_action(action)
+
         legacy_hvac_loads = [slot.projected_hvac_load_kw for slot in context.slots]
         if not dry_mode_blocked and context.climate_inputs and self.options.get(
             "hvac_decision_policy", "automatic",
         ) != "legacy":
-            for slot in context.slots:
-                slot.projected_hvac_load_kw = 0.0
+            apply_hvac_projection(baseline_hvac_loads)
+        elif not any(reserves_hvac_power(action) and eligible(action) for action in actions):
+            # The EV search sees legacy projections before final action
+            # filtering. Never reserve power for a disallowed command.
+            apply_hvac_projection(baseline_hvac_loads)
         if (
             context.ev_policy_allowed
             and context.ev_connected is not False
@@ -389,7 +411,7 @@ class DryRunPlanner:
             )
             current_slot = context.slots[0] if context.slots else None
             max_import_price = (
-                float(self.options[CONF_EV_MAX_IMPORT_PRICE])
+                normal_price_ceiling(self.options)
                 if bool(self.options.get(CONF_EV_PRICE_LIMIT_ENABLED, False))
                 else None
             )
@@ -517,6 +539,11 @@ class DryRunPlanner:
             fallback = fallback_charging_decision(context, self.options, manual_ev, scheduled=charging_required_now)
             if fallback is not None:
                 charging_required_now, fallback_power, charging_reason = fallback
+                # Outage capacity is not an allocation of premium spending.
+                if (charging_required_now and manual_ev is None and current_allocation is None
+                        and max_import_price is not None and (current_slot is None or current_slot.import_price is None
+                                                             or current_slot.import_price > max_import_price)):
+                    charging_required_now, fallback_power, charging_reason = False, 0.0, "ev_load_fallback_waiting"
                 if current_slot is not None:
                     current_slot.projected_ev_load_kw = fallback_power
                     optimization_evidence["physical_power_by_time"][current_slot.valid_at.isoformat()] = fallback_power
@@ -531,7 +558,11 @@ class DryRunPlanner:
             if not regular_charging or context.ev_evidence.get("vehicle_suspended"):
                 start_comparison = None
             ev_constraints = ["ready_by", "charger_connected"]
-            if regular_charging and charging_required_now and not low_price_charge:
+            if fallback is not None and charging_required_now and manual_ev is None and context.ev_charging:
+                # Fallback sized this as an existing load. If it stopped
+                # meanwhile, a new start needs a fresh capacity decision.
+                ev_constraints.append(EV_CONTROL_STILL_ON)
+            elif regular_charging and charging_required_now and not low_price_charge:
                 if schedule.start_authorization is EVStartAuthorization.CURRENT_EXPORT_REQUIRED:
                     ev_constraints.append(EV_CURRENT_EXPORT_PROJECTION)
                 elif schedule.start_authorization is EVStartAuthorization.CONTINUATION_ONLY:
@@ -541,16 +572,33 @@ class DryRunPlanner:
                 if charging_required_now and current_slot is not None
                 else 0.0
             )
+            # The first tariff interval can be shorter than the planning
+            # cadence. Its price and headroom cannot authorize a later start.
+            ev_end = execute_not_after
+            if current_slot is not None:
+                ev_end = min(ev_end, slot_end(current_slot, int(self.options[CONF_PLANNING_INTERVAL_MINUTES])))
+            run_end = None
+            if charging_required_now and (manual_ev is None or manual_ev.reason == "manual_start"):
+                if current_allocation is not None and manual_ev is None:
+                    ev_end, run_end = charging_run_deadlines(
+                        allocation_by_time, current_allocation,
+                        dispatch_end=ev_end, power_kw=projected_load_kw_now, price_limit=max_import_price,
+                    )
+                elif max_import_price is not None:
+                    # A fallback continuation or preconditioning hold has no
+                    # allocated run to establish subsequent price authority.
+                    run_end = ev_end
             actions.append(
                 PlanAction(
                     action_id=f"{context.plan_id}-ev-native-smart-charge",
                     plan_id=context.plan_id,
                     execute_not_before=execute_not_before,
-                    execute_not_after=execute_not_after,
+                    execute_not_after=ev_end,
                     asset=ActionAsset.EV,
                     kind=ActionKind.EV_SCHEDULE,
                     desired_state={
                         "charging_required_now": charging_required_now,
+                        **({"allocation_run_end": run_end.isoformat()} if run_end is not None else {}),
                         **({"start_comparison": start_comparison} if start_comparison is not None else {}),
                         **({"charge_now_until": manual_ev.expires_at.isoformat()}
                            if manual_ev is not None and manual_ev.reason == "charge_now"
@@ -600,9 +648,7 @@ class DryRunPlanner:
                             if daylight_lowest_cost_enabled
                             else {}
                         ),
-                        "price_limit": float(self.options[CONF_EV_MAX_IMPORT_PRICE])
-                        if bool(self.options.get(CONF_EV_PRICE_LIMIT_ENABLED, False))
-                        else None,
+                        "price_limit": max_import_price,
                         "allocated_slots": [
                             {
                                 "valid_at": allocation.valid_at.isoformat(),
@@ -642,8 +688,7 @@ class DryRunPlanner:
                     confidence=confidence_from_context(context),
                 )
             )
-        for slot, power in zip(context.slots, legacy_hvac_loads, strict=True):
-            slot.projected_hvac_load_kw = power
+        apply_hvac_projection(legacy_hvac_loads)
         if not dry_mode_blocked:
             legacy_climate = [action for action in actions if action.asset == ActionAsset.DAIKIN]
             actions = [action for action in actions if action.asset != ActionAsset.DAIKIN]
@@ -662,9 +707,6 @@ class DryRunPlanner:
                                             preconditioning_status="no_opportunity",
                                             summary="HVAC minimum cycle/rest period has not elapsed.")
             context.climate_engine.pop("scheduled", None)
-            baseline_powers = context.climate_decision.get("baseline_powers_kw") or legacy_hvac_loads
-            for slot, power in zip(context.slots, baseline_powers, strict=True):
-                slot.projected_hvac_load_kw = power
         elif fallback_cycle_blocked and not context.climate_decision.get("commands_selected"):
             context.climate_decision.setdefault("reason", "hvac_min_cycle_active")
             context.climate_decision.setdefault("summary", "HVAC minimum cycle/rest period has not elapsed.")
@@ -676,6 +718,16 @@ class DryRunPlanner:
         })
         if "thermal_timing" in context.climate_legacy_decision:
             context.climate_decision.setdefault("thermal_timing", context.climate_legacy_decision["thermal_timing"])
+        # Only retained controls can reserve load for battery comparisons and
+        # grid checks. A release or an away-off command carries no preparation.
+        actions = [action for action in actions if eligible(action)]
+
+        def discard_hvac_projection() -> None:
+            apply_hvac_projection(context.climate_decision.get("baseline_powers_kw") or baseline_hvac_loads)
+            context.climate_decision["commands_selected"] = False
+
+        if not any(reserves_hvac_power(action) for action in actions):
+            discard_hvac_projection()
         enphase_action = self._enphase_action(context, execute_not_before, execute_not_after)
         if enphase_action is not None and context.climate_decision.get("commands_selected"):
             original_profile = context.current_enphase_profile
@@ -685,9 +737,7 @@ class DryRunPlanner:
             context.current_enphase_profile = original_profile
             if rechecked is None:
                 actions = [action for action in actions if action.asset != ActionAsset.DAIKIN]
-                baseline_powers = context.climate_decision.get("baseline_powers_kw") or legacy_hvac_loads
-                for slot, power in zip(context.slots, baseline_powers, strict=True):
-                    slot.projected_hvac_load_kw = power
+                discard_hvac_projection()
                 context.climate_decision["summary"] = (
                     "Normal climate controls retain authority because "
                     "the final battery profile invalidated the comparison."
@@ -696,7 +746,6 @@ class DryRunPlanner:
                 context.climate_decision["rejected_final_profile"] = True
                 context.climate_decision["reason"] = "final_battery_profile"
                 context.climate_decision["preconditioning_status"] = "no_opportunity"
-                context.climate_decision["commands_selected"] = False
                 if context.hvac_control.get("economic_policy_version"):
                     actions.append(release_action(context, "economic_final_profile_changed",
                                                   execute_not_after - execute_not_before))
@@ -714,21 +763,8 @@ class DryRunPlanner:
                 for action in actions:
                     if action.asset == ActionAsset.DAIKIN and action.expected_cost_delta is not None:
                         action.expected_cost_delta = rechecked.expected_saving
-        if enphase_action is not None:
+        if enphase_action is not None and _action_meets_confidence_threshold(enphase_action, context, self.options):
             actions.append(enphase_action)
-        hvac_capability_blocked = _hvac_rollback_capability_unavailable(context)
-        actions = [
-            action
-            for action in actions
-            if action.kind == ActionKind.RELEASE_HVAC
-            or (
-                not (action.asset == ActionAsset.DAIKIN and hvac_capability_blocked)
-                and (
-                    _is_hvac_away_off_action(action)
-                    or _action_meets_confidence_threshold(action, context, self.options)
-                )
-            )
-        ]
         return sorted(actions, key=lambda action: _action_score(action, context, self.options)["score"], reverse=True)
 
     def _enphase_action(
@@ -818,9 +854,7 @@ class DryRunPlanner:
             if net_kw >= 0:
                 total += net_kw * interval_hours * slot.import_price
             elif slot.export_price is not None:
-                limit = assumed_export_limit_watts(context, slot.valid_at)
-                exported_kw = capped_export(-net_kw, None if limit is None else limit / 1000)
-                total -= exported_kw * interval_hours * slot.export_price
+                total -= projected_export_value(context, slot.valid_at, interval_hours, -net_kw, slot.export_price)
             has_data = True
         return round(total, 4) if has_data else None
 

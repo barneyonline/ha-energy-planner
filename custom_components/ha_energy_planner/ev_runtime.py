@@ -10,7 +10,7 @@ from typing import Any
 from .action_limits import action_budget, counted_attempt
 from .const import AI_END
 from .ev import ev_charging_state_proves_active
-from .ev_policy import finite
+from .ev_policy import finite, normal_price_ceiling
 from .vehicles import connection
 
 MAX_EV_CAP_HISTORY = 8
@@ -234,12 +234,21 @@ def allocation_deadline(
     evidence = action.desired_state.get("optimization", {})
     completion = timestamp(evidence.get("conservative_completion"))
     end = timestamp(action.desired_state.get(AI_END)) or action.execute_not_after
-    deadline = completion if completion is not None and now < completion < end else None
+    if completion is not None and completion <= now and not action.desired_state.get("keep_charger_on"):
+        return None, 0.0, "ev_allocation_expired"
+    deadline = completion if completion is not None and now < completion <= end else None
+    # Even an infeasible or split schedule can have an authorized first run.
+    # Bound that run without stopping between contiguous allocations.
+    if "allocation_run_end" in action.desired_state:
+        run_end = timestamp(action.desired_state["allocation_run_end"])
+        if run_end is None or run_end <= now:
+            return None, 0.0, "ev_allocation_expired"
+        deadline = min(deadline or run_end, run_end)
     if fallback_until is not None:
         deadline = min(deadline or fallback_until, fallback_until)
     if not options.get("ev_price_limit_enabled"):
         return deadline, 0.0, None
-    ceiling = float(options.get("ev_max_import_price", 1))
+    ceiling = normal_price_ceiling(options)
     if record.get("budget_uncertain") and price is not None and price > ceiling:
         return None, 0.0, "ev_emergency_spend_uncertain"
     if price is None:
@@ -270,23 +279,32 @@ def allocation_deadline(
     return deadline, cost_rate, None
 
 
+def premium_price(options: dict[str, Any], price: float) -> bool:
+    """Return whether the current tariff requires a funded emergency lease."""
+    return price > normal_price_ceiling(options)
+
+
+def premium_lease_active(record: dict[str, Any], now: datetime) -> bool:
+    """An unexpired timer without a recorded spending rate cannot authorise charging."""
+    exposure = record.get("command_exposure")
+    expires = timestamp(record.get("lease_until"))
+    return (expires is not None and expires > now and isinstance(exposure, dict)
+            and (finite(exposure.get("cost_per_hour")) or 0) > 0)
+
+
 def price_stop_required(
-    options: dict[str, Any], record: dict[str, Any], price: float | None, *, ai_lease_at: datetime | None = None,
+    options: dict[str, Any], record: dict[str, Any], price: float | None, *, lease_at: datetime | None = None,
 ) -> bool:
     """Revoke existing cost authority independently of the next start action."""
     if not options.get("ev_price_limit_enabled"):
         return False
     if price is None:
         return True
-    if price <= float(options.get("ev_max_import_price", 1)):
+    if not premium_price(options, price):
         return False
     if options.get("ev_price_policy") != "departure_priority":
         return True
-    exposure = record.get("command_exposure")
-    if ai_lease_at is not None and (
-        (expires := timestamp(record.get("lease_until"))) is None or expires <= ai_lease_at
-        or not isinstance(exposure, dict) or (finite(exposure.get("cost_per_hour")) or 0) <= 0
-    ):
+    if lease_at is not None and not premium_lease_active(record, lease_at):
         return True
     return bool(
         record.get("budget_uncertain")

@@ -45,12 +45,13 @@ case "$command" in
     # Keep buildx state writable without replacing Docker credentials/config.
     export BUILDX_CONFIG="${BUILDX_CONFIG:-$ROOT_DIR/docker/buildx}"
     mkdir -p "$BUILDX_CONFIG"
-    build_args=()
+    # Bash 3.2 treats empty arrays as unset under nounset. Include each Docker subcommand.
+    build_args=(build)
     if [[ -r "$CA_BUNDLE" ]]; then
       build_args+=(--secret "id=cloud_ca,src=$CA_BUNDLE")
     fi
     # Docker supplies the platform's reachable build proxy automatically.
-    DOCKER_BUILDKIT=1 docker build "${build_args[@]}" "$@" \
+    DOCKER_BUILDKIT=1 docker "${build_args[@]}" "$@" \
       --build-arg "HA_IMAGE=$HA_IMAGE" \
       --build-arg "MYPY_VERSION=$(policy mypy)" \
       --build-arg "RUFF_VERSION=$(policy ruff)" \
@@ -65,7 +66,7 @@ case "$command" in
       check_owner
       docker rm -f "$DEV_CONTAINER" >/dev/null
     fi
-    runtime_args=()
+    runtime_args=(run -d --name "$DEV_CONTAINER")
     if [[ -r "$CA_BUNDLE" ]]; then
       runtime_args+=(--mount "type=bind,src=$CA_BUNDLE,dst=/run/cloud-ca-certificates.crt,readonly"
         -e SSL_CERT_FILE=/run/cloud-ca-certificates.crt
@@ -75,7 +76,7 @@ case "$command" in
     DEV_CACHE_DIR="${HEP_DEV_CACHE_DIR:-$ROOT_DIR/docker/dev-cache}"
     mkdir -p "$DEV_CACHE_DIR"
     # Recreate per session to pick up current Docker proxy defaults and CA trust.
-    docker run -d --name "$DEV_CONTAINER" \
+    docker "${runtime_args[@]}" \
       --label "$OWNER_LABEL=$ROOT_DIR" --label "$SOURCE_LABEL=$(fingerprint)" \
       --user "$(id -u):$(id -g)" --mount "type=bind,src=$ROOT_DIR,dst=/work" \
       --mount "type=bind,src=$DEV_CACHE_DIR,dst=/dev-cache" \
@@ -83,7 +84,7 @@ case "$command" in
       -e 'PYTEST_ADDOPTS=-o cache_dir=/dev-cache/pytest' \
       -e RUFF_CACHE_DIR=/dev-cache/ruff -e MYPY_CACHE_DIR=/dev-cache/mypy \
       -e PIP_INDEX_URL=https://pypi.org/simple -e PIP_EXTRA_INDEX_URL=https://pypi.org/simple \
-      "${runtime_args[@]}" "$DEV_IMAGE" >/dev/null
+      "$DEV_IMAGE" >/dev/null
     if ! docker exec "$DEV_CONTAINER" python3 -m pip check || \
        ! docker exec "$DEV_CONTAINER" python3 scripts/verify-dev-environment.py; then
       docker rm -f "$DEV_CONTAINER" >/dev/null
@@ -95,11 +96,11 @@ case "$command" in
     check_owner
     running="$(docker container inspect --format '{{.State.Running}}' "$DEV_CONTAINER")"
     [[ "$running" == true ]] || fail "Development container is stopped; run scripts/ha-dev.sh start."
-    exec_args=()
+    exec_args=(exec)
     case "$command" in
       shell)
         [[ $# == 0 ]] || fail "shell takes no arguments."
-        exec_args=(-it)
+        exec_args+=(-it)
         set -- /bin/sh
         ;;
       pytest)
@@ -111,7 +112,7 @@ case "$command" in
         ;;
       exec) (( $# > 0 )) || fail "exec requires a command." ;;
     esac
-    exec docker exec "${exec_args[@]}" "$DEV_CONTAINER" "$@"
+    exec docker "${exec_args[@]}" "$DEV_CONTAINER" "$@"
     ;;
   stop|remove)
     [[ $# == 0 ]] || fail "$command takes no arguments."

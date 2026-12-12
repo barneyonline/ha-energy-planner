@@ -17,6 +17,13 @@ class ControlAction(Protocol):
     desired_state: dict[str, Any]
 
 
+def ev_action_wants_power(action: ControlAction) -> bool:
+    """Legacy schedules without an explicit power decision always request charging."""
+    return action.kind == ActionKind.EV_START or (
+        action.kind == ActionKind.EV_SCHEDULE and bool(action.desired_state.get("charging_required_now", True))
+    )
+
+
 @dataclass(slots=True)
 class ManualControlAction:
     """Explicit command that shares control gates without inventing a schedule."""

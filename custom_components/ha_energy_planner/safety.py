@@ -71,6 +71,15 @@ def parse_production_state(value: Any) -> ProductionSafetyState:
 
 def control_pause_reason(value: Any, now: datetime, *, asset: str | None = None) -> str | None:
     """Return a pause rejection reason, treating malformed active state as paused."""
+    if isinstance(value, dict) and "scopes" in value:
+        for record in _pause_scopes(value):
+            if reason := _single_pause_reason(record, now, asset):
+                return reason
+        return None
+    return _single_pause_reason(value, now, asset)
+
+
+def _single_pause_reason(value: Any, now: datetime, asset: str | None) -> str | None:
     if value is None:
         return None
     if not isinstance(value, dict):
@@ -100,9 +109,93 @@ def control_pause_reason(value: Any, now: datetime, *, asset: str | None = None)
         asset_values = set(assets)
     else:
         return "planner_paused"
-    if "all" in asset_values:
+    if not asset_values or not asset_values <= {"all", *_CONTROL_AREA_ASSETS.values()} or "all" in asset_values:
         return "planner_paused"
     return f"{asset}_control_paused" if asset in asset_values else None
+
+
+def _pause_scopes(value: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read the bounded collection without recursively trusting nested records."""
+    scopes = value["scopes"]
+    if not isinstance(scopes, list) or not scopes or not all(
+        isinstance(item, dict) and item.get("active") is True and "scopes" not in item
+        and isinstance(item.get("assets"), list) and len(item["assets"]) == 1
+        and item["assets"][0] in _CONTROL_AREA_ASSETS.values()
+        for item in scopes
+    ):
+        return [{"active": True, "assets": ["all"], "malformed": True}]
+    return scopes
+
+
+def _active_scopes(value: Any, now: datetime) -> list[dict[str, Any]]:
+    if isinstance(value, dict) and "scopes" in value:
+        return [record for record in _pause_scopes(value) if _single_pause_reason(record, now, None)]
+    if not _single_pause_reason(value, now, None):
+        return []
+    if not isinstance(value, dict):
+        return [{"active": True, "assets": ["all"], "malformed": True}]
+    if value.get("active") is not True and value.get("active") is not None:
+        # An invalid flag blocks all assets regardless of its purported expiry.
+        return [{**value, "active": True, "assets": ["all"], "until": None, "malformed": True}]
+    return [value]
+
+
+def _latest_pause_expiry(records: list[dict[str, Any]]) -> datetime | None:
+    """An indefinite hold outlasts every timed one."""
+    ends = [_datetime_or_none(record.get("until")) for record in records]
+    return None if None in ends else max((end for end in ends if end is not None), default=None)
+
+
+def _pause_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(records) == 1:
+        return dict(records[0])
+    return {
+        "active": True,
+        "assets": list(dict.fromkeys(asset for record in records for asset in record["assets"])),
+        "until": _latest_pause_expiry(records),
+        "reason": "multiple_pauses",
+        "scopes": records,
+    }
+
+
+def update_control_pause(
+    value: Any, now: datetime, *, add: dict[str, Any] | None = None, resume: str | None = None,
+    reason: str = "user_requested",
+) -> dict[str, Any]:
+    """Retain the longest hold per asset, independently tracking failed stop backoff."""
+    records = _active_scopes(value, now)
+    if add is not None:
+        if not records:
+            return add
+        records.append(add)
+    retained: dict[tuple[str, bool], dict[str, Any]] = {}
+    forever = datetime.max.replace(tzinfo=UTC)
+    for record in records:
+        for asset in _CONTROL_AREA_ASSETS.values():
+            if resume in ("all", asset) or not _single_pause_reason(record, now, asset):
+                continue
+            key = (asset, record.get("safety_stop_failure") is True)
+            end = _datetime_or_none(record.get("until"))
+            previous = retained.get(key)
+            if previous and (end or forever) <= (_datetime_or_none(previous["until"]) or forever):
+                continue
+            retained[key] = {**record, "active": True, "assets": [asset], "until": end}
+    if not retained:
+        return {"active": False, "assets": [], "resumed_at": now, "reason": reason}
+    return _pause_summary(list(retained.values()))
+
+
+def control_pause_until(value: Any, now: datetime, asset: str) -> datetime | None:
+    """Find the retry deadline for one paused asset, independent of other holds."""
+    return _latest_pause_expiry([
+        record for record in _active_scopes(value, now) if _single_pause_reason(record, now, asset)
+    ])
+
+
+def ev_stop_failure_paused(value: Any, now: datetime) -> bool:
+    """An ordinary operator pause must not extend an expired safety-stop backoff."""
+    return any(record.get("safety_stop_failure") is True and _single_pause_reason(record, now, "ev")
+               for record in _active_scopes(value, now))
 
 
 def control_pause_status(value: Any, now: datetime) -> dict[str, Any]:
@@ -118,6 +211,8 @@ def control_pause_status(value: Any, now: datetime) -> dict[str, Any]:
             "until": None,
             "malformed": True,
         }
+    if records := _active_scopes(value, now):
+        value = _pause_summary(records)
     status = dict(value)
     raw_active = value.get("active")
     explicitly_inactive = raw_active is False or str(raw_active).lower() in {
@@ -147,19 +242,6 @@ def partition_control_areas_by_pause(
     areas: list[str],
 ) -> tuple[list[str], list[str]]:
     """Return available and paused control areas using runtime asset semantics."""
-    raw_reason = control_pause_reason(value, now)
-    configured_assets = value.get("assets") if isinstance(value, dict) else None
-    if raw_reason is not None and configured_assets is not None:
-        asset_values = (
-            {configured_assets}
-            if isinstance(configured_assets, str)
-            else set(configured_assets)
-            if isinstance(configured_assets, list) and all(isinstance(item, str) for item in configured_assets)
-            else set()
-        )
-        known_assets = {"all", *_CONTROL_AREA_ASSETS.values()}
-        if not asset_values or not asset_values <= known_assets:
-            return [], list(areas)
     available: list[str] = []
     paused: list[str] = []
     for area in areas:

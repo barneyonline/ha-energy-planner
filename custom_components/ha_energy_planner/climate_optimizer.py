@@ -25,7 +25,13 @@ from .climate_models import (
     ClimateSetting,
     ClimateTrajectory,
 )
-from .const import CONF_HVAC_MIN_SAVING, CONF_PLANNING_INTERVAL_MINUTES
+from .const import (
+    CONF_HVAC_MIN_SAVING,
+    CONF_HVAC_PRECONDITION_LEAD_MINUTES,
+    CONF_PLANNING_INTERVAL_MINUTES,
+    DEFAULT_OPTIONS,
+    DETERMINISTIC_HVAC_TIMING_OPTIONS,
+)
 from .hvac_direction import mode_allowed
 from .models import DecisionContext, DecisionSlot, OccupancyState
 from .planning_grid import slot_end as interval_end
@@ -365,7 +371,8 @@ def _temperature_comfort_valid(
 
 
 def optimise(
-    context: DecisionContext, options: dict[str, Any], model: dict[str, Any]
+    context: DecisionContext, options: dict[str, Any], model: dict[str, Any],
+    *, missed_coast: dict[str, Any] | None = None,
 ) -> tuple[ClimateCandidate | None, dict[str, Any]]:
     """Compare all supported schedules; normal operation always remains an option."""
     decision: dict[str, Any] = {
@@ -453,7 +460,12 @@ def optimise(
             reject("search_work_limit")
             return None, decision
         decision["search"] = "bounded_deterministic_candidates"
+        earliest_start = (instant(missed_coast.get("release"))
+                          if missed_coast and missed_coast.get("mode") == mode else None)
         for start, stop, release, target in schedules:
+            if earliest_start is not None and context.slots[start].valid_at < earliest_start:
+                reject("missed_preparation_window")
+                continue
             candidate_timing = timings[stop, target if prospective_timing else None]
             if (context.slots[stop].valid_at - context.slots[start].valid_at).total_seconds() > (
                 bounded_lead_slots(candidate_timing, options) * float(options[CONF_PLANNING_INTERVAL_MINUTES]) * 60
@@ -556,11 +568,13 @@ def optimise(
                     ).total_seconds() / 60,
                 )
     if best is not None:
-        decision.update(candidate_summary(context, best))
+        decision.update(candidate_summary(context, best, options))
     return best, decision
 
 
-def candidate_summary(context: DecisionContext, candidate: ClimateCandidate) -> dict[str, Any]:
+def candidate_summary(
+    context: DecisionContext, candidate: ClimateCandidate, options: dict[str, Any],
+) -> dict[str, Any]:
     """Compact currency-valued cycle evidence, not per-action duplicated benefits."""
     start = context.slots[candidate.start].valid_at.isoformat()
     stop = context.slots[candidate.stop].valid_at.isoformat()
@@ -571,6 +585,7 @@ def candidate_summary(context: DecisionContext, candidate: ClimateCandidate) -> 
     ]
     return {
         "lifecycle_id": lifecycle,
+        "timing_policy": schedule_timing(options),
         "start": start,
         "stop": stop,
         "release": release,
@@ -638,14 +653,28 @@ def revalidate_fixed_windows(
     return candidate, baseline, saving
 
 
+def schedule_timing(options: dict[str, Any]) -> dict[str, Any]:
+    """Bind a deterministic schedule to the timing settings, separately from learned evidence."""
+    return {key: options.get(key, DEFAULT_OPTIONS[key]) for key in sorted(DETERMINISTIC_HVAC_TIMING_OPTIONS)}
+
+
+def timing_permits_schedule(options: dict[str, Any], scheduled: dict[str, Any]) -> bool:
+    """Older schedules have no timing record and may only resume under the defaults."""
+    current = schedule_timing(options)
+    return bool(current[CONF_HVAC_PRECONDITION_LEAD_MINUTES] > 0
+                and scheduled.get("timing_policy", schedule_timing({})) == current)
+
+
 def revalidate_schedule(
     context: DecisionContext, options: dict[str, Any], model: dict[str, Any], scheduled: dict[str, Any]
 ) -> ClimateCandidate | None:
     """Reprice the exact remaining incumbent, excluding sunk energy costs."""
-    if not mode_allowed(options, scheduled.get("mode")):
+    if not mode_allowed(options, scheduled.get("mode")) or not timing_permits_schedule(options, scheduled):
         return None
     start, stop, end = (instant(scheduled.get(key)) for key in ("start", "stop", "release"))
     if start is None or stop is None or end is None or not context.slots or end <= context.created_at:
+        return None
+    if stop <= context.created_at and not context.hvac_control.get("economic_policy_version"):
         return None
     if scheduled.get("identity") != context.climate_inputs.get("identity"):
         return None

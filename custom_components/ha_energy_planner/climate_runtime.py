@@ -15,10 +15,19 @@ from .climate_models import (
     VALIDATION_EXPIRY_DAYS,
     VALIDATION_VERSION,
 )
-from .climate_optimizer import candidate_summary, optimise, revalidate_schedule, slot_end, supported_targets
+from .climate_optimizer import (
+    candidate_summary,
+    optimise,
+    revalidate_schedule,
+    schedule_timing,
+    slot_end,
+    supported_targets,
+    timing_permits_schedule,
+)
 from .const import (
     CONF_HVAC_OBSERVATION_CADENCE,
     CONF_HVAC_POLICY,
+    CONF_HVAC_PRECONDITION_LEAD_MINUTES,
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
     CONF_PLANNING_HORIZON_HOURS,
     CONF_PLANNING_INTERVAL_MINUTES,
@@ -131,6 +140,21 @@ def economic_actions(context: DecisionContext, options: dict[str, Any], legacy: 
 
 def _economic_actions(context: DecisionContext, options: dict[str, Any], legacy: list[PlanAction]) -> list[PlanAction]:
     """Return one policy's actions; authority still belongs to the existing executor."""
+    scheduled = context.climate_engine.get("scheduled")
+    disabled = schedule_timing(options)[CONF_HVAC_PRECONDITION_LEAD_MINUTES] <= 0
+    if disabled or (scheduled and not timing_permits_schedule(options, scheduled)):
+        context.climate_engine.pop("scheduled", None)
+        if context.hvac_control.get("economic_policy_version"):
+            context.climate_decision = {
+                "reason": "economic_timing_changed", "preconditioning_status": "restoring",
+                "summary": "Preconditioning timing changed. Restoring the previous climate settings.",
+            }
+            return [release_action(context, "economic_timing_changed", timedelta(minutes=int(
+                options[CONF_PLANNING_INTERVAL_MINUTES]
+            )))]
+        if disabled:
+            context.climate_decision = {}
+            return legacy
     if (context.hvac_control.get("economic_policy_version")
             and context.hvac_control.get("mode") in {"heat", "cool"}
             and not mode_allowed(options, context.hvac_control["mode"])):
@@ -265,6 +289,15 @@ def _economic_actions(context: DecisionContext, options: dict[str, Any], legacy:
         "equipment_curve": bool(context.climate_inputs.get("cop_table")),
     }
     incumbent = dict(state.get("scheduled", {}))
+    if not owned_economic and (incumbent_end := instant(incumbent.get("stop"))) is not None and incumbent_end <= now:
+        # A missed start authorizes neither a late preparation nor a standalone coast.
+        state["missed_coast"] = {"release": incumbent.get("release"), "mode": incumbent.get("mode")}
+        state.pop("scheduled", None)
+        incumbent = {}
+    missed_coast = state.get("missed_coast")
+    if missed_coast and (instant(missed_coast.get("release")) or now) <= now:
+        state.pop("missed_coast")
+        missed_coast = None
     if owned_economic:
         stop = instant(active.get("precondition_end"))
         target = active.get("precondition_target")
@@ -289,7 +322,7 @@ def _economic_actions(context: DecisionContext, options: dict[str, Any], legacy:
         if incumbent and state.get("modes", {}).get(incumbent.get("mode"), {}).get("ready"):
             retained = revalidate_schedule(context, options, eligible_model, incumbent)
         if not owned_economic:
-            candidate, comparison = optimise(context, options, eligible_model)
+            candidate, comparison = optimise(context, options, eligible_model, missed_coast=missed_coast)
             decision.update(comparison)
         if retained is not None and (
             owned_economic
@@ -298,7 +331,7 @@ def _economic_actions(context: DecisionContext, options: dict[str, Any], legacy:
             < max(0.10, retained.conservative_saving * 0.20)
         ):
             candidate = retained
-            decision.update(candidate_summary(context, retained))
+            decision.update(candidate_summary(context, retained, options))
             decision.update({key: incumbent[key] for key in ("lifecycle_id", "start", "stop", "release")})
     qualified = (
         candidate is not None
@@ -435,10 +468,16 @@ def _economic_actions(context: DecisionContext, options: dict[str, Any], legacy:
         # Until the exact remaining incumbent has passed a new simulation, return control.
         if candidate is None or decision.get("mode") != active.get("mode"):
             return [release_action(context, "economic_revalidation_failed", interval)]
-    if candidate is None or policy == "observe" or observing or blocked:
-        return legacy if legacy_allowed and not observing else []
-    if state.get("status") != "active":
-        return legacy if legacy_allowed else []
+    if candidate is None or policy == "observe" or observing or blocked or state.get("status") != "active":
+        if legacy_allowed and not observing:
+            return legacy
+        # Losing permission for new fallback commands must not strand existing ownership.
+        releases = [action for action in legacy if action.kind == ActionKind.RELEASE_HVAC]
+        if active and releases:
+            if releases[0].execute_not_before > now:
+                return [release_action(context, "hvac_fallback_no_longer_eligible", interval)]
+            return releases
+        return []
     # Legacy ownership must complete or restore before a new lifecycle acquires devices.
     if active and not owned_economic:
         return legacy
@@ -457,18 +496,20 @@ def _economic_actions(context: DecisionContext, options: dict[str, Any], legacy:
     device_targets = supported_targets(context)
     coast = device_targets[0] if candidate.mode == "heat" else device_targets[-1]
     actions: list[PlanAction] = []
-    incumbent_stop = instant(incumbent.get("stop"))
     tariff_start = instant(active.get("period_start")) if owned_economic else stop
     coast_phase = "pre_peak_coast" if tariff_start is not None and max(now, stop) < tariff_start else "peak_coast"
-    for phase, at, target in (("preconditioning", start, candidate.target), (coast_phase, stop, coast)):
-        if owned_economic and phase == "preconditioning" and incumbent_stop is not None and incumbent_stop <= now:
+    coast_end = tariff_start if coast_phase == "pre_peak_coast" and tariff_start is not None else end
+    for phase, at, phase_end, target in (
+        ("preconditioning", start, stop, candidate.target), (coast_phase, stop, coast_end, coast),
+    ):
+        if phase_end <= now:
             continue
         actions.append(
             PlanAction(
                 action_id=f"{context.plan_id}-economic-{phase}",
                 plan_id=context.plan_id,
                 execute_not_before=max(at, now),
-                execute_not_after=max(at, now) + interval,
+                execute_not_after=min(max(at, now) + interval, phase_end),
                 asset=ActionAsset.DAIKIN,
                 kind=ActionKind.SET_HVAC,
                 desired_state={
@@ -544,6 +585,8 @@ def command_rejection(
     engine: dict[str, Any],
     desired: dict[str, Any],
     now: Any,
+    *,
+    hvac_control: dict[str, Any] | None = None,
 ) -> str | None:
     """Check persisted authority and currently mapped input state immediately before I/O."""
     from .climate_inputs import climate_identity, read_climate_inputs
@@ -557,8 +600,21 @@ def command_rejection(
     identity = climate_identity(entry_data, options)
     if desired.get("configuration_identity") != identity or engine.get("identity") != identity:
         return "economic_climate_configuration_changed"
-    if engine.get("scheduled", {}).get("lifecycle_id") != desired.get("lifecycle_id"):
+    scheduled = engine.get("scheduled", {})
+    if (scheduled.get("lifecycle_id") != desired.get("lifecycle_id")
+            or not timing_permits_schedule(options, scheduled)):
         return "economic_climate_schedule_superseded"
+    # A queued plan may reach its coast without a refresh after a missed start.
+    # Only a successful preparation sets this flag, which survives coast writes.
+    if desired.get("phase") in {"pre_peak_coast", "peak_coast"} and not (
+        isinstance(hvac_control, dict)
+        and hvac_control.get("preconditioning_confirmed") is True
+        and hvac_control.get("economic_policy_version") == LIFECYCLE_VERSION
+        and hvac_control.get("lifecycle_id")
+        and hvac_control["lifecycle_id"] == desired.get("lifecycle_id")
+        and not hvac_control.get("required_evidence_lost")
+    ):
+        return "economic_climate_preparation_unconfirmed"
     if hass is not None:
         end = instant(desired.get("period_end"))
         if end is None or now >= end:

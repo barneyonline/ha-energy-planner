@@ -8207,3 +8207,53 @@ def test_device_toggle_saves_recovery_before_disarm_can_reach_disk(setup, retry_
         assert not setup.calls
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("watts, minutes, kwh", [(0, 5, 0), (0, 2, 0.2), (1000, 2, 14 / 60), (0, 0, 1 / 3)])
+def test_export_credit_and_profile_value_share_partial_slot_hold(watts, minutes, kwh):
+    from custom_components.ha_energy_planner.planner_battery import _forecast_solar_export_value
+
+    evidence = {
+        "feedback_ready": True, "feedback": {"watts": watts}, "deferred": True,
+        "reason": "export_limit_change_rate_limited",
+        "next_eligible_change_at": (NOW + timedelta(minutes=minutes)).isoformat(),
+        "blocks": [{"start": NOW.isoformat(), "end": (NOW + timedelta(minutes=30)).isoformat(), "watts": None}],
+    }
+    ctx = context(evidence)
+    ctx.slots[0].export_price = 0.30
+    ctx.slots[0].end_at = NOW + timedelta(minutes=5)
+    assert DryRunPlanner(OPTIONS)._estimate_cost(ctx) == round(-0.30 * kwh, 4)
+    result = _forecast_solar_export_value(ctx, 15, OPTIONS)
+    assert result["value"] == round(kwh * 0.30 * result["battery_round_trip_efficiency"], 4)
+    assert result["forecast_surplus_kwh"] == 0.3333
+
+
+def test_next_export_label_follows_first_change_or_hold(setup):
+    ctx = context(runtime.evidence(setup.hass, DATA, OPTIONS, NOW))
+    planner = DryRunPlanner(OPTIONS)
+    actions = build_actions(ctx)
+    assert [action.desired_state["watts"] for action in actions] == [0, None]
+    assert planner.render_plan(ctx, actions[::-1]).device_plans[EXPORT_ASSET]["next_planned_state_label"] == (
+        "Enabled — 0 W"
+    )
+    assert planner.render_plan(ctx, []).device_plans[EXPORT_ASSET]["next_planned_state_label"] == (
+        "Hold confirmed setting"
+    )
+
+
+@pytest.mark.parametrize("price", [0.30, -0.30])
+def test_pending_restoration_cannot_fund_profile_after_cooldown(price):
+    from custom_components.ha_energy_planner.planner_battery import _forecast_solar_export_value
+
+    ctx = context({
+        "feedback_ready": True, "feedback": {"watts": 0}, "deferred": True,
+        "reason": "export_limit_change_rate_limited",
+        "next_eligible_change_at": (NOW + timedelta(minutes=2)).isoformat(),
+        "ownership": {"restoring": True, "baseline": {"watts": 1000}},
+    })
+    ctx.slots[0].export_price = price
+    ctx.slots[0].end_at = NOW + timedelta(minutes=5)
+    expected = 0 if price > 0 else -0.06
+    assert DryRunPlanner(OPTIONS)._estimate_cost(ctx) == -expected
+    result = _forecast_solar_export_value(ctx, 15, OPTIONS)
+    assert result["value"] == round(expected * result["battery_round_trip_efficiency"], 4)

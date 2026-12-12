@@ -417,17 +417,75 @@ def assumed_export_limit_watts(context: DecisionContext, at: datetime) -> int | 
     return _export_projection(context, at).watts
 
 
+def _partial_export_hold(context: DecisionContext, start: datetime, hours: float) -> tuple[datetime, float] | None:
+    """Split only when the cooldown expires strictly inside the priced interval."""
+    eligible = aware_time(context.export_limit.get("next_eligible_change_at"))
+    if eligible is not None:
+        held_hours = (eligible - start).total_seconds() / 3600
+        if 0 < held_hours < hours:
+            return eligible, held_hours
+    return None
+
+
+def projected_export_value(
+    context: DecisionContext, start: datetime, hours: float, surplus_kw: float, price: float,
+) -> float:
+    """Price a partial hold without crediting unverifiable export revenue."""
+    def value(at: datetime, duration: float) -> float:
+        projection = _export_projection(context, at)
+        if not projection.verified and price > 0:
+            return 0.0
+        limit = projection.watts
+        return capped_export(surplus_kw, None if limit is None else limit / 1000) * duration * price
+
+    if split := _partial_export_hold(context, start, hours):
+        eligible, held_hours = split
+        return value(start, held_hours) + value(eligible, hours - held_hours)
+    return value(start, hours)
+
+
 def assumed_zero_export(context: DecisionContext, at: datetime) -> bool:
     """Distinguish projected zero export from unrestricted or partially capped export."""
     return assumed_export_limit_watts(context, at) == 0
 
 
-def ev_cost_export_limit_watts(context: DecisionContext, slot: DecisionSlot) -> int | None:
+def ev_cost_export_limit_watts(context: DecisionContext, slot: DecisionSlot, at: datetime | None = None) -> int | None:
     """Withhold avoided export charges when the export setting is unverified."""
-    projection = _export_projection(context, slot.valid_at)
+    projection = _export_projection(context, at or slot.valid_at)
     if not projection.verified and (slot.export_price or 0) < 0:
         return 0
     return projection.watts
+
+
+@dataclass(frozen=True, slots=True)
+class EVExportHold:
+    """Export capacity before and after a cooldown inside one EV pricing interval."""
+
+    held_kw: float | None
+    eligible_kw: float | None
+    held_hours: float
+    slot_hours: float
+
+    def average_export_kw(self, surplus_kw: float, hours: float | None) -> float:
+        """A short charge may end before any export becomes possible."""
+        held = min(self.held_hours / (hours or self.slot_hours), 1.0)
+        return (held * capped_export(surplus_kw, self.held_kw)
+                + (1 - held) * capped_export(surplus_kw, self.eligible_kw))
+
+
+def ev_export_limit_kw(
+    context: DecisionContext, slot: DecisionSlot, end: datetime,
+) -> float | EVExportHold | None:
+    """Price only the portion of a slot for which each export limit applies."""
+    start = max(slot.valid_at, context.created_at)
+    watts = ev_cost_export_limit_watts(context, slot, start)
+    limit = watts / 1000 if watts is not None else None
+    hours = (end - start).total_seconds() / 3600
+    if split := _partial_export_hold(context, start, hours):
+        eligible, held_hours = split
+        after = ev_cost_export_limit_watts(context, slot, eligible)
+        return EVExportHold(limit, after / 1000 if after is not None else None, held_hours, hours)
+    return limit
 
 
 def capped_export(net_surplus: float, limit: float | None) -> float:

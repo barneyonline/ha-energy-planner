@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum, auto
 from math import ceil, isfinite
@@ -12,7 +12,7 @@ from typing import Any
 
 from .const import CONF_EV_CHARGER, CONF_EV_SMART_CHARGING
 from .ev_policy import finite
-from .export_limit_policy import capped_export
+from .export_limit_policy import EVExportHold, capped_export
 from .models import DaylightWindow
 from .planning_grid import slot_end, slot_hours
 
@@ -126,6 +126,8 @@ class EVChargeAllocation:
     carbon_intensity_g_per_kwh: float | None = None
     estimated_carbon_g: float | None = None
     allocation_source: str = "ready_by"
+    interval_end: datetime = field(kw_only=True)
+    physical_power_kw: float = field(kw_only=True)
 
 
 class EVStartAuthorization(Enum):
@@ -464,6 +466,8 @@ def allocate_least_cost_charging(
                 carbon_intensity_g_per_kwh=carbon_intensity,
                 estimated_carbon_g=estimated_carbon,
                 allocation_source=allocation_source,
+                interval_end=slot_end(slot, interval_minutes),
+                physical_power_kw=charge_rate_kw,
             )
         )
         remaining -= added_soc
@@ -659,12 +663,12 @@ class ChargeEconomics:
     import_price: float | None
     export_price: float
     surplus_kw: float
-    export_limit_kw: float | None = None
+    export_limit_kw: float | EVExportHold | None = None
     point_surplus_kw: float | None = None
 
     @classmethod
     def from_slot(
-        cls, slot: Any, export_limit_kw: float | None = None, *, include_point_forecast: bool = False,
+        cls, slot: Any, export_limit_kw: float | EVExportHold | None = None, *, include_point_forecast: bool = False,
     ) -> ChargeEconomics:
         import_price = _float_or_none(getattr(slot, "import_price", None))
         if import_price is None:
@@ -676,10 +680,10 @@ class ChargeEconomics:
             if include_point_forecast or export_limit_kw is not None else None,
         )
 
-    def components(self, charge_kw: float) -> tuple[float | None, float, float]:
+    def components(self, charge_kw: float, hours: float | None = None) -> tuple[float | None, float, float]:
         if charge_kw <= 0:
             return None, 0.0, 0.0
-        prices = self.unit_prices(charge_kw)
+        prices = self.unit_prices(charge_kw, hours)
         if prices is None:
             return None, 0.0, round(charge_kw, 6)
         solar_kw = min(charge_kw, self.surplus_kw)
@@ -688,21 +692,23 @@ class ChargeEconomics:
     def grid_import_kw(self, charge_kw: float) -> float:
         return round(max(charge_kw - self.surplus_kw, 0.0), 6)
 
-    def unit_prices(self, charge_kw: float) -> tuple[float, float] | None:
+    def unit_prices(self, charge_kw: float, hours: float | None = None) -> tuple[float, float] | None:
         """Return prices under conservative and point forecasts, in that order."""
         if charge_kw <= 0 or self.import_price is None:
             return None
-        conservative = self._cost(charge_kw, self.surplus_kw, self.import_price)
+        conservative = self._cost(charge_kw, self.surplus_kw, self.import_price, hours)
         point = conservative
         if self.point_surplus_kw is not None:
-            point = self._cost(charge_kw, self.point_surplus_kw, self.import_price)
+            point = self._cost(charge_kw, self.point_surplus_kw, self.import_price, hours)
         return round(conservative / charge_kw, 6), round(point / charge_kw, 6)
 
-    def _cost(self, charge_kw: float, surplus_kw: float, import_price: float) -> float:
+    def _cost(self, charge_kw: float, surplus_kw: float, import_price: float, hours: float | None) -> float:
         remaining = surplus_kw - charge_kw
-        displaced_export = capped_export(surplus_kw, self.export_limit_kw) - capped_export(
-            remaining, self.export_limit_kw,
-        )
+        limit = self.export_limit_kw
+        if isinstance(limit, EVExportHold):
+            displaced_export = limit.average_export_kw(surplus_kw, hours) - limit.average_export_kw(remaining, hours)
+        else:
+            displaced_export = capped_export(surplus_kw, limit) - capped_export(remaining, limit)
         return displaced_export * self.export_price + max(-remaining, 0.0) * import_price
 
 

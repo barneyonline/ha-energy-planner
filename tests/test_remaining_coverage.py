@@ -610,7 +610,8 @@ def test_final_exact_remaining_branches(monkeypatch: pytest.MonkeyPatch) -> None
     from custom_components.ha_energy_planner.hvac_adapter import _already_in_desired_state
 
     assert _already_in_desired_state(state, {"target_temp_high": 24}) is False
-    assert EnphaseProfileAdapter(SimpleNamespace(states=States({}), services=Services()), {})._state(None) is None
+    enphase = EnphaseProfileAdapter(SimpleNamespace(states=States({}), services=Services()), {})
+    assert enphase.observed_state(None) is None
 
     # Coordinator/executor final branches.
     action = PlanAction(

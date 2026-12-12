@@ -233,7 +233,8 @@ def test_legacy_daylight_cost_comparison_preserves_missing_and_zero_effective_pr
     ctx = evening()
     ctx.current_ev_soc_percent = 79
     standard = EVChargeSchedule([
-        EVChargeAllocation(ctx.slots[-2].valid_at, 1, 1, 0.1, effective_price=effective_price),
+        EVChargeAllocation(ctx.slots[-2].valid_at, 1, 1, 0.1, effective_price=effective_price,
+                           interval_end=ctx.slots[-1].valid_at, physical_power_kw=7),
     ], 80, 80, 1, False, "ready_by")
     selected, evidence = _daylight_preferred_ev_schedule(
         ctx, standard_schedule=standard, enabled=True, current_soc_percent=79,

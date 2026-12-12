@@ -248,7 +248,7 @@ def test_oversized_forecasts_preserve_full_source_semantics(kind) -> None:
         assert actual == [None] * 5 + [1.0] + [None] * 5 + [1.0]
     elif kind == "energy":
         # The invalid value still ends the preceding four-minute energy bucket.
-        assert actual == [15.0] * 5 + [2.0] * 7
+        assert actual == [None] * 5 + [2.0] * 7
     else:
         assert actual == [1.0] * 12
 
@@ -1386,3 +1386,135 @@ def test_ordered_forecast_ignores_invalid_explicit_cadence(cadence) -> None:
         value_keys=("value",),
         value_kind="price",
     ) == [1.0, 2.0, None, None]
+
+
+@pytest.mark.parametrize("rows", [[1, "1"], [{"value": 1}, {"value": 1}], [1, "unavailable"]])
+def test_declared_half_hour_energy_converts_ordered_buckets(rows):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    state = FakeState("0", {"forecast": rows, "interval_minutes": 30, "unit_of_measurement": "kWh"})
+    values = forecast_series_from_state(
+        state, issued_at=now, horizon_hours=1, interval_minutes=5, value_kind="power", value_keys=("value",),
+    )
+    assert values == [2] * 6 + ([None] if rows[1] == "unavailable" else [2]) * 6
+
+
+def _energy_gap_state(now, missing_minute=5, *, duplicate=False, **metadata):
+    rows = [{"valid_at": now + timedelta(minutes=m), "value": v}
+            for m, v in ((0, 0.5), (missing_minute, "unavailable"), (30, 1))]
+    if duplicate:
+        rows.insert(1, {"valid_at": now + timedelta(minutes=missing_minute), "value": 0.25})
+    return FakeState("0", {"forecast": rows, "unit_of_measurement": "kWh", **metadata})
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_invalid_energy_row_ends_previous_bucket_without_overriding_valid_duplicate(duplicate):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    state = _energy_gap_state(now, duplicate=duplicate, interval_minutes=30)
+    values = forecast_series_from_state(
+        state, issued_at=now, horizon_hours=1, interval_minutes=5, value_kind="power", value_keys=("value",),
+    )
+    assert values == [6] + ([0.6] if duplicate else [None]) * 5 + [2] * 6
+
+
+@pytest.mark.parametrize("key", ["pv_estimate", "pv_estimate10", "pv_estimate90"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_named_solcast_power_list_preserves_kw_under_daily_energy_sensor(key, nested):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    rows = [0.5, {key: 1.0}]
+    state = FakeState("0", {"unit_of_measurement": "kWh", "interval_minutes": 30,
+                            key: {"values": rows} if nested else rows})
+    assert forecast_series_from_state(
+        state, issued_at=now, horizon_hours=1, interval_minutes=30, value_kind="power",
+        value_keys=("pv_forecast_kw", key, "value"),
+    ) == [0.5, 1.0]
+
+
+@pytest.mark.parametrize("interval", [5, 15, 30])
+def test_unavailable_row_supplies_end_for_only_measured_energy_bucket(interval):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    state = FakeState("0", {"unit_of_measurement": "kWh", "forecast": [
+        {"valid_at": now, "value": 1},
+        {"valid_at": now + timedelta(minutes=30), "value": "unavailable"},
+    ]})
+    values = forecast_series_from_state(
+        state, issued_at=now, horizon_hours=1, interval_minutes=interval, value_kind="power", value_keys=("value",),
+    )
+    assert values == [2] * (30 // interval) + [None] * (30 // interval)
+
+
+@pytest.mark.parametrize("missing_minute", [5, 25])
+def test_energy_tail_after_gap_never_exceeds_last_bucket(missing_minute):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    state = _energy_gap_state(now, missing_minute)
+    values = forecast_series_from_state(
+        state, issued_at=now, horizon_hours=1, interval_minutes=5, value_kind="power", value_keys=("value",),
+    )
+    assert sum(v or 0 for v in values[:6]) / 12 == pytest.approx(0.5)
+    assert sum(v or 0 for v in values[6:]) / 12 == pytest.approx(1)
+    assert values[-1] is None
+
+
+@pytest.mark.parametrize("interval", [15, 30])
+@pytest.mark.parametrize("explicit_grid", [True, False])
+def test_coarse_energy_slot_with_partial_coverage_remains_missing(interval, explicit_grid):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    state = _energy_gap_state(now, interval_minutes=30)
+    starts = [now + timedelta(minutes=m) for m in range(0, 60, interval)] if explicit_grid else None
+    values = forecast_series_from_state(
+        state, issued_at=now, horizon_hours=1, interval_minutes=interval, value_kind="power",
+        value_keys=("value",), slot_starts=starts,
+    )
+    assert values == [None] * (30 // interval) + [2] * (30 // interval)
+
+
+@pytest.mark.parametrize("minutes", [(0,), (0, 5, 725)])
+@pytest.mark.parametrize("metadata", [{}, {"forecast_interval_minutes": 5_000_000_000}])
+def test_sparse_energy_cannot_supply_continuous_coverage(minutes, metadata):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    rows = [{"valid_at": now + timedelta(minutes=m), "value": 0.5} for m in minutes]
+    state = FakeState("0", {"forecast": rows, "unit_of_measurement": "kWh", **metadata})
+    values = forecast_series_from_state(
+        state, issued_at=now, horizon_hours=12, interval_minutes=5, value_kind="power", value_keys=("value",),
+    )
+    assert [i for i, value in enumerate(values) if value is not None] == [m // 5 for m in minutes if m < 720]
+    if len(minutes) > 1:
+        assert values[:2] == [6, 6]
+
+
+def test_energy_freshness_uses_current_instant_only():
+    from custom_components.ha_energy_planner.inputs import _has_current_forecast_slot
+
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    state = FakeState("0", {"forecast": [{"valid_at": now, "value": 1}],
+                            "unit_of_measurement": "kWh", "interval_minutes": 5})
+    assert _has_current_forecast_slot(state, now + timedelta(minutes=4), ("value",), interval_minutes=15)
+    assert not _has_current_forecast_slot(state, now + timedelta(minutes=5), ("value",), interval_minutes=15)
+    assert forecast_series_from_state(
+        state, issued_at=now, horizon_hours=1, interval_minutes=15, value_kind="power", value_keys=("value",),
+    ) == [None] * 4
+
+
+@pytest.mark.parametrize("timestamped", [False, True])
+def test_energy_uses_weighted_power_over_split_planning_slots(timestamped):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    rows = [1, 2, 3, "unavailable"]
+    if timestamped:
+        rows = [{"valid_at": now + timedelta(minutes=15 * i), "value": v} for i, v in enumerate(rows)]
+    state = FakeState("0", {"forecast": rows, "unit_of_measurement": "kWh", "interval_minutes": 15})
+    kwargs = dict(issued_at=now, horizon_hours=1, interval_minutes=30, value_kind="power", value_keys=("value",),
+                  slot_starts=[now + timedelta(minutes=m) for m in (0, 20, 45)])
+    expected = [5, pytest.approx(10.4), None]
+    assert forecast_series_from_state(state, **kwargs) == expected
+    assert forecast_series_from_state(state, require_timestamped=True, **kwargs) == (
+        expected if timestamped else None
+    )
+
+
+@pytest.mark.parametrize(("energy", "expected"), [(1e306, 2e306), (1e308, None)])
+def test_energy_averaging_never_publishes_infinite_power(energy, expected):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    state = FakeState("0", {"forecast": [energy, energy], "unit_of_measurement": "kWh", "interval_minutes": 30})
+    values = forecast_series_from_state(
+        state, issued_at=now, horizon_hours=1, interval_minutes=5, value_kind="power", value_keys=("value",),
+    )
+    assert values == ([expected] * 12 if expected is not None else None)

@@ -71,7 +71,6 @@ from custom_components.ha_energy_planner.executor import (
     _ev_safety_stop_attempt_limit_reached,
     _ev_safety_stop_backoff_active,
     _ev_safety_stop_block_active,
-    _ev_safety_stop_failure_pause,
     _pause_rejection_reason,
     _plan_fallback_message,
     _profile_control_service_for_target,
@@ -165,9 +164,11 @@ def test_failed_ev_safety_stop_retries_are_bounded_over_a_rolling_day() -> None:
         is False
     )
     assert _ev_safety_stop_attempt_limit_reached(["invalid", {"asset": "climate"}], now) is False
-    assert _ev_safety_stop_failure_pause(None) is False
-    assert _ev_safety_stop_failure_pause({"reason": "ev_stop_not_confirmed"}) is False
-    assert _ev_safety_stop_failure_pause({"reason": "ev_stop_not_confirmed", "safety_stop_failure": True}) is True
+    from custom_components.ha_energy_planner.safety import ev_stop_failure_paused
+
+    assert ev_stop_failure_paused(None, now) is False
+    assert ev_stop_failure_paused({"reason": "ev_stop_not_confirmed"}, now) is False
+    assert ev_stop_failure_paused({"reason": "ev_stop_not_confirmed", "safety_stop_failure": True}, now) is True
 
 
 def test_failed_ev_safety_stop_backoff_survives_unrelated_pause_overwrite() -> None:
@@ -9089,6 +9090,8 @@ def test_enphase_interrupted_command_is_restored_by_targeted_disable() -> None:
             await executor.async_evaluate(plan)
         assert hass.states.values["select.enphase"] == "Self Consumption"
         assert store.data["ownership"]["enphase_profile"] == "Custom Baseline"
+        attempts = dict(store.data["command_rate_limits"])
+        assert set(attempts) == {"enphase:set_profile"}
         hass.services.async_call = original
         restored = await executor.async_restore_device_control("enphase", "enphase_control_disabled")
         assert restored.result == OutcomeResult.RESTORED
@@ -9100,7 +9103,7 @@ def test_enphase_interrupted_command_is_restored_by_targeted_disable() -> None:
         await executor.async_evaluate(plan)
         assert store.data["outcomes"][-1].result == OutcomeResult.SKIPPED
         assert "enphase_profile" not in store.data["ownership"]
-        assert store.data.get("command_rate_limits", {}) == {}
+        assert store.data["command_rate_limits"] == attempts
 
     asyncio.run(run())
 

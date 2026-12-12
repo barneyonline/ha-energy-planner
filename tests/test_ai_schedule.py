@@ -314,8 +314,9 @@ def test_ai_dispatch_window_excludes_its_upper_boundary() -> None:
     deadline = action.execute_not_after
     assert _inside_execution_window(action, deadline - timedelta(microseconds=1))
     assert not _inside_execution_window(action, deadline)
-    deterministic = replace(action, desired_state={})
-    assert _inside_execution_window(deterministic, deadline)
+    deterministic = replace(action, desired_state={"charging_required_now": True})
+    assert _inside_execution_window(deterministic, deadline - timedelta(microseconds=1))
+    assert not _inside_execution_window(deterministic, deadline)
 
 
 def test_compares_both_sources_on_a_single_forecast_snapshot() -> None:

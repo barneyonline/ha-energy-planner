@@ -1,0 +1,16 @@
+{
+  "kind": "forecast_state",
+  "name": "pv_ordered_half_hour_energy",
+  "issued_at": "2026-12-12T10:00:00+00:00",
+  "horizon_hours": 1,
+  "interval_minutes": 5,
+  "value_kind": "power",
+  "value_keys": ["pv_forecast_kw", "pv_estimate", "estimate", "power", "watts", "value"],
+  "state": "2",
+  "attributes": {
+    "unit_of_measurement": "kWh",
+    "interval_minutes": 30,
+    "forecast": [1, 1]
+  },
+  "expected": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+}

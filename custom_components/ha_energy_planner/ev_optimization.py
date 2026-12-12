@@ -21,9 +21,9 @@ from .ev import (
     slot_pv_and_baseline_kw,
     solar_surplus_kw,
 )
-from .ev_policy import ev_dwell, finite, strategy
+from .ev_policy import ev_dwell, finite, normal_price_ceiling, strategy
 from .ev_runtime import timestamp
-from .export_limit_policy import capped_export, ev_cost_export_limit_watts
+from .export_limit_policy import EVExportHold, capped_export, ev_export_limit_kw
 from .models import DecisionContext
 from .planning_grid import slot_end as interval_end
 
@@ -88,6 +88,24 @@ class EVDecisionEvidence(TypedDict):
     allocation_intervals: dict[str, dict[str, Any]]
 
 
+def charging_run_deadlines(
+    allocations: dict[datetime, EVChargeAllocation], current: EVChargeAllocation,
+    *, dispatch_end: datetime, power_kw: float, price_limit: float | None,
+) -> tuple[datetime, datetime]:
+    """Bound dispatch and continuation using the final setpoint after outage limits."""
+    dispatch_end = min(dispatch_end, current.interval_end)
+    # A late refresh must not carry an ordinary command across a gap,
+    # a lower power allocation or an unfunded premium.
+    run_end = dispatch_end
+    while (following := allocations.get(run_end)) is not None:
+        if price_limit is not None and following.import_price > price_limit:
+            break
+        if following.interval_end <= run_end or following.physical_power_kw < power_kw:
+            break
+        run_end = following.interval_end
+    return dispatch_end, run_end
+
+
 @dataclass(frozen=True, slots=True)
 class ChargeSlot:
     index: int
@@ -127,6 +145,7 @@ class _BatterySlot(NamedTuple):
     import_price: float
     export_price: float
     export_limit_kw: float | None
+    offset_hours: float | None = None
 
 
 class _EVDraw(NamedTuple):
@@ -255,7 +274,7 @@ def _battery_simulator(
     interval: timedelta,
     scenario: str | None = None,
     *,
-    export_limits: Mapping[datetime, float | None] | None = None,
+    export_limits: Mapping[datetime, float | EVExportHold | None] | None = None,
     net_load_overrides: Mapping[datetime, float] | None = None,
 ) -> _BatteryModel:
     """Prepare invariant forecast data once for one synchronous search."""
@@ -295,11 +314,15 @@ def _battery_simulator(
         point_net_load_kw = (
             float(slot.baseline_load_forecast_kw or 0) + slot.projected_hvac_load_kw - float(slot.pv_forecast_kw or 0)
         )
-        rows.append(_BatterySlot(
-            index, hours, (net_load_overrides or {}).get(slot.valid_at, point_net_load_kw),
-            float(slot.import_price or 0), float(slot.export_price or 0),
-            (export_limits or {}).get(slot.valid_at),
-        ))
+        net_load = (net_load_overrides or {}).get(slot.valid_at, point_net_load_kw)
+        buy, sell = float(slot.import_price or 0), float(slot.export_price or 0)
+        limit = (export_limits or {}).get(slot.valid_at)
+        if isinstance(limit, EVExportHold):
+            rows.append(_BatterySlot(index, limit.held_hours, net_load, buy, sell, limit.held_kw, 0.0))
+            rows.append(_BatterySlot(index, hours - limit.held_hours, net_load, buy, sell,
+                                     limit.eligible_kw, limit.held_hours))
+        else:
+            rows.append(_BatterySlot(index, hours, net_load, buy, sell, limit))
 
     # Keep both the stored energy and the running cost at each no-EV prefix.
     # Resuming from the full cost also retains the original float addition order.
@@ -308,10 +331,14 @@ def _battery_simulator(
     def run(draws: Mapping[int, _EVDraw], first: int, *, record_prefix: bool = False) -> float:
         current_stored, cost = prefix[first]
         remaining_rows = rows[first:] if first else rows
-        for index, hours, net_load_kw, import_price, export_price, export_limit_kw in remaining_rows:
+        for index, hours, net_load_kw, import_price, export_price, export_limit_kw, offset in remaining_rows:
             draw = draws.get(index)
             period_hours = draw.hours if draw else hours
             ev_energy = draw.energy_kwh if draw else 0.0
+            if offset is not None and draw and draw.hours > 0:
+                # The two rows share one draw. Apply only its overlap with each row.
+                period_hours = min(hours, max(draw.hours - offset, 0))
+                ev_energy *= period_hours / draw.hours
             idle_hours = hours - period_hours
             # Import and capped export can both occur in one tariff slot. Price
             # the charging period before simulating the remaining idle period.
@@ -357,7 +384,7 @@ def _prepare_battery_economics(
     context: DecisionContext,
     options: Mapping[str, Any],
     interval: timedelta,
-    export_limits: Mapping[datetime, float],
+    export_limits: Mapping[datetime, float | EVExportHold],
     *,
     compare_idle_start: bool,
 ) -> _BatteryEconomics:
@@ -456,7 +483,7 @@ def optimise_ev(
     buffer = timedelta(minutes=max(float(options.get("ev_readiness_buffer_minutes", 30)), 0))
     buffered_deadline = ready_by - buffer
     limit_enabled = bool(options.get("ev_price_limit_enabled", False))
-    normal_limit = float(options.get("ev_max_import_price", 1)) if limit_enabled else float("inf")
+    normal_limit = normal_price_ceiling(options) if limit_enabled else float("inf")
     emergency_limit = finite(options.get("ev_emergency_price")) or 0.0
     session_used = max(float(context.ev_evidence.get("emergency_spend", 0)), 0)
     budget = max(float(options.get("ev_emergency_budget", 0)) - session_used, 0)
@@ -477,9 +504,9 @@ def optimise_ev(
     covered_until = context.created_at
     unknown_carbon = max((finite(s.carbon_intensity_g_per_kwh) or 0 for s in context.slots), default=0)
     export_limits = {
-        slot.valid_at: watts / 1000
+        slot.valid_at: limit
         for slot in context.slots
-        if (watts := ev_cost_export_limit_watts(context, slot)) is not None
+        if (limit := ev_export_limit_kw(context, slot, interval_end(slot, interval.total_seconds() / 60))) is not None
     } if context.export_limit else {}
     for index, source in enumerate(context.slots):
         start = max(source.valid_at, context.created_at)
@@ -524,8 +551,12 @@ def optimise_ev(
                 ),
             ))
     forecast_missing |= covered_until < ready_by
-    by_index = {slot.index: slot for slot in slots}
-    compare_start = eligible_idle_comparison and 0 in by_index and by_index[0].start == context.created_at
+    compare_start = bool(eligible_idle_comparison and slots and slots[0].index == 0
+                         and slots[0].start == context.created_at)
+    # Continuation is compulsory only when the current price is eligible in
+    # this search. A premium slot cannot invalidate a later normal-price run.
+    normal = [s for s in slots if s.normal_price]
+    by_index = {s.index: s for s in normal}
     battery_economics = _prepare_battery_economics(
         context, options, interval, export_limits, compare_idle_start=compare_start,
     )
@@ -588,7 +619,9 @@ def optimise_ev(
             item = by_index.get(index)
             if item is None or power > item.power_kw + 1e-6:
                 return None
-            if soc >= target - 1e-7:
+            # Match the completion tolerance below. A stalled charger at
+            # target otherwise creates an allocation ending at its own start.
+            if soc >= target - 1e-6:
                 break
             if capability:
                 legal = capability.power(power)
@@ -641,7 +674,7 @@ def optimise_ev(
                     return None
                 extra += increment
             expected_power = expected_energy / expected_hours if expected_hours else 0
-            bounded_price, point_price = item.economics.unit_prices(expected_power) or (
+            bounded_price, point_price = item.economics.unit_prices(expected_power, expected_hours) or (
                 item.import_price, item.import_price,
             )
             bounded_cost += expected_energy * bounded_price
@@ -791,7 +824,6 @@ def optimise_ev(
             contiguous_seeds(later)
 
     add({})
-    normal = [s for s in slots if s.normal_price]
     generate(normal)
     seed_idle_choices(normal)
     if not continuous and not any(not r.schedule.infeasible for r in results):
@@ -804,11 +836,11 @@ def optimise_ev(
         )
     normal_shortfall_proven = normal_capacity_soc < target - 1e-6 or continuous and capability is None
     if not normal_feasible and emergency and normal_shortfall_proven:
+        by_index = {s.index: s for s in slots}
+        # Eligibility and the current-slot constraint may have changed.
+        cached.clear()
         generate(slots)
         seed_idle_choices(slots)
-    else:
-        # A bounded search failure is not authority to exceed the user's ceiling.
-        by_index = {s.index: s for s in normal}
     old = context.ev_evidence.get("retained_schedule", [])
     retained = {}
     for item in old if isinstance(old, list) else []:
@@ -1056,7 +1088,7 @@ def optimise_ev(
         item = by_index[index]
         _, after, energy, duration = project_delivery(soc, item, power)
         source = context.slots[index]
-        effective, solar, grid = item.economics.components(energy / duration if duration else 0)
+        effective, solar, grid = item.economics.components(energy / duration if duration else 0, duration)
         best.schedule.allocations.append(EVChargeAllocation(
             source.valid_at, energy / item.hours, after - soc, item.import_price, effective, solar, grid,
             source.carbon_intensity_g_per_kwh,
@@ -1064,9 +1096,10 @@ def optimise_ev(
             if source.carbon_intensity_g_per_kwh is not None else None,
             "daylight" if item.daylight and daylight_enabled
             else "ready_by_fallback" if daylight_available else "ready_by",
+            interval_end=min(item.end, best.completion or ready_by), physical_power_kw=power,
         ))
         soc = after
-    physical = {context.slots[i].valid_at.isoformat(): p for i, p in best.powers.items()}
+    physical = {a.valid_at.isoformat(): a.physical_power_kw for a in best.schedule.allocations}
     best.schedule.reason = (
         "already_at_target"
         if current_soc >= target
@@ -1109,7 +1142,7 @@ def optimise_ev(
         "allocation_intervals": {
             allocation.valid_at.isoformat(): {
                 "interval_start": by_index[index].start.isoformat(),
-                "interval_end": min(by_index[index].end, best.completion or ready_by).isoformat(),
+                "interval_end": allocation.interval_end.isoformat(),
                 "energy_kwh": allocation.charge_kw * by_index[index].hours,
             }
             for index, allocation in zip(best.powers, best.schedule.allocations, strict=True)

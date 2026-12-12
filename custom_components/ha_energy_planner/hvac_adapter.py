@@ -500,14 +500,15 @@ class DaikinHVACAdapter:
             self._checking_takeover_readback = False
 
     def set_acquisition_guard(self, guard: Callable[[], str | None]) -> None:
-        """Check plan authority immediately before the first takeover write."""
+        """Check acquisition authority immediately before each takeover write."""
         self._acquisition_guard = guard
 
     def _authorize_acquisition(self) -> None:
-        if self._acquisition_guard is not None:
-            if (reason := self._acquisition_guard()) is not None:
+        if self._acquisition_guard is not None and (reason := self._acquisition_guard()) is not None:
+            if self._awaiting_hvac_actuator:
                 raise _HVACTakeoverBlocked([], pre_dispatch_reason=reason)
-            self._acquisition_guard = None
+            # A zone or head has already changed. Recover those actuators too.
+            raise _HVACFollowupWriteBlocked(reason)
 
     async def _async_command(
         self, hass: HomeAssistant, domain: str, service: str, data: dict[str, Any],
