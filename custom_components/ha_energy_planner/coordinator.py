@@ -74,6 +74,7 @@ from .climate_inputs import climate_identity, finite, hvac_feedback_is_assumed, 
 from .climate_inputs import temperature_targets_match as _matching_hvac_target
 from .climate_learning import observe, rebind_climate_timing_identity
 from .climate_runtime import update_readiness
+from .command_models import ev_action_wants_power as _ev_action_wants_power
 from .const import (
     AI_CONTINUATION,
     AI_PLANNING_OPTIONS,
@@ -180,7 +181,6 @@ from .enphase_profiles import native_profile_options
 from .entry_data import combined_entry_data, merged_entry_options
 from .ev import effective_ev_soc_per_kwh, ev_charger_control_entity, ev_charging_state
 from .ev_adapter import EVChargerAdapter, EVCommandResult
-from .ev_control import _ev_action_wants_power
 from .ev_policy import EV_CURRENT_EXPORT_PROJECTION
 from .ev_runtime import EVRestoreFeedback, audit_evidence, ev_cap_may_become_active
 from .ev_telemetry import reported_at, sample_ev, update_ev_telemetry
@@ -216,6 +216,7 @@ from .inputs import InputManager, _percent_float_or_none, _tariff_age_band, tari
 from .load_forecast import normalize_power_kw
 from .models import (
     ActionAsset,
+    ActionKind,
     ActionOutcome,
     DecisionContext,
     EnergyPlan,
@@ -242,10 +243,12 @@ from .safety import (
     FORCED_AREAS,
     control_area,
     control_pause_reason,
+    control_pause_until,
     is_restored_state,
     parse_production_state,
     partition_control_areas_by_pause,
     strict_bool,
+    update_control_pause,
 )
 from .startup_recovery import (
     STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES as STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES,
@@ -656,6 +659,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._debounce_cancel: Callable[[], None] | None = None
         self._boundary_cancel: Callable[[], None] | None = None
         self._planning_boundary_at: datetime | None = None
+        self._action_boundary_at: datetime | None = None
         self._tariff_retry_cancel: Callable[[], None] | None = None
         self._tariff_retry_at: datetime | None = None
         self._tariff_retry_window_end: datetime | None = None
@@ -2356,6 +2360,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._schedule_debounced_refresh("export_tariff_boundary", mode=_RefreshMode.IMMEDIATE, force=True)
         elif self.options.get(CONF_DECISION_SOURCE) == "ai":
             self._schedule_debounced_refresh("interval_boundary", debounce_seconds=0, invalidate=False)
+        elif getattr(self, "_action_boundary_at", None) == deadline:
+            # Native price and HVAC phases can change inside a fingerprint bucket.
+            self._schedule_debounced_refresh("action_boundary", mode=_RefreshMode.IMMEDIATE, force=True)
         else:
             # Only the minimum-refresh floor may delay the planning boundary.
             self._schedule_debounced_refresh("interval_boundary", debounce_seconds=0)
@@ -2439,13 +2446,29 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         ))
         deadlines = ai_active_ends(getattr(getattr(self, "store", None), "data", {}).get("ownership", {})).values()
         deadline = min([deadline, *(end for end in deadlines if end > reference)])
+        selected = plan or getattr(self, "data", None)
         if (runtime := self.__dict__.get("ai_planning")) is not None:
             if (wake := runtime.wake_at(reference)) is not None:
                 deadline = min(deadline, wake)
-            selected = plan or self.data
             if selected is not None and selected.decision_audit.get("source") == "ai":
                 deadline = min([deadline, *(action.execute_not_before for action in selected.actions
                                             if action.execute_not_before > reference)])
+
+        self._action_boundary_at = None
+        if selected is not None and self.options.get(CONF_DECISION_SOURCE) != "ai":
+            # The first refresh precedes listener registration. Catch a
+            # boundary crossed during planning or persistence once, then
+            # consider only future boundaries when rearming this timer.
+            # Rechecking a weather deadline during a refresh still sees the
+            # previous plan. Do not replay its already delivered transition.
+            catch_up = after is None and (plan is not None or self._boundary_cancel is None)
+            lower = selected.created_at if catch_up else reference
+            boundary = min((
+                at for action in selected.actions if action.asset in (ActionAsset.EV, ActionAsset.DAIKIN)
+                for at in (action.execute_not_before, action.execute_not_after) if at > lower
+            ), default=None)
+            if boundary is not None and boundary <= deadline:
+                self._action_boundary_at = deadline = max(reference, boundary)
 
         weather = getattr(self, "weather_forecast_diagnostics", {})
         expiry = _parse_datetime_or_none(weather.get("grace_expires_at"))
@@ -2991,7 +3014,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         deadline = control.retry_deadline(now) if control is not None else None
         pause = self.store.data.get("control_pause")
         if deadline is not None and control_pause_reason(pause, now, asset=EXPORT_ASSET):
-            until = aware_time(pause.get("until")) if isinstance(pause, dict) else None
+            until = control_pause_until(pause, now, EXPORT_ASSET)
             deadline = max(deadline, until) if until is not None and until > now else None
         backoff = getattr(self, "_export_retry_backoff_until", None)
         if deadline is not None and backoff is not None:
@@ -5643,12 +5666,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     async def async_pause_control(self, duration_minutes: int, reason: str, asset: str = "all") -> None:
         """Pause planner-owned active control for all devices or one asset."""
         normalized_asset = asset if asset in {"all", "ev", "daikin", "enphase", EXPORT_ASSET} else "all"
-        pause = {
+        now = dt_util.utcnow()
+        pause = update_control_pause(self.store.data.get("control_pause"), now, add={
             "active": True,
-            "assets": ["all"] if normalized_asset == "all" else [normalized_asset],
-            "until": dt_util.utcnow() + timedelta(minutes=duration_minutes),
+            "assets": [normalized_asset],
+            "until": now + timedelta(minutes=duration_minutes),
             "reason": reason,
-        }
+        })
         await self._async_save_control_pause(pause)
         self._schedule_export_retry()
         self._mark_forced_refresh("control_paused")
@@ -5657,13 +5681,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     async def async_resume_control(self, reason: str = "user_requested", *, asset: str = "all") -> None:
         """Resume the selected area without clearing other areas' pauses."""
         now = dt_util.utcnow()
-        saved_pause = self.store.data.get("control_pause")
-        pause = dict(saved_pause) if isinstance(saved_pause, dict) else {}
-        _, paused = partition_control_areas_by_pause(saved_pause, now, ["ev", "hvac", "enphase", EXPORT_ASSET])
-        areas = ["daikin" if area == "hvac" else area for area in paused]
-        remaining = [] if asset == "all" else [area for area in areas if area != asset]
-        await self._async_save_control_pause({**pause, "active": bool(remaining), "assets": remaining,
-            "resumed_at": now, "reason": reason})
+        await self._async_save_control_pause(update_control_pause(
+            self.store.data.get("control_pause"), now, resume=asset, reason=reason,
+        ))
         if asset in {"all", EXPORT_ASSET}:
             async with self._command_lock:
                 await ExportLimitControl(self.hass, self.store, self.entry_data).resume()
@@ -5902,6 +5922,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         started_generation, plan, context, dict(options), mapped_entry_data, tariffs_current,
                         entry_options=entry_options,
                     )
+        if plan.decision_audit.get("source") == "ai" or getattr(self, "_boundary_cancel", None) is not None:
             self._schedule_next_boundary_refresh(plan=plan)
         # Recovery validation is deliberately non-commanding, including
         # planner-owned safety-stop paths that may normally bypass arming.
@@ -6086,6 +6107,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             plan = replace(plan, actions=[
                 action for action in plan.actions
                 if control_area(action.asset) in allowed
+                or (action.asset == ActionAsset.DAIKIN and action.kind == ActionKind.RELEASE_HVAC
+                    and has_hvac_ownership(self.store.data.get("ownership", {})))
             ])
         if not self._automatic_hvac_command_allowed():
             # Evaluate other devices and implicit EV safety work while the

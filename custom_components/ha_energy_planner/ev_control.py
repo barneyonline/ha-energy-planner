@@ -12,10 +12,10 @@ from datetime import datetime
 from math import isfinite
 from typing import Any
 
-from .command_models import ControlAction
+from .command_models import ControlAction, ev_action_wants_power
 from .const import CONF_EV_CHARGE_RATE_KW, CONF_GRID_IMPORT_LIMIT_KW
 from .constraints import _projected_grid_flows_kw
-from .models import ActionKind, DecisionContext
+from .models import DecisionContext
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +45,7 @@ def reserve_ev_grid_capacity(
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Atomically reserve projected load and preserve the previous record on rejection."""
     previous = reservations.get(entry_id)
-    if not _ev_action_wants_power(action):
+    if not ev_action_wants_power(action):
         return None, previous
     if context is None or not context.slots:
         return "ev_grid_projection_unavailable", previous
@@ -95,22 +95,6 @@ def other_ev_capacity(
     return (
         sum(_positive_float(item.get("load_kw")) for item in others),
         min([configured_limit_kw, *(_positive_float(item.get("limit_kw")) for item in others)]),
-    )
-
-
-def _ev_action_wants_power(action: ControlAction) -> bool:
-    """Return whether an EV action asks the charger to remain energised."""
-    if action.kind == ActionKind.EV_STOP:
-        return False
-    if action.kind == ActionKind.EV_START:
-        return True
-    if action.kind != ActionKind.EV_SCHEDULE:
-        return False
-    # Compatibility schedules predate charging_required_now and always start
-    # charging after updating their external target/ready-by helpers. Keep this
-    # in lockstep with EVChargerAdapter._async_schedule.
-    return "charging_required_now" not in action.desired_state or bool(
-        action.desired_state.get("charging_required_now")
     )
 
 

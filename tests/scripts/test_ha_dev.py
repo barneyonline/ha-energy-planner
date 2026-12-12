@@ -67,10 +67,10 @@ state_path.write_text(json.dumps(state))
     }
 
 
-def run(env: dict[str, str], *args: str, fast: bool = False) -> subprocess.CompletedProcess[str]:
+def run(env: dict[str, str], *args: str, fast: bool = False, root: Path = ROOT) -> subprocess.CompletedProcess[str]:
     script = "docker-pytest-fast.sh" if fast else "ha-dev.sh"
     return subprocess.run(
-        ["bash", str(ROOT / "scripts" / script), *args], env=env,
+        ["bash", str(root / "scripts" / script), *args], env=env,
         capture_output=True, text=True, check=False,
     )
 
@@ -105,6 +105,30 @@ def test_new_session_recreates_but_commands_reuse_container(fake_docker: dict[st
     added = calls(fake_docker)[len(before):]
     assert not any(call[0] in ("build", "run", "rm") for call in added)
     assert added[-1][-1] == node
+
+
+def test_optional_ca_and_interactive_arguments_are_independent(
+    fake_docker: dict[str, str], tmp_path: Path,
+) -> None:
+    # Exercise a host without the default bundle even on Linux CI.
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for relative in ("Dockerfile.dev", ".dockerignore", "pyproject.toml", "tests", "scripts/support_policy.py"):
+        (tmp_path / relative).symlink_to(ROOT / relative)
+    source = (ROOT / "scripts/ha-dev.sh").read_text()
+    (scripts / "ha-dev.sh").write_text(source.replace("/etc/ssl/certs/ca-certificates.crt", "absent.crt"))
+    env = dict(fake_docker)
+    env.pop("HEP_CA_BUNDLE")
+    env.pop("CODEX_PROXY_CERT", None)
+    for command in ("build", "start", "shell"):
+        assert run(env, command, root=tmp_path).returncode == 0
+    assert run(env, "exec", "echo", "two words", root=tmp_path).returncode == 0
+    recorded = calls(env)
+    assert "--secret" not in recorded[0]
+    launch = next(call for call in recorded if call[0] == "run")
+    assert not any("cloud-ca-certificates" in arg for arg in launch)
+    assert ["exec", "-it", "test-ha-dev", "/bin/sh"] in recorded
+    assert recorded[-1] == ["exec", "test-ha-dev", "echo", "two words"]
 
 
 def test_stale_image_fails_before_replacing_container(fake_docker: dict[str, str]) -> None:

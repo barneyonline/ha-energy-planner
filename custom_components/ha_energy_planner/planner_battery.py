@@ -14,6 +14,7 @@ from .const import (
     CONF_BATTERY_USABLE_CAPACITY_KWH,
     CONF_PLANNING_INTERVAL_MINUTES,
 )
+from .export_limit_policy import projected_export_value
 from .models import (
     DecisionContext,
 )
@@ -105,7 +106,11 @@ def _forecast_solar_export_value(
         remaining_charge_kwh -= stored_kwh
         accepted_input_kwh = stored_kwh / battery["round_trip_efficiency"]
         accepted_surplus_kwh += accepted_input_kwh
-        total += accepted_input_kwh * export_price * battery["round_trip_efficiency"]
+        # A hold can curtail grid exports without removing solar available to
+        # the battery. Only the exportable part can earn an export credit.
+        total += projected_export_value(
+            context, slot.valid_at, accepted_input_kwh / charge_kw, charge_kw, export_price,
+        ) * battery["round_trip_efficiency"]
     if not has_surplus:
         return None
     return {

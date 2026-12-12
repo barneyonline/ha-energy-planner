@@ -925,3 +925,30 @@ def test_legacy_array_forecast_retains_original_issue_time_and_positions():
     assert manager.weather_forecast_details["last_good_at"] == issued.isoformat()
     assert manager.weather_forecast_details["cache_age_seconds"] == 1800
     assert manager.weather_forecast_details["provider_issued_at"] is None
+
+
+@pytest.mark.parametrize("consume_after_wait", [False, True])
+def test_live_service_weather_expires_on_cache_lookup_and_after_planner_wait(consume_after_wait):
+    from unittest.mock import AsyncMock
+
+    start = episode().created_at
+    state = FakeState("sunny", {"issued_at": (start - timedelta(minutes=119)).isoformat()}, last_updated=start)
+    hass = FakeHass({"weather.home": state})
+    rows = [{"datetime": (start + timedelta(hours=i)).isoformat(), "temperature": 31} for i in range(26)]
+    fetch = AsyncMock(return_value={"weather.home": {"forecast": rows}})
+    hass.services = SimpleNamespace(async_call=fetch)
+    owner = SimpleNamespace(hass=hass, _weather_forecast_cache={})
+    entry = {"weather_entity": "weather.home"}
+    _, initial = asyncio.run(async_weather_forecast(owner, entry, DEFAULT_OPTIONS, now=start, force=False))
+    assert initial["availability"] == "live"
+    now = start + timedelta(minutes=2)
+    payload, details = asyncio.run(async_weather_forecast(
+        owner, entry, DEFAULT_OPTIONS, now=start if consume_after_wait else now, force=False))
+    assert details["fetch_status"] == ("cache_hit" if consume_after_wait else "failed")
+    assert fetch.await_count == (1 if consume_after_wait else 2)
+    manager = InputManager(hass, entry, DEFAULT_OPTIONS, weather_forecast=payload, weather_forecast_details=details)
+    _, values, issue = manager._optional_weather_temperatures("weather_entity", now, 24, 5)
+    assert issue == "weather_entity_unavailable"
+    assert all(value is None for value in values)
+    assert manager.weather_forecast_details["availability"] == "unavailable"
+    assert manager.forecast_confidence_details[-1]["confidence"] == 0

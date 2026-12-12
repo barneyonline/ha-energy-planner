@@ -21,6 +21,7 @@ def counted_attempt(row: Any) -> bool:
                   and row.get("command_sent") is True)
         )
         and row.get("reason") not in {"already_in_desired_state", "already_in_desired_hvac_state"}
+        and not (row.get("asset") == "enphase" and row.get("command_sent") is False)
         # Older EV safety-stop retries recorded missing local targets as failed
         # commands even though the adapter never dispatched a service call.
         and not (row.get("asset") == "ev" and row.get("reason") == "ev_control_unavailable"

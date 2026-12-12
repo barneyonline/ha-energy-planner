@@ -9,6 +9,7 @@ from math import isfinite
 from typing import Any
 
 from .climate_inputs import finite
+from .command_models import ev_action_wants_power
 from .const import (
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_DRY_RUN,
@@ -511,7 +512,11 @@ def _lifecycle_datetime(value: Any) -> datetime | None:
 
 
 def _action_window_contains(action: PlanAction, now: datetime) -> bool:
-    return action.execute_not_before <= now <= action.execute_not_after
+    """HVAC phases and EV charging permission expire at their exclusive end."""
+    exclusive = action.kind == ActionKind.SET_HVAC or ev_action_wants_power(action)
+    return action.execute_not_before <= now <= action.execute_not_after and (
+        not exclusive or now < action.execute_not_after
+    )
 
 
 def _plan_is_expired(plan: EnergyPlan, now: datetime) -> bool:

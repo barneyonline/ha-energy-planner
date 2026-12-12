@@ -79,6 +79,7 @@ from .forecasts import (
     forecast_series_from_source,
     forecast_series_from_state,
     forecast_timestamp_status_from_state,
+    interval_value_at,
     latest_forecast_valid_at_from_state,
     normalize_scalar_value,
     parse_forecast_source,
@@ -1410,6 +1411,7 @@ class InputManager:
             return None, [None] * slot_count, None
         state = self._state(entity_id)
         details = self.weather_forecast_details
+        freshness = timedelta(minutes=int(self.options.get(CONF_FORECAST_FRESHNESS_MINUTES, 120)))
         good_at = dt_util.parse_datetime(str(details.get("last_good_at", "")))
         expires = dt_util.parse_datetime(str(details.get("grace_expires_at", "")))
         if good_at is not None and expires is not None:
@@ -1417,7 +1419,10 @@ class InputManager:
             details["grace_remaining_seconds"] = max((expires - now).total_seconds(), 0.0)
             if not self._valid_state(state):
                 details["availability"] = "cached"
+            # A successful poll can return old provider evidence. Check its age
+            # again after waiting for the planner, independently of outage grace.
             if (details.get("entity_id") != entity_id or good_at > now
+                    or now - good_at > freshness
                     or (details.get("availability") == "cached" and now >= expires)):
                 self.weather_forecast = {}
                 details["availability"] = "unavailable"
@@ -1429,9 +1434,7 @@ class InputManager:
                 legacy_at = provider_issued or _forecast_source_issued_at(state, now)
             except ValueError:
                 legacy_at = None
-            if legacy_at is not None and timedelta(0) <= now - legacy_at <= timedelta(
-                minutes=int(self.options.get(CONF_FORECAST_FRESHNESS_MINUTES, 120))
-            ):
+            if legacy_at is not None and timedelta(0) <= now - legacy_at <= freshness:
                 candidate = forecast_series_from_state(
                     state, issued_at=legacy_at, horizon_hours=horizon, interval_minutes=interval,
                     value_keys=WEATHER_TEMPERATURE_KEYS, value_kind="temperature",
@@ -1986,6 +1989,10 @@ def _has_current_forecast_slot(
     """Respect the same final-interval cadence and exclusive end as planning."""
     if source is None:
         source = parse_forecast_source(state, interval_minutes, value_keys, "power")
+    if source.energy_intervals is not None:
+        # Freshness concerns the current instant, independent of how much
+        # of the planning horizon is covered by subsequent energy buckets.
+        return interval_value_at(now, source.energy_intervals) is not None
     series = forecast_series_from_source(
         source,
         issued_at=now,

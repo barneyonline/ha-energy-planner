@@ -984,12 +984,12 @@ def test_ai_ev_premium_requires_accounted_exposure_until_the_operating_end():
     ends = NOW + timedelta(minutes=30)
     charge.desired_state[AI_END] = ends.isoformat()
     assert allocation_deadline(charge, options, {}, NOW, 0.15) == (None, 0, None)
-    assert price_stop_required(options, {}, 0.8, ai_lease_at=NOW)
+    assert price_stop_required(options, {}, 0.8, lease_at=NOW)
     deadline, rate, issue = allocation_deadline(charge, options, {}, NOW, 0.8)
     assert deadline == ends and rate > 0 and issue is None
     record = {"lease_until": deadline.isoformat(), "command_exposure": {"cost_per_hour": rate}}
-    assert not price_stop_required(options, record, 0.8, ai_lease_at=NOW)
-    assert price_stop_required(options, record, 0.8, ai_lease_at=ends)
+    assert not price_stop_required(options, record, 0.8, lease_at=NOW)
+    assert price_stop_required(options, record, 0.8, lease_at=ends)
 
 
 def test_restore_stops_before_rejecting_replaced_limit_unit():
@@ -1033,3 +1033,12 @@ def test_number_writes_obey_vehicle_session_guard_before_and_after_service():
         assert not await guarded._async_write_number("number.limit", 3)
         assert len(charger.calls) == 1
     asyncio.run(run())
+
+
+def test_completed_allocation_has_no_start_authority_but_keep_on_is_independent():
+    evidence = {"conservative_completion": NOW.isoformat()}
+    assert allocation_deadline(action(optimization=evidence), DEFAULT_OPTIONS, {}, NOW, 0.1) == (
+        None, 0, "ev_allocation_expired",
+    )
+    keep_on = action(optimization=evidence, keep_charger_on=True)
+    assert allocation_deadline(keep_on, DEFAULT_OPTIONS, {}, NOW, 0.1) == (None, 0, None)

@@ -15392,3 +15392,60 @@ def test_pre_outage_meter_sample_cannot_recover_missing_or_invalid_reading(missi
     assert _updated_load_source_outage(hass, data, outage, now=now)["recovering"]
     hass.states.values["sensor.house"].last_updated = now
     assert _updated_load_source_outage(hass, data, outage, now=now) == {}
+
+
+def test_operator_and_command_failure_pauses_expire_independently(monkeypatch):
+    from custom_components.ha_energy_planner.executor import Executor
+    from custom_components.ha_energy_planner.safety import control_pause_reason
+
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    owner = _coordinator_for_runtime_services()
+    executor = Executor(owner.store, options={})
+
+    async def run():
+        await owner.async_pause_control(60, "maintenance", "ev")
+        await owner.async_pause_control(25, "filter change", "daikin")
+        await executor._async_pause_asset_control(ActionAsset.ENPHASE, now, "timeout", timedelta(minutes=10))
+        pause = owner.store.data["control_pause"]
+        assert control_pause_reason(pause, now, asset="enphase")
+        assert not control_pause_reason(pause, now + timedelta(minutes=10), asset="enphase")
+        assert control_pause_reason(pause, now + timedelta(minutes=15), asset="daikin")
+        await owner.async_resume_control(asset="daikin")
+        pause = owner.store.data["control_pause"]
+        assert control_pause_reason(pause, now + timedelta(minutes=59), asset="ev")
+        assert not control_pause_reason(pause, now, asset="daikin")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("asset,late", [(ActionAsset.DAIKIN, False), (ActionAsset.EV, True)])
+def test_native_action_boundary_forces_refresh_inside_fingerprint_bucket(monkeypatch, asset, late):
+    start = datetime(2026, 12, 12, 16, 4, 55, tzinfo=UTC)
+    change = start + timedelta(seconds=5)
+    clock = [change + timedelta(seconds=1) if late else start]
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: clock[0])
+    timers = []
+    monkeypatch.setattr(coordinator_module, "async_call_later", lambda _, delay, cb: (
+        timers.append((delay, cb)) or (lambda: None)
+    ))
+    owner = _coordinator_for_runtime_services(options={"planning_interval_minutes": 15})
+    owner._schedule_debounced_refresh = Mock()
+    owner.async_update_listeners = Mock()
+    plan = owner.data = _plan("native")
+    plan.created_at = start
+    action = _coordinated_action(plan, "native", asset, ActionKind.EV_SCHEDULE if late else ActionKind.SET_HVAC)
+    plan.actions = [replace(action, **{"execute_not_after" if late else "execute_not_before": change})]
+    owner._schedule_next_boundary_refresh(plan=plan)
+    assert timers[0][0] == (0 if late else 5)
+    clock[0] = max(clock[0], change)
+    timers[0][1](clock[0])
+    owner._schedule_debounced_refresh.assert_called_once_with(
+        "action_boundary", mode=coordinator_module._RefreshMode.IMMEDIATE, force=True,
+    )
+    assert timers[1][0] > 0
+    owner.weather_forecast_diagnostics = {
+        "ownership_retained": True, "grace_expires_at": (change + timedelta(seconds=30)).isoformat(),
+    }
+    owner._schedule_next_boundary_refresh()
+    assert owner._planning_boundary_at == change + timedelta(seconds=30)

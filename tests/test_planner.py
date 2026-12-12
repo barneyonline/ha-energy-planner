@@ -4229,3 +4229,142 @@ def test_configured_base_lead_schedules_full_fallback_before_tariff_boundary(lea
     assert details['finishing_temperature_known'] is False
     assert all(row['predicted_finishing_temperature'] is None for row in details['zones'].values())
     assert context.climate_inputs['power_source_type'] == 'estimated'
+
+
+def test_disabling_lead_releases_older_tariff_cycle_without_configuration_identity():
+    options = {**DEFAULT_OPTIONS, "planning_interval_minutes": 15, "planner_enabled": True, "dry_run": False}
+    ctx = _boundary_preconditioning_context("heat", 21)
+    ctx.current_hvac_power_kw = 1
+    action = DryRunPlanner(options).create_plan(ctx).next_action
+    assert action.desired_state["phase"] == "preconditioning"
+    ctx.hvac_control = {**action.desired_state, "main_state_committed": True}
+    ctx.hvac_control.pop("configuration_identity", None)
+    ctx.created_at += timedelta(minutes=15)
+    ctx.slots = ctx.slots[1:]
+    options["hvac_precondition_lead_minutes"] = 0
+    plan = DryRunPlanner(options).create_plan(ctx)
+    assert plan.next_action.kind == ActionKind.RELEASE_HVAC
+    assert "hvac_configuration_changed" in plan.next_action.reason_codes
+
+
+def test_tariff_boundary_ends_hvac_eligibility_before_next_planning_interval():
+    from custom_components.ha_energy_planner.executor import _inside_execution_window
+
+    options = {**DEFAULT_OPTIONS, "planning_interval_minutes": 15, "planner_enabled": True, "dry_run": False}
+    ctx = _boundary_preconditioning_context("heat", 21)
+    peak = ctx.created_at + timedelta(seconds=5)
+    ctx.slots = [
+        DecisionSlot(ctx.created_at, .1, .05, 0, 1, outdoor_temperature_forecast_c=5, end_at=peak),
+        DecisionSlot(peak, .8, .05, 0, 1, outdoor_temperature_forecast_c=5, end_at=peak + timedelta(minutes=5)),
+        DecisionSlot(peak + timedelta(minutes=5), .1, .05, 0, 1, outdoor_temperature_forecast_c=5,
+                     end_at=peak + timedelta(minutes=10)),
+    ]
+    plan = DryRunPlanner(options).create_plan(ctx)
+    prep, coast, release = sorted(plan.actions, key=lambda a: a.execute_not_before)
+    assert prep.execute_not_after == coast.execute_not_before == peak
+    assert coast.execute_not_after == release.execute_not_before == peak + timedelta(minutes=5)
+    validator = ConstraintValidator(options)
+    for phase in (prep, coast):
+        boundary = phase.execute_not_after
+        assert _inside_execution_window(phase, boundary - timedelta(microseconds=1))
+        for at in (boundary, boundary + timedelta(seconds=10)):
+            assert not _inside_execution_window(phase, at)
+            assert "action_outside_execution_window" in validator.validate_action(ctx, plan, phase, now=at)
+    assert validator.validate_action(ctx, plan, coast, now=peak) == []
+
+
+@pytest.mark.parametrize("rejection", ["degraded", "confidence", "rollback"])
+def test_discarded_fallback_does_not_reserve_grid_capacity(rejection):
+    ctx = _boundary_preconditioning_context("heat", 21)
+    ctx.current_hvac_mode = "off"
+    ctx.climate_inputs = {"power_source_type": "measured"}
+    if rejection == "degraded":
+        ctx.climate_engine = {"status": "degraded", "ever_active": True}
+    elif rejection == "confidence":
+        ctx.forecast_confidence_by_source = {CONF_WEATHER: 0}
+    else:
+        ctx.input_issues = ["main_climate_target_unavailable"]
+    ctx.slots[0].projected_hvac_load_kw = .25
+    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
+               "planning_interval_minutes": 15, "grid_import_limit_kw": 1.5}
+    plan = DryRunPlanner(options).create_plan(ctx)
+    assert not any(action.kind == ActionKind.SET_HVAC for action in plan.actions)
+    assert ctx.slots[0].projected_hvac_load_kw == .25
+    assert all(slot.projected_hvac_load_kw == 0 for slot in ctx.slots[1:])
+    assert ConstraintValidator(options).validate_plan(ctx, plan) == []
+
+
+def test_automatic_climate_keeps_independent_hvac_load_in_ev_capacity():
+    ctx = _boundary_preconditioning_context("heat", 21)
+    ctx.current_hvac_mode = "off"
+    ctx.climate_inputs = {"power_source_type": "measured"}
+    ctx.climate_engine = {"status": "degraded", "ever_active": True}
+    ctx.ev_connected, ctx.ev_charging = True, False
+    ctx.current_ev_soc_percent, ctx.ev_target_soc_percent = 40, 50
+    ctx.ev_ready_by, ctx.local_timezone = "06:00", "UTC"
+    for slot in ctx.slots:
+        slot.projected_hvac_load_kw = 1
+    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
+               "planning_interval_minutes": 15, "grid_import_limit_kw": 7.5, "ev_charge_rate_kw": 6,
+               "ev_soc_per_kwh": 10, "ev_readiness_buffer_minutes": 0}
+    plan = DryRunPlanner(options).create_plan(ctx)
+    assert all(s.projected_hvac_load_kw == 1 and s.projected_ev_load_kw == 0 for s in ctx.slots)
+    assert "grid_import_limit_exceeded" not in ConstraintValidator(options).validate_plan(ctx, plan)
+
+
+def test_rejected_legacy_heating_cannot_make_ev_target_infeasible():
+    ctx = _boundary_preconditioning_context("heat", 21)
+    ctx.current_hvac_mode = "off"
+    ctx.climate_inputs = {"power_source_type": "estimated"}
+    ctx.forecast_confidence_by_source = {CONF_WEATHER: 0}
+    ctx.ev_connected = True
+    ctx.ev_charging = False
+    ctx.current_ev_soc_percent = 40
+    ctx.ev_target_soc_percent = 50
+    ctx.ev_ready_by = "06:00"
+    ctx.local_timezone = "UTC"
+    options = {**DEFAULT_OPTIONS, "hvac_decision_policy": "legacy", "planner_enabled": True, "dry_run": False,
+               "planning_interval_minutes": 15, "grid_import_limit_kw": 7.5, "ev_charge_rate_kw": 6,
+               "ev_soc_per_kwh": 10, "ev_readiness_buffer_minutes": 0}
+    plan = DryRunPlanner(options).create_plan(ctx)
+    assert not any(action.kind == ActionKind.SET_HVAC for action in plan.actions)
+    ev = next(action for action in plan.actions if action.kind == ActionKind.EV_SCHEDULE)
+    assert ev.desired_state["allocated_slots"]
+    assert not ev.desired_state["infeasible"]
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_recovered_power_provenance_retains_fallback_restoration(ended):
+    from types import SimpleNamespace
+
+    from custom_components.ha_energy_planner.climate_inputs import power_provenance
+    from custom_components.ha_energy_planner.climate_learning import observe
+    from custom_components.ha_energy_planner.climate_runtime import update_readiness
+
+    ctx = _boundary_preconditioning_context("heat", 21)
+    ctx.current_hvac_power_kw = 1
+    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, "planning_interval_minutes": 15}
+    planner = DryRunPlanner(options)
+    entry = {"daikin_power_entity": "sensor.power", "hvac_power_source_type": "measured"}
+    sensor = SimpleNamespace(attributes={"calculation_mode": "linear"})
+    hass = SimpleNamespace(states={"sensor.power": sensor})
+
+    def refresh():
+        ctx.climate_inputs.update(power_provenance(hass, entry))
+        state = observe(ctx.climate_engine, ctx, 20)
+        ctx.climate_engine = update_readiness(state, {}, ctx, options)
+        return planner.create_plan(ctx)
+
+    ctx.climate_engine = {"ever_active": True}
+    initial = refresh().next_action
+    assert initial.desired_state["phase"] == "preconditioning"
+    ctx.hvac_control = {**initial.desired_state, "main_state_committed": True}
+    sensor.attributes.clear()
+    ctx.created_at = initial.desired_state["period_end"] if ended else ctx.created_at + timedelta(minutes=15)
+    ctx.slots = [slot for slot in ctx.slots if slot.valid_at >= ctx.created_at]
+    release, = refresh().actions
+    assert release.kind == ActionKind.RELEASE_HVAC
+    assert release.execute_not_before == ctx.created_at
+    assert release.desired_state["release_reason"] == (
+        "hvac_expensive_period_ended" if ended else "hvac_fallback_no_longer_eligible"
+    )

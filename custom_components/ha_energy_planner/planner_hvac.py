@@ -231,7 +231,8 @@ class HVACPlanningPolicy:
             if period_start is None or period_end is None or baseline is None or now >= period_end:
                 return [self._hvac_release_action(context, now, now + interval, "hvac_expensive_period_ended")]
             configuration = active.get("configuration_identity")
-            if (
+            # Older cycles may predate the configuration fingerprint.
+            if int(self.options[CONF_HVAC_PRECONDITION_LEAD_MINUTES]) <= 0 or (
                 isinstance(configuration, str)
                 and configuration.startswith("legacy:")
                 and configuration != _legacy_configuration_id(context, self.options)
@@ -803,11 +804,16 @@ class HVACPlanningPolicy:
     ) -> PlanAction:
         """Build one lifecycle HVAC control action."""
         thermal_summary = thermal_model_summary(self.thermal_model)
+        phase_end = {
+            "preconditioning": precondition_end,
+            "pre_peak_coast": period_start,
+            "peak_coast": period_end,
+        }[phase]
         return PlanAction(
             action_id=f"{context.plan_id}-hvac-{phase}",
             plan_id=context.plan_id,
             execute_not_before=start,
-            execute_not_after=end,
+            execute_not_after=min(end, phase_end),
             asset=ActionAsset.DAIKIN,
             kind=ActionKind.SET_HVAC,
             desired_state={

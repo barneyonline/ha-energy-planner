@@ -1,0 +1,16 @@
+{
+  "kind": "forecast_state",
+  "name": "pv_solcast_ordered_power",
+  "issued_at": "2026-12-12T10:00:00+00:00",
+  "horizon_hours": 1,
+  "interval_minutes": 5,
+  "value_kind": "power",
+  "value_keys": ["pv_forecast_kw", "pv_estimate", "estimate", "power", "watts", "value"],
+  "state": "1",
+  "attributes": {
+    "unit_of_measurement": "kWh",
+    "interval_minutes": 30,
+    "pv_estimate": [0.5, 1.0]
+  },
+  "expected": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1, 1, 1, 1, 1, 1]
+}

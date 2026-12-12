@@ -31,6 +31,11 @@ EV_DEFAULTS = {
 }
 
 
+def normal_price_ceiling(options: Mapping[str, Any]) -> float:
+    """Use the same ordinary price ceiling in planning, dispatch and metering."""
+    return float(options.get("ev_max_import_price", 1.0))
+
+
 def ev_dwell(options: Mapping[str, Any]) -> timedelta:
     """Apply the same planner dwell to deterministic and AI charging."""
     if forced(options, "ev"):

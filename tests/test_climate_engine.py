@@ -2122,3 +2122,133 @@ def test_economic_search_counts_split_slots_by_elapsed_lead_time(monkeypatch):
         lambda count, lead, targets, limit: captured.append(lead))
     optimise(ctx, {**DEFAULT_OPTIONS, 'planning_interval_minutes': 15}, simulation_model())
     assert captured == [18]  # Eighteen native five-minute intervals, not six nominal slots.
+
+
+def _economic_timing_cycle():
+    from custom_components.ha_energy_planner.planner import DryRunPlanner
+
+    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, "climate_control_enabled": True,
+               "hvac_minimum_saving": 0.01}
+    ctx = context(6)
+    for index, slot in enumerate(ctx.slots):
+        slot.import_price = 5 if index else 0
+    identity = climate_identity({}, options)
+    ctx.climate_inputs["identity"] = identity
+    ctx.climate_engine = {
+        "identity": identity, "status": "active", "ever_active": True,
+        "model": {**simulation_model(), "identity": identity}, "modes": {"heat": {"ready": True}},
+    }
+    plan = DryRunPlanner(options).create_plan(ctx)
+    preparation = next(a for a in plan.actions if a.desired_state.get("phase") == "preconditioning")
+    return ctx, options, preparation
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_timing_off_retires_economic_command_without_erasing_learning(owned):
+    from custom_components.ha_energy_planner.climate_runtime import command_rejection
+    from custom_components.ha_energy_planner.planner import DryRunPlanner
+
+    ctx, options, preparation = _economic_timing_cycle()
+    ctx.created_at = preparation.execute_not_before
+    ctx.slots = [slot for slot in ctx.slots if slot.valid_at >= ctx.created_at]
+    if owned:
+        ctx.hvac_control = {**preparation.desired_state, "main_state_committed": True}
+    original = deepcopy(ctx.climate_engine)
+    off = {**options, "hvac_precondition_lead_minutes": 0, "precondition_resume_lead_minutes": 90}
+    assert climate_identity({}, off) == original["identity"]
+    assert revalidate_schedule(ctx, off, original["model"], original["scheduled"]) is None
+    for edited in (off, {**options, "hvac_precondition_lead_minutes": 30}):
+        assert command_rejection(None, {}, edited, original, preparation.desired_state, ctx.created_at) == (
+            "economic_climate_schedule_superseded"
+        )
+    actions = DryRunPlanner(off).create_plan(ctx).actions
+    assert [a.kind for a in actions] == ([ActionKind.RELEASE_HVAC] if owned else [])
+    assert "scheduled" not in ctx.climate_engine
+    assert ctx.climate_engine["model"] == original["model"]
+
+
+def test_changed_enabled_timing_replaces_old_queued_schedule():
+    ctx, options, _ = _economic_timing_cycle()
+    edited = {**options, "hvac_precondition_lead_minutes": 30}
+    original = deepcopy(ctx.climate_engine)
+    assert revalidate_schedule(ctx, edited, original["model"], original["scheduled"]) is None
+    assert economic_actions(ctx, edited, [])[0].kind == ActionKind.SET_HVAC
+    assert ctx.climate_engine["scheduled"]["timing_policy"]["hvac_precondition_lead_minutes"] == 30
+    assert ctx.climate_engine["model"] == original["model"]
+
+
+def test_queued_economic_coast_requires_confirmed_preparation_for_same_cycle():
+    from test_executor import FakeStore, _arm_store
+
+    from custom_components.ha_energy_planner.executor import Executor
+    from custom_components.ha_energy_planner.hvac_adapter import HVACCommandResult
+    from custom_components.ha_energy_planner.hvac_control import HVACOwnershipTransaction
+    from custom_components.ha_energy_planner.planner import DryRunPlanner
+
+    ctx, options, preparation = _economic_timing_cycle()
+    plan = DryRunPlanner(options).create_plan(ctx)
+    coast = next(a for a in plan.actions if a.desired_state.get("phase") == "peak_coast")
+    now = coast.execute_not_before + timedelta(seconds=1)
+    assert preparation.execute_not_after < now < coast.execute_not_after
+    store = FakeStore()
+    store.data["climate_engine"] = ctx.climate_engine
+    executor = Executor(store, options=options)
+    _arm_store(store, executor)
+    reason = "economic_climate_preparation_unconfirmed"
+    assert executor._control_rejection_reason(coast, now) == reason
+    takeover = HVACOwnershipTransaction({}, preparation.execute_not_before)
+    pending = takeover.prepare(preparation.desired_state, {}, {}, {"hvac_mode": "heat"})
+    store.data["ownership"] = pending
+    assert executor._control_rejection_reason(coast, now) == reason
+    confirmed = takeover.complete(
+        HVACCommandResult(True, "applied", {}, {}, {}, command_sent=True), pending, preparation.desired_state,
+        main_state_superseded=False, superseded_zone_entity_ids=set(),
+    )
+    assert confirmed is not None
+    store.data["ownership"] = confirmed
+    assert executor._control_rejection_reason(coast, now) is None
+    # The next transaction retains confirmation while persisting its own provisional snapshot.
+    store.data["ownership"] = HVACOwnershipTransaction(confirmed, now).prepare(coast.desired_state, {}, {}, {})
+    assert executor._control_rejection_reason(coast, now) is None
+    store.data["ownership"]["hvac_control"]["lifecycle_id"] = "other"
+    assert executor._control_rejection_reason(coast, now) == reason
+    coast.desired_state.pop("economic_policy_version")
+    assert executor._control_rejection_reason(coast, now) is None
+
+
+def test_missed_unowned_preparation_does_not_restart_during_its_coast():
+    from custom_components.ha_energy_planner.planner import DryRunPlanner
+
+    ctx, options, preparation = _economic_timing_cycle()
+    scheduled = ctx.climate_engine["scheduled"]
+    stop, release = (instant(scheduled[field]) for field in ("stop", "release"))
+    planner = DryRunPlanner(options)
+    ctx.created_at = stop
+    assert revalidate_schedule(ctx, options, ctx.climate_engine["model"], scheduled) is None
+    slots = list(ctx.slots)
+    for when in (stop, release - timedelta(minutes=5)):
+        ctx.created_at = when
+        ctx.slots = [slot for slot in slots if slot.valid_at >= when]
+        assert not planner.create_plan(ctx).actions
+        assert "scheduled" not in ctx.climate_engine
+        assert ctx.climate_engine["missed_coast"] == {"release": scheduled["release"], "mode": "heat"}
+    assert preparation.execute_not_after <= stop
+    ctx.created_at = release
+    assert revalidate_schedule(ctx, options, ctx.climate_engine["model"], scheduled) is None
+    ctx.slots = [slot for slot in slots if slot.valid_at >= release]
+    planner.create_plan(ctx)
+    assert "missed_coast" not in ctx.climate_engine
+
+
+@pytest.mark.parametrize("mode", ["heat", "cool"])
+def test_missed_coast_allows_later_or_opposite_candidates(mode):
+    ctx = context()
+    for index, slot in enumerate(ctx.slots):
+        slot.import_price = 5 if index else 0
+    count = 1 if mode == "heat" else 6
+    cutoff = NOW + timedelta(minutes=count * 5)
+    candidate, decision = optimise(ctx, {**DEFAULT_OPTIONS, "hvac_minimum_saving": 0.01}, simulation_model(),
+                                   missed_coast={"release": cutoff.isoformat(), "mode": mode})
+    assert candidate is not None
+    assert bool(decision["rejected"].get("missed_preparation_window")) == (mode == "heat")
+    assert ctx.slots[candidate.start].valid_at >= cutoff if mode == "heat" else candidate.start < count

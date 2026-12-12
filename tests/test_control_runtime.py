@@ -837,6 +837,67 @@ def test_hvac_rechecks_live_authority_after_save(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("expire_after", "zone", "fail_restore"), [
+    ("automation", False, False), ("automation", False, True), ("automation", True, False),
+    ("switch", True, False), (None, True, False),
+])
+def test_hvac_phase_deadline_survives_automation_and_zone_writes(
+    tmp_path, monkeypatch, expire_after, zone, fail_restore,
+):
+    """Own feedback can change the generation, but cannot extend a preheat phase."""
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        calls = _devices(hass)
+        store = PlannerStore(hass, "runtime")
+        executor = _executor(hass, store)
+        if not zone:
+            executor.entry_data.pop(CONF_CLIMATE_ZONES)
+        _arm(store, executor)
+        plan, context = _command("hvac")
+        action = plan.actions[0]
+        action.desired_state["phase"] = "preconditioning"
+        clock = plan.created_at
+        action.execute_not_after = clock + timedelta(seconds=1)
+        monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
+
+        async def actuate(call: ServiceCall) -> None:
+            nonlocal clock
+            calls.append((call.domain, call.service, dict(call.data)))
+            if fail_restore and call.service == "turn_on":
+                raise RuntimeError("automation unavailable")
+            state = "on" if call.service == "turn_on" else "off"
+            hass.states.async_set(call.data["entity_id"], state, context=call.context)
+            if call.domain == expire_after:
+                clock = action.execute_not_after
+
+        hass.services.async_register("automation", "turn_off", actuate)
+        hass.services.async_register("automation", "turn_on", actuate)
+        hass.services.async_register("switch", "turn_on", actuate)
+        await executor.async_evaluate(plan, context, plan_is_current=lambda: not calls)
+
+        outcome = store.data["execution_audit"][-1]
+        if expire_after is None:
+            assert outcome["result"] == "applied"
+            assert hass.states.get("climate.home").attributes["temperature"] == 23
+            return
+        assert [(domain, service) for domain, service, _ in calls] == [
+            ("automation", "turn_off"),
+            *([("switch", "turn_on"), ("switch", "turn_off")] if expire_after == "switch" else []),
+            ("automation", "turn_on"),
+        ]
+        assert hass.states.get("climate.home").attributes["temperature"] == 20
+        if fail_restore:
+            assert outcome["reason"] == "hvac_acquisition_rollback_failed"
+            assert store.data["ownership"]["climate_automations"] == {"automation.climate": "on"}
+            assert store.data["control_pause"]["active"]
+            return
+        assert outcome["reason"] == "hvac_action_outside_execution_window"
+        assert not store.data["ownership"]
+        assert not store.data["control_pause"]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("revert_options_at", ["queue", "dispatch", None])
 def test_hvac_plan_honors_current_options_when_entry_reverts_before_listener(
     tmp_path, monkeypatch, revert_options_at,
@@ -1280,7 +1341,14 @@ def test_real_disk_failure_blocks_device_dispatch_and_remains_retryable(tmp_path
             fresh = PlannerStore(hass, "runtime")
             await fresh.async_load()
             assert fresh.data == store.data
-            assert fresh.data["ev_grid_reservation"] if area == "ev" else fresh.data["ownership"]
+            if area == "enphase":
+                assert fresh.data["ownership"] == {}
+                hass.states.async_set("select.profile", "Operator profile", _PROFILE_ATTRIBUTES)
+                await _executor(hass, fresh).async_restore_device_control("enphase", "enphase_control_disabled")
+                assert not calls
+                assert hass.states.get("select.profile").state == "Operator profile"
+            else:
+                assert fresh.data["ev_grid_reservation"] if area == "ev" else fresh.data["ownership"]
         finally:
             await hass.async_stop(force=True)
 
@@ -4264,7 +4332,12 @@ def test_shutdown_drains_dispatched_terminal_startup_restore(tmp_path, monkeypat
                 await asyncio.wait_for(asyncio.gather(startup, return_exceptions=True), 5)
                 assert coordinator._failed_startup_restore_watch_cancel is None
                 assert not coordinator._unsub_listeners
-                assert store.data["ownership"] == {"enphase_profile": "Original profile"}
+                retained = dict(store.data["ownership"])
+                pending = retained.pop("enphase_pending_profile")
+                assert retained == {"enphase_profile": "Original profile"}
+                assert pending["previous"] == "Self Consumption"
+                assert pending["requested"] == "Original profile"
+                assert pending["entity_id"] == "select.profile"
                 return
             hass.state = CoreState.stopping
             unload = asyncio.create_task(async_unload_entry(hass, entry))

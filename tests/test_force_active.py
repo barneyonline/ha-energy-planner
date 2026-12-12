@@ -424,3 +424,30 @@ def test_switch_away_from_unavailable_ai_wakes_pending_activation():
     asyncio.run(item.async_handle_options_update())
     item.async_refresh.assert_awaited_once()
     assert item._startup_recovery_wakeup.is_set()
+
+
+@pytest.mark.parametrize("owned, handoff", [(True, False), (False, False), (True, True)])
+def test_pending_climate_permits_only_owned_release_outside_manual_handoff(monkeypatch, owned, handoff):
+    from test_coordinator import _coordinated_action
+
+    from custom_components.ha_energy_planner.models import ActionKind, PlannerMode
+
+    item = owner()
+    item.forced_areas = ()
+    item.store.data["ownership"] = {"hvac_control": {"phase": "peak_coast"}} if owned else {}
+    item._refresh_generation = 1
+    item._schedule_export_retry = Mock()
+    item._automatic_hvac_command_allowed = lambda: not handoff
+    item._async_reconcile_vehicle_ownership = AsyncMock()
+    item.executor = SimpleNamespace(async_evaluate=AsyncMock(return_value=None))
+    plan = item.data
+    plan.mode = PlannerMode.ACTIVE_HEALTHY
+    plan.confidence_breakdown["climate"] = 0.01
+    release = _coordinated_action(plan, "release", ActionAsset.DAIKIN, ActionKind.RELEASE_HVAC)
+    plan.actions = [release, _coordinated_action(plan, "start", ActionAsset.DAIKIN, ActionKind.SET_HVAC)]
+    monkeypatch.setattr(runtime, "async_call_later", Mock())
+    monkeypatch.setattr("custom_components.ha_energy_planner.calendar.calendar_event_records", lambda *a, **kw: [])
+    item._observe_recovery()
+    assert "hvac" in item.pending_areas
+    assert asyncio.run(item._async_execute_plan_if_current(1, plan, None, item.options))
+    assert item.executor.async_evaluate.await_args.args[0].actions == ([release] if owned and not handoff else [])

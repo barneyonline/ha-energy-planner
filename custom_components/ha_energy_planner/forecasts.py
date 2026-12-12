@@ -7,6 +7,7 @@ from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum, auto
@@ -29,6 +30,7 @@ _FORECAST_CONTAINER_KEYS = (
     "predictions",
 )
 _MAX_FORECAST_CONTAINER_DEPTH = 4
+_SOLCAST_POWER_FIELDS = frozenset({"pv_estimate", "pv_estimate10", "pv_estimate90"})
 # The deepest supported container can hold a row with one mapping of nested
 # fields. Its scalar fields are eight levels below the root attributes.
 MAX_TARIFF_FIELD_DEPTH = _MAX_FORECAST_CONTAINER_DEPTH + 4
@@ -62,6 +64,15 @@ _MAX_FORECAST_INTERVAL_MINUTES = (_LATEST_FORECAST_END - datetime.min.replace(tz
 
 
 @dataclass(slots=True)
+class _EnergyTiming:
+    """Bucket lengths and the provider cadence accepted during conversion."""
+
+    declared_minutes: float | None = None
+    inferred_cadence: timedelta | None = None
+    durations: dict[datetime | None, timedelta] = dataclass_field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class ForecastSource:
     """Validated source rows independent of the requested planning grid."""
 
@@ -70,6 +81,7 @@ class ForecastSource:
     ordered: list[float | None]
     cadence: timedelta
     ordered_interval: float
+    energy_intervals: list[tuple[datetime, datetime, float]] | None = None
 
 
 @dataclass(slots=True)
@@ -388,11 +400,35 @@ def parse_forecast_source(
     attributes = _with_canonical_keys(raw_attributes)
     raw_items = _forecast_items(attributes, value_keys)
     default_unit = _forecast_default_unit(attributes)
+    intervals = _representable_cadences(raw_attributes)
+    timing = _EnergyTiming()
     if value_kind == "power":
-        raw_items = _energy_items_as_average_power(raw_items, value_keys, default_unit)
+        raw_items = _energy_items_as_average_power(
+            raw_items, value_keys, default_unit, intervals=intervals, timing=timing,
+        )
     parsed = [_parse_item(item, value_keys=value_keys, value_kind=value_kind, default_unit=default_unit)
               for item in raw_items]
-    return _assemble_forecast_source(parsed, _representable_cadences(raw_attributes), interval_minutes)
+    source = _assemble_forecast_source(parsed, intervals, interval_minutes)
+    if timing.durations:
+        source.energy_intervals = []
+        # Even if only one measurement is usable, an unavailable neighbouring
+        # row still gives us a bucket boundary independent of the planning grid.
+        if (timing.declared_minutes is None and timing.inferred_cadence and source.points
+                and source.points[0][0] == source.points[-1][0]):
+            source.cadence = timing.inferred_cadence
+        for at, kw in source.points:
+            duration = timing.durations.get(at, source.cadence)
+            # A gap between two readings is not evidence for a longer
+            # bucket. Only a provider declaration can extend the cadence.
+            assert kw is not None  # _parse_item drops missing power readings.
+            if timing.declared_minutes is None and duration > source.cadence:
+                # Preserve the measured energy when we have a native
+                # cadence. A lone observation supplies no such evidence.
+                if timing.inferred_cadence:
+                    kw *= duration / source.cadence
+                duration = source.cadence
+            source.energy_intervals.append((at, at + min(duration, _LATEST_FORECAST_END - at), kw))
+    return source
 
 
 def _assemble_forecast_source(
@@ -527,7 +563,25 @@ def forecast_series_from_source(
     ]
     if source.declared is not None:
         intervals, _normalized = source.declared
-        return [_value_for_tariff_slot(at, intervals) for at in starts]
+        return [interval_value_at(at, intervals) for at in starts]
+    if source.energy_intervals is not None:
+        buckets = source.energy_intervals
+        if not source.points:
+            if require_timestamped:
+                return None
+            buckets = []
+            at = issued_at
+            cadence = timedelta(minutes=source.ordered_interval)
+            for power in source.ordered:
+                end = at + min(cadence, _LATEST_FORECAST_END - at)
+                if power is not None:
+                    buckets.append((at, end, power))
+                at = end
+        horizon_end = issued_at + min(timedelta(hours=horizon_hours), _LATEST_FORECAST_END - issued_at)
+        return [
+            _average_power(buckets, at, starts[i + 1] if i + 1 < len(starts) else horizon_end)
+            for i, at in enumerate(starts)
+        ]
     if not source.points:
         if require_timestamped:
             return None
@@ -612,7 +666,30 @@ def _declared_tariff_intervals(
     return intervals, normalized
 
 
-def _value_for_tariff_slot(at: datetime, intervals: list[tuple[datetime, datetime, float]]) -> float | None:
+def _average_power(
+    buckets: list[tuple[datetime, datetime, float]], start: datetime, end: datetime,
+) -> float | None:
+    """Time-weight energy buckets only when they cover the entire planning slot."""
+    position = bisect_right(buckets, start, key=itemgetter(0)) - 1
+    at = start
+    average_kw = 0.0
+    while at < end:
+        if position < 0 or position >= len(buckets):
+            return None
+        left, right, power = buckets[position]
+        if left > at or right <= at:
+            return None
+        position += 1
+        boundary = min(end, right)
+        if position < len(buckets):
+            boundary = min(boundary, buckets[position][0])
+        # Weight first to avoid overflowing a finite power in watt-seconds.
+        average_kw += power * ((boundary - at) / (end - start))
+        at = boundary
+    return average_kw if end > start and isfinite(average_kw) else None
+
+
+def interval_value_at(at: datetime, intervals: list[tuple[datetime, datetime, float]]) -> float | None:
     """Sample half-open declared intervals without bridging their gaps or tail."""
     position = bisect_right(intervals, at, key=itemgetter(0)) - 1
     if position < 0 or at >= intervals[position][1]:
@@ -891,6 +968,8 @@ def _items_from_value(
     if value is None or depth > _MAX_FORECAST_CONTAINER_DEPTH:
         return []
     if isinstance(value, list):
+        if map_value_key in _SOLCAST_POWER_FIELDS:
+            return [item if isinstance(item, dict) else {map_value_key: item} for item in value]
         return value
     if not isinstance(value, dict):
         return []
@@ -901,7 +980,7 @@ def _items_from_value(
         return mapped_items
 
     for key in _FORECAST_CONTAINER_KEYS:
-        items = _items_from_value(value.get(key), value_keys, depth + 1)
+        items = _items_from_value(value.get(key), value_keys, depth + 1, map_value_key)
         if items:
             return items
     return []
@@ -973,7 +1052,7 @@ def _forecast_item_unit(item: dict[str, Any], value_key: str | None, default_uni
     # Explicit item units still take precedence for other forecast producers.
     field_unit = (
         "kW"
-        if value_key in {"pv_estimate", "pv_estimate10", "pv_estimate90"}
+        if value_key in _SOLCAST_POWER_FIELDS
         and _normalize_unit(default_unit) in _ENERGY_UNITS
         else default_unit
     )
@@ -984,8 +1063,13 @@ def _energy_items_as_average_power(
     raw_items: list[Any],
     value_keys: tuple[str, ...],
     default_unit: str,
+    *,
+    intervals: tuple[float, ...] = (),
+    timing: _EnergyTiming | None = None,
 ) -> list[Any]:
     """Convert energy forecast buckets into average kW power values."""
+    if timing is None:
+        timing = _EnergyTiming()
     prepared: list[tuple[Any, dict[str, Any] | None, datetime | None]] = []
     for item in raw_items:
         if not isinstance(item, dict):
@@ -996,10 +1080,24 @@ def _energy_items_as_average_power(
         prepared.append((item, flattened, _utc_forecast_time(valid_at) if valid_at is not None else None))
 
     timestamps = [valid_at for _item, _flattened, valid_at in prepared if valid_at is not None]
+    latest = max(timestamps, default=None)
+    minutes = (_forecast_cadence_before_datetime_end(intervals, latest) if latest is not None
+               else next(iter(intervals), None))
+    timing.declared_minutes = minutes
+    declared_hours = minutes / 60 if minutes is not None else None
     inferred_hours = _infer_bucket_hours(timestamps)
+    if len(set(timestamps)) > 1:
+        timing.inferred_cadence = timedelta(hours=min(inferred_hours.values()))
     converted: list[Any] = []
     for item, prepared_flattened, valid_at in prepared:
         if prepared_flattened is None:
+            if declared_hours and _normalize_unit(default_unit) in _ENERGY_UNITS:
+                # Scalars are normalized to kWh by _parse_item afterwards.
+                timing.durations[None] = timedelta(hours=declared_hours)
+                try:
+                    item = float(item) / declared_hours
+                except (ValueError, TypeError, OverflowError):
+                    pass
             converted.append(item)
             continue
         value_key = next((key for key in value_keys if key in prepared_flattened), None)
@@ -1008,12 +1106,15 @@ def _energy_items_as_average_power(
             converted.append(item)
             continue
         bucket_hours = inferred_hours.get(valid_at, 1.0)
+        if declared_hours is not None:
+            bucket_hours = (declared_hours if valid_at is None or valid_at == latest
+                            else min(bucket_hours, declared_hours))
         if bucket_hours <= 0:
             converted.append(item)
             continue
         try:
             energy = float(prepared_flattened[value_key])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             converted.append(item)
             continue
         if not isfinite(energy):
@@ -1023,6 +1124,8 @@ def _energy_items_as_average_power(
         converted_item[value_key] = _energy_to_kwh(energy, unit) / bucket_hours
         converted_item["unit"] = "kW"
         converted.append(converted_item)
+        if valid_at is not None or declared_hours is not None:
+            timing.durations[valid_at] = timedelta(hours=bucket_hours)
     return converted
 
 

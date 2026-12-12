@@ -152,6 +152,7 @@ async def _async_weather_forecast(
         not force
         and cache_matches
         and cache_age_seconds is not None
+        and cache_age_seconds <= freshness_minutes * 60
         and success_age is not None and success_age < refresh_after_seconds
         and not cache.get("outage_started_at")
         and service_entity_available(self.hass, entity_id, allow_unknown=True)

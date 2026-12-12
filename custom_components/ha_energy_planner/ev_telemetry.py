@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from .ev import ev_charging_state_proves_active, ev_vehicle_suspended
-from .ev_policy import EV_INPUTS, finite, power_capability
+from .ev_policy import EV_INPUTS, finite, normal_price_ceiling, power_capability
 from .ev_runtime import MAX_NATIVE_STOP_SAMPLES, EVImplicitSignalClock, settle_spending, timestamp
 
 VERSION = 1
@@ -192,9 +192,7 @@ def sample_ev(hass: Any, entry_data: Mapping[str, Any], options: Mapping[str, An
         "power_limit_mapped": bool(entry_data.get("ev_power_limit_entity")),
         "power_capability": capability,
         "price": context.slots[0].import_price if context.slots else None,
-        "normal_ceiling": float(options.get("ev_max_import_price", 1))
-        if options.get("ev_price_limit_enabled")
-        else None,
+        "normal_ceiling": normal_price_ceiling(options) if options.get("ev_price_limit_enabled") else None,
     }
 
 
@@ -250,6 +248,13 @@ def update_ev_telemetry(
     meter_hours = (meter_end - meter_start).total_seconds() / 3600 if meter_start and meter_end else 0
     meter_covers_exposure = bool(meter_start and meter_end and prior_at
                                 and meter_start <= prior_at < meter_end <= sample_at)
+    # A reporting clock can advance while the cumulative counter is cached
+    # or rounded. Keep the command exposure if delivery contradicts zero.
+    before_soc, after_soc = finite(prior.get("soc")), finite(sample.get("soc"))
+    contradictory_zero = before_meter == after_meter and (
+        (finite(prior.get("power_kw")) or 0) > 0 or (finite(sample.get("power_kw")) or 0) > 0
+        or (before_soc is not None and after_soc is not None and after_soc > before_soc)
+    )
     if (
         same_identity
         and 0 < elapsed <= 1 / 6
@@ -268,14 +273,16 @@ def update_ev_telemetry(
     ):
         # Metered EV energy is still a conservative grid upper bound: do not
         # refund assumed solar without separately observed grid attribution.
-        unmetered_hours = (sample_at - meter_end).total_seconds() / 3600 if meter_end else elapsed
-        measured_upper_bound = (after_meter - before_meter) * max(price - ceiling, 0)
-        measured_upper_bound += unmetered_hours * max(finite(exposure.get("cost_per_hour")) or 0, 0)
-        record["emergency_spend"] = min(record["emergency_spend"],
-            max(finite(previous.get("emergency_spend")) or 0, 0) + measured_upper_bound)
-        record["spending_source"] = "measured_energy_conservative_grid"
+        if contradictory_zero:
+            record["spending_source"] = "commanded_energy_contradictory_meter"
+        else:
+            unmetered_hours = (sample_at - meter_end).total_seconds() / 3600 if meter_end else elapsed
+            measured_upper_bound = (after_meter - before_meter) * max(price - ceiling, 0)
+            measured_upper_bound += unmetered_hours * max(finite(exposure.get("cost_per_hour")) or 0, 0)
+            record["emergency_spend"] = min(record["emergency_spend"],
+                max(finite(previous.get("emergency_spend")) or 0, 0) + measured_upper_bound)
+            record["spending_source"] = "measured_energy_conservative_grid"
     if same_identity and 0 < elapsed <= 1 / 6 and prior.get("charging") is True and sample.get("charging") is True:
-        before_soc, after_soc = finite(prior.get("soc")), finite(sample.get("soc"))
         energy = None
         before_energy, after_energy = finite(prior.get("energy_kwh")), finite(sample.get("energy_kwh"))
         meter_interval_matches = bool(meter_covers_exposure and 0 < meter_hours <= 1 / 6

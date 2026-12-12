@@ -1,0 +1,19 @@
+{
+  "kind": "forecast_state",
+  "name": "pv_sparse_interval_energy",
+  "issued_at": "2026-12-12T10:00:00+00:00",
+  "horizon_hours": 1,
+  "interval_minutes": 5,
+  "value_kind": "power",
+  "value_keys": ["value"],
+  "state": "1.5",
+  "attributes": {
+    "unit_of_measurement": "kWh",
+    "forecast": [
+      {"valid_at": "2026-12-12T10:00:00+00:00", "value": 0.5},
+      {"valid_at": "2026-12-12T10:05:00+00:00", "value": 0.5},
+      {"valid_at": "2026-12-12T11:05:00+00:00", "value": 0.5}
+    ]
+  },
+  "expected": [6, 6, null, null, null, null, null, null, null, null, null, null]
+}

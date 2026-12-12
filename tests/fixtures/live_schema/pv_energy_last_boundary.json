@@ -1,0 +1,18 @@
+{
+  "kind": "forecast_state",
+  "name": "pv_energy_last_boundary",
+  "issued_at": "2026-12-12T10:00:00+00:00",
+  "horizon_hours": 1,
+  "interval_minutes": 5,
+  "value_kind": "power",
+  "value_keys": ["value"],
+  "state": "1",
+  "attributes": {
+    "unit_of_measurement": "kWh",
+    "forecast": [
+      {"valid_at": "2026-12-12T10:00:00+00:00", "value": 1},
+      {"valid_at": "2026-12-12T10:30:00+00:00", "value": "unavailable"}
+    ]
+  },
+  "expected": [2, 2, 2, 2, 2, 2, null, null, null, null, null, null]
+}

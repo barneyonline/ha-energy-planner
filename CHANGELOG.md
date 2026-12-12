@@ -12,7 +12,11 @@
 
 ### 🐛 Bug fixes
 
-- None
+- Keep separate pauses for each control area across failures, restarts and partial resumes. Allow owned climate settings to be restored while new control is pending.
+- Recheck EV charging at tariff and allocation boundaries. Prefer feasible normal-price runs, stop unauthorised premium charging and retain spending when the meter contradicts delivery.
+- Preserve Enphase recovery information after uncertain commands, respect intervening selections and exclude unsent requests from command allowances.
+- Retire disabled or missed climate schedules, enforce phase and weather expiry, and remove discarded HVAC demand from the plan.
+- Honour declared energy forecast intervals and missing readings. Apply export caps and partial cooldowns to cost and profile decisions, and show the first upcoming export change.
 
 ### 🔧 Improvements
 
@@ -21,7 +25,7 @@
 
 ### 🔄 Other changes
 
-- None
+- Fixed the development helper on macOS Bash 3.2 when no optional Docker flags are needed.
 
 ## 1.8.3 - 2026-12-12
 

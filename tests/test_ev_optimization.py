@@ -233,6 +233,21 @@ def test_wait_can_hold_one_setpoint_when_grid_headroom_varies(selected_strategy:
     assert comparison["wait"]["estimated_cost"] == pytest.approx(0.07)
 
 
+@pytest.mark.parametrize("budget", [0.01, 1])
+def test_continuous_session_pauses_at_premium_price_when_normal_window_suffices(budget):
+    ctx = context((0.5, 0.1, 0.1, 0.1))
+    ctx.ev_charging = True
+    ctx.ev_target_soc_percent = 50
+    schedule, evidence = solve(
+        ctx, ev_charging_strategy="continuous", ev_price_limit_enabled=True, ev_max_import_price=0.2,
+        ev_price_policy="departure_priority", ev_emergency_price=0.6, ev_emergency_budget=budget,
+    )
+
+    assert evidence["search_status"] == "valid_schedule"
+    assert evidence["planned_emergency_extra"] == 0
+    assert [a.valid_at for a in schedule.allocations] == [ctx.slots[1].valid_at, ctx.slots[2].valid_at]
+
+
 def test_emergency_only_when_normal_prices_cannot_meet_target():
     ctx = context((0.5, 0.1))
     schedule, evidence = solve(
@@ -347,6 +362,28 @@ def test_ev_displaces_only_export_that_could_reach_the_grid(
     before = simulate({})
     after = simulate({charge_index: _EVDraw(4 / 12, 5 / 60)})
     assert after - before == pytest.approx(battery_cost)
+
+
+@pytest.mark.parametrize("battery", [False, True])
+@pytest.mark.parametrize(("minutes", "expected"), [(1, 0.0067), (3, 0.04), (5, 0.0933)])
+def test_export_hold_ends_during_ev_comparison(battery, minutes, expected):
+    ctx = context((0.2, 0.1), load=0, pv=0)
+    ctx.slots[0].pv_forecast_kw, ctx.slots[0].export_price = 4, 0.30
+    ctx.ev_target_soc_percent = 40 + minutes
+    if battery:
+        ctx.current_battery_soc_percent = 100
+        ctx.current_enphase_profile = ctx.enphase_full_backup_profile = "backup"
+    ctx.export_limit = {
+        "feedback_ready": True, "feedback": {"watts": 0}, "deferred": True,
+        "reason": "export_limit_change_rate_limited",
+        "next_eligible_change_at": (NOW + timedelta(minutes=2)).isoformat(),
+        "blocks": [{"start": NOW.isoformat(), "end": (NOW + timedelta(minutes=10)).isoformat(), "watts": None}],
+    }
+    schedule, evidence = solve(ctx)
+    comparison = evidence["start_comparison"]
+    assert comparison["start_now"]["estimated_cost"] == pytest.approx(expected)
+    assert comparison["wait"]["estimated_cost"] == pytest.approx(0.01 * minutes)
+    assert schedule.allocations[0].valid_at == (NOW if minutes == 1 else NOW + timedelta(minutes=5))
 
 
 def test_partial_ev_charge_can_import_while_the_rest_of_the_slot_exports() -> None:
@@ -1237,6 +1274,24 @@ def test_adaptive_active_charger_has_incumbent_even_without_stored_schedule():
     schedule, evidence = solve(ctx, ev_charging_strategy="adaptive")
     assert schedule.allocations[0].valid_at == NOW
     assert evidence["schedule_change_reason"] == "saving_below_schedule_change_threshold"
+
+
+@pytest.mark.parametrize(("before_kw", "after_kw", "gain", "expected"), [
+    (6, 6, 1, 0.12),
+    (6, 0, 0, 0.04),
+    (0, 6, 0, 0.12),
+    (None, None, 1, 0.12),
+    (0, 0, 0, 0),
+])
+def test_repeated_counter_with_advancing_clock_refunds_only_consistent_zero(before_kw, after_kw, gain, expected):
+    record = update_ev_telemetry({}, sample(energy_kwh=100, power_kw=before_kw), reserved_kw=6)
+    record["command_exposure"] = {"at": NOW.isoformat(), "cost_per_hour": 2.4}
+    for minute in (1, 2, 3):
+        record = update_ev_telemetry(
+            record, sample(NOW + timedelta(minutes=minute), soc=40 + minute * gain,
+                           energy_kwh=100, power_kw=after_kw), reserved_kw=6,
+        )
+    assert record["emergency_spend"] == pytest.approx(expected)
 
 
 def test_metered_spending_settles_aligned_energy_at_observed_price_without_solar_credit():

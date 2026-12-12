@@ -1,3 +1,11 @@
+# Control and recovery evidence in docs/requirements-audit.md includes
+# scoped pauses, native deadlines, premium charging, profile compensation,
+# climate timing and weather expiry, energy intervals and export limits.
+# tests/test_control_runtime.py verifies recovery across Daikin command boundaries.
+# Regressions in tests/test_safety.py, tests/test_coordinator.py,
+# tests/test_force_active.py, tests/test_ev_dispatch.py, tests/test_ev_optimization.py,
+# tests/test_enphase_recovery.py, tests/test_climate_engine.py, tests/test_weather_outage.py,
+# tests/test_forecasts.py and tests/test_export_limit.py run in scripts/docker-validate.sh.
 # Dependency-driven activation and Force Active: coordinator.py, preflight.py,
 # startup_recovery.py, recovery_presentation.py and button.py. Regression evidence
 # in tests/test_force_active.py, tests/test_ev_resilience.py and tests/test_ai_schedule.py.

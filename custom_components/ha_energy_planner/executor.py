@@ -33,6 +33,7 @@ from .ai_ownership import has_end as has_ai_end
 from .climate_inputs import hvac_feedback_is_observed, temperature_targets_match
 from .climate_runtime import command_rejection
 from .command_models import ControlAction, ManualControlAction
+from .command_models import ev_action_wants_power as _ev_action_wants_power
 from .const import (
     AI_CONTINUATION,
     AI_END,
@@ -86,10 +87,15 @@ from .const import (
     STARTUP_WARMUP_SECONDS,
     STATE_UNKNOWN_VALUES,
 )
-from .constraints import ConstraintValidator, _projected_grid_flows_kw
+from .constraints import ConstraintValidator, _action_window_contains, _projected_grid_flows_kw
 from .discovery import CapabilityDiscovery
-from .enphase_adapter import EnphaseCommandResult, EnphaseProfileAdapter
-from .enphase_control import EnphaseControlTransaction
+from .enphase_adapter import PROFILE_SUPERSEDED, EnphaseCommandResult, EnphaseProfileAdapter
+from .enphase_control import (
+    EnphaseControlTransaction,
+    ProfileRestoreAttempt,
+    clear_profile_ownership,
+    pending_profile_guard,
+)
 from .enphase_export_limit import (
     ExportLimitControl,
     RetryApply,
@@ -107,7 +113,6 @@ from .ev import (
 )
 from .ev_adapter import EVChargerAdapter, EVCommandResult
 from .ev_control import (
-    _ev_action_wants_power,
     _positive_float,
     ev_grid_headroom_reason,
     ev_requested_load_kw,
@@ -127,6 +132,8 @@ from .ev_runtime import (
     check_ev_cap_feedback_clock,
     ev_cap_may_become_active,
     invalidate_ev_cap_feedback_clock,
+    premium_lease_active,
+    premium_price,
     price_stop_required,
     settle_spending,
     timestamp,
@@ -173,8 +180,10 @@ from .preflight import production_evidence_fingerprint
 from .safety import (
     DRY_RUN_READY_CYCLES_REQUIRED,
     control_pause_reason,
+    ev_stop_failure_paused,
     parse_production_state,
     strict_bool,
+    update_control_pause,
 )
 from .storage import PlannerStore
 from .vehicles import connection, state_value
@@ -228,6 +237,7 @@ _EV_OWNERSHIP_KEYS = (
 _EV_SAFETY_STOP_FAILED_AT_KEY = "ev_safety_stop_failed_at"
 _EV_SAFE_STOP_CONFIRMED_AT_KEY = "ev_safe_stop_confirmed_at"
 _PLAN_SUPERSEDED_BEFORE_DISPATCH = "plan_superseded_before_dispatch"
+_EV_PREMIUM_LEASE_MISSING = "ev_premium_lease_missing"
 _EV_SAFETY_STOP_BLOCKED_UNTIL_KEY = "ev_safety_stop_blocked_until"
 _EV_GRID_SHEDDING_CLAIM_KEY = "ev_grid_shedding_entry_id"
 _HVAC_MAIN_STATE_OWNERSHIP_KEY = "main_state"
@@ -787,7 +797,19 @@ class Executor:
         manual_lease = None
         manual_cost_rate = 0.0
         manual_telemetry = settle_spending(self.store.data.get("ev_telemetry", {}), now)
+        limit_manual_start = enabled and charge_now_until is None and self.options.get("ev_price_limit_enabled")
         if enabled:
+            # The legacy manual start uses the first slot for both its grid
+            # reservation and its price. Only Charge now overrides the tariff.
+            if limit_manual_start:
+                assert context is not None and context.slots
+                slot = context.slots[0]
+                end = slot_end(slot, int(self.options[CONF_PLANNING_INTERVAL_MINUTES]))
+                if not slot.valid_at <= now < end:
+                    result = EVCommandResult(False, "ev_grid_projection_stale", {}, {})
+                    await self._async_record_manual_ev_outcome(action, result, now, plan_id=plan_id, rejected=True)
+                    return result
+                action.desired_state["allocation_run_end"] = end.isoformat()
             lease_action = PlanAction(action.action_id, plan_id, now, now + timedelta(minutes=5),
                                       ActionAsset.EV, ActionKind.EV_START, action.desired_state, [], [], 0, 1)
             manual_lease, manual_cost_rate, lease_reason = allocation_deadline(
@@ -815,6 +837,8 @@ class Executor:
         previous_ownership = self.store.data.get("ownership", {})
 
         def start_authorized() -> bool:
+            if limit_manual_start and (manual_lease is None or dt_util.utcnow() >= manual_lease):
+                return False
             if charge_now_guard is None:
                 return True
             current_time = dt_util.utcnow()
@@ -850,6 +874,7 @@ class Executor:
             if charge_now_guard is None and (manual_cost_rate > 0 or manual_telemetry.get("command_exposure")):
                 manual_telemetry["version"] = 1
                 manual_telemetry["command_exposure"] = {"at": now.isoformat(), "cost_per_hour": manual_cost_rate}
+                manual_telemetry["lease_until"] = manual_lease.isoformat() if manual_lease else None
                 await self.store.async_save_ev_telemetry(manual_telemetry)
                 await self._async_flush_provisional_state()
             if charge_now_guard is None and callable(self.ev_allocation_deadline_callback):
@@ -874,7 +899,7 @@ class Executor:
             self.hass,
             ev_entry_data,
             command_guard=command_guard,
-            start_guard=start_authorized if charge_now_guard is not None else None,
+            start_guard=start_authorized if charge_now_guard is not None or limit_manual_start else None,
             power_limit_context=limit_context,
             stopped_power_limit_baseline=(
                 self._ev_stopped_power_limit_baseline(ev_entry_data) if limit_feedback else None
@@ -1096,7 +1121,59 @@ class Executor:
         *,
         plan_is_current: Callable[[], bool] | None = None,
     ) -> PlanAction | None:
-        """Audit why an action was not executed."""
+        """Dispatch the plan, prioritising EV renewals and stopping any unfunded continuation."""
+        command_guard = self.ev_command_guard()
+        if not command_guard():
+            plan = replace(plan, actions=[a for a in plan.actions if a.asset != ActionAsset.EV])
+        action = plan.next_action
+        if (plan.decision_audit.get("source") == "ai"
+                or action is not None and AI_END in action.desired_state):
+            context = self._dispatch_context_at(context, dt_util.utcnow())
+        ownership = self.store.data.get("ownership")
+        continuing = isinstance(ownership, dict) and bool(ownership.get("ev_smart_charging_state"))
+        safety_stop = self._owned_ev_safety_stop(plan, context)
+        renewal = None
+        if safety_stop is not None and self._ev_safety_stop_attempted_plan_id != plan.plan_id:
+            if safety_stop.desired_state.get("charging_reason") == _EV_PREMIUM_LEASE_MISSING:
+                now = dt_util.utcnow()
+                renewal = next((
+                    candidate for candidate in plan.actions if candidate.asset == ActionAsset.EV
+                    and _ev_action_wants_power(candidate) and _inside_execution_window(candidate, now)
+                ), None)
+            if renewal is None:
+                await self._async_execute_owned_ev_stop(plan, context, safety_stop)
+                if (action is None or action.asset == ActionAsset.EV
+                        or (plan_is_current is not None and not plan_is_current())):
+                    return None
+        # A proposed renewal grants no authority. Even an ordinary
+        # continuation can cross into a premium interval while saving.
+        try:
+            if renewal is not None:
+                await self._async_evaluate_action(
+                    replace(plan, actions=[renewal]), context, command_guard, plan_is_current,
+                )
+                return renewal
+            return await self._async_evaluate_action(plan, context, command_guard, plan_is_current)
+        finally:
+            if (continuing and self.options.get("ev_price_limit_enabled")
+                    and self._ev_safety_stop_attempted_plan_id != plan.plan_id
+                    and any(a.asset == ActionAsset.EV and _ev_action_wants_power(a) for a in plan.actions)):
+                with preserve_cancellation(sys.exception()):
+                    if stop := self._owned_ev_safety_stop(plan, context):
+                        await self._async_execute_owned_ev_stop(plan, context, stop)
+
+    async def _async_execute_owned_ev_stop(
+        self, plan: EnergyPlan, context: DecisionContext | None, stop: PlanAction,
+    ) -> None:
+        """Attempt one owned stop per plan, independent of acquisition authority."""
+        self._ev_safety_stop_attempted_plan_id = plan.plan_id
+        await self.async_evaluate(replace(plan, actions=[stop]), context)
+
+    async def _async_evaluate_action(
+        self, plan: EnergyPlan, context: DecisionContext | None, command_guard: Callable[[], bool],
+        plan_is_current: Callable[[], bool] | None,
+    ) -> PlanAction | None:
+        """Run the selected action through its complete execution and audit path."""
         def plan_dispatch_rejection() -> str | None:
             if plan_is_current is not None and not plan_is_current():
                 return _PLAN_SUPERSEDED_BEFORE_DISPATCH
@@ -1110,19 +1187,7 @@ class Executor:
                     or self._ai_live_safety_rejection(candidate)
                     or self._control_rejection_reason(candidate, current))
 
-        command_guard = self.ev_command_guard()
-        if not command_guard():
-            plan = replace(plan, actions=[a for a in plan.actions if a.asset != ActionAsset.EV])
         action = plan.next_action
-        if (plan.decision_audit.get("source") == "ai"
-                or action is not None and AI_END in action.desired_state):
-            context = self._ai_context_at(context, dt_util.utcnow())
-        safety_stop = self._owned_ev_safety_stop(plan, context)
-        if safety_stop is not None and self._ev_safety_stop_attempted_plan_id != plan.plan_id:
-            self._ev_safety_stop_attempted_plan_id = plan.plan_id
-            await self.async_evaluate(replace(plan, actions=[safety_stop]), context)
-            if action is None or action.asset == ActionAsset.EV or plan_dispatch_rejection() is not None:
-                return None
         if not self.hvac_command_guard():
             if action is not None and action.asset == ActionAsset.DAIKIN:
                 # The coordinator will evaluate the remaining actions. Do
@@ -1148,7 +1213,7 @@ class Executor:
                     for candidate in plan.actions
                     if candidate.asset == ActionAsset.DAIKIN
                     and candidate.desired_state.get("phase") in {"preconditioning", "pre_peak_coast", "peak_coast"}
-                    and candidate.execute_not_before <= now <= candidate.execute_not_after
+                    and _inside_execution_window(candidate, now)
                 ),
                 None,
             )
@@ -1391,24 +1456,24 @@ class Executor:
                         ev_start_rejection = "ev_continuation_requires_start_comparison"
                 if ev_start_rejection is None and AI_END in action.desired_state:
                     at = dt_util.utcnow()
-                    latest = self._ai_context_at(context, at)
-                    price = latest.slots[0].import_price if latest is not None and latest.slots else None
+                    price = self._dispatch_import_price(context, at)
                     if price_stop_required(
                         self.options, settle_spending(self.store.data.get("ev_telemetry", {}), at),
-                        price, ai_lease_at=at,
+                        price, lease_at=at,
                     ):
                         ev_start_rejection = "ai_ev_price_authority_missing"
                 return ev_start_rejection is None and self._ev_start_headroom_available(action, context)
 
             start_guard = start_authorized if wants_power and (
                 plan_is_current is not None or AI_END in action.desired_state
+                or "allocation_run_end" in action.desired_state or EV_CONTROL_STILL_ON in action.hard_constraints
             ) else None
             telemetry = settle_spending(self.store.data.get("ev_telemetry", {}), now)
             telemetry.setdefault("version", 1)
             lease_deadline, cost_rate, lease_reason = (None, 0.0, None)
             if wants_power:
-                if AI_END in action.desired_state:
-                    context = self._ai_context_at(context, dt_util.utcnow())
+                if AI_END in action.desired_state or self.options.get("ev_price_limit_enabled"):
+                    context = self._dispatch_context_at(context, dt_util.utcnow())
                 lease_deadline, cost_rate, lease_reason = allocation_deadline(
                     action, self.options, telemetry, now,
                     context.slots[0].import_price if context is not None and context.slots else None)
@@ -1786,8 +1851,17 @@ class Executor:
                         or self._ai_live_safety_rejection(action)
                         or self._control_rejection_reason(action, current))
 
-            def first_command_rejection() -> str | None:
-                nonlocal acquisition_rejection
+            first_write = True
+
+            def acquisition_guard() -> str | None:
+                nonlocal acquisition_rejection, first_write
+                # Our own automation and zone feedback can invalidate the input
+                # generation. The phase deadline still bounds every later write.
+                if not first_write:
+                    return None if _inside_execution_window(action, dt_util.utcnow()) else (
+                        "hvac_action_outside_execution_window"
+                    )
+                first_write = False
                 acquisition_rejection = preparation_rejection()
                 return acquisition_rejection
 
@@ -1906,8 +1980,7 @@ class Executor:
                     adapter,
                     pending_hvac_desired_state,
                 )
-                if plan_is_current is not None or AI_END in action.desired_state:
-                    adapter.set_acquisition_guard(first_command_rejection)
+                adapter.set_acquisition_guard(acquisition_guard)
                 try:
                     if preparation_reason is not None:
                         # A rejected preparation has no actuator work to undo.
@@ -1957,7 +2030,8 @@ class Executor:
                 try:
                     if not (no_change or admission_refused):
                         await self._async_record_command_attempt(action, now)
-                    if not hvac_result.applied and not admission_refused:
+                    if (not hvac_result.applied and not admission_refused
+                            and hvac_result.reason != "hvac_action_outside_execution_window"):
                         await self._async_pause_asset_control(
                             action.asset, now, hvac_result.reason, ACTION_BACKOFF_DURATION,
                         )
@@ -2008,23 +2082,43 @@ class Executor:
                 enphase_dispatch_rejected = rejection is not None
                 return rejection
 
-            enphase_result = await EnphaseControlTransaction(
+            async def record_profile_outcome(outcome: ActionOutcome) -> None:
+                # Stage the attempt ledger first. A failure in either save
+                # must not prevent the other accounting path from running.
+                try:
+                    await self.store.async_add_outcome(outcome)
+                finally:
+                    if outcome.command_sent:
+                        with preserve_cancellation(sys.exception()):
+                            await self._async_record_command_attempt(action, now)
+
+            transaction = EnphaseControlTransaction(
                 self.store, EnphaseProfileAdapter(self.hass, self.entry_data), now
-            ).async_execute(action, dispatch_guard=recheck_enphase_dispatch)
-            if not enphase_result.command_sent or enphase_result.rollback_succeeded is True:
-                await async_discard_unsent_end(self, action, now)
-            elif enphase_result.applied:
-                await async_confirm_enphase_end(self, action, now)
-            if enphase_result.command_sent:
-                await self._async_record_command_attempt(action, now)
-            if enphase_dispatch_rejected:
+            )
+            try:
+                enphase_result = await transaction.async_execute(action, dispatch_guard=recheck_enphase_dispatch)
+                if (not enphase_result.command_sent or enphase_result.rollback_succeeded is True
+                        or enphase_result.reason == PROFILE_SUPERSEDED):
+                    await async_discard_unsent_end(self, action, now)
+                elif enphase_result.applied:
+                    await async_confirm_enphase_end(self, action, now)
+            except BaseException as error:
+                # Interrupted service and post-dispatch persistence failures
+                # are uncertain attempts. Local admission failures are free.
+                if transaction.dispatched:
+                    with preserve_cancellation(error):
+                        await record_profile_outcome(self._action_outcome(
+                            action, now, result=OutcomeResult.FAILED, reason="enphase_profile_dispatch_interrupted",
+                            pre_state={}, post_state={}, plan_id=plan.plan_id, command_sent=True,
+                        ))
+                raise
+            if enphase_dispatch_rejected or (not enphase_result.applied and not enphase_result.command_sent):
                 result = OutcomeResult.REJECTED
             elif not enphase_result.applied:
                 result = OutcomeResult.FAILED
-                await self._async_pause_asset_control(action.asset, now, enphase_result.reason, ACTION_BACKOFF_DURATION)
             else:
                 result = OutcomeResult.APPLIED if enphase_result.command_sent else OutcomeResult.SKIPPED
-            await self.store.async_add_outcome(
+            await record_profile_outcome(
                 self._action_outcome(
                     action,
                     now,
@@ -2033,12 +2127,11 @@ class Executor:
                     pre_state=enphase_result.pre_state,
                     post_state=enphase_result.post_state,
                     plan_id=plan.plan_id,
-                    command_sent=(
-                        enphase_result.command_sent if AI_END in action.desired_state
-                        else False if enphase_dispatch_rejected else None
-                    ),
+                    command_sent=enphase_result.command_sent,
                 )
             )
+            if result == OutcomeResult.FAILED:
+                await self._async_pause_asset_control(action.asset, now, enphase_result.reason, ACTION_BACKOFF_DURATION)
             return None
         reason = reason or "unsupported_asset_execution"
         await self.store.async_add_outcome(
@@ -2062,35 +2155,21 @@ class Executor:
         """Return a stop when planner-owned EV power must be made safe."""
         if not self.ev_command_guard()():
             return None
-        manual_start_override = bool(
-            context is not None
-            and any(
-                override.kind == "manual_ev_charging" and override.reason in {"manual_start", "charge_now"}
-                for override in context.active_overrides
-            )
-        )
+        now = dt_util.utcnow()
         pause = self.store.data.get("control_pause")
-        if (
-            _ev_safety_stop_failure_pause(pause)
-            and control_pause_reason(
-                pause,
-                plan.created_at,
-                asset=str(ActionAsset.EV),
-            )
-            is not None
-        ):
+        if ev_stop_failure_paused(pause, now):
             return None
         if _ev_safety_stop_attempt_limit_reached(
             self.store.data.get("execution_audit"),
-            plan.created_at,
+            now,
         ) or _ev_safety_stop_block_active(
             self.store.data.get("command_rate_limits"),
-            plan.created_at,
+            now,
         ):
             return None
         if _ev_safety_stop_backoff_active(
             self.store.data.get("execution_audit"),
-            plan.created_at,
+            now,
             limits=self.store.data.get("command_rate_limits"),
         ):
             return None
@@ -2110,23 +2189,28 @@ class Executor:
                 str(issue).startswith("ev_") for issue in context.input_issues if not str(issue).startswith("advisory_")
             )
         )
-        charge_now = bool(context is not None and any(
-            override.kind == "manual_ev_charging" and override.reason == "charge_now"
-            and override.expires_at is not None and context.created_at < override.expires_at
-            for override in context.active_overrides
-        ))
+        manual_starts = {
+            override.reason for override in (context.active_overrides if context else ())
+            if override.kind == "manual_ev_charging" and override.reason in {"manual_start", "charge_now"}
+            and (now < override.expires_at if override.expires_at is not None else override.reason == "manual_start")
+        }
+        charge_now = "charge_now" in manual_starts
         charge_now_target_reached = bool(
             charge_now and context is not None and context.current_ev_soc_percent is not None
             and context.ev_target_soc_percent is not None
             and context.current_ev_soc_percent >= context.ev_target_soc_percent
         )
-        if context is not None and not charge_now:
-            now = dt_util.utcnow()
+        renewal_required = False
+        if context is not None and not charge_now and self.options.get("ev_price_limit_enabled"):
             ai_owned = has_ai_end(ownership, ActionAsset.EV) if isinstance(ownership, dict) else False
+            price = self._dispatch_import_price(context, now)
+            telemetry = settle_spending(self.store.data.get("ev_telemetry", {}), now)
             ev_input_issue = ev_input_issue or price_stop_required(
-                self.options, settle_spending(self.store.data.get("ev_telemetry", {}), now),
-                context.slots[0].import_price if context.slots else None, ai_lease_at=now if ai_owned else None,
+                self.options, telemetry, price, lease_at=now if ai_owned else None,
             )
+            if not ev_input_issue and price is not None and premium_price(self.options, price):
+                prior = self.current_ev_allocation_deadline()
+                renewal_required = prior is None or prior <= now or not premium_lease_active(telemetry, now)
         ev_confidence_ineligible = bool(
             context is not None
             and not asset_meets_confidence_threshold(
@@ -2146,7 +2230,7 @@ class Executor:
         recovered_reservation = has_ev_reservation and not has_owned_ev_state
         ev_control_disabled = (
             has_ev_reservation
-            and not manual_start_override
+            and not manual_starts
             and not strict_bool(self.options.get(CONF_EV_CONTROL_ENABLED), default=False)
         )
         reservation_safety_issue = self._ev_reservation_safety_issue(context) if has_ev_reservation else None
@@ -2162,6 +2246,7 @@ class Executor:
             or ev_control_disabled
             or reservation_safety_issue is not None
             or plan_safety_issue is not None
+            or renewal_required
         ):
             return None
         if disconnected:
@@ -2176,8 +2261,10 @@ class Executor:
             charging_reason = "ev_control_disabled_safety_stop"
         elif reservation_safety_issue is not None:
             charging_reason = f"ev_{reservation_safety_issue}_safety_stop"
-        else:
+        elif plan_safety_issue is not None:
             charging_reason = f"ev_{plan_safety_issue}_safety_stop"
+        else:
+            charging_reason = _EV_PREMIUM_LEASE_MISSING
         return PlanAction(
             action_id=f"{plan.plan_id}-ev-owned-safety-stop",
             plan_id=plan.plan_id,
@@ -2509,10 +2596,16 @@ class Executor:
         preserve_export_retry: bool = False,
     ) -> ActionOutcome:
         """Restore all planner ownership or the selected device control areas."""
+        profile_attempt = ProfileRestoreAttempt()
         with ExitStack() as observations:
-            return await self._async_restore_devices(
-                reason, assets=assets, preserve_export_retry=preserve_export_retry, observations=observations,
-            )
+            try:
+                return await self._async_restore_devices(
+                    reason, assets=assets, preserve_export_retry=preserve_export_retry, observations=observations,
+                    profile_attempt=profile_attempt,
+                )
+            finally:
+                with preserve_cancellation(sys.exception()):
+                    await profile_attempt.async_record(self.store)
 
     async def _async_restore_devices(
         self,
@@ -2521,6 +2614,7 @@ class Executor:
         assets: set[str] | None,
         preserve_export_retry: bool,
         observations: ExitStack,
+        profile_attempt: ProfileRestoreAttempt,
     ) -> ActionOutcome:
         command_guard = self.ev_command_guard()
         now = dt_util.utcnow()
@@ -2774,10 +2868,13 @@ class Executor:
                     saved_enphase_profile = ownership.get("enphase_profile")
                     restore_profile = getattr(enphase_adapter, "async_restore_profile", None)
                     record = enphase_end_record(ownership)
-                    if record is not None and isinstance(saved_enphase_profile, str):
-                        target = self.entry_data.get(CONF_ENPHASE_PROFILE)
-                        feedback = available_state(self.hass, target)
-                        service = _profile_control_service_for_target(self.entry_data, target)
+                    profile_attempt.watch(enphase_adapter, ai=record is not None)
+                    guarded = pending_profile_guard(ownership, enphase_adapter, restoring=True)
+                    if guarded is not None:
+                        enphase_result = guarded
+                    elif record is not None and isinstance(saved_enphase_profile, str):
+                        target, service = enphase_adapter.profile_target()
+                        feedback = enphase_adapter.observed_state(target)
                         settled_baseline = False
                         if (feedback is not None and feedback.state == saved_enphase_profile
                                 and (reserved := timestamp(record.get("reserved_at"))) is not None):
@@ -2792,7 +2889,7 @@ class Executor:
                             )
                         elif feedback.state != record.get("profile"):
                             enphase_result = EnphaseCommandResult(
-                                True, "enphase_profile_superseded", {}, {}, None, False,
+                                True, PROFILE_SUPERSEDED, {}, {}, None, False,
                             )
                         else:
                             enphase_result = await enphase_adapter.async_restore_profile(saved_enphase_profile)
@@ -2807,17 +2904,9 @@ class Executor:
                 else:
                     results.append(enphase_result)
                     reasons.append(enphase_result.reason)
-                    if enphase_result.applied:
-                        remaining_ownership.pop("enphase_profile", None)
-                        remaining_ownership.pop("enphase_profile_changed_at", None)
-                        if record is not None and enphase_result.command_sent:
-                            await self.store.async_add_outcome(ActionOutcome(
-                                action_id=f"enphase-ai-restore-{now.isoformat()}", attempted_at=now,
-                                result=OutcomeResult.RESTORED, reason="ai_profile_restored",
-                                pre_state=enphase_result.pre_state, post_state=enphase_result.post_state,
-                                plan_id="ai_closeout", asset=str(ActionAsset.ENPHASE),
-                                kind=str(ActionKind.RESTORE_AI), command_sent=True,
-                            ))
+                    profile_attempt.complete(enphase_result)
+                    if enphase_result.applied or enphase_result.reason == PROFILE_SUPERSEDED:
+                        clear_profile_ownership(remaining_ownership)
                     elif enphase_owned or (
                         "not_configured" not in enphase_result.reason
                         and not (
@@ -2931,7 +3020,14 @@ class Executor:
                 key: value for key, value in remaining_ownership.items() if ownership.get(key, _MISSING) != value
             })
             remaining_ownership = live_ownership
-        await self.store.async_save_ownership(remaining_ownership)
+        if profile_attempt.outcome is None:
+            await self.store.async_save_ownership(remaining_ownership)
+        else:
+            # Acknowledgement and accounting share one durable generation.
+            # An audit write must not replay completed device restores.
+            async with self.store.async_delay_save():
+                await self.store.async_save_ownership(remaining_ownership)
+                await profile_attempt.async_record(self.store)
         pre_state: dict[str, Any] = {}
         post_state: dict[str, Any] = {}
         for result in results:
@@ -3240,7 +3336,7 @@ class Executor:
         """Return production-control rejection reason for active device commands."""
         climate_rejection = command_rejection(
             self.hass, self.entry_data, self.options, dict(self.store.data.get("climate_engine", {})),
-            action.desired_state, now,
+            action.desired_state, now, hvac_control=self.store.data.get("ownership", {}).get("hvac_control"),
         )
         if climate_rejection is not None:
             return climate_rejection
@@ -3249,7 +3345,7 @@ class Executor:
         pause = self.store.data.get("control_pause")
         pause_reason = _pause_rejection_reason(pause, action, now)
         if pause_reason is not None and (
-            not safety_ev_stop or (owned_safety_stop and _ev_safety_stop_failure_pause(pause))
+            not safety_ev_stop or (owned_safety_stop and ev_stop_failure_paused(pause, now))
         ):
             return pause_reason
         if owned_safety_stop and (
@@ -3336,6 +3432,7 @@ class Executor:
         }
         if safety_stop_failure:
             pause["safety_stop_failure"] = True
+        pause = update_control_pause(self.store.data.get("control_pause"), now, add=pause)
         save_pause = getattr(self.store, "async_save_control_pause", None)
         if callable(save_pause):
             await save_pause(pause)
@@ -3349,10 +3446,6 @@ class Executor:
         persistent_power_control = bool(
             action.asset == ActionAsset.EV and self.entry_data.get("ev_power_limit_entity")
             and self.store.data.get("ownership", {}).get("ev_smart_charging_state"))
-        recent = _latest_applied_audit_for_asset(
-            self.store.data.get("execution_audit"), action.asset, now, persistent=persistent_power_control)
-        if recent is None:
-            return None
         target = (
             _ev_command_entity_for_action(action, self.entry_data)
             if action.asset == ActionAsset.EV
@@ -3360,6 +3453,12 @@ class Executor:
         )
         entity_id = _entity_id_from_service_target(target)
         if not entity_id:
+            return None
+        recent = _latest_applied_audit_for_asset(
+            self.store.data.get("execution_audit"), action.asset, now, persistent=persistent_power_control,
+            selector=entity_id if action.asset == ActionAsset.ENPHASE else None,
+        )
+        if recent is None:
             return None
         post_state = dict(recent.get("post_state", {}))
         if action.asset == ActionAsset.EV and _ev_action_wants_power(action):
@@ -3375,9 +3474,9 @@ class Executor:
             if state is None:
                 return None
             observed = str(getattr(state, "state", "") or "")
-            expected = (
-                post_state.get("current_profile") or post_state.get("profile") or action.desired_state.get("profile")
-            )
+            prior = recent.get("desired_state")
+            expected = (post_state.get(CONF_ENPHASE_PROFILE) or post_state.get("current_profile")
+                        or post_state.get("profile") or (prior.get("profile") if isinstance(prior, dict) else None))
             if expected and observed != str(expected):
                 return "external_enphase_profile_conflict"
         recent_desired_state = recent.get("desired_state")
@@ -3829,7 +3928,7 @@ class Executor:
         """Require a current reservation covering the requested load and shared headroom."""
         if AI_END in action.desired_state and context is not None:
             now = dt_util.utcnow()
-            context = self._ai_context_at(context, now)
+            context = self._dispatch_context_at(context, now)
             if context is None or not context.slots or (slot := self._ai_live_load_slot(context)) is None:
                 return False
             context = replace(context, slots=[slot])
@@ -3885,7 +3984,7 @@ class Executor:
         desired = action.desired_state
         if action.asset == ActionAsset.ENPHASE:
             entity = self.entry_data.get(CONF_ENPHASE_PROFILE)
-            state = available_state(self.hass, entity)
+            state = EnphaseProfileAdapter(self.hass, self.entry_data).observed_state(entity)
             return (record.get("confirmed") is True and entity == record.get("entity_id")
                     and _profile_control_service_for_target(self.entry_data, entity) == record.get("service")
                     and state is not None and state.state == desired.get("profile"))
@@ -3950,7 +4049,7 @@ class Executor:
 
     def _ai_hvac_grid_available(self, context: DecisionContext | None, now: datetime) -> bool:
         """Recheck shared charger commitments immediately before HVAC acquisition."""
-        context = self._ai_context_at(context, now)
+        context = self._dispatch_context_at(context, now)
         if context is None or not context.slots or (slot := self._ai_live_load_slot(context)) is None:
             return False
         own, other, limit = self.ai_grid_capacity()
@@ -3958,11 +4057,16 @@ class Executor:
         imported, _ = _projected_grid_flows_kw(reserved)
         return imported is not None and imported + other <= limit
 
-    def _ai_context_at(self, context: DecisionContext | None, at: datetime) -> DecisionContext | None:
+    def _dispatch_import_price(self, context: DecisionContext | None, at: datetime) -> float | None:
+        """Missing tariff coverage never grants charging authority."""
+        live = self._dispatch_context_at(context, at)
+        return live.slots[0].import_price if live is not None and live.slots else None
+
+    def _dispatch_context_at(self, context: DecisionContext | None, at: datetime) -> DecisionContext | None:
         """Start dispatch evidence at the half-open interval covering the actual clock."""
         if context is None:
             return None
-        minutes = int(self.options[CONF_PLANNING_INTERVAL_MINUTES])
+        minutes = int(self.options.get(CONF_PLANNING_INTERVAL_MINUTES, 5))
         for index, sample in enumerate(context.slots):
             if sample.valid_at <= at < slot_end(sample, minutes):
                 return context if index == 0 else replace(context, slots=context.slots[index:])
@@ -5970,8 +6074,8 @@ def _command_rate_limit_key(action: ControlAction) -> str:
 
 
 def _inside_execution_window(action: PlanAction, now: datetime) -> bool:
-    """AI windows are half-open, preserving existing deterministic timing."""
-    return action.execute_not_before <= now <= action.execute_not_after and (
+    """Also enforce the exclusive end of any AI-controlled window."""
+    return _action_window_contains(action, now) and (
         AI_END not in action.desired_state or now < action.execute_not_after
     )
 
@@ -6014,32 +6118,36 @@ def _entity_id_from_service_target(target: str | None) -> str | None:
 
 
 def _latest_applied_audit_for_asset(
-    audit: Any, asset: ActionAsset, now: datetime, *, persistent: bool = False
+    audit: Any, asset: ActionAsset, now: datetime, *, persistent: bool = False, selector: str | None = None,
 ) -> dict[str, Any] | None:
     """Return the latest recent applied audit row for an asset."""
     if not isinstance(audit, list):
         return None
     cutoff = None if persistent else now - CONFLICT_DETECTION_WINDOW
+    legacy = None
     for item in reversed(audit):
         if not isinstance(item, dict) or item.get("asset") != str(asset):
             continue
-        if item.get("result") != str(OutcomeResult.APPLIED):
+        if item.get("result") != str(OutcomeResult.APPLIED) and not (
+            asset == ActionAsset.ENPHASE and item.get("result") == str(OutcomeResult.RESTORED)
+        ):
             continue
         attempted_at = _parse_datetime_or_none(item.get("attempted_at"))
         if attempted_at is None or (cutoff is not None and attempted_at < cutoff):
             continue
+        if selector is not None:
+            target = _entity_id_from_service_target(item.get("service_target"))
+            if target is None:
+                legacy = legacy or item
+            if target != selector:
+                continue
         return item
-    return None
+    return legacy
 
 
 def _pause_rejection_reason(value: Any, action: ControlAction, now: datetime) -> str | None:
     """Return shared fail-closed pause reason for an action."""
     return control_pause_reason(value, now, asset=str(action.asset))
-
-
-def _ev_safety_stop_failure_pause(value: Any) -> bool:
-    """Return whether a pause was created by a failed EV safety stop."""
-    return isinstance(value, dict) and value.get("safety_stop_failure") is True
 
 
 def _ev_safety_stop_attempt_limit_reached(

@@ -8,7 +8,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .ev import ChargeEconomics, EVChargeSchedule, allocate_least_cost_charging
-from .export_limit_policy import ev_cost_export_limit_watts
+from .export_limit_policy import ev_export_limit_kw
 from .models import (
     DecisionContext,
 )
@@ -126,8 +126,11 @@ def _daylight_preferred_ev_schedule(
             for allocation in schedule.allocations:
                 price = allocation.effective_price
                 slot = slots_by_time.get(allocation.valid_at)
-                if slot is not None and (export_limit := ev_cost_export_limit_watts(context, slot)) is not None:
-                    price, _, _ = ChargeEconomics.from_slot(slot, export_limit / 1000).components(charge_rate_kw)
+                if (slot is not None
+                        and (limit := ev_export_limit_kw(context, slot, allocation.interval_end)) is not None):
+                    price, _, _ = ChargeEconomics.from_slot(slot, limit).components(
+                        charge_rate_kw, allocation.added_soc_percent / soc_per_kwh / charge_rate_kw,
+                    )
                 cost += allocation.added_soc_percent / soc_per_kwh * (
                     allocation.import_price if price is None else price
                 )
