@@ -17,6 +17,7 @@ from homeassistant.core import Context, HomeAssistant, State
 from homeassistant.helpers.entity_component import async_update_entity
 from homeassistant.util import dt as dt_util
 
+from . import daikin_memory
 from .adapter_helpers import (
     DeviceTargetUnavailable,
     async_call_device_service,
@@ -42,7 +43,17 @@ from .const import (
     HVAC_DRY_ZONE_TARGETS_ABSENT,
     HVAC_PENDING_AUTOMATION_OFF,
 )
-from .daikin_memory import MEMORY_KEY, OFF_START_OPTION, memory_matches, read_activation, read_memory, source_matches
+from .daikin_memory import (
+    MEMORY_KEY,
+    OFF_START_OPTION,
+    memory_matches,
+    read_activation,
+    read_memory,
+    running_targets,
+    running_zone_source,
+    source_matches,
+    zone_baseline,
+)
 from .discovery import CapabilityDiscovery, synchronized_zone_targets_required
 from .hvac_cycle import HvacModeFeedback, mode_feedback_matches, mode_intent
 from .models import ActionKind, PlanAction
@@ -172,6 +183,7 @@ class DaikinHVACAdapter:
         self._zone_desired: dict[str, Any] = {}
         self._restoring_memory: dict[str, Any] | None = None
         self._restoring_owned_zone_entities: set[str] = set()
+        self._restore_closed_targets: dict[str, float] = {}
         self._off_start_activation: dict[str, Any] | None = None
         self._off_start_recall_dispatched = False
         self._restoring_off_start: _OffStartRestoreProgress | None = None
@@ -179,6 +191,10 @@ class DaikinHVACAdapter:
         self._zone_options: dict[str, Any] = {}
         self._zone_baseline: dict[str, Any] = {}
         self._fixed_zone_modes: dict[str, str | None] = {}
+        self._opening_targets: dict[str, dict[str, Any]] = {}
+        self._running_memory: dict[str, Any] | None = None
+        self.native_zone_overrides: set[str] = set()
+        self.native_main_override = False
         self._zone_subset_invalid = False
         self._awaiting_hvac_actuator = False
         self._pending_automation_off: str | None = None
@@ -237,6 +253,78 @@ class DaikinHVACAdapter:
                 }
             self._deferred_zone_entities = None
 
+    async def async_prepare_paired_zones(self, desired: dict[str, Any]) -> str | None:
+        """Prove rollback targets for explicitly requested openings before the first write."""
+        mode = desired.get("hvac_mode")
+        previous = self._zone_baseline.get("running_zone_source")
+        if (desired.get("phase") != "preconditioning" or mode not in {"cool", "heat"}
+                or self._state_value(self.entry_data.get(CONF_DAIKIN_CLIMATE)) != mode
+                or (self._zone_baseline.get("main_state") or {}).get("hvac_mode", mode) != mode
+                or not desired.get("configured_zones_only")):
+            return None
+        pairs = self._independent_pairs()
+        intent = desired.get("zone_intent", {})
+        if not pairs or intent.get("pairs") != pairs or intent.get("power") != desired.get("zone_power"):
+            return self._reject_zone_baseline()
+        if self._zone_baseline.get("main_state") and not previous:
+            # Legacy ownership cannot prove a newly opened device is the original one.
+            if any(self._state_value(switch) == "off" and intent["power"][switch] == "on" for switch in pairs):
+                return self._reject_zone_baseline()
+            return None
+        # A displayed Off target may belong to a different mode. Never persist
+        # it, even for a thermostat that will stay closed throughout takeover.
+        closed = {zone for switch, zone in pairs.items()
+                  if self._state_value(switch) == "off" or self._state_value(zone) == "off"}
+        self._deferred_zone_entities = closed
+        if any((self._state_value(switch), self._state_value(zone)) not in {("on", mode), ("off", "off")}
+               for switch, zone in pairs.items()):
+            return self._reject_zone_baseline()
+        opening = {zone for switch, zone in pairs.items() if zone in closed and intent["power"][switch] == "on"}
+        saved = self._zone_baseline.get("zone_states", {})
+        dormant = (previous or {}).get("idle", {})
+        if ((previous and (previous["running_mode"] != mode
+                           or not source_matches(self.hass, self.entry_data, previous)))
+                or (self._zone_baseline.get("main_state") and any(
+                    switch not in saved or (zone not in saved and zone not in dormant)
+                    for switch, zone in pairs.items()
+                ))):
+            return self._reject_zone_baseline()
+        if not closed and not previous and (
+            getattr(self.hass, "config_entries", None) is None
+            or daikin_memory.airbase_controller(self.hass, self.entry_data) is None
+        ):
+            return None
+        memory = await self._async_running_readback(mode, previous)
+        target = finite(desired.get("target_temperature"))
+        # Changing the head can clamp even an idle room's mode memory.
+        # Never acquire if rollback would require opening an unrequested room.
+        if (not memory or target is None
+                or any((self._state_value(switch), self._state_value(zone)) != (
+                    ("off", "off") if zone in closed else ("on", mode)
+                ) for switch, zone in pairs.items())
+                or ((native := running_targets(memory)).head != target and not native.fits(target, closed - opening))
+                or any(not self._active_target_matches(zone, native.zones[zone], mode)
+                       for zone in pairs.values() if zone not in closed)
+                or (self._zone_baseline.get("main_state") and any(
+                    not native.retained(zone, finite(
+                        self._zone_baseline.get("paused_targets", {}).get(zone, dormant.get(zone))
+                    )) for zone in opening
+                ))):
+            return self._reject_zone_baseline()
+        self._running_memory = memory
+        self._opening_targets = {
+            entity: zone_baseline(mode, native.zones[entity])
+            for entity in opening
+        }
+        self._deferred_zone_entities -= opening
+        return None
+
+    def _reject_zone_baseline(self) -> str:
+        """Exclude unsafe recovery data before any provisional ownership flush."""
+        self._zone_subset_invalid = True
+        self._deferred_zone_entities = set(self._zone_climate_entities())
+        return "climate_zone_baseline_mode_mismatch"
+
     def prepare_running_zones(self, desired: dict[str, Any]) -> str | None:
         """Freeze existing airflow before saving an unpaired, same-mode tariff takeover."""
         mode = desired.get("hvac_mode")
@@ -264,6 +352,15 @@ class DaikinHVACAdapter:
     def _zone_control_rejection(self) -> str | None:
         from .weather_control import intent_rejection
         from .zone_control import live_rejection
+        if self._running_memory and self._awaiting_hvac_actuator:
+            memory = self._running_memory
+            mode = memory["selected_mode"]
+            head = self._state(memory["head"])
+            if (head is None or head.state != mode
+                    or not _temperature_matches(head, running_targets(memory).head)
+                    or any(self._state_value(switch) != power for switch, power in memory["power"].items())
+                    or any(self._state_value(entity) != "off" for entity in self._opening_targets)):
+                return "zone_intent_superseded"
         if self._zone_subset_invalid or (self._fixed_zone_modes and (
             self._state_value(self.entry_data.get(CONF_DAIKIN_CLIMATE)) != self._zone_desired.get("hvac_mode")
             or any(self._state_value(entity) != mode for entity, mode in self._fixed_zone_modes.items())
@@ -337,6 +434,8 @@ class DaikinHVACAdapter:
 
     def _zone_power_restore_can_open(self) -> bool:
         """Only an authorized Off-start restore may wake an inactive head."""
+        if mode := self._running_zone_mode():
+            return self._state_value(self.entry_data.get(CONF_DAIKIN_CLIMATE)) == mode
         if not self._mode_memory_control():
             return True
         if self._restoring_off_start is not None and not (
@@ -347,45 +446,136 @@ class DaikinHVACAdapter:
 
     def _assert_memory_identity(self) -> None:
         main = self._zone_baseline.get("main_state")
-        expected = (self._restoring_memory, self._off_start_memory,
+        expected = (self._restoring_memory, self._off_start_memory, self._running_memory,
+                    self._zone_baseline.get("running_zone_source"),
                     main.get(MEMORY_KEY) if isinstance(main, dict) else None,
                     self._zone_baseline.get("off_start_identity"))
         if any(record and not source_matches(self.hass, self.entry_data, record) for record in expected):
-            raise _HVACStateConfirmationError("off-start controller identity changed")
+            raise _HVACStateConfirmationError("Daikin controller identity changed")
+
+    def _running_zone_mode(self) -> str | None:
+        """Keep the acquired mode binding through rollback and restart."""
+        source = self._restoring_memory or self._zone_baseline.get("running_zone_source") or {}
+        return source.get("running_mode") or (self._running_memory or {}).get("selected_mode")
+
+    def _active_target_matches(self, entity: str, target: float, mode: str) -> bool:
+        state = self._state(entity)
+        return state is not None and state.state == mode and finite(state.attributes.get("temperature")) == target
+
+    async def _async_running_readback(
+        self, mode: str, source: dict[str, Any] | None, *, closed_targets: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Accept retained values only from the same running head and physical pairs."""
+        # A paused room may retain its last active target outside the new
+        # range across refreshes. Only the original controller can attest it.
+        prior = dict(self._zone_baseline.get("paused_targets", {})) if source else {}
+        prior.update(self._restore_closed_targets)
+        prior.update(closed_targets or {})
+        if self._running_memory:
+            prior.update(running_targets(self._running_memory).zones)
+        if self._restoring_memory:
+            # On restart, active siblings can still report the prior head's
+            # targets. Never use an Off display to relax native validation.
+            prior.update({zone: finite(state.attributes.get("temperature"))
+                          for zone in self._independent_pairs().values()
+                          if zone in self._restoring_owned_zone_entities
+                          and (state := self._state(zone)) is not None and state.state == mode})
+        memory = await read_memory(
+            self.hass, self.entry_data, mode, allow_active_verification=True,
+            prior_active_targets=prior, selected_only=True,
+            prior_head=(running_targets(self._running_memory).head
+                        if self._running_memory and not self._awaiting_hvac_actuator else None),
+        )
+        if (not memory or memory["selected_mode"] != mode or memory["pairs"] != self._independent_pairs()
+                or self._state_value(self.entry_data.get(CONF_DAIKIN_CLIMATE)) != mode
+                or (source and not source_matches(self.hass, self.entry_data, source))):
+            return None
+        return memory
+
+    async def _async_check_closed_rooms(self, target: float | None, deadline: datetime) -> None:
+        """Check each unopened room after persistence and before its damper opens."""
+        idle = (set(self._restoring_memory.get("idle", {})) - (
+                    self._restoring_owned_zone_entities - self._manual_zone_override_entity_ids())
+                if self._restoring_memory else set(self._idle_rooms()))
+        opening = {switch: zone for switch, zone in (self._running_memory or {}).get("pairs", {}).items()
+                   if zone in self._opening_targets and self._state_value(switch) == "off"
+                   and not self._restoring_memory}
+        first = self._awaiting_hvac_actuator and self._running_memory is not None
+        restoring = {switch: zone for switch, zone in self._independent_pairs().items()
+                     if zone in self._restore_closed_targets and self._state_value(switch) == "off"}
+        if (first or opening or restoring or (idle and target is not None)) and (mode := self._running_zone_mode()):
+            memory = await self._async_running_readback(mode, self._restoring_memory or self._running_memory)
+            if (not memory or (target is not None and not running_targets(memory).fits(target, idle))
+                    or not self._scheduler_guard_covers(deadline)):
+                if self._awaiting_hvac_actuator:
+                    raise _HVACTakeoverBlocked([], pre_dispatch_reason="hvac_state_confirmation_failed")
+                raise _HVACStateConfirmationError("closed room targets or scheduler guard changed")
+            current = running_targets(memory)
+            if not await self._async_verify_closed_targets(
+                memory, restoring, self._restore_closed_targets, allow_clamp=False,
+            ):
+                raise _HVACManualOverrideError
+            if self._running_memory and not self._restoring_memory:
+                initial = running_targets(self._running_memory)
+                if opening and not first:
+                    head_first = self._head_before_zone_power(
+                        self._running_memory["power"], self._zone_desired["zone_power"],
+                    )
+                    expected_head = self._zone_desired["target_temperature"] if head_first else initial.head
+                    if current.head != expected_head:
+                        self.native_main_override = True
+                        raise _HVACManualOverrideError
+                prior = initial.zones
+                for switch, zone in self._running_memory["pairs"].items():
+                    if zone in idle:
+                        continue
+                    if (not current.retained(zone, prior[zone])
+                            or (self._awaiting_hvac_actuator and switch not in opening
+                                and not self._active_target_matches(zone, prior[zone], mode))):
+                        self.native_zone_overrides.update((switch, zone))
+            if self.native_zone_overrides:
+                await self._async_persist_requested_manual_supersessions()
+                if self._awaiting_hvac_actuator:
+                    raise _HVACTakeoverBlocked([], pre_dispatch_reason="manual_hvac_override_detected")
+                raise _HVACManualOverrideError
+
+    def _requires_memory_bounds(self) -> bool:
+        return self._mode_memory_control() or self._running_zone_mode() is not None
 
     def _memory_target_available(self, entity_id: str, target: Any) -> bool:
         """Require exact live bounds and grid for every mode-aware temperature write."""
         observed = self._state(entity_id)
-        if observed is None or not self._zone_target_within_bounds(observed, {"target_temperature": target}):
-            return False
-        value, low, high, step = (finite(item) for item in (
-            target, observed.attributes.get("min_temp"), observed.attributes.get("max_temp"),
-            observed.attributes.get("target_temp_step")))
-        if value is None or low is None or high is None or step is None or step <= 0:
-            return False
-        return abs((value - low) / step - round((value - low) / step)) <= 1e-6
+        mode = self._running_zone_mode()
+        return (observed is not None and (not mode or observed.state == mode)
+                and self._exact_temperature(observed, target) is not None)
 
     def _assert_memory_target(self, service: str, data: dict[str, Any]) -> None:
         if (self._restoring_memory and data.get(ATTR_ENTITY_ID) == self._restoring_memory["head"]
                 and service in {SERVICE_TURN_ON, "set_hvac_mode", "set_temperature"}
-                and set(self._restoring_memory["pairs"].values()) - (
-                    self._restoring_owned_zone_entities - self._manual_zone_override_entity_ids())):
+                and (set(self._restoring_memory["pairs"].values()) | self._restoring_owned_zone_entities)
+                - (self._restoring_owned_zone_entities - self._manual_zone_override_entity_ids())):
             # A head write can clamp every physical zone's mode memory. Losing
             # a zone baseline revokes that authority, even when no direct zone
             # write is sent. Off remains available as the original safe power.
             raise _HVACStateConfirmationError("manual zone prevents mode-memory head restoration")
-        if (self._mode_memory_control() and service == "set_temperature"
+        if (self._requires_memory_bounds() and service == "set_temperature"
                 and not self._memory_target_available(str(data.get(ATTR_ENTITY_ID)), data.get("temperature"))):
             raise _HVACStateConfirmationError("mode-memory target bounds or step changed")
 
-    def _equipment_target_available(self, entity_id: str, target: Any) -> bool:
-        """Require exact live bounds/step, with no silent setpoint rounding."""
-        state = self._state(entity_id)
+    @staticmethod
+    def _exact_temperature(state: State | None, target: Any) -> float | None:
+        """Require exact live bounds and step without silent setpoint rounding."""
         attrs = state.attributes if state is not None else {}
         value, low, high, step = (finite(value) for value in (
             target, attrs.get("min_temp"), attrs.get("max_temp"), attrs.get("target_temp_step")))
         if (value is None or low is None or high is None or step is None or step <= 0
                 or not low <= value <= high or abs((value - low) / step - round((value - low) / step)) > 1e-6):
+            return None
+        return value
+
+    def _equipment_target_available(self, entity_id: str, target: Any) -> bool:
+        value = self._exact_temperature(self._state(entity_id), target)
+        if value is None:
             return False
         head_id = str(self.entry_data.get(CONF_DAIKIN_CLIMATE))
         if entity_id != head_id:
@@ -637,6 +827,8 @@ class DaikinHVACAdapter:
         self._last_commands[entity_id] = record
         self._command_started[entity_id] = asyncio.get_running_loop().time()
         if tracks_confirmation:
+            if self._restore_closed_targets and entity_id == self.entry_data.get(CONF_DAIKIN_CLIMATE):
+                record["restore_closed_targets"] = dict(self._restore_closed_targets)
             now = dt_util.utcnow()
             record.update(
                 issued_at=now.isoformat(),
@@ -657,9 +849,10 @@ class DaikinHVACAdapter:
                 self._raise_if_climate_override_requested(entity_id)
                 # Existing exception cleanup must still shut down a head whose
                 # original baseline was off when classifier helpers are broken.
-                guard_ready = await self._async_arm_scheduler_guard(
-                    deadline=now + timedelta(seconds=_STATE_RECONCILIATION_TIMEOUT_SECONDS),
-                )
+                deadline = now + timedelta(seconds=_STATE_RECONCILIATION_TIMEOUT_SECONDS)
+                guard_ready = await self._async_arm_scheduler_guard(deadline=deadline)
+                if entity_id == self.entry_data.get(CONF_DAIKIN_CLIMATE) or entity_id in pairs:
+                    await self._async_check_closed_rooms(data.get("temperature"), deadline)
                 # Guard services can yield to explicit user actions too.
                 self._raise_if_climate_override_requested(entity_id)
                 self._check_pending_takeover_capability(respect_manual_override)
@@ -958,8 +1151,8 @@ class DaikinHVACAdapter:
 
     @property
     def deferred_zone_entities(self) -> list[str]:
-        """Return the frozen target exclusions for the pending transaction."""
-        return sorted(self._deferred_zone_entities or set())
+        """Include opening thermostats whose hidden targets can reappear with power feedback."""
+        return sorted(set(self._deferred_zone_entities or ()) | self._opening_targets.keys())
 
     def set_turn_on_feedback_callback(
         self,
@@ -991,9 +1184,8 @@ class DaikinHVACAdapter:
 
     def _manual_zone_override_entity_ids(self) -> set[str]:
         """Return configured zones superseded during this transaction."""
-        if self._manual_zone_overrides_requested is None:
-            return set()
-        return {str(entity_id) for entity_id in self._manual_zone_overrides_requested() if str(entity_id)}
+        requested = self._manual_zone_overrides_requested() if self._manual_zone_overrides_requested else set()
+        return self.native_zone_overrides | {str(entity_id) for entity_id in requested if str(entity_id)}
 
     def _raise_if_manual_override_requested(
         self,
@@ -1052,9 +1244,9 @@ class DaikinHVACAdapter:
             targets = self._off_start_memory["modes"][self._off_start_memory["acquired_mode"]]["zones"]
             self._deferred_zone_entities = set()
             return self._enabled_automation_states(), {
-                **self._zone_states(), **{entity: {
-                    "target_temperature": target, "baseline_hvac_mode": self._off_start_memory["acquired_mode"],
-                } for entity, target in targets.items()},
+                **self._zone_states(),
+                **{entity: zone_baseline(self._off_start_memory["acquired_mode"], target)
+                   for entity, target in targets.items()},
             }
         if self._deferred_zone_entities is None:
             self._deferred_zone_entities = {
@@ -1072,12 +1264,18 @@ class DaikinHVACAdapter:
             entity_id: state
             for entity_id, state in self._zone_states().items()
             if entity_id not in self._deferred_zone_entities
-        }
+        } | deepcopy(self._opening_targets)
+
+    def _idle_rooms(self) -> list[str]:
+        """Closed rooms that the current paired takeover must leave alone."""
+        return sorted(self._deferred_zone_entities or ())
 
     def main_takeover_snapshot(self) -> dict[str, Any]:
         """Return main climate state that must survive a takeover crash."""
         climate_state = self._state(self.entry_data.get(CONF_DAIKIN_CLIMATE))
         snapshot = {} if climate_state is None else _climate_state_snapshot(climate_state)
+        if self._running_memory:
+            snapshot["running_zone_source"] = running_zone_source(self._running_memory, self._idle_rooms())
         if self._off_start_memory is not None and climate_state is not None and climate_state.state == "off":
             snapshot[MEMORY_KEY] = deepcopy(self._off_start_memory)
         return snapshot
@@ -1085,6 +1283,7 @@ class DaikinHVACAdapter:
     async def async_execute(self, action: PlanAction) -> HVACCommandResult:
         """Execute a supported HVAC action."""
         baseline = self._abort_main_state or self.main_takeover_snapshot()
+        abort_zones = self.takeover_snapshot()[1] if self._running_memory else None
         automation_states = self._automation_states()
         prior_automation_commands = {entity: self._last_commands.get(entity) for entity in automation_states}
         self._off_start_recall_dispatched = False
@@ -1179,7 +1378,7 @@ class DaikinHVACAdapter:
             with preserve_cancellation(error):
                 try:
                     if not baseline.get(MEMORY_KEY):
-                        await self.async_restore(saved_main_state=baseline)
+                        await self.async_restore(saved_zone_states=abort_zones, saved_main_state=baseline)
                 finally:
                     # Guard failure can return before restoration reaches the head.
                     # Emergency shutdown must still run for a known off baseline.
@@ -1200,6 +1399,8 @@ class DaikinHVACAdapter:
             self._awaiting_hvac_actuator = False
             self._deferred_zone_entities = None
             self._fixed_zone_modes = {}
+            self._opening_targets = {}
+            self._running_memory = None
             self._zone_subset_invalid = False
 
     async def _async_persist_pre_dispatch_recovery(
@@ -1345,7 +1546,7 @@ class DaikinHVACAdapter:
             if not reversible_off and (original_mode not in _ACTIVE_HVAC_MODES or desired_mode != original_mode
                     or (not self._zone_baseline.get("main_state") and any(
                         (zone := self._state(entity)) is None or zone.state != original_mode
-                        for entity in requested_zones
+                        for entity in requested_zones if entity not in self._opening_targets
                     ))):
                 return HVACCommandResult(
                     False, "climate_zone_baseline_mode_mismatch", pre_state, self._snapshot(), {}, True,
@@ -1450,9 +1651,16 @@ class DaikinHVACAdapter:
                 changed_automations,
                 command_sent=automation_suppressed,
             )
+        # On a running head with a safe existing path, establish its new
+        # thermostat range before opening additional rooms. If a room needs
+        # closing, retain the normal airflow-first protection instead.
+        head_first = self._head_before_zone_power(saved_zone_states, action.desired_state.get("zone_power", {}))
         try:
             with self._check_takeover_readbacks():
-                zones_enabled, changed_zones, late_block = await self._async_enable_zones(saved_zone_states)
+                if head_first:
+                    zones_enabled, changed_zones, late_block = True, dict(saved_zone_states), None
+                else:
+                    zones_enabled, changed_zones, late_block = await self._async_enable_zones(saved_zone_states)
         except _HVACTakeoverBlocked as blocked:
             blocked.record_automation_work(changed_automations, dispatched=automation_dispatched)
             raise
@@ -1487,7 +1695,9 @@ class DaikinHVACAdapter:
                 reason=failure_reason,
             )
         command_sent = bool(
-            automation_suppressed or any(entity_id.split(".", 1)[0] != "climate" for entity_id in changed_zones)
+            automation_suppressed or (not head_first and any(
+                entity_id.split(".", 1)[0] != "climate" for entity_id in changed_zones
+            ))
         )
 
         try:
@@ -1498,6 +1708,7 @@ class DaikinHVACAdapter:
                         action.desired_state,
                         takeover_main_state=saved_main_state,
                         takeover_write=True,
+                        open_after_head=saved_zone_states if head_first else None,
                     )
                     or command_sent
                 )
@@ -1683,6 +1894,7 @@ class DaikinHVACAdapter:
         if (
             main_state
             and not main_state.get(MEMORY_KEY)
+            and not (main_state.get("running_zone_source") or self._zone_baseline.get("running_zone_source"))
             and _main_hvac_desired_state(main_state)
             and main_observed is not None
             and _already_in_desired_state(main_observed, main_state)
@@ -1768,8 +1980,7 @@ class DaikinHVACAdapter:
             main_superseded = self._manual_override_requested is not None and self._manual_override_requested()
             memory = main_state.get(MEMORY_KEY)
             if isinstance(memory, dict) and not main_superseded:
-                from .daikin_memory import provider
-                source = provider(self.hass, self.entry_data)
+                source = daikin_memory.provider(self.hass, self.entry_data)
                 if (source is not None and source_matches(self.hass, self.entry_data, memory)
                         and self.entry_data.get(CONF_DAIKIN_CLIMATE) == memory.get("head")):
                     # Helper failure cannot strand planner-owned demand with a
@@ -1840,7 +2051,8 @@ class DaikinHVACAdapter:
             post_state=self._snapshot(),
             saved_automation_states=unresolved_states,
             rollback_succeeded=main_restored and restored and zones_restored,
-            saved_zone_states=unresolved_zones,
+            saved_zone_states={key: value for key, value in unresolved_zones.items()
+                               if key not in self.native_zone_overrides},
             saved_main_state=unresolved_main_state,
         )
 
@@ -1893,15 +2105,24 @@ class DaikinHVACAdapter:
                 )
                 if not await self._async_confirm_state(guard_entity, "on"):
                     return False
-            timer = self._state(timer_entity)
-            end = None if timer is None else dt_util.parse_datetime(str(timer.attributes.get("finishes_at", "")))
-            return bool(
-                timer is not None and timer.state == "active"
-                and end is not None and end.tzinfo is not None and end >= required_end
-                and dt_util.utcnow() < deadline
-            )
+            return self._scheduler_guard_covers(deadline)
         except Exception:  # noqa: BLE001 - a missing guard must prevent actuator commands.
             return False
+
+    def _scheduler_guard_covers(self, deadline: datetime) -> bool:
+        """Recheck coverage after any slow read without extending the original lease."""
+        guard = self.entry_data.get(CONF_CLIMATE_CHANGE_FROM_SCHEDULER)
+        timer_id = self.entry_data.get(CONF_CLIMATE_SCHEDULER_GUARD_TIMER)
+        if not guard and not timer_id:
+            return dt_util.utcnow() < deadline
+        timer = self._state(timer_id)
+        end = None if timer is None else dt_util.parse_datetime(str(timer.attributes.get("finishes_at", "")))
+        return bool(
+            self._state_value(guard) == "on" and timer is not None and timer.state == "active"
+            and end is not None and end.tzinfo is not None
+            and end >= deadline + timedelta(seconds=_SCHEDULER_GUARD_SETTLE_SECONDS)
+            and dt_util.utcnow() < deadline
+        )
 
     async def _async_enable_automation_entities(
         self,
@@ -1934,6 +2155,12 @@ class DaikinHVACAdapter:
         return desired == "on" and (
             entity_id in (self._pending_automation_off, self._zone_baseline.get(HVAC_PENDING_AUTOMATION_OFF))
             or self._state_value(entity_id) != "on"
+        )
+
+    def _head_before_zone_power(self, states: dict[str, Any], power: dict[str, str]) -> bool:
+        """Only an actual airflow transfer needs the new path before the head."""
+        return bool(self._opening_targets) and not any(
+            requested == "off" and states.get(switch) != "off" for switch, requested in power.items()
         )
 
     async def _async_enable_zones(
@@ -1995,6 +2222,18 @@ class DaikinHVACAdapter:
                         self._raise_if_manual_override_requested()
                     if not await self._async_confirm_state(entity_id, requested):
                         return False, changed, None
+                    # An AirBase damper can report On before its thermostat
+                    # publishes the active mode. Check bounds at the target
+                    # write, after any airflow transfer and head change.
+                    thermostat = self._independent_pairs().get(entity_id)
+                    if thermostat and thermostat in self._opening_targets:
+                        if not await self._async_wait_for_climate(
+                            thermostat, lambda state: (
+                                state.state == self._zone_desired["hvac_mode"]
+                                and has_finite_temperature_target(climate_target_snapshot(state))
+                            ),
+                        ):
+                            return False, changed, None
                     self._raise_if_manual_override_requested()
                 except _HVACFollowupWriteBlocked as blocked:
                     return False, changed, blocked
@@ -2249,9 +2488,9 @@ class DaikinHVACAdapter:
     ) -> tuple[bool, bool, dict[str, Any]]:
         """One bounded, durable mode-aware restoration; failed shutdown never probes."""
         memory = main_state[MEMORY_KEY]
-        from .daikin_memory import provider, source_identity
+        from .daikin_memory import source_identity
         from .zone_control import topology
-        source = provider(self.hass, self.entry_data, require_available=False)
+        source = daikin_memory.provider(self.hass, self.entry_data, require_available=False)
         valid = (memory.get("version") == 1 and memory.get("head") == main_entity
                  and source is not None
                  and all(memory.get(key) == value for key, value in source_identity(source).items())
@@ -2260,7 +2499,7 @@ class DaikinHVACAdapter:
             main_state["zone_recovery_blocker"] = "off_start_provider_identity_changed"
             return False, False, dict(zones)
         state = self._state_value(main_entity)
-        if state is None or provider(self.hass, self.entry_data) is None:
+        if state is None or daikin_memory.provider(self.hass, self.entry_data) is None:
             main_state["zone_recovery_blocker"] = "off_start_restore_waiting_for_feedback"
             return False, False, dict(zones)
         if main_state.get("off_start_restore_attempted"):
@@ -2411,12 +2650,44 @@ class DaikinHVACAdapter:
             return main_ok, False, dict(zones)
         return True, True, {}
 
+    async def _async_verify_closed_targets(
+        self, memory: dict[str, Any], closed: dict[str, str], prior: dict[str, Any], *,
+        allow_clamp: bool, confirmed: dict[str, Any] | None = None,
+    ) -> bool:
+        """Allow controller clamps across head changes, require exact values immediately before dispatch."""
+        native = running_targets(memory)
+        for switch, zone in closed.items():
+            matches = (native.retained(zone, prior[zone]) or native.retained(zone, (confirmed or {}).get(zone))
+                       if allow_clamp else native.zones[zone] == prior[zone])
+            if memory["power"][switch] != "off" or not matches:
+                self.native_zone_overrides.update((switch, zone))
+                await self._async_persist_override_supersessions(False, {switch, zone})
+                return False
+        self._restore_closed_targets.update({zone: native.zones[zone] for zone in closed.values()})
+        return True
+
     async def _async_restore_main_and_zones(
         self, main_entity: str, main_state: dict[str, Any], zones: dict[str, Any],
     ) -> tuple[bool, bool, dict[str, Any]]:
         """Restore dependent targets before removing the mode that exposes them."""
         if main_state.get(MEMORY_KEY):
             return await self._async_restore_off_start(main_entity, main_state, zones)
+        source = self._zone_baseline.get("running_zone_source") or main_state.get("running_zone_source")
+        if source and not source_matches(self.hass, self.entry_data, source):
+            return False, False, dict(zones)
+        self._restoring_memory = source
+        self._restoring_owned_zone_entities = set(zones)
+        try:
+            return await self._async_restore_settings(main_entity, main_state, zones)
+        finally:
+            self._restoring_memory = None
+            self._restore_closed_targets.clear()
+            self._restoring_owned_zone_entities.clear()
+
+    async def _async_restore_settings(
+        self, main_entity: str, main_state: dict[str, Any], zones: dict[str, Any],
+    ) -> tuple[bool, bool, dict[str, Any]]:
+        running_source = self._restoring_memory
         if main_state and hvac_feedback_is_assumed(self.hass.states.get(main_entity)):
             return False, False, dict(zones)
         from .zone_control import topology
@@ -2425,6 +2696,31 @@ class DaikinHVACAdapter:
                            and (main_state or self._can_restore_paired_targets(zones)))
         open_states = ({entity: "on" for entity in config.get("pairs", {}) if entity in zones}
                        if main_state else self._paired_target_open_states(zones))
+        closed: dict[str, str] = {}
+        before_restore = self._restore_closed_targets
+        if running_source:
+            open_states = {switch: "on" for switch in open_states
+                           if zones[switch] == "on" or config["pairs"][switch] in zones}
+            paused = {**self._zone_baseline.get("paused_targets", {}),
+                      **self._zone_baseline.get("restore_closed_targets", {})}
+            closed = {switch: zone for switch, zone in config["pairs"].items()
+                      if zone in zones and self._state_value(switch) == "off"}
+            if closed:
+                # Restoring the head can clamp away evidence of a manual edit.
+                # Check both paused rooms and interrupted openings first.
+                prior = {zone: paused.get(zone, zones[zone]["target_temperature"]) for zone in closed.values()}
+                memory = await self._async_running_readback(
+                    running_source["running_mode"], running_source, closed_targets=prior,
+                )
+                # A saved proposal is not evidence of a dispatched command.
+                confirmed = self._zone_baseline.get("zone_intent", {}).get("targets", {}) if (
+                    self._zone_baseline.get("main_state_committed")
+                ) else {}
+                if not memory or not await self._async_verify_closed_targets(
+                    memory, closed, prior, allow_clamp=True,
+                    confirmed={zone: value for zone, value in confirmed.items() if zone not in paused},
+                ):
+                    return False, False, dict(zones)
         if independent and main_state:
             # Never restart a restored/running head just to recover a zone.
             # When the head is already off, open paths before restoring a mode
@@ -2486,6 +2782,19 @@ class DaikinHVACAdapter:
             # temperature snapshots first, then restore switches and main power.
             ordered_zones = dict(sorted(zones.items(), key=lambda item: not item[0].startswith("climate.")))
             if main_restored:
+                if independent and running_source and closed:
+                    memory = await self._async_running_readback(
+                        running_source["running_mode"], running_source, closed_targets=before_restore,
+                    )
+                    if not memory or not await self._async_verify_closed_targets(
+                        memory, closed, before_restore, allow_clamp=True,
+                    ):
+                        return False, False, dict(zones)
+                    for switch, zone in closed.items():
+                        # Avoid cycling a closed room whose original target survived.
+                        if zones.get(switch) == "off" and zones[zone]["target_temperature"] == before_restore[zone]:
+                            open_states.pop(switch, None)
+                            ordered_zones.pop(zone)
                 if independent:
                     # Main settings now match the normal baseline. Only then
                     # expose hidden zone targets, without an extra head cycle.
@@ -2541,7 +2850,9 @@ class DaikinHVACAdapter:
         self._observe_followup_takeover("set_temperature")
         try:
             self._check_pending_takeover_capability()
-            main_superseded = self._manual_override_requested is not None and self._manual_override_requested()
+            main_superseded = self.native_main_override or (
+                self._manual_override_requested is not None and self._manual_override_requested()
+            )
             superseded_zones = self._manual_zone_override_entity_ids()
             await self._async_persist_override_supersessions(main_superseded, superseded_zones)
             # Settle any accepted head command before compensating it, even
@@ -2903,6 +3214,8 @@ class DaikinHVACAdapter:
         for zone_entity in self._synchronized_zone_climate_entities():
             target = self._zone_desired.get("zone_targets", {}).get(zone_entity)
             expected = {"target_temperature": target} if target is not None else zone_target
+            if self._running_memory:
+                expected = {**expected, "hvac_mode": self._running_memory["selected_mode"]}
             if not await self._async_confirm_hvac_state(zone_entity, expected):
                 return False
         for actuator, power in self._zone_desired.get("zone_power", {}).items():
@@ -2923,6 +3236,7 @@ class DaikinHVACAdapter:
         *,
         force: bool = False,
         takeover_main_state: dict[str, Any] | None = None,
+        open_after_head: dict[str, Any] | None = None,
         takeover_write: bool = False,
         emergency_off: bool = False,
         respect_manual_override: bool = True,
@@ -3082,11 +3396,13 @@ class DaikinHVACAdapter:
                     entity_id, lambda state: self._equipment_target_available(entity_id, desired_temperature),
                 )):
             raise _HVACStateConfirmationError("equipment target bounds were not confirmed")
-        if (desired_temperature is not None and self._mode_memory_control()
+        if (desired_temperature is not None and self._requires_memory_bounds()
                 and not await self._async_wait_for_climate(
                     entity_id, lambda state: self._memory_target_available(entity_id, desired_temperature),
                 )):
             raise _HVACStateConfirmationError("mode-memory target bounds were not confirmed")
+        # Waiting for bounds can also replace the target reported by the thermostat.
+        observed = self._state(entity_id) or observed
         if desired_temperature is not None and (force or not _temperature_matches(observed, desired_temperature)):
             command_sent = True
             await self._async_command(
@@ -3132,6 +3448,12 @@ class DaikinHVACAdapter:
             # entities to accept the same setpoint.
             if not await self._async_confirm_hvac_state(entity_id, main_desired_state):
                 raise _HVACStateConfirmationError("main climate state was not confirmed before zone targets")
+            if open_after_head is not None:
+                opened, _, blocked = await self._async_enable_zones(open_after_head)
+                if not opened:
+                    self._raise_if_manual_override_requested()
+                    raise blocked or _HVACStateConfirmationError("zone opening was not confirmed")
+                command_sent = True
             zone_target = _temperature_desired_state(desired_state)
             for zone_entity in self._synchronized_zone_climate_entities():
                 target = self._zone_desired.get("zone_targets", {}).get(zone_entity)

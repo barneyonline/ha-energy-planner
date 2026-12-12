@@ -3289,3 +3289,16 @@ def test_ai_power_snapshot_checks_source_clock_before_republication() -> None:
     assert manager.ai_power_snapshot(now) == fixture["expected"]
     restored = FakeHass({"sensor.grid": FakeState(**fixture["restored"], last_updated=now)})
     assert InputManager(restored, manager.entry_data, DEFAULT_OPTIONS).ai_power_snapshot(now)["grid"] is None
+
+
+def test_ev_at_capture_requires_synchronised_measurements() -> None:
+    now = inputs_module.dt_util.utcnow()
+    hass = FakeHass({
+        "sensor.load": FakeState("1200", {"unit_of_measurement": "W"}, now),
+        "sensor.ev": FakeState("0", {"unit_of_measurement": "W"}, now),
+    })
+    entry = {"household_load_entity": "sensor.load", "ev_power_entity": "sensor.ev"}
+    manager = InputManager(hass, entry, DEFAULT_OPTIONS)
+    assert manager.sampled_ev_power_with_load(now) == 0
+    hass.states.values["sensor.ev"].last_updated -= timedelta(seconds=1)
+    assert manager.sampled_ev_power_with_load(now) is None

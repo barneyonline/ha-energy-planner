@@ -146,11 +146,12 @@ from .ev_telemetry import (
     sample_ev,
     stop_signal_reported_at,
     suspension_identity,
+    synchronized_power,
     unverified_positive_power,
     updated_ev_signal_clock,
     vehicle_suspension_evidence,
 )
-from .export_limit_policy import EXPORT_ASSET
+from .export_limit_policy import EXPORT_ASSET, matches_export_tariff
 from .hvac_adapter import DaikinHVACAdapter, HVACCommandResult
 from .hvac_control import (
     HVACOwnershipTransaction,
@@ -1830,10 +1831,11 @@ class Executor:
 
             def pending_supersessions() -> tuple[bool, set[str]]:
                 return (
-                    pending_hvac_desired_state.get(_PENDING_HVAC_MANUAL_OVERRIDE_KEY) is True,
+                    pending_hvac_desired_state.get(_PENDING_HVAC_MANUAL_OVERRIDE_KEY) is True
+                    or getattr(adapter, "native_main_override", False),
                     {str(entity_id) for entity_id in pending_hvac_desired_state.get(
                         _PENDING_HVAC_MANUAL_ZONE_IDS_KEY, [],
-                    ) if str(entity_id)},
+                    ) if str(entity_id)} | getattr(adapter, "native_zone_overrides", set()),
                 )
 
             def preparation_rejection() -> str | None:
@@ -1871,9 +1873,11 @@ class Executor:
                 prepare_off_start = getattr(adapter, "async_prepare_off_start", None)
                 if self.options.get("hvac_safe_off_start") is True and callable(prepare_off_start):
                     await prepare_off_start(action)
+                if action.desired_state.get("zone_intent"):
+                    acquisition_rejection = await adapter.async_prepare_paired_zones(action.desired_state)
                 ownership_before = deepcopy(dict(self.store.data.get("ownership", {})))
                 if action.desired_state.get(AI_ESTIMATED_PRECONDITIONING):
-                    acquisition_rejection = adapter.prepare_running_zones(action.desired_state)
+                    acquisition_rejection = acquisition_rejection or adapter.prepare_running_zones(action.desired_state)
                 automation_snapshot, zone_snapshot = adapter.takeover_snapshot()
                 main_snapshot = adapter.main_takeover_snapshot()
                 if not action.desired_state.get("enable_zones"):
@@ -1922,7 +1926,8 @@ class Executor:
                         control = current.get("hvac_control", {})
                         # Keep prior memory in the ownership transaction. This
                         # attempt's unused memory must not gate automation recovery.
-                        for field in ("off_start_control_data", "off_start_identity", "attempt_snapshot"):
+                        for field in ("off_start_control_data", "off_start_identity", "attempt_snapshot",
+                                      "running_zone_source"):
                             control.pop(field, None)
                         cycle = self.store.data.get("hvac_cycle", {})
                         updated_cycle = cycle
@@ -3313,7 +3318,7 @@ class Executor:
         current = export_limit_evidence(self.hass, self.entry_data, self.options, now)
         if not current["ready"]:
             return reason or str(current["reason"])
-        if action.desired_state.get("tariff_block") != current["blocks"][0]:
+        if not matches_export_tariff(action.desired_state, current["blocks"]):
             return reason or "export_tariff_changed"
         return reason
 
@@ -4030,7 +4035,7 @@ class Executor:
             export.get("baseline") and export.get("expected")
             and not export.get("pending") and not export.get("restoring")
             and evidence.get("ready") and owned_feedback_issue(export, observed, evidence.get("feedback_issue")) is None
-            and expected_setting_matches(export, observed) and evidence["blocks"][0] == desired.get("tariff_block")
+            and expected_setting_matches(export, observed) and matches_export_tariff(desired, evidence["blocks"])
         )
 
     def _ai_zone_settings_match(self, desired: dict[str, Any]) -> bool:
@@ -4096,14 +4101,20 @@ class Executor:
         hvac = (0.0 if context.climate_inputs.get("power_source_type") == "estimated"
                 else self._ai_already_metered_power(self.entry_data.get(CONF_DAIKIN_POWER), gross_at, now))
         ev = self._ai_already_metered_power(self.entry_data.get("ev_power_entity"), gross_at, now)
-        live_base = current - min(hvac, slot.projected_hvac_load_kw) - min(ev, slot.projected_ev_load_kw)
+        metered_ev = min(ev, slot.projected_ev_load_kw)
+        live_base = current - min(hvac, slot.projected_hvac_load_kw) - metered_ev
+        # The projected EV load already covers this part of a rise in gross draw.
+        # Missing or asynchronous evidence at either end earns no deduction.
+        prior_ev = finite(context.ev_evidence.get("ai_ev_at_capture_kw"))
+        ev_rise = (max(metered_ev - prior_ev, 0)
+                   if prior_ev is not None and 0 <= prior_ev <= captured and ev + hvac <= current else 0)
         upper = max(slot.baseline_load_forecast_upper_kw or 0, slot.baseline_load_forecast_kw)
         pv_lower = slot.pv_forecast_lower_kw
         if pv_entity := self.entry_data.get(CONF_PV_OBSERVED):
             pv = measured(self.hass.states.get(pv_entity), now, "power") or 0
             pv_lower = min(pv, slot.pv_forecast_kw or 0, pv_lower if pv_lower is not None else pv)
         return replace(
-            slot, baseline_load_forecast_upper_kw=max(upper + max(current - captured, 0), live_base),
+            slot, baseline_load_forecast_upper_kw=max(upper + max(current - captured - ev_rise, 0), live_base),
             pv_forecast_lower_kw=pv_lower,
         )
 
@@ -4111,11 +4122,7 @@ class Executor:
         """Deduct only equipment measurements sampled with the household load."""
         if self.hass is None or not entity:
             return 0.0
-        state = self.hass.states.get(entity)
-        stamp = reported_at(state)
-        if stamp != gross_at:
-            return 0.0
-        return measured(state, now, "power") or 0.0
+        return synchronized_power(self.hass.states.get(entity), gross_at, now) or 0.0
 
     def _confirmed_ev_stop_limits(self, stopped_at: datetime) -> dict[str, Any] | None:
         limits = dict(self.store.data.get("command_rate_limits", {}))
@@ -5369,11 +5376,14 @@ class Executor:
             control.pop("command_confirmation", None)
         else:
             control["command_confirmation"] = deepcopy(record)
+            if closed := record.get("restore_closed_targets"):
+                # Preserve observed clamps before the restored head can mask them.
+                control["restore_closed_targets"] = dict(closed)
         await self.store.async_save_ownership(ownership)
         # Explicit disarm batches persistence until physical restoration has
         # completed. Its already durable baseline remains valid if disk fails.
         # Acquisition must still force the new intent durable before dispatch.
-        if not restoration:
+        if not restoration or (record and record.get("restore_closed_targets")):
             await self._async_flush_provisional_state()
 
     async def async_reconcile_hvac_cycle(self) -> None:
@@ -6077,7 +6087,7 @@ def _inside_execution_window(action: PlanAction, now: datetime) -> bool:
 def _service_target_for_action(action: ControlAction, entry_data: dict[str, Any]) -> str | None:
     """Return the configured Home Assistant target an action would touch."""
     if action.asset == ActionAsset.EV:
-        return entry_data.get(CONF_EV_CHARGER) or entry_data.get(CONF_EV_SMART_CHARGING)
+        return ev_charger_control_entity(entry_data)
     if action.asset == ActionAsset.DAIKIN:
         return entry_data.get(CONF_DAIKIN_CLIMATE)
     if action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT:
@@ -6097,7 +6107,7 @@ def _ev_command_entity_for_action(
 ) -> str | None:
     """Return the EV control that the adapter actually commands for an action."""
     if action.desired_state.get("keep_charger_on"):
-        return entry_data.get(CONF_EV_CHARGER) or entry_data.get(CONF_EV_SMART_CHARGING)
+        return ev_charger_control_entity(entry_data)
     return _service_target_for_action(action, entry_data)
 
 

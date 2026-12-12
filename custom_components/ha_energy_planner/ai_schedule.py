@@ -54,10 +54,11 @@ from .const import (
     CONF_PV_FORECAST,
 )
 from .export_limit_cooldown import interval as export_change_interval
-from .export_limit_policy import block_time
+from .export_limit_policy import adjacent_export_pair, block_time
 from .forecast_calibration import solar_holdout_mape_percent
-from .models import ActionAsset, ActionKind, DecisionContext, OccupancyState, OutcomeResult
+from .models import ActionAsset, ActionKind, DecisionContext, DecisionSlot, OccupancyState, OutcomeResult
 from .planner_ev import _ev_earliest_start, _next_ready_by
+from .planning_grid import slot_end
 from .zone_temperature import bounds, temperatures
 
 MAX_ACTIONS = 32
@@ -236,6 +237,64 @@ def confirmed_export_setting(context: DecisionContext) -> str | None:
     return confirmed
 
 
+def schedule_intervals(
+    context: DecisionContext, intent: Intent, minutes: int,
+) -> list[tuple[DecisionSlot, datetime, datetime]]:
+    covered = max(intent.start, context.created_at)
+    intervals = []
+    for slot in context.slots:
+        start = max(intent.start, context.created_at, slot.valid_at)
+        end = min(intent.end, slot_end(slot, minutes))
+        if start >= end:
+            continue
+        if start != covered or any(
+            value is None for value in (
+                slot.import_price, slot.export_price, slot.pv_forecast_kw, slot.baseline_load_forecast_kw,
+            )
+        ):
+            raise ScheduleError("ai_action_forecast_gap")
+        intervals.append((slot, start, end))
+        covered = end
+    if covered < intent.end:
+        raise ScheduleError("ai_action_forecast_gap")
+    return intervals
+
+
+def uncapped_intervals(
+    context: DecisionContext, intent: Intent, minutes: int, options: dict[str, Any],
+) -> list[tuple[DecisionSlot, datetime, datetime]]:
+    """Require coverage and safe unrestricted export even without discretionary loads."""
+    intervals = schedule_intervals(context, intent, minutes)
+    for slot, _, _ in intervals:
+        assert slot.pv_forecast_kw is not None and slot.baseline_load_forecast_kw is not None
+        if slot.pv_forecast_kw - slot.baseline_load_forecast_kw > float(options[CONF_GRID_EXPORT_LIMIT_KW]):
+            raise ScheduleError("grid_export_limit_exceeded")
+    return intervals
+
+
+def uncapped_block_safe(
+    context: DecisionContext, options: dict[str, Any], start: datetime, end: datetime,
+) -> bool:
+    """Apply the same remaining forecast check to offers and retained periods."""
+    intent = Intent("export_limit", "export", start, end, None, "disabled")
+    try:
+        uncapped_intervals(context, intent, int(options[CONF_PLANNING_INTERVAL_MINUTES]), options)
+    except ScheduleError:
+        return False
+    return True
+
+
+def _eligible_export_blocks(
+    context: DecisionContext, options: dict[str, Any], blocks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Preserve a safe half-hour when its neighbour cannot share an uncapped window."""
+    eligible = [
+        block for block in blocks
+        if uncapped_block_safe(context, options, block_time(block["start"]), block_time(block["end"]))
+    ]
+    return [{**blocks[0], "end": blocks[1]["end"]}] if len(eligible) == 2 else eligible
+
+
 def _export_constraints(context: DecisionContext, options: dict[str, Any], owned_until: str | None) -> dict[str, Any]:
     """Offer feasible tariff windows with the required release gap."""
     hold = minimum_window(ActionAsset.ENPHASE_EXPORT_LIMIT, options)
@@ -246,7 +305,10 @@ def _export_constraints(context: DecisionContext, options: dict[str, Any], owned
     confirmed = confirmed_export_setting(context)
     previous_end = None
     export_intervals = []
-    for block in context.export_limit.get("blocks", ()):
+    blocks = context.export_limit.get("blocks", [])
+    if not owned_until and adjacent_export_pair(blocks, earliest, hold):
+        blocks = _eligible_export_blocks(context, options, blocks)
+    for block in blocks:
         setting = "zero" if block["watts"] == 0 else "disabled"
         if previous_end is None and not owned_until and setting == confirmed:
             # Holding a confirmed setting needs no command or release gap.
@@ -302,6 +364,13 @@ def _preparation_evidence(
 
 def instructions(context: DecisionContext, options: dict[str, Any], targets: dict[str, str]) -> str:
     """Build a purpose-limited snapshot with no Home Assistant identifiers."""
+    return _schedule_request(context, options, targets)[0]
+
+
+def _schedule_request(
+    context: DecisionContext, options: dict[str, Any], targets: dict[str, str],
+) -> tuple[str, set[tuple[datetime, datetime, str]]]:
+    """Keep the exact offered export intervals alongside the provider message."""
     interval = timedelta(minutes=int(options[CONF_PLANNING_INTERVAL_MINUTES]))
     series = [
         [
@@ -457,7 +526,8 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
     )
     if len(message.encode()) > MAX_REQUEST_BYTES:
         raise ScheduleError("ai_request_too_large")
-    return message
+    return message, {(_instant(start), _instant(end), setting)
+                     for start, end, setting in data.get("export_intervals", [])}
 
 
 def provider_available(hass: HomeAssistant, provider: str) -> bool:
@@ -483,9 +553,9 @@ async def async_request_schedule(
         deadline = loop.time() + int(options[CONF_AI_TIMEOUT_SECONDS])
     try:
         async with asyncio.timeout_at(deadline) as timeout:
-            message = (
-                await hass.async_add_executor_job(instructions, context, options, targets)
-                if {"heat", "cool"} & targets.keys() else instructions(context, options, targets)
+            message, offered = (
+                await hass.async_add_executor_job(_schedule_request, context, options, targets)
+                if {"heat", "cool"} & targets.keys() else _schedule_request(context, options, targets)
             )
             structure = probatio.Schema({
                 probatio.Required(field): selector(details["selector"])
@@ -510,8 +580,12 @@ async def async_request_schedule(
     if timeout.expired() or loop.time() >= deadline:
         raise ScheduleError("ai_timeout")
     try:
-        return decode_schedule(
+        schedule = decode_schedule(
             result.as_dict(), targets=targets, start=context.created_at.replace(microsecond=0), end=end,
         )
+        for action in schedule.actions:
+            if action.operation == "export_limit" and (action.start, action.end, action.setting) not in offered:
+                raise ScheduleError("ai_export_tariff_mismatch")
+        return schedule
     except ScheduleError as error:
         raise InvalidScheduleReply(str(error)) from error

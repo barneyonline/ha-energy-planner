@@ -71,9 +71,15 @@ The thermostat exception applies to its measured temperature. Separately mapped 
 
 If another reading arrives before the check finishes, Planner can recheck the same schedule against the latest inputs. A timeout or temporary error from a provider request lets that check finish. If Home Assistant marks the provider entity unavailable, only an already published schedule with unchanged inputs can continue. The schedule can only control devices once the new revision passes validation and is saved. An invalid reply still revokes authority.
 
+When two consecutive half-hour feed-in prices are nonnegative, the planner can offer one window to remove an export limit. It checks the forecast for both periods and verifies both tariff blocks again before writing. A changed sign, missing block, forecast gap or unsafe export forecast on a subsequent planning check ends that combined authority. The original release deadline still applies if the provider goes offline.
+
+A refreshed plan can retain charging without sending a second start. The controller checks the charger, vehicle session, target, active reservation and current projected load against the saved window. A measured increase in EV power counts once in the live grid check when the EV and household meters share timestamps at both samples. With incomplete measurements the check keeps its conservative margin.
+
 Small changes to the measured EV reservation use the material-change threshold for schedule identity. Planner projects with the exact load on each refresh and checks actual headroom before dispatch. Changes to the import limit always require fresh decision authority.
 
 Stops, releases, and restoration for equipment under Planner control have a local deadline committed before dispatch. They remain available when the model is unavailable. A new schedule can extend a verified window with the same device settings. A no-action result cancels queued actions and leaves committed closeout work in place. Manual overrides and equipment protections retain priority.
+
+Diagnostics retain up to 100 changes to AI plans under `ai_decisions`. Each entry includes the time and first plan ID for a distinct summary, schedule status, rationale code, health, mode and proposed action windows. The change field indicates when inputs or eligibility changed relative to a published schedule. Repeated identical summaries share one entry. The separate `ai_execution` list shows AI outcomes within the last 100 audit records, including dispatch and rejection reasons. Repeated identical skips show the count and latest attempt time. Use device history to verify physical operation. This history starts after installation and contains no raw model responses or prompts.
 
 Next actions and diagnostics show the decision source, schedule status, a bounded rationale, and projected EV readiness and climate comfort where evidence is available. The calendar distinguishes planned windows from confirmed activity.
 
@@ -105,3 +111,28 @@ Flags follow the configured thermostats even without room sensor mappings.
 Closed, missing and assumed readings are ineligible. The model cannot
 command individual zones or assume a closed zone can run.
 Only the local controller can authorize a takeover and restore saved targets.
+
+AI and deterministic schedules use the same Daikin command sequence. For
+preconditioning on an already running AirBase, the local controller can
+open an explicitly paired room when room demand and installer airflow rules
+permit it. It first saves the controller's verified target for that mode.
+If the target cannot be verified, the takeover stops before any write.
+
+When adding a room to an existing safe airflow path, the controller waits
+for the main target to register, opens the requested room, then waits for
+both switch and thermostat feedback. When transferring airflow, it confirms
+the new path before closing the old one and changing the main target.
+Room targets must fit the updated thermostat limits. These waits use device
+feedback with timeouts. A scheduled action alone does not confirm success.
+The controller also checks rooms that should stay closed. It declines a
+head change that could force one of their saved targets outside the new
+range, since restoring it could require opening an unrequested room.
+If a closed room needs cooling later in the same cycle, the controller
+checks its saved target again after the pause and temperature thresholds
+are met. A changed target or a manual override prevents the opening.
+
+If Home Assistant confirms the new head temperature while the native
+controller still reports the previous one, Planner can read the controller
+again after 0.25, 0.5 and 1 second, within the 30-second read timeout.
+It sends no duplicate temperature command. An unexpected target or a
+persistent mismatch blocks the room opening.

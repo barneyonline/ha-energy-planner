@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from math import isfinite
 from operator import itemgetter
 from sys import float_info
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NotRequired, TypedDict
 
 from .const import CONF_MIN_TARIFF_CONFIDENCE, CONF_PRICE_FRESHNESS_MINUTES
 from .forecasts import (
@@ -345,7 +345,42 @@ def build_actions(context: DecisionContext) -> list[PlanAction]:
     return actions
 
 
-def export_action(plan_id: str, block: dict[str, Any]) -> PlanAction:
+def allows_uncapped_export(block: dict[str, Any]) -> bool:
+    return block["watts"] is None and block["price"] >= 0
+
+
+def adjacent_export_pair(blocks: list[dict[str, Any]], start: datetime, hold: timedelta) -> bool:
+    """Only an uninterrupted nonnegative pair can share a cap removal."""
+    return (len(blocks) == 2 and blocks[0]["end"] == blocks[1]["start"]
+            and all(allows_uncapped_export(block) for block in blocks)
+            and start < block_time(blocks[0]["end"])
+            and block_time(blocks[1]["end"]) - max(start, block_time(blocks[0]["start"])) >= hold)
+
+
+class TariffWindow(TypedDict):
+    tariff_block: dict[str, Any] | None
+    next_tariff_block: NotRequired[dict[str, Any]]
+
+
+def tariff_window(desired: dict[str, Any]) -> TariffWindow:
+    """Ordered native price evidence shared by dispatch and ownership."""
+    window: TariffWindow = {"tariff_block": desired.get("tariff_block")}
+    if "next_tariff_block" in desired:
+        window["next_tariff_block"] = desired["next_tariff_block"]
+    return window
+
+
+def matches_export_tariff(desired: dict[str, Any], blocks: list[dict[str, Any]]) -> bool:
+    """Bind a two-block export window to both live prices through dispatch."""
+    window = tariff_window(desired)
+    return bool(blocks and blocks[0] == window["tariff_block"] and (
+        "next_tariff_block" not in window or len(blocks) > 1 and blocks[1] == window["next_tariff_block"]
+    ))
+
+
+def export_action(
+    plan_id: str, block: dict[str, Any], following: dict[str, Any] | None = None,
+) -> PlanAction:
     """Build a guarded action for a validated tariff block."""
     desired = block["watts"]
     return PlanAction(
@@ -355,7 +390,8 @@ def export_action(plan_id: str, block: dict[str, Any]) -> PlanAction:
         execute_not_after=block_time(block["end"]),
         asset=ActionAsset.ENPHASE_EXPORT_LIMIT,
         kind=ActionKind.SET_EXPORT_LIMIT if desired == 0 else ActionKind.DISABLE_EXPORT_LIMIT,
-        desired_state={"watts": desired, "tariff_block": block},
+        desired_state={"watts": desired, "tariff_block": block,
+                       **({"next_tariff_block": following} if following else {})},
         hard_constraints=["export_tariff_fresh", "export_limit_readback"],
         reason_codes=["negative_export_price" if desired == 0 else "nonnegative_export_price"],
         expected_cost_delta=None,
