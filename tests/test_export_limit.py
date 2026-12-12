@@ -2383,13 +2383,13 @@ def _track_initial_plan_commit(owner, monkeypatch):
     return committed
 
 
-async def _activate_ai_export_owner(setup, monkeypatch, owner):
+async def _activate_ai_export_owner(setup, monkeypatch, owner, *, reply=None):
     from homeassistant.components import ai_task
 
     from custom_components.ha_energy_planner import ai_runtime
     from custom_components.ha_energy_planner.sensor import _mode_state
 
-    provider = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", {
+    provider = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", reply or {
         "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
     }))
     monkeypatch.setattr(ai_task, "async_generate_data", provider)
@@ -2503,6 +2503,286 @@ def test_ai_state_change_rechecks_accepted_schedule_evidence(setup, monkeypatch,
 
         assert _mode_state(owner) == ("review" if tariff_changed else "active")
         assert owner._ai_plan_current(owner.data) is not tariff_changed
+        provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+async def _ai_revalidation_owner(setup, monkeypatch, *, healthy=True):
+    """Model a healthy site or keep the export-only fixture's missing inputs."""
+    from custom_components.ha_energy_planner.inputs import InputManager
+
+    owner = await _ai_export_startup_owner(setup, None)
+    owner._partial_warning = False
+    owner.recovery_since = None
+    owner._recovery_retry_cancel = None
+    monkeypatch.setattr("custom_components.ha_energy_planner.coordinator.async_call_later", Mock())
+    if healthy:
+        monkeypatch.setattr(InputManager, "_health_from_issues", staticmethod(lambda _: InputHealth.HEALTHY))
+    return owner
+
+
+async def _active_revalidation_site(setup, monkeypatch):
+    owner = await _ai_revalidation_owner(setup, monkeypatch)
+    return owner, await _activate_ai_export_owner(setup, monkeypatch, owner)
+
+
+def _assert_revalidated(owner, original):
+    published = owner.ai_planning.published
+    assert published.revision != original.revision
+    assert published.expires == original.expires
+
+
+def test_daikin_power_change_rechecks_scheduled_heat_before_republishing(setup, monkeypatch):
+    from ai_schedule_test_helpers import mixed_site_snapshot
+
+    from custom_components.ha_energy_planner.climate_learning import observe
+    from custom_components.ha_energy_planner.const import CONF_CLIMATE_CONTROL_ENABLED, CONF_DAIKIN_POWER
+    from custom_components.ha_energy_planner.discovery import CapabilityDiscovery, CapabilityEvidence
+    from custom_components.ha_energy_planner.inputs import InputManager
+    from custom_components.ha_energy_planner.models import ActionAsset
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner = await _ai_export_startup_owner(setup, None)
+        owner.entry.options[CONF_CLIMATE_CONTROL_ENABLED] = True
+        meter = "sensor.daikin_power"
+        owner.entry.data[CONF_DAIKIN_POWER] = meter
+        setup.states[meter] = State(meter, "600", {"unit_of_measurement": "W"})
+        monkeypatch.setattr(CapabilityDiscovery, "_inspect_hvac", lambda _: CapabilityEvidence(True))
+        start = setup.clock["now"] + timedelta(minutes=5)
+        site, _, reply, _ = mixed_site_snapshot(start)
+        site.climate_inputs.update(power_source_type="measured", identity="home")
+        model = site.climate_engine["model"]
+        model.update(identity="home", power_source_type="measured", baseline_version=1, validation_version=1)
+        model["physical"]["version"] = 1
+        owner.store.data["climate_engine"] = {
+            **observe({}, site, 20), "model": model,
+            "modes": {"heat": {"ready": True, "passes": 2, "last_good": start.isoformat()}},
+        }
+        capture = InputManager.async_build_context
+
+        async def replay(manager, overrides):
+            live = await capture(manager, overrides)
+            snapshot = deepcopy(site)
+            snapshot.export_limit = live.export_limit
+            snapshot.current_hvac_power_kw = live.current_hvac_power_kw
+            snapshot.input_issues = [issue for issue in live.input_issues if CONF_DAIKIN_POWER in issue]
+            snapshot.input_health = manager._health_from_issues(snapshot.input_issues)
+            return snapshot
+
+        monkeypatch.setattr(InputManager, "async_build_context", replay)
+        reply["actions"] = [row for row in reply["actions"] if row["operation"] == "heat"]
+        provider = await _activate_ai_export_owner(setup, monkeypatch, owner, reply=reply)
+        original = owner.ai_planning.published
+        assert any(action.asset == ActionAsset.DAIKIN for action in owner.data.actions)
+        setup.states[meter] = State(meter, "830", {"unit_of_measurement": "W"})
+        await owner.async_refresh()
+        assert owner._last_decision_context.current_hvac_power_kw == pytest.approx(0.83)
+        assert owner._last_decision_context.climate_engine["modes"]["heat"]["ready"]
+        _assert_revalidated(owner, original)
+        assert _mode_state(owner) == "active"
+        assert any(action.asset == ActionAsset.DAIKIN for action in owner.data.actions)
+        provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("price", [0.3, -0.1])
+def test_tariff_change_during_capture_rechecks_policy_before_notifying(setup, monkeypatch, price):
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner, provider = await _active_revalidation_site(setup, monkeypatch)
+        original = owner.ai_planning.published
+        save = owner.store.async_save_discovery
+        captures = 0
+
+        async def change_price(report):
+            nonlocal captures
+            await save(report)
+            captures += 1
+            if captures == 1:
+                setup.states["sensor.export_price"].attributes["detailedForecast"][0]["per_kwh"] = price
+            else:
+                assert not owner.ai_planning.valid(original.revision, setup.clock["now"])
+                assert owner.ai_planning.published is None
+
+        monkeypatch.setattr(owner.store, "async_save_discovery", change_price)
+        advance_clock(setup, 3)
+        await owner.async_refresh()
+        owner._observe_recovery()
+        assert captures == 2
+        assert _mode_state(owner) == ("active" if price > 0 else "recovery")
+        assert owner._ai_plan_current(owner.data) is (price > 0)
+        provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("superseded", [False, True])
+def test_local_rejection_only_retires_the_schedule_for_current_evidence(setup, monkeypatch, superseded):
+    from custom_components.ha_energy_planner.ai_schedule import ScheduleError
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner, provider = await _active_revalidation_site(setup, monkeypatch)
+        original = owner.ai_planning.published
+        setup.states["sensor.export_price"] = amber_price_state((0.2, 0.1, 0.1))
+        advance_clock(setup, 3)
+        execute = setup.hass.async_add_executor_job
+        rejected = False
+
+        async def reject_first_projection(function, *args):
+            nonlocal rejected
+            if not rejected and owner.ai_planning.revalidation_pending:
+                rejected = True
+                assert owner.ai_planning.published is None
+                if superseded:
+                    setup.states["sensor.export_price"] = amber_price_state((0.1, 0.1, 0.1))
+                    owner._mark_replan_requested()
+                raise ScheduleError("grid_import_limit_exceeded")
+            return await execute(function, *args)
+
+        monkeypatch.setattr(setup.hass, "async_add_executor_job", reject_first_projection)
+        await owner.async_refresh()
+        owner._observe_recovery()
+        assert rejected
+        if superseded:
+            _assert_revalidated(owner, original)
+            assert _mode_state(owner) == "active"
+        else:
+            assert owner.ai_planning.published is None
+            assert _mode_state(owner) == "recovery"
+        provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+def _before_ai_commit(owner, monkeypatch, before_commit):
+    commit = owner._async_commit_plan_if_current
+
+    async def wrapped(*args, **kwargs):
+        await before_commit()
+        return await commit(*args, **kwargs)
+
+    monkeypatch.setattr(owner, "_async_commit_plan_if_current", wrapped)
+
+
+@pytest.mark.parametrize("interruptions", [1, 2])
+def test_superseded_revalidation_retries_once_before_reporting_recovery(setup, monkeypatch, interruptions):
+    from custom_components.ha_energy_planner.recovery_presentation import recovery_details
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner, provider = await _active_revalidation_site(setup, monkeypatch)
+        original = owner.data
+        owner._schedule_debounced_refresh.reset_mock()
+        attempts = 0
+
+        def update_price(price):
+            setup.states["sensor.export_price"] = amber_price_state((price, 0.1, 0.1))
+            advance_clock(setup, 3)
+            owner._mark_replan_requested()
+
+        async def interrupt_commit():
+            nonlocal attempts
+            attempts += 1
+            assert not owner._ai_plan_current(original)
+            assert owner.ai_planning.published is None
+            if attempts <= interruptions:
+                update_price(0.2 + 0.1 * attempts)
+
+        _before_ai_commit(owner, monkeypatch, interrupt_commit)
+        update_price(0.2)
+        await owner.async_refresh()
+        owner._observe_recovery()
+        details = recovery_details(owner, setup.clock["now"])
+        assert attempts == 2
+        if interruptions == 1:
+            assert (_mode_state(owner), details["ai_schedule"]) == ("active", "ready")
+            assert owner._ai_plan_current(owner.data)
+            owner._schedule_debounced_refresh.assert_not_called()
+        else:
+            assert (_mode_state(owner), details["ai_schedule"]) == ("recovery", "waiting")
+            assert owner._schedule_debounced_refresh.call_args.args == ("refresh_superseded",)
+        provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+def test_fast_reply_during_amber_revalidation_keeps_current_mode(setup, monkeypatch):
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner, provider = await _active_revalidation_site(setup, monkeypatch)
+        original = owner.ai_planning.published
+        setup.states["sensor.export_price"] = amber_price_state((0.2, 0.1, 0.1))
+        advance_clock(setup)
+
+        async def reply_before_commit():
+            assert await owner.ai_planning.async_wait_for_response()
+            assert provider.await_count == 2
+
+        _before_ai_commit(owner, monkeypatch, reply_before_commit)
+        await owner.async_refresh()
+        assert _mode_state(owner) == "active"
+        assert owner._ai_plan_current(owner.data)
+        _assert_revalidated(owner, original)
+        assert owner.ai_planning.status == "ai_response_ready"
+        await owner.async_refresh()
+        assert owner.ai_planning.status == "ai_accepted"
+        assert owner.ai_planning.published.expires > original.expires
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("healthy", "measured", "target"), [
+    (True, 22.5, 24),
+    (True, None, 23),
+    (False, 22.5, 23),
+])
+def test_ai_temperature_reports_require_healthy_inputs_and_unchanged_target(
+    setup, monkeypatch, healthy, measured, target,
+):
+    from custom_components.ha_energy_planner.const import CONF_DAIKIN_CLIMATE
+    from custom_components.ha_energy_planner.recovery_presentation import recovery_details
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner = await _ai_revalidation_owner(setup, monkeypatch, healthy=healthy)
+        entity = "climate.head"
+        owner.entry.data[CONF_DAIKIN_CLIMATE] = entity
+
+        def report(measured, target):
+            setup.states[entity] = State(entity, "cool", {"current_temperature": measured, "temperature": target})
+
+        report(22, 23)
+        provider = await _activate_ai_export_owner(setup, monkeypatch, owner)
+        original = owner.ai_planning.published
+        report(22.5, 23)
+        advance_clock(setup, 3)
+        await owner.async_refresh()
+        owner._observe_recovery()
+        details = recovery_details(owner, setup.clock["now"])
+        if not healthy:
+            assert _mode_state(owner) == "recovery"
+            assert details["ai_schedule"] == "waiting"
+            return
+        assert _mode_state(owner) == "active"
+        assert details["ai_schedule"] == "ready"
+        assert owner._ai_plan_current(owner.data)
+        _assert_revalidated(owner, original)
+        report(measured, target)
+        advance_clock(setup, 3)
+        await owner.async_refresh()
+        assert not owner._ai_plan_current(owner.data)
         provider.assert_awaited_once()
         assert not setup.calls
 

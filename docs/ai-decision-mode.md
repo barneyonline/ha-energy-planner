@@ -65,7 +65,11 @@ A routine state event schedules a fresh check of the decision inputs. The existi
 
 When an export cooldown ends and all other evidence still matches, Planner can keep the accepted non-export actions while requesting a joint replacement. It checks them again against current conditions. New export windows must allow for the release of any existing export control and the required gap after release.
 
-A change in household load, tariff prices, solar estimates or current outdoor temperature can trigger a new local check of a previously accepted schedule. Planner withdraws the old revision first. Both input snapshots must be healthy, the eligible devices and export policy windows must match, and the actions must pass the current price and equipment checks. A successful check cannot extend the original expiry. Pending provider replies still require matching request evidence.
+A change in household load, tariff prices, solar estimates, Daikin power, measured thermostat temperature or current outdoor temperature can trigger a new local check of a previously accepted schedule. Planner withdraws the old revision first. Both input snapshots must be healthy, the eligible devices and export policy windows must match, and the actions must pass the current price and equipment checks. A successful check cannot extend the original expiry. Pending provider replies still require matching request evidence.
+
+The thermostat exception applies to its measured temperature. Separately mapped room sensors and thermostat targets still participate in the stricter input comparison for climate schedules.
+
+If another reading arrives before the check finishes, Planner can recheck the same schedule against the latest inputs. A timeout or temporary error from a provider request lets that check finish. If Home Assistant marks the provider entity unavailable, only an already published schedule with unchanged inputs can continue. The schedule can only control devices once the new revision passes validation and is saved. An invalid reply still revokes authority.
 
 Small changes to the measured EV reservation use the material-change threshold for schedule identity. Planner projects with the exact load on each refresh and checks actual headroom before dispatch. Changes to the import limit always require fresh decision authority.
 

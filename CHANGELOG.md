@@ -12,6 +12,7 @@
 
 ### 🐛 Bug fixes
 
+- Prevent unnecessary switches from Active to Recovering in AI mode when Daikin readings change or measurements arrive during a schedule refresh.
 - Ignore oversized numeric readings and keep the original forecast when a stored calibration factor overflows.
 
 ### 🔧 Improvements

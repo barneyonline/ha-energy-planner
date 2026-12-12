@@ -1123,3 +1123,4 @@ rules:
 # Estimated climate preparation and release are covered in tests/test_ai_schedule.py and tests/test_control_runtime.py.
 # Mixed-zone preparation, restoration and AI limits: tests/test_control_runtime.py, tests/test_hvac_restoration_baseline.py, tests/test_ai_schedule.py.
 # Shared and synchronized control reject inconsistent mixed zones before saving ownership (tests/test_control_runtime.py).
+# AI refresh overlap and HVAC measurement revalidation: tests/test_ai_schedule.py and tests/test_export_limit.py.
