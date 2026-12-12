@@ -62,7 +62,7 @@ from .const import (
 from .enphase_profiles import profile_name as _profile_name
 from .ev import ev_charger_control_entity, ev_charging_state, ev_vehicle_suspended
 from .ev_resilience import load_sample_deadline, load_sample_timestamp, stale_load_source_since
-from .ev_telemetry import measured
+from .ev_telemetry import measured, synchronized_power
 from .export_limit_policy import (
     ExportTariffSource,
     export_tariff_is_fresh,
@@ -471,6 +471,12 @@ class InputManager:
             "grid": power(CONF_GRID_NET_POWER, signed=True), "battery": power(CONF_BATTERY_NET_POWER, signed=True),
             "hvac": power(CONF_DAIKIN_POWER),
         }
+
+    def sampled_ev_power_with_load(self, now: datetime) -> float | None:
+        """Only compare EV deltas when both meters share a source timestamp."""
+        gross = self._state(self.entry_data.get(CONF_HOUSEHOLD_LOAD))
+        ev = self._state(self.entry_data.get("ev_power_entity"))
+        return synchronized_power(ev, load_sample_timestamp(gross) if gross is not None else None, now)
 
     def sampled_household_power_kw(self) -> float | None:
         """Return the same raw load sample used to build this refresh."""

@@ -3687,6 +3687,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             context.ai_power_kw = manager.ai_power_snapshot(context.created_at)
             if callable(sampled_load := getattr(manager, "sampled_household_power_kw", None)):
                 context.ev_evidence["ai_load_at_capture_kw"] = sampled_load()
+            if callable(sampled_ev := getattr(manager, "sampled_ev_power_with_load", None)):
+                context.ev_evidence["ai_ev_at_capture_kw"] = sampled_ev(context.created_at)
             targets = _ai_request_targets(context, options) if options[CONF_PLANNER_ENABLED] else {}
             if "charge_ev" in targets:
                 context.ev_evidence["ai_soc_per_kwh"], _ = effective_ev_soc_per_kwh(
@@ -3732,6 +3734,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             ai_input_identity = _digest_decision_inputs({
                 "projection": projection_identity, "refreshable_readings": refreshable_readings,
             }) if projection_identity is not None else None
+            ai_change = self.ai_planning.publication_change(ai_input_identity, targets, context.input_health)
             evidence_deadline = getattr(manager, "ai_evidence_deadline", None)
             if not options[CONF_PLANNER_ENABLED]:
                 self.ai_planning.reset("ai_disabled")
@@ -3803,6 +3806,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 )
         self._increment_refresh_counter("computed")
         if ai_mode:
+            plan.decision_audit["ai_change"] = ai_change
             plan.decision_audit["ai_refresh_pending"] = self.ai_planning.pending
             plan.decision_audit["ai_tariff_fingerprint_issues"] = list(tariff_fingerprint_issues.values())
             if decision is not None and plan.decision_audit.get("ai_revision") is not None:
@@ -5591,7 +5595,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return False
         if ownership.get("ev_smart_charging_control_topology") != _ev_control_topology(self.entry_data):
             return False
-        charger_entity = self.entry_data.get(CONF_EV_CHARGER)
+        charger_entity = ev_charger_control_entity(self.entry_data)
         charger_state = self.hass.states.get(charger_entity) if charger_entity else None
         if charger_state is None or ev_charging_state(charger_state.state) is not True:
             return False
@@ -5604,6 +5608,46 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return False
         if control_pause_reason(self.store.data.get("control_pause"), now, asset="ev") is not None:
             return False
+        # AI reprojection deliberately omits a second start for retained power.
+        # Never infer an active session from a saved deadline alone.
+        if plan.decision_audit.get("source") == "ai" and not any(
+            action.asset == ActionAsset.EV and action.execute_not_before <= now < action.execute_not_after
+            for action in plan.actions
+        ):
+            from .planning_grid import slot_end
+
+            context = getattr(self, "_last_decision_context", None)
+            window = control_windows(ownership).get("vehicle", {})
+            intent = window.get("intent")
+            start = _parse_datetime_or_none(window.get("start"))
+            end = _parse_datetime_or_none(window.get("end"))
+            live = self.entry_data
+            connected = self.hass.states.get(live[CONF_EV_CONNECTED]) if live.get(CONF_EV_CONNECTED) else None
+            soc = finite(state_value(self.hass, live.get(CONF_EV_SOC)))
+            target = _percent_float_or_none(state_value(self.hass, live.get(CONF_EV_SMART_CHARGING_TARGET_SOC)))
+            return bool(
+                context is not None and context.plan_id == plan.plan_id and self._ai_plan_current(plan)
+                and start is not None and end is not None and start <= now < end
+                and ownership.get("ev_smart_charging_command_entity_id") == charger_entity
+                and context.ev_connected is True and context.ev_charging is True
+                and isinstance(intent, dict)
+                and connection(getattr(connected, "state", None)) is True
+                and getattr(connected, "last_changed", start) <= start
+                and soc is not None and target is not None and 0 <= soc < target == context.ev_target_soc_percent
+                # SOC updates invalidate pending commands but do not change
+                # the identity of an already owned, still plugged-in vehicle.
+                and self._ev_restore_allowed()
+                and getattr(self, "_ev_unplug_generation", 0) == getattr(self, "_ev_reconciled_unplug_generation", 0)
+                # Dedicated mappings have no generation on either side.
+                and context.ev_session_generation == live.get("ev_session_generation")
+                and context.current_ev_soc_percent is not None and context.ev_target_soc_percent is not None
+                and context.current_ev_soc_percent < context.ev_target_soc_percent == intent.get("target_soc_percent")
+                and (reserved := context.ev_evidence.get("ai_reserved_ev_kw", 0)) > 0
+                and (requested := finite(intent.get("projected_load_kw_now"))) is not None
+                and 0 < requested <= reserved == self.executor.ai_grid_capacity()[0]
+                and any(slot.valid_at <= now < slot_end(slot, plan.interval_minutes)
+                        and slot.projected_ev_load_kw >= reserved for slot in context.slots)
+            )
         # Ownership alone can survive a disconnect or an unconfirmed stop.
         # Require the committed slot to still request power from this actuator.
         return any(
