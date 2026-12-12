@@ -44,6 +44,8 @@ CONF_PV_FORECAST_SECONDARY = "pv_forecast_secondary_entity"
 # measured whole-home sensor and the built-in Recorder-backed model.
 CONF_BASELINE_LOAD_FORECAST = "baseline_load_forecast_entity"
 CONF_CARBON_INTENSITY_FORECAST = "carbon_intensity_forecast_entity"
+CONF_BATTERY_NET_POWER = "battery_net_power_entity"
+CONF_GRID_NET_POWER = "grid_net_power_entity"
 CONF_PV_OBSERVED = "pv_observed_entity"
 CONF_BASELINE_LOAD_OBSERVED = "baseline_load_observed_entity"
 CONF_HOUSEHOLD_LOAD = "household_load_entity"

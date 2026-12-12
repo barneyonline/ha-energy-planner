@@ -52,6 +52,15 @@ def control_temperature(context: DecisionContext, mode: str | None = None) -> fl
     return min(values) if mode == "heat" else max(values)
 
 
+def room_progress(mode: str, temperature: float, room: dict[str, Any], target: float) -> tuple[float, bool]:
+    """Resolve an explicit room limit before the shared head target."""
+    limit = finite(room.get("high" if mode == "heat" else "low"))
+    if limit is None:
+        opposite = finite(room.get("low" if mode == "heat" else "high"))
+        limit = target if opposite is None else (max if mode == "heat" else min)(target, opposite)
+    return limit, temperature >= limit if mode == "heat" else temperature <= limit
+
+
 def target_reached(context: DecisionContext, mode: str, target: float) -> bool:
     """All mapped rooms must reach their applicable target before early coast."""
     if context.climate_inputs.get("zone_topology", {}).get("supported"):
@@ -66,9 +75,8 @@ def target_reached(context: DecisionContext, mode: str, target: float) -> bool:
     if feedback_missing(context):
         return False
     for room in rooms.values():
-        limit = finite(room.get("high" if mode == "heat" else "low"))
-        limit = target if limit is None else limit
-        if (float(room["temperature"]) < limit if mode == "heat" else float(room["temperature"]) > limit):
+        _, reached = room_progress(mode, float(room["temperature"]), room, target)
+        if not reached:
             return False
     return True
 

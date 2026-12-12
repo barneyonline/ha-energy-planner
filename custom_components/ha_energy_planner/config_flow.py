@@ -48,6 +48,7 @@ from .const import (
     CONF_BATTERY_MAX_CHARGE_KW,
     CONF_BATTERY_MAX_DISCHARGE_KW,
     CONF_BATTERY_MIN_SOC_PERCENT,
+    CONF_BATTERY_NET_POWER,
     CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
     CONF_BATTERY_SOC,
     CONF_BATTERY_USABLE_CAPACITY_KWH,
@@ -96,6 +97,7 @@ from .const import (
     CONF_FORECAST_FRESHNESS_MINUTES,
     CONF_GRID_EXPORT_LIMIT_KW,
     CONF_GRID_IMPORT_LIMIT_KW,
+    CONF_GRID_NET_POWER,
     CONF_HOUSEHOLD_LOAD,
     CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
     CONF_HVAC_ARRIVAL,
@@ -250,6 +252,8 @@ ENERGY_DATA_SCHEMA = vol.Schema(
             entity_filter=_sensor_filter(_CARBON_INTENSITY_SENSOR_UNITS)
         ),
         vol.Optional(CONF_PV_OBSERVED): _entity_selector(entity_filter=_sensor_filter(_POWER_SENSOR_UNITS)),
+        vol.Optional(CONF_GRID_NET_POWER): _entity_selector(entity_filter=_sensor_filter(_POWER_SENSOR_UNITS)),
+        vol.Optional(CONF_BATTERY_NET_POWER): _entity_selector(entity_filter=_sensor_filter(_POWER_SENSOR_UNITS)),
         vol.Optional(CONF_BATTERY_SOC): _entity_selector(entity_filter=_sensor_filter(_PERCENT_SENSOR_UNITS)),
     }
 )
@@ -2050,6 +2054,8 @@ _ENTITY_DOMAIN_RULES = {
     CONF_HOUSEHOLD_LOAD: {"sensor"},
     CONF_CARBON_INTENSITY_FORECAST: {"sensor"},
     CONF_PV_OBSERVED: {"sensor"},
+    CONF_GRID_NET_POWER: {"sensor"},
+    CONF_BATTERY_NET_POWER: {"sensor"},
     CONF_BATTERY_SOC: {"sensor"},
     CONF_ENPHASE_PROFILE: {"select", "input_select"},
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY: {"select", "sensor"},
@@ -2188,6 +2194,8 @@ _ENTITY_UNIT_RULES = {
     CONF_HOUSEHOLD_LOAD: _POWER_UNITS,
     CONF_CARBON_INTENSITY_FORECAST: _CARBON_INTENSITY_UNITS,
     CONF_PV_OBSERVED: _POWER_UNITS,
+    CONF_GRID_NET_POWER: _POWER_UNITS,
+    CONF_BATTERY_NET_POWER: _POWER_UNITS,
     CONF_BATTERY_SOC: _PERCENT_UNITS,
     CONF_DAIKIN_POWER: _POWER_UNITS,
     CONF_EV_SOC: _PERCENT_UNITS,

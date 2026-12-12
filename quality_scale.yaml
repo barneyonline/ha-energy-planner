@@ -1076,6 +1076,12 @@ rules:
 # Compatibility evidence and the Recorder upgrade probe are documented in
 # docs/ha-2026.12-compatibility.md. Full validation remains scripts/docker-validate.sh.
 # AI decision source evidence is indexed in docs/requirements-audit.md and docs/ai-decision-mode.md.
+# ai_climate.py and climate_learning.py provide advisory preparation comparisons and measured feedback.
+# tests/test_climate_engine.py covers thermal timing, peak demand, cost and missing evidence.
+# AI snapshots include optional signed power, validation errors, learned HVAC demand and bounded decision history.
+# tests/test_inputs.py replays tests/fixtures/ai_schedule/power_snapshot.json for source age and signs.
+# tests/test_config_flow.py checks units. tests/test_ai_schedule.py checks deadline and provider resets.
+# tests/test_remaining_coverage.py checks preflight independence from these optional sensors.
 # tests/test_ai_schedule.py exercises the Core AI Task contract, grid and dwell checks, evidence expiry
 # and local release after reopening durable ownership. Docker smoke validates an accepted AI EV schedule.
 # tests/test_ai_comparison.py verifies projections from both sources on the same fixture.

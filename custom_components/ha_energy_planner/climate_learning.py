@@ -24,12 +24,16 @@ from .climate_models import (
     MIN_HISTORY_DAYS,
     MIN_STATE_ACCURACY,
     MIN_VALIDATION_WINDOWS,
+    OBSERVATION_MINUTES,
     PHYSICAL_VERSION,
     VALIDATION_VERSION,
     BaselinePrediction,
     ValidationResult,
 )
 from .models import DecisionContext
+from .zone_temperature import temperatures
+
+OBSERVATION_HOURS = OBSERVATION_MINUTES / 60
 
 MIN_NEIGHBOURS = 5
 MAX_NEIGHBOURS = 32
@@ -53,6 +57,24 @@ def rebind_climate_timing_identity(state: dict[str, Any], identity: str, legacy:
     if isinstance(model, dict) and model.get("identity") == legacy:
         updated["model"] = {**model, "identity": identity}
     return updated
+
+
+def feedback_reading(row: dict[str, Any]) -> dict[str, Any]:
+    """Use the first qualifying sensor report without modifying the learning sample."""
+    return {**row, **row.get("feedback_sample", {})}
+
+
+def observed_temperature(row: dict[str, Any], zone: str | None) -> float | None:
+    """Exclude cached or undated readings from measured preparation outcomes."""
+    room = row.get("zones", {}).get(zone, {}) if zone else row
+    report = instant(room.get("temperature_source", {}).get("updated_at") if zone else row.get("head_reported_at"))
+    bucket = instant(row.get("at"))
+    sampled = instant(row.get("sampled_at"))
+    phase_start = instant(row.get("phase_started_at"))
+    if (report is None or bucket is None or sampled is None or not bucket <= report <= sampled
+            or phase_start is not None and report < phase_start):
+        return None
+    return finite(room.get("temperature"))
 
 
 def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) -> dict[str, Any]:
@@ -86,7 +108,7 @@ def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) 
     state["record_version"] = 2
     state["comfort_signature"] = comfort_signature
     now = context.created_at
-    bucket = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
+    bucket = now.replace(minute=now.minute - now.minute % OBSERVATION_MINUTES, second=0, microsecond=0)
     owned = bool(context.hvac_control and set(context.hvac_control) != {"released_until"})
     manual = any(
         o.kind == "manual_hvac" and (o.expires_at is None or now < o.expires_at) for o in context.active_overrides
@@ -103,10 +125,26 @@ def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) 
         if isinstance(row, dict) and (at := instant(row.get("at"))) and now - timedelta(days=HISTORY_DAYS) <= at <= now
     ]
     last = instant(rows[-1].get("at")) if rows else None
+    # The first refresh without ownership is the earliest proven release time.
+    if rows and rows[-1].get("preparation_target_c") is not None and not owned and not manual:
+        rows[-1].setdefault("release_observed_at", now.isoformat())
     # A command or manual change inside an already sampled bucket contaminates
     # the whole interval, even though its first sample preceded the intervention.
-    if last == bucket and provenance != "normal":
+    # Washout cannot turn a pre-release reading into evidence of the temperature after release.
+    if last == bucket and provenance != "normal" and not (
+        provenance == "washout" and rows[-1].get("provenance") in ("planner", "manual")
+    ):
         rows[-1]["provenance"] = provenance
+    control = context.hvac_control
+    is_coast_phase = control.get("phase") in {"pre_peak_coast", "peak_coast"}
+    confirmed = (control.get("main_state_committed") is True and not manual
+                 and not control.get("command_confirmation") and not control.get("pending_restore")
+                 and not control.get("required_evidence_lost"))
+    temperature_sample = {
+        "sampled_at": now.isoformat(), "temperature": context.current_hvac_temperature_c,
+        "head_reported_at": context.climate_inputs.get("head_reported_at"),
+        "zones": context.climate_inputs.get("zones", {}),
+    }
     values = [
         context.current_hvac_temperature_c,
         context.current_outdoor_temperature_c,
@@ -119,12 +157,12 @@ def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) 
         and not context.input_issues
         and context.current_hvac_mode in {"heat", "cool", "off"}
         and str(context.occupancy_state) in {"occupied", "away"}
-        and (last is None or bucket - last >= timedelta(minutes=5))
+        and (last is None or bucket - last >= timedelta(minutes=OBSERVATION_MINUTES))
     ):
         rows.append(
             {
                 "at": bucket.isoformat(),
-                "temperature": values[0],
+                **temperature_sample,
                 "outdoor": values[1],
                 "power_kw": values[2],
                 "power_source_type": power_type,
@@ -138,9 +176,45 @@ def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) 
                 "humidity": context.climate_inputs.get("humidity"),
                 "outdoor_humidity": context.climate_inputs.get("outdoor_humidity"),
                 "irradiance": context.climate_inputs.get("irradiance"),
-                "zones": context.climate_inputs.get("zones", {}),
             }
         )
+        phase_start = instant(control.get("phase_started_at"))
+        if not owned and len(rows) > 1:
+            phase_start = instant(rows[-2].get("release_observed_at"))
+        if phase_start is not None:
+            rows[-1]["phase_started_at"] = phase_start.isoformat()
+    if (rows and rows[-1]["at"] == bucket.isoformat() and confirmed and not context.input_issues
+            and "preparation_target_c" not in rows[-1] and not rows[-1].get("coasting")):
+        if last == bucket:
+            # The original learning sample can predate confirmation or even the mode switch.
+            started = instant(control.get("phase_started_at")) or now
+            rows[-1]["feedback_sample"] = {**temperature_sample, "mode": context.current_hvac_mode}
+            rows[-1]["phase_started_at"] = started.isoformat()
+        if is_coast_phase:
+            rows[-1]["coasting"] = True
+        if control.get("phase") == "preconditioning" and control.get("mode") == context.current_hvac_mode:
+            rows[-1]["preparation_target_c"] = finite(control.get("precondition_target"))
+    # Keep the learning row intact while sensors catch up after a phase transition.
+    if last == bucket and not manual and not context.input_issues:
+        sample = rows[-1]
+        coasting = confirmed and is_coast_phase
+        if (sample.get("preparation_target_c") is not None and "transition_sample" not in sample
+                and (coasting or not owned)):
+            boundary = instant(control.get("phase_started_at") if coasting else sample.get("release_observed_at"))
+            endpoint = {**temperature_sample, "at": bucket.isoformat(), "coasting": coasting,
+                        "phase_started_at": (boundary or now).isoformat(), "provenance": provenance}
+            if all(observed_temperature(endpoint, zone) is not None for zone in (temperatures(context) or [None])):
+                sample["transition_sample"] = endpoint
+        continuing = (sample.get("preparation_target_c") is not None and control.get("phase") == "preconditioning"
+                      or sample.get("coasting") and is_coast_phase)
+        released = not owned and len(rows) > 1 and rows[-2].get("release_observed_at")
+        same_phase = instant(sample.get("phase_started_at")) == instant(control.get("phase_started_at"))
+        previous = feedback_reading(sample)
+        same_command = (previous.get("mode") == context.current_hvac_mode and
+                        sample.get("preparation_target_c") == finite(control.get("precondition_target")))
+        if released or (continuing and confirmed and same_phase and (sample.get("coasting") or same_command)):
+            if any(observed_temperature(previous, zone) is None for zone in (temperatures(context) or [None])):
+                sample["feedback_sample"] = {**temperature_sample, "mode": context.current_hvac_mode}
     state["observations"] = rows[-MAX_OBSERVATIONS:]
     finish_observation(state, rows, now)
     return state
@@ -238,7 +312,7 @@ def fit_physical(rows: list[dict[str, Any]]) -> dict[str, Any]:
         hours = (end - start).total_seconds() / 3600
         mode = str(left.get("mode")) if float(left["power_kw"]) >= 0.1 else "off"
         other_mode = str(right.get("mode")) if float(right["power_kw"]) >= 0.1 else "off"
-        if mode not in pairs or mode != other_mode or not 5 / 60 <= hours <= 0.5:
+        if mode not in pairs or mode != other_mode or not OBSERVATION_HOURS <= hours <= 0.5:
             continue
         rate = (float(right["temperature"]) - float(left["temperature"])) / hours
         if abs(rate) <= 6:
@@ -346,7 +420,7 @@ def validate(rows: list[dict[str, Any]], mode: str, timezone: str, window_minute
         end = at + timedelta(minutes=max(window_minutes, 30))
         for row in normal[index + 1 :]:
             row_at, previous_at = instant(row["at"]), instant(trajectory[-1]["at"])
-            if row_at is None or previous_at is None or row_at - previous_at != timedelta(minutes=5):
+            if row_at is None or previous_at is None or row_at - previous_at != timedelta(minutes=OBSERVATION_MINUTES):
                 break
             trajectory.append(row)
             if row_at >= end:
@@ -365,7 +439,7 @@ def validate(rows: list[dict[str, Any]], mode: str, timezone: str, window_minute
                 break
             sample["power_kw"] = predicted.power_kw
             sample["mode"] = predicted.mode
-            next_temperature = temperature_step(model, sample, 5 / 60)
+            next_temperature = temperature_step(model, sample, OBSERVATION_HOURS)
             if next_temperature is None:
                 rejected["unsupported_thermal_conditions"] += 1
                 break
@@ -378,10 +452,11 @@ def validate(rows: list[dict[str, Any]], mode: str, timezone: str, window_minute
         windows += 1
         last_window_at = end.isoformat()
         window_active = False
-        energy_absolute_error += abs(sum(forecast - observed for forecast, observed, _ in predictions)) * 5 / 60
+        power_error = sum(forecast - observed for forecast, observed, _ in predictions)
+        energy_absolute_error += abs(power_error) * OBSERVATION_HOURS
         for forecast, observed_power, active_fraction in predictions:
-            predicted_energy += forecast * 5 / 60
-            actual_energy += observed_power * 5 / 60
+            predicted_energy += forecast * OBSERVATION_HOURS
+            actual_energy += observed_power * OBSERVATION_HOURS
             is_active = observed_power >= 0.1
             forecast_active = active_fraction >= 0.5
             correct += is_active == forecast_active
@@ -472,7 +547,7 @@ def fit_humidity(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if start is None or end is None or before is None or after is None:
             continue
         hours = (end - start).total_seconds() / 3600
-        if not 5 / 60 <= hours <= 0.5 or left["mode"] != right["mode"]:
+        if not OBSERVATION_HOURS <= hours <= 0.5 or left["mode"] != right["mode"]:
             continue
         features.append([1.0, float(left["temperature"]) / 30, float(left["power_kw"]), before / 100])
         if use_outdoor:
@@ -591,14 +666,14 @@ def finish_observation(state: dict[str, Any], rows: list[dict[str, Any]], now: d
     for left, right in zip(selected, selected[1:], strict=False):
         left_at, right_at = instant(left["at"]), instant(right["at"])
         assert left_at is not None and right_at is not None
-        valid &= right_at - left_at == timedelta(minutes=5)
+        valid &= right_at - left_at == timedelta(minutes=OBSERVATION_MINUTES)
     summary: dict[str, Any] = {
         "observation_end": end.isoformat(),
         "valid": valid,
         "reason": "complete" if valid else "incomplete_or_intervened",
     }
     if valid:
-        actual = sum(float(r["power_kw"]) for r in selected[:-1]) / 12
+        actual = sum(float(r["power_kw"]) for r in selected[:-1]) * OBSERVATION_HOURS
         predicted = forecast_energy
         summary.update(
             actual_hvac_kwh=actual, predicted_hvac_kwh=predicted, energy_absolute_error_kwh=abs(actual - predicted)

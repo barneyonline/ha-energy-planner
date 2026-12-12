@@ -895,7 +895,20 @@ use throughout; the Docker and pull-request gates enforce that result.
 - The opt-in AI decision source uses a bounded schedule contract. It uses the Explain
   AI Task provider by default and accepts a separate scheduled provider.
   `ai_schedule.py` builds the allowlisted input and
-  validates the structured reply. `ai_projection.py` independently projects
+  validates the structured reply. The cost objective, observed power, forecast errors,
+  anonymous thermal predictions, bounded prior windows and execution feedback are covered by
+  `tests/test_ai_schedule.py`, `tests/test_inputs.py` and `tests/test_coordinator.py`.
+  `tests/test_config_flow.py` and `tests/test_remaining_coverage.py` cover signed sensor
+  selection and optional preflight behaviour.
+  `ai_climate.py` compares shallow and deep preparation with normal operation, including
+  peak energy, boundary temperatures, passive comfort duration and horizon costs.
+  `climate_models.py` carries the resolved equipment setting and zone power into
+  `climate_optimizer.py` for both examples and local validation. Closed rooms drift passively.
+  `climate_learning.py` marks confirmed preparation targets and transitions to coast. `tests/test_climate_engine.py`
+  covers both directions, drift, compensated equipment settings, missing models, gaps and actual room outcomes.
+  `tests/fixtures/ai_schedule/power_snapshot.json` covers source clocks and signed power.
+  `tests/test_ai_schedule.py` checks the shared deadline, provider changes and rejection reset.
+  `ai_projection.py` independently projects
   explicit actions through the same weather, device, and grid evidence used for
   local control. `ai_runtime.py` schedules single requests and tracks decision
   expiry. `ai_ownership.py` records end conditions before dispatch and retains

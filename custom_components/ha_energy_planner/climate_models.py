@@ -7,13 +7,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any, Literal
 
 BASELINE_VERSION = 1
 PHYSICAL_VERSION = 1
 VALIDATION_VERSION = 1
 LIFECYCLE_VERSION = 1
 HISTORY_DAYS = 60
-MAX_OBSERVATIONS = HISTORY_DAYS * 288
+OBSERVATION_MINUTES = 5
+MAX_OBSERVATIONS = HISTORY_DAYS * 24 * 60 // OBSERVATION_MINUTES
 MIN_HISTORY_DAYS = 14
 MIN_VALIDATION_WINDOWS = 20
 MIN_ACTIVE_EPISODES = 5
@@ -25,6 +27,51 @@ MIN_ACTIVE_RECALL = 0.80
 VALIDATION_EXPIRY_DAYS = 14
 RECOVERY_TOLERANCE_C = 0.25
 TERMINAL_BATTERY_TOLERANCE_KWH = 0.01
+
+
+@dataclass(frozen=True, slots=True)
+class ClimateSetting:
+    """Fixed head setting and airflow through each mapped actuator and thermostat."""
+
+    mode: str
+    equipment_target: float
+    enabled: frozenset[str] = frozenset()
+    disabled: frozenset[str] = frozenset()
+    # Equality compares the equipment command, even if two requests resolve identically.
+    requested_target: float | None = field(default=None, compare=False)
+
+    @property
+    def supports_whole_system_pricing(self) -> bool:
+        """A whole-system power fit cannot qualify an isolated subset."""
+        return not self.disabled
+
+    @classmethod
+    def resolve(
+        cls, mode: str, target: float, fields: dict[str, Any],
+    ) -> ClimateSetting | Literal["blocked", "complete"]:
+        """Resolve a proposed command or explain why it cannot run."""
+        if fields.get("zone_control_blocked"):
+            return "blocked"
+        if fields.get("zone_stop"):
+            return "complete"
+        return cls.from_intent(
+            mode, fields.get("target_temperature", target), fields.get("zone_intent", {}), requested_target=target,
+        )
+
+    @classmethod
+    def from_intent(
+        cls, mode: str, target: float, intent: dict[str, Any], *, requested_target: float | None = None,
+    ) -> ClimateSetting:
+        pairs = intent.get("pairs") or {}
+        power = intent.get("power") or {}
+
+        def entities(state: str) -> frozenset[str]:
+            return frozenset(
+                entity for actuator, thermostat in pairs.items()
+                if power.get(actuator) == state for entity in (actuator, thermostat)
+            )
+
+        return cls(mode, target, entities("on"), entities("off"), requested_target)
 
 
 @dataclass(frozen=True, slots=True)

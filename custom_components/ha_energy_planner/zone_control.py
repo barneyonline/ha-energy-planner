@@ -96,7 +96,7 @@ def superseded_entities(data: dict[str, Any], entities: set[str]) -> set[str]:
 
 def evaluate(context: DecisionContext, mode: str, target: float, *, check_airflow: bool = True) -> dict[str, Any]:
     """Compute desired zone power; persistence belongs to the ownership transaction."""
-    from .zone_temperature import bounds, feedback_missing
+    from .zone_temperature import bounds, feedback_missing, room_progress
 
     config = context.climate_inputs.get("zone_topology", {})
     if not config.get("supported"):
@@ -128,9 +128,7 @@ def evaluate(context: DecisionContext, mode: str, target: float, *, check_airflo
         if low is None or high is None or low >= high:
             return {"supported": False, "reason": "zone_bounds_unavailable"}
         value = float(room["temperature"])
-        limit = finite(room.get("high" if mode == "heat" else "low"))
-        limit = min(high, max(low, target)) if limit is None else limit
-        reached = value >= limit if mode == "heat" else value <= limit
+        limit, reached = room_progress(mode, value, room, min(high, max(low, target)))
         old = previous.get("zones", {}).get(actuator, {})
         paused_at = instant(old.get("paused_at"))
         paused = old.get("status") in {"paused", "completed"}

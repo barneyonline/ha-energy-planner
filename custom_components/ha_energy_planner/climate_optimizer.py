@@ -18,7 +18,13 @@ from .climate_learning import (
     normal_temperature,
     temperature_step,
 )
-from .climate_models import RECOVERY_TOLERANCE_C, TERMINAL_BATTERY_TOLERANCE_KWH, ClimateCandidate, ClimateTrajectory
+from .climate_models import (
+    RECOVERY_TOLERANCE_C,
+    TERMINAL_BATTERY_TOLERANCE_KWH,
+    ClimateCandidate,
+    ClimateSetting,
+    ClimateTrajectory,
+)
 from .const import CONF_HVAC_MIN_SAVING, CONF_PLANNING_INTERVAL_MINUTES
 from .hvac_direction import mode_allowed
 from .models import DecisionContext, DecisionSlot, OccupancyState
@@ -30,6 +36,14 @@ from .zone_temperature import comfort_breached, temperatures
 # candidate is checked; insufficient budget for mandatory coverage fails closed.
 MAX_SEARCH_SLOT_EVALUATIONS = 500_000
 _NORMAL_HISTORY_INDEX_KEY = "normal_history_index"
+
+
+def baseline_mode(context: DecisionContext, fixed: dict[int, ClimateSetting] | None, fallback: str) -> str:
+    """Use the running mode or the earliest intervention when starting from standby."""
+    mode = context.current_hvac_mode
+    if mode in ("heat", "cool"):
+        return mode
+    return fixed[min(fixed)].mode if fixed else fallback
 
 
 def simulate(
@@ -45,7 +59,7 @@ def simulate(
     conservative: bool = False,
     demand_direction: int = 1,
     cache: dict[Any, Any] | None = None,
-    fixed_windows: dict[int, tuple[str, float]] | None = None,
+    fixed_windows: dict[int, ClimateSetting] | None = None,
 ) -> ClimateTrajectory | None:
     """Carry thermal state through normal operation and bounded interventions.
 
@@ -76,7 +90,7 @@ def simulate(
     device_targets = supported_targets(context)
     for index, slot in enumerate(context.slots):
         fixed = fixed_windows.get(index) if fixed_windows is not None else None
-        active_mode = fixed[0] if fixed is not None else mode
+        active_mode = fixed.mode if fixed is not None else mode
         fit = physical.get(active_mode)
         if not fit:
             return None
@@ -120,7 +134,7 @@ def simulate(
         if (in_preconditioning or in_coast) and not device_targets:
             return None
         thermostat_target = (
-            (fixed[1] if fixed is not None else target)
+            (fixed.equipment_target if fixed is not None else target)
             if in_preconditioning
             else (device_targets[0] if mode == "heat" else device_targets[-1])
             if device_targets
@@ -148,11 +162,15 @@ def simulate(
             power = 0.0
         row["mode"] = active_mode if in_preconditioning or in_coast else prediction.mode
         row["power_kw"] = power
+        closed = fixed.disabled if fixed else frozenset()
         if in_preconditioning or in_coast:
+            opened = fixed.enabled if fixed else frozenset()
             row["zones"] = {
                 entity: {
                     **zone,
-                    "enabled": True if entity in context.climate_zone_entities else zone.get("enabled", False),
+                    "enabled": entity not in closed and (
+                        entity in opened or entity in context.climate_zone_entities or zone.get("enabled", False)
+                    ),
                 }
                 for entity, zone in row["zones"].items()
             }
@@ -185,8 +203,10 @@ def simulate(
                 return None
             room = context.climate_inputs["zones"][entity]
             room_model = model.get("rooms", {}).get(entity, {})
+            room_power = 0.0 if entity in closed else power
             predicted_room = temperature_step(
-                room_model.get("physical", {}), {**row, "temperature": room_temperature}, hours
+                room_model.get("physical", {}),
+                {**row, "temperature": room_temperature, "power_kw": room_power}, hours
             )
             if predicted_room is None:
                 return None
@@ -203,7 +223,7 @@ def simulate(
                 if rh is None or not rh_fit.get("ready") or rh > room["maximum_humidity"]:
                     return None
                 rate = humidity_rate(
-                    rh_fit, room_temperature, power, rh, context.climate_inputs.get("outdoor_humidity")
+                    rh_fit, room_temperature, room_power, rh, context.climate_inputs.get("outdoor_humidity")
                 )
                 if rate is None:
                     return None
@@ -573,23 +593,26 @@ def candidate_summary(context: DecisionContext, candidate: ClimateCandidate) -> 
 
 def revalidate_fixed_windows(
     context: DecisionContext, options: dict[str, Any], model: dict[str, Any],
-    windows: dict[int, tuple[str, float]],
-    *, retained_windows: dict[int, tuple[str, float]] | None = None,
+    windows: dict[int, ClimateSetting],
+    *, retained_windows: dict[int, ClimateSetting] | None = None,
 ) -> tuple[ClimateTrajectory, ClimateTrajectory, float] | None:
-    """Evaluate one continuous trajectory with exact release at each window end."""
+    """Simulate equipment settings, checking room requests separately from compensation."""
     targets = supported_targets(context)
-    modes = {mode for mode, _ in windows.values()}
-    if not windows or any(
+    if not windows or any(setting.requested_target not in targets for setting in windows.values()):
+        return None
+    windows = (retained_windows or {}) | windows
+    # A whole-system power fit cannot qualify savings for an isolated subset.
+    if any(not setting.supports_whole_system_pricing for setting in windows.values()):
+        return None
+    normal_mode = baseline_mode(context, windows, "")
+    modes = {setting.mode for setting in windows.values()}
+    if any(
         not mode_allowed(options, mode)
-        or model.get("validation", {}).get(mode, {}).get("blockers", ["model_unavailable"])
         or temperatures(context) and comfort_breached(context, mode, coasting=False)
         for mode in modes
-    ) or any(target not in targets for _, target in windows.values()):
+    ) or any(model.get("validation", {}).get(mode, {}).get("blockers", ["model_unavailable"])
+             for mode in modes | {normal_mode}):
         return None
-    normal_mode = context.current_hvac_mode
-    if normal_mode not in {"heat", "cool"}:
-        normal_mode = next(iter(windows.values()))[0]
-    assert normal_mode is not None
     cache: dict[Any, Any] = {}
     baseline = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=retained_windows)
     candidate = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=windows)

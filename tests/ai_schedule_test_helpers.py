@@ -100,3 +100,8 @@ def powercalc_afternoon(start: datetime) -> tuple[DecisionContext, dict[str, Any
                "hvac_precondition_lead_minutes": 240, "ev_control_enabled": False,
                "enphase_export_limit_control_enabled": True}
     return context, options
+
+
+def request_snapshot(instructions: str) -> dict[str, Any]:
+    """Decode the structured snapshot appended to the provider instructions."""
+    return json.loads(instructions.splitlines()[-1])

@@ -171,6 +171,11 @@ class DecisionContext:
     ev_evidence: dict[str, Any] = field(default_factory=dict)
     export_limit: dict[str, Any] = field(default_factory=dict)
     dry_during_provisional_off_start: bool = False
+    ai_results: list[dict[str, str]] = field(default_factory=list)
+    ai_previous_windows: list[dict[str, Any]] = field(default_factory=list)
+    ai_last_rejection: str | None = None
+    ai_power_kw: dict[str, float | None] = field(default_factory=dict)
+    ai_forecast_errors: dict[str, float | None] = field(default_factory=dict)
 
     @property
     def ev_charging_for_planning(self) -> bool | None:

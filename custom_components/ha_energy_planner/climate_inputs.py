@@ -280,6 +280,7 @@ def read_climate_inputs(
 
     main = state(data.get(CONF_DAIKIN_CLIMATE))
     attrs = main.attributes if hvac_feedback_is_observed(main) else {}
+    reported = instant(getattr(main, "last_reported", getattr(main, "last_updated", None)))
     arrival_state = state(data.get(CONF_HVAC_ARRIVAL))
     arrival = None
     if arrival_state is not None:
@@ -347,6 +348,7 @@ def read_climate_inputs(
     return {
         "identity": climate_identity(data, options),
         "head_entity": data.get(CONF_DAIKIN_CLIMATE),
+        "head_reported_at": reported.isoformat() if reported else None,
         **power_provenance(hass, data),
         "tariff_intervals": tariff_intervals if tariff_intervals is not None else tariff_source_intervals(
             tariff, int(options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)), slot_starts=[now, end],
