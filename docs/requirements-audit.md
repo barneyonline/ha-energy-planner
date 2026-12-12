@@ -9,6 +9,11 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 ## Covered
 
+- Shared numeric parsing rejects oversized readings. An overflowing calibration
+  factor leaves the original forecast unchanged. A nonfinite factor still uses
+  the neutral multiplier and normal rounding. See `tests/test_planner_values.py`
+  and `tests/test_forecast_calibration.py`.
+
 - Scoped pauses survive independent operator requests, automatic backoff,
   partial resume and serialisation. Recovery permits owned HVAC releases
   without admitting acquisitions. Native EV and HVAC boundaries bypass the
@@ -151,7 +156,7 @@ use throughout; the Docker and pull-request gates enforce that result.
   This changes documentation presentation only. Full validation remains
   `scripts/docker-validate.sh`.
 
-- The README presents concise features before a compact light/dark screenshot gallery and keeps project badges visible outside expandable sections. Its installation guide links to the Marketplace listing, documents the Home Assistant 2026.11.0 minimum and explains how to add the repository from a link. The bug report form accepts both Marketplace and HACS as installation methods. `docs/planning-and-control.md` describes behavior, compatibility requirements and safety limits. `docs/images/README.md` records the shared Planning Hub banner artwork, screenshot provenance, theme handling and capture limits. Full validation remains `scripts/docker-validate.sh`.
+- The README presents concise features before a compact light/dark screenshot gallery and keeps project badges visible outside expandable sections. Its installation guide links to the Marketplace listing, documents the Home Assistant 2026.12.0 minimum and explains how to add the repository from a link. The bug report form accepts both Marketplace and HACS as installation methods. `docs/planning-and-control.md` describes behavior, compatibility requirements and safety limits. `docs/images/README.md` records the shared Planning Hub banner artwork, screenshot provenance, theme handling and capture limits. Full validation remains `scripts/docker-validate.sh`.
 
 - UI-only configuration is declared by `CONFIG_SCHEMA` delegating to `cv.config_entry_only_config_schema(DOMAIN)` in `__init__.py`, as required by hassfest for integrations with `async_setup`. The helper is imported when validation runs so standalone planner tools remain usable without Home Assistant installed. `tests/test_ha_runtime.py` covers normal configuration and unsupported domain YAML. Integration services remain registered in `async_setup`; service tests and the Docker smoke gate cover service registration.
 
@@ -1084,7 +1089,8 @@ use throughout; the Docker and pull-request gates enforce that result.
   `scripts/select_ci_checks.py`, runs only the affected expensive jobs, and
   fails safe to the full CI set for an unclassified trigger path.
   Behavioral changes also run real runtime contracts and smoke tests on the Marketplace
-  minimum/pinned HA 2026.11.0 and current stable. Documentation-only
+  minimum/pinned HA 2026.12.0 and current stable. The release tools test checks
+  the Marketplace minimum and Docker defaults. Documentation-only
   changes retain scoped quality checks. `scripts/docker-validate.sh` remains the
   complete local gate including minimum/pinned runtime contracts and package smoke.
   CI pins Ubuntu 26.04 and Node 24 artifact uploads. Smoke runs export synthetic

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -176,6 +176,7 @@ from .models import (
 from .notifications import cancel_deferred_persistent_notification, defer_persistent_notification
 from .ownership import OwnershipState
 from .planner import asset_meets_confidence_threshold
+from .planner_values import as_utc, parse_datetime, parse_utc_datetime
 from .planning_grid import slot_end
 from .preflight import production_evidence_fingerprint
 from .safety import (
@@ -3328,7 +3329,7 @@ class Executor:
         if cooldown_seconds <= 0:
             return None
         last_attempts = dict(self.store.data.get("command_rate_limits", {}))
-        attempted_at = _parse_datetime_or_none(last_attempts.get(_command_rate_limit_key(action)))
+        attempted_at = parse_datetime(last_attempts.get(_command_rate_limit_key(action)))
         if attempted_at is None:
             return None
         if now < attempted_at + timedelta(seconds=cooldown_seconds):
@@ -5713,7 +5714,7 @@ class Executor:
         hvac_control = data.get("hvac_control")
         return OwnershipState(
             enphase_profile=data.get("enphase_profile"),
-            enphase_profile_changed_at=_parse_datetime_or_none(data.get("enphase_profile_changed_at")),
+            enphase_profile_changed_at=parse_datetime(data.get("enphase_profile_changed_at")),
             climate_automations=dict(data.get("climate_automations", {})),
             ev_smart_charging_state=dict(data.get("ev_smart_charging_state", {})),
             hvac_control_phase=(
@@ -5721,20 +5722,9 @@ class Executor:
                 if isinstance(hvac_control, dict) and hvac_control.get("phase") is not None
                 else None
             ),
-            planner_takeover_started_at=_parse_datetime_or_none(data.get("planner_takeover_started_at")),
-            manual_hvac_override_expires_at=_parse_datetime_or_none(data.get("manual_hvac_override_expires_at")),
+            planner_takeover_started_at=parse_datetime(data.get("planner_takeover_started_at")),
+            manual_hvac_override_expires_at=parse_datetime(data.get("manual_hvac_override_expires_at")),
         )
-
-
-def _parse_datetime_or_none(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value
-    if isinstance(value, str):
-        try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    return None
 
 
 def _ev_action_is_safety_stop(action: ControlAction) -> bool:
@@ -6136,7 +6126,7 @@ def _latest_applied_audit_for_asset(
             asset == ActionAsset.ENPHASE and item.get("result") == str(OutcomeResult.RESTORED)
         ):
             continue
-        attempted_at = _parse_datetime_or_none(item.get("attempted_at"))
+        attempted_at = parse_datetime(item.get("attempted_at"))
         if attempted_at is None or (cutoff is not None and attempted_at < cutoff):
             continue
         if selector is not None:
@@ -6161,31 +6151,9 @@ def _ev_safety_stop_attempt_limit_reached(
     additional_failures: int = 0,
 ) -> bool:
     """Bound failed automatic EV safety-stop commands over a rolling day."""
-    if not isinstance(audit, list):
-        return additional_failures >= MAX_EV_SAFETY_STOP_ATTEMPTS_PER_24H
-    normalized_now = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
-    cutoff = normalized_now - EV_SAFETY_STOP_RETRY_WINDOW
+    cutoff = as_utc(now) - EV_SAFETY_STOP_RETRY_WINDOW
     failures = max(int(additional_failures), 0)
-    for item in audit:
-        if not isinstance(item, dict):
-            continue
-        desired_state = item.get("desired_state")
-        if (
-            item.get("asset") != str(ActionAsset.EV)
-            or item.get("kind") != str(ActionKind.EV_STOP)
-            or item.get("result") != str(OutcomeResult.FAILED)
-            or not isinstance(desired_state, dict)
-            or desired_state.get("ev_safety_stop") is not True
-        ):
-            continue
-        attempted_at = _parse_datetime_or_none(item.get("attempted_at"))
-        if attempted_at is None:
-            continue
-        normalized_attempted_at = (
-            attempted_at.replace(tzinfo=UTC) if attempted_at.tzinfo is None else attempted_at.astimezone(UTC)
-        )
-        if normalized_attempted_at >= cutoff:
-            failures += 1
+    failures += sum(attempt >= cutoff for attempt in _ev_safety_stop_failure_times(audit))
     return failures >= MAX_EV_SAFETY_STOP_ATTEMPTS_PER_24H
 
 
@@ -6196,45 +6164,37 @@ def _ev_safety_stop_backoff_active(
     limits: Any = None,
 ) -> bool:
     """Retain EV safety-stop backoff even if another asset overwrites the shared pause."""
-    persisted_failure = (
-        _parse_datetime_or_none(limits.get(_EV_SAFETY_STOP_FAILED_AT_KEY)) if isinstance(limits, dict) else None
-    )
+    stored = limits if isinstance(limits, dict) else {}
+    persisted_failure = parse_utc_datetime(stored.get(_EV_SAFETY_STOP_FAILED_AT_KEY))
     latest_failure = persisted_failure or _latest_ev_safety_stop_failure_at(audit)
     if latest_failure is None:
         return False
-    normalized_now = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
-    normalized_failure = (
-        latest_failure.replace(tzinfo=UTC) if latest_failure.tzinfo is None else latest_failure.astimezone(UTC)
-    )
-    confirmed_at = (
-        _parse_datetime_or_none(limits.get(_EV_SAFE_STOP_CONFIRMED_AT_KEY)) if isinstance(limits, dict) else None
-    )
+    normalized_now = as_utc(now)
+    confirmed_at = parse_datetime(stored.get(_EV_SAFE_STOP_CONFIRMED_AT_KEY))
     if confirmed_at is not None:
         normalized_confirmed = confirmed_at.replace(tzinfo=UTC) if confirmed_at.tzinfo is None else confirmed_at
-        if normalized_failure <= normalized_confirmed <= normalized_now:
+        if latest_failure <= normalized_confirmed <= normalized_now:
             return False
-    return normalized_now < normalized_failure + ACTION_BACKOFF_DURATION
+    return normalized_now < latest_failure + ACTION_BACKOFF_DURATION
 
 
 def _ev_safety_stop_block_active(limits: Any, now: datetime) -> bool:
     """Return whether the dedicated persisted EV safety-stop retry block is active."""
     if not isinstance(limits, dict):
         return False
-    blocked_until = _parse_datetime_or_none(limits.get(_EV_SAFETY_STOP_BLOCKED_UNTIL_KEY))
-    if blocked_until is None:
-        return False
-    normalized_now = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
-    normalized_until = (
-        blocked_until.replace(tzinfo=UTC) if blocked_until.tzinfo is None else blocked_until.astimezone(UTC)
-    )
-    return normalized_now < normalized_until
+    blocked_until = parse_utc_datetime(limits.get(_EV_SAFETY_STOP_BLOCKED_UNTIL_KEY))
+    return blocked_until is not None and as_utc(now) < blocked_until
 
 
 def _latest_ev_safety_stop_failure_at(audit: Any) -> datetime | None:
     """Return the latest persisted failed automatic EV safety-stop time."""
+    return max(_ev_safety_stop_failure_times(audit), default=None)
+
+
+def _ev_safety_stop_failure_times(audit: Any) -> Iterator[datetime]:
+    """Yield UTC timestamps for failed automatic EV safety stops in audit order."""
     if not isinstance(audit, list):
-        return None
-    latest: datetime | None = None
+        return
     for item in audit:
         if not isinstance(item, dict):
             continue
@@ -6247,13 +6207,8 @@ def _latest_ev_safety_stop_failure_at(audit: Any) -> datetime | None:
             or desired_state.get("ev_safety_stop") is not True
         ):
             continue
-        attempted_at = _parse_datetime_or_none(item.get("attempted_at"))
-        if attempted_at is None:
-            continue
-        normalized = attempted_at.replace(tzinfo=UTC) if attempted_at.tzinfo is None else attempted_at.astimezone(UTC)
-        if latest is None or normalized > latest:
-            latest = normalized
-    return latest
+        if (attempted_at := parse_utc_datetime(item.get("attempted_at"))) is not None:
+            yield attempted_at
 
 
 def _device_control_disabled_reason(asset: ActionAsset, options: dict[str, Any]) -> str | None:

@@ -80,7 +80,7 @@ The calendar distinguishes upcoming plan windows from retained confirmed activit
 
 ## Get started
 
-Requires **Home Assistant 2026.11.0 or newer** (Python **3.14+**).
+Requires **Home Assistant 2026.12.0 or newer** (Python **3.14+**).
 
 1. [Open Energy Planner in Marketplace](https://my.home-assistant.io/redirect/marketplace_repository/?owner=barneyonline&repository=ha-energy-planner&category=integration). If it is missing from the catalog, go to **Settings → Marketplace → Add from link**, connect GitHub when prompted, and enter `barneyonline/ha-energy-planner`.
 2. Select **Install**. Complete the setup that opens, or add **Energy Planner** under **Settings → Devices & services → Add integration**. Restart Home Assistant first if prompted.

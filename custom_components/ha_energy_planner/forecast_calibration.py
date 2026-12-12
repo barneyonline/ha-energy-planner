@@ -6,11 +6,15 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from math import isfinite
 from operator import itemgetter
 from statistics import median
 from typing import Any
+
+from .planner_values import as_utc as _as_utc
+from .planner_values import finite_float as _finite_float_or_none
+from .planner_values import float_or_none, parse_utc_datetime
 
 FORECAST_CALIBRATION_VERSION = 4
 FORECAST_CALIBRATION_FIELDS = ("pv_forecast_kw",)
@@ -71,7 +75,7 @@ class ForecastCalibrationIndex:
             if record is None:
                 rows = [
                     (valid_at, offset, slot) for offset, slot in enumerate(slots)
-                    if isinstance(slot, Mapping) and (valid_at := _parse_datetime_or_none(slot.get("valid_at")))
+                    if isinstance(slot, Mapping) and (valid_at := parse_utc_datetime(slot.get("valid_at")))
                 ]
                 rows.sort(key=itemgetter(0))
                 record = _IndexedTrainingRows(slots, rows)
@@ -126,16 +130,15 @@ def apply_forecast_calibration(
             factor_key = "lower_factor"
         elif uncertainty_mode == "upper":
             factor_key = "upper_factor"
-        try:
-            factor_value = float(bucket.get(factor_key, bucket.get("factor", 1.0)))
-        except (TypeError, ValueError):
+        factor_value = float_or_none(bucket.get(factor_key, bucket.get("factor", 1.0)))
+        if factor_value is None:
             adjusted.append(number)
             continue
         factor = (
             _bounded_uncertainty_factor(factor_value)
             if uncertainty_mode in {"lower", "upper"}
             else _bounded_factor(factor_value)
-        ) if isfinite(factor_value) else 1.0
+        )
         adjusted.append(round(max(number * factor, 0.0), 4))
     return adjusted
 
@@ -179,7 +182,7 @@ def update_forecast_calibration(
         for valid_at, slot in index.forecasts_near(snapshots, start, end):
             if valid_at > sampled_at:
                 continue
-            issued_at = _parse_datetime_or_none(slot.get(f"{field}_issued_at", slot.get("issued_at")))
+            issued_at = parse_utc_datetime(slot.get(f"{field}_issued_at", slot.get("issued_at")))
             if issued_at is None or issued_at > valid_at:
                 continue
             observation = _nearest_observation(field_observations, valid_at)
@@ -350,8 +353,8 @@ def _rebuild_bucket(samples: list[dict[str, Any]]) -> dict[str, Any]:
     calibrated_errors = [_group_absolute_pct_error(group, factor) for _valid_at, group in holdout]
     raw_error = sum(raw_errors)
     calibrated_error = sum(calibrated_errors)
-    first_at = _parse_datetime_or_none(timestamp_groups[0][0]) if timestamp_groups else None
-    last_at = _parse_datetime_or_none(timestamp_groups[-1][0]) if timestamp_groups else None
+    first_at = parse_utc_datetime(timestamp_groups[0][0]) if timestamp_groups else None
+    last_at = parse_utc_datetime(timestamp_groups[-1][0]) if timestamp_groups else None
     sufficient_span = bool(first_at and last_at and last_at - first_at >= MIN_SAMPLE_SPAN)
     enabled = (
         unique_count >= MIN_CALIBRATION_SAMPLES
@@ -393,7 +396,7 @@ def _stored_samples(value: Any, field: str) -> list[dict[str, Any]]:
     for item in value:
         if not isinstance(item, Mapping):
             continue
-        valid_at = _parse_datetime_or_none(item.get("valid_at"))
+        valid_at = parse_utc_datetime(item.get("valid_at"))
         if valid_at is None or not _sample_valid(item.get("forecast"), item.get("actual")):
             continue
         try:
@@ -424,7 +427,7 @@ def _observations_for_field(value: Any, now: datetime) -> list[tuple[datetime, f
     for candidate in candidates:
         if not isinstance(candidate, Mapping):
             continue
-        observed_at = _parse_datetime_or_none(candidate.get("observed_at"))
+        observed_at = parse_utc_datetime(candidate.get("observed_at"))
         observed = _finite_float_or_none(candidate.get("value"))
         if observed_at is None or observed is None or observed < 0 or observed_at > _as_utc(now):
             continue
@@ -476,34 +479,9 @@ def _percentile(values: list[float], quantile: float) -> float:
     return ordered[lower_index] + (ordered[upper_index] - ordered[lower_index]) * fraction
 
 
-def _finite_float_or_none(value: Any) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if isfinite(number) else None
-
-
 def _non_negative_int(value: Any) -> int:
     """Return a defensive non-negative persisted counter."""
     try:
         return max(int(value), 0)
     except (TypeError, ValueError, OverflowError):
         return 0
-
-
-def _parse_datetime_or_none(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return _as_utc(value)
-    if not isinstance(value, str):
-        return None
-    try:
-        return _as_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
-    except ValueError:
-        return None
-
-
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)

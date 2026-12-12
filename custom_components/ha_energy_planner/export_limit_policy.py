@@ -19,7 +19,6 @@ from .forecasts import (
     _flatten_item,
     _forecast_item_unit,
     _forecast_items_from_canonical,
-    _parse_datetime_or_none,
     _tariff_row_durations,
     _utc_forecast_time,
     _with_canonical_keys,
@@ -29,6 +28,7 @@ from .forecasts import (
     tariff_source_attributes,
 )
 from .models import ActionAsset, ActionKind, DecisionContext, DecisionSlot, PlanAction
+from .planner_values import parse_datetime
 from .safety import is_restored_state
 
 EXPORT_ASSET = "enphase_export_limit"
@@ -108,7 +108,7 @@ def confirmed_feedback(state: Any, now: datetime) -> tuple[dict[str, Any], str |
 
 def aware_time(value: Any) -> datetime | None:
     """Reject ambiguous local timestamps, retaining absolute UTC instants."""
-    result = value if isinstance(value, datetime) else _parse_datetime_or_none(value)
+    result = parse_datetime(value)
     try:
         return _utc_forecast_time(result) if result is not None and result.tzinfo is not None else None
     except Exception:  # noqa: BLE001 - provider timezone hooks can fail during UTC conversion.

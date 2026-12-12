@@ -73,7 +73,6 @@ def test_numeric_input_helpers_preserve_missing_data():
     manager._record_forecast_confidence(0.4)
     assert manager._forecast_confidence_scores == [0.4]
     assert manager.forecast_confidence_details == []
-    assert inputs._leading_present_slots([1.0, 2.0]) == 2
     assert inputs._percent_float_or_none(45) == 45
     state = SimpleNamespace(state="1", last_updated=NOW, attributes={})
     assert inputs._forecast_source_status(state, now=NOW, freshness_minutes=5, value_keys=("value",)) == "usable"

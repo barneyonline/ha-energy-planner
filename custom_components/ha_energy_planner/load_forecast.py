@@ -10,6 +10,9 @@ from statistics import median
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .planner_values import as_utc as _as_utc
+from .planner_values import parse_utc_datetime
+
 MODEL_VERSION = 3
 FORECAST_CONTRACT_VERSION = 4
 HISTORY_LOOKBACK = timedelta(days=28)
@@ -310,7 +313,7 @@ def load_forecast_from_model(
 
 def load_forecast_model_status(model: dict[str, Any], *, now: datetime) -> tuple[str, float]:
     """Return categorical model health and age in hours."""
-    trained_at = _parse_datetime(model.get("trained_at"))
+    trained_at = parse_utc_datetime(model.get("trained_at"))
     if trained_at is None:
         return "failed", 0.0
     now_utc = _as_utc(now)
@@ -320,7 +323,7 @@ def load_forecast_model_status(model: dict[str, Any], *, now: datetime) -> tuple
     age_hours = age.total_seconds() / 3600
     stored_status = str(model.get("status", "failed"))
     if stored_status != "ready" or model.get("quality_ready") is not True:
-        unusable_since = _parse_datetime(model.get("unusable_since"))
+        unusable_since = parse_utc_datetime(model.get("unusable_since"))
         if stored_status == "learning" and unusable_since is not None and now_utc - unusable_since > STALE_MODEL_AGE:
             return "failed", age_hours
         return stored_status if stored_status in {"learning", "failed"} else "failed", age_hours
@@ -359,11 +362,11 @@ def training_due(
         return True
     attempted_source = model.get("last_attempt_source_entity_id")
     attempted_timezone = model.get("last_attempt_timezone", model.get("timezone"))
-    last_attempt = _parse_datetime(model.get("last_attempt_at"))
+    last_attempt = parse_utc_datetime(model.get("last_attempt_at"))
     attempt_matches = attempted_source == source_entity_id and (timezone is None or attempted_timezone == timezone)
     if attempt_matches and last_attempt is not None:
         return last_attempt > now_utc + timedelta(minutes=5) or now_utc >= last_attempt + TRAIN_INTERVAL
-    trained_at = _parse_datetime(model.get("trained_at"))
+    trained_at = parse_utc_datetime(model.get("trained_at"))
     return trained_at is None or trained_at > now_utc + timedelta(minutes=5) or now_utc >= trained_at + TRAIN_INTERVAL
 
 
@@ -935,22 +938,6 @@ def _timezone(value: str) -> ZoneInfo:
         return ZoneInfo(value)
     except ZoneInfoNotFoundError:
         return ZoneInfo("UTC")
-
-
-def _parse_datetime(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return _as_utc(value)
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return _as_utc(parsed)
-
-
-def _as_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def _percentile(values: list[float], quantile: float) -> float:

@@ -50,10 +50,8 @@ from custom_components.ha_energy_planner.inputs import (
     _attribute_value,
     _combined_confidence,
     _daylight_windows,
-    _finite_float_or_none,
     _forecast_source_issued_at,
     _forecast_training_indices,
-    _leading_present_slots,
     _percent_float_or_none,
     _ready_by_time_or_none,
     _series_value,
@@ -66,18 +64,6 @@ from custom_components.ha_energy_planner.planner import DryRunPlanner
 # Existing normalization scenarios use this local name for the load slot; the
 # public entity contract is now the measured whole-home sensor.
 CONF_BASELINE_LOAD_FORECAST = CONF_HOUSEHOLD_LOAD
-
-
-def test_climate_zone_configuration_normalizes_strings_lists_and_invalid_values() -> None:
-    assert inputs_module._split_entity_values("switch.one, input_boolean.two") == [
-        "switch.one",
-        "input_boolean.two",
-    ]
-    assert inputs_module._split_entity_values(["switch.one", "", "input_boolean.two"]) == [
-        "switch.one",
-        "input_boolean.two",
-    ]
-    assert inputs_module._split_entity_values(None) == []
 
 
 def test_daylight_windows_use_local_solar_events_and_horizon(monkeypatch: Any) -> None:
@@ -343,7 +329,6 @@ def test_builtin_load_mapping_and_recorder_failures_are_explicit(monkeypatch: An
     assert fresh_failed._built_in_load_series(now, 1, 15)[1] == "household_load_entity_forecast_unusable"
     assert prolonged_failed._built_in_load_series(now, 1, 15)[1] == "household_load_entity_forecast_failed"
     assert history_limited._built_in_load_series(now, 1, 15)[1] == "household_load_entity_history_limit_exceeded"
-    assert _leading_present_slots([1.0, None, 2.0]) == 1
 
     unclean_recent = _RawInputManager(
         FakeHass(
@@ -2072,8 +2057,6 @@ def test_input_manager_state_cache_and_small_helpers() -> None:
     assert first is second
     assert _series_value([], 0) is None
     assert _series_value([1.0], 3) == 1.0
-    assert _finite_float_or_none("bad") is None
-    assert _finite_float_or_none("nan") is None
     assert _attribute_value({}, "missing") is None
     assert _attribute_value({"camelCase": 2}, "camel_case") == 2
     assert _state_confidence(FakeState("0", {"confidence": "bad"}), default=0.5) == 0.5

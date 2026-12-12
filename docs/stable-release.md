@@ -1,12 +1,12 @@
 # Setup, upgrades and stable contracts
 
-Home Assistant 2026.11.0 is the minimum and pinned validation baseline for the
+Home Assistant 2026.12.0 is the minimum and pinned validation baseline for the
 next Energy Planner release. CI also exercises floating stable. `hacs.json`
 declares the Marketplace minimum and `tool.energy-planner.support` in pyproject
 owns tested versions.
 Weekly runtime checks detect upstream changes even without a repository push.
 
-Update Home Assistant to 2026.11.0 or newer before updating Energy Planner.
+Update Home Assistant to 2026.12.0 or newer before updating Energy Planner.
 Home Assistant migrates existing HACS installations and their update entities
 to Marketplace. For a new installation, find Energy Planner in **Settings →
 Marketplace**. If it is missing from the catalog, connect GitHub and use

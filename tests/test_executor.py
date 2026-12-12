@@ -124,7 +124,7 @@ def test_only_actionable_load_forecast_failures_request_notifications() -> None:
 
 
 def test_failed_ev_safety_stop_retries_are_bounded_over_a_rolling_day() -> None:
-    now = datetime.now(UTC)
+    now = datetime(2026, 12, 12, tzinfo=UTC)
     failed_stop = {
         "asset": "ev",
         "kind": "ev_stop",
@@ -143,6 +143,11 @@ def test_failed_ev_safety_stop_retries_are_bounded_over_a_rolling_day() -> None:
         is True
     )
     assert _ev_safety_stop_attempt_limit_reached([failed_stop] * 3, now) is True
+    boundary = {**failed_stop, "attempted_at": "2026-12-11T11:00:00+11:00"}
+    audit = [failed_stop, boundary, {**failed_stop, "attempted_at": "invalid"}, failed_stop]
+    assert _ev_safety_stop_attempt_limit_reached(audit, now)
+    assert not _ev_safety_stop_attempt_limit_reached(audit, now + timedelta(seconds=1))
+    assert _ev_safety_stop_backoff_active(audit, now)
     assert (
         _ev_safety_stop_attempt_limit_reached(
             [{**failed_stop, "attempted_at": now - timedelta(days=2)}] * 3,

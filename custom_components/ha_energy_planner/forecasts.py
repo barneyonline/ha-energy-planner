@@ -19,6 +19,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .models import ForecastPoint
+from .planner_values import as_utc as _as_aware_utc
+from .planner_values import parse_datetime as _parse_datetime_or_none
 
 _FORECAST_CONTAINER_KEYS = (
     "forecast",
@@ -1272,23 +1274,6 @@ def _first_forecast_time(item: dict[str, Any]) -> datetime | None:
         if key in item and (valid_at := _parse_datetime_or_none(item[key])) is not None:
             return valid_at
     return None
-
-
-def _parse_datetime_or_none(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value
-    if not isinstance(value, str):
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def _as_aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
 
 
 def _utc_forecast_time(value: datetime) -> datetime | None:

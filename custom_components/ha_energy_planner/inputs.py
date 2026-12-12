@@ -8,7 +8,6 @@ import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, fields
 from datetime import UTC, date, datetime, timedelta
-from math import isfinite
 from types import SimpleNamespace
 from typing import Any, TypeGuard
 from uuid import uuid4
@@ -92,6 +91,8 @@ from .forecasts import (
 )
 from .load_forecast import STALE_MODEL_AGE, load_forecast_from_model, normalize_power_kw
 from .models import DaylightWindow, DecisionContext, DecisionSlot, InputHealth, OccupancyState, Override
+from .planner_values import finite_float as _finite_float_or_none
+from .planner_values import split_entity_values as _split_entity_values
 from .planning_grid import planning_starts
 from .safety import FORCED_AREAS, is_restored_state
 from .weather import WEATHER_TEMPERATURE_KEYS, weather_issued_at
@@ -153,15 +154,6 @@ def _daylight_windows(
                 windows.append(DaylightWindow(start=sunrise, end=sunset))
         current_date += timedelta(days=1)
     return windows
-
-
-def _split_entity_values(value: Any) -> list[str]:
-    """Normalize a single or multi-entity configuration value."""
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    return []
 
 
 _REQUIRED_FORECAST_CONFIGS = {
@@ -1839,16 +1831,6 @@ def _series_value(series: list[float | None], index: int) -> float | None:
     return series[-1]
 
 
-def _leading_present_slots(series: list[float | None]) -> int:
-    """Return continuous present slots from the start of a forecast."""
-    count = 0
-    for value in series:
-        if value is None:
-            break
-        count += 1
-    return count
-
-
 def _stitch_forecast_series(
     forecasts: list[list[float | None]],
     slot_count: int,
@@ -1895,14 +1877,6 @@ def _forecast_training_indices(
         set(range(min(12, slot_count)))
         | {min(max(round(minutes / interval_minutes), 0), slot_count - 1) for minutes in target_minutes if minutes >= 0}
     )
-
-
-def _finite_float_or_none(value: Any) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if isfinite(number) else None
 
 
 def _percent_float_or_none(value: Any) -> float | None:

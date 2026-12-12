@@ -9,14 +9,11 @@ from custom_components.ha_energy_planner.forecast_calibration import (
     FORECAST_CALIBRATION_VERSION,
     MIN_CALIBRATION_SAMPLES,
     ForecastCalibrationIndex,
-    _as_utc,
     _bounded_factor,
     _bounded_uncertainty_factor,
-    _finite_float_or_none,
     _nearest_observation,
     _non_negative_int,
     _observations_for_field,
-    _parse_datetime_or_none,
     _percentile,
     _rebuild_model,
     _stored_samples,
@@ -43,13 +40,13 @@ def test_calibration_indexes_retained_valid_times_and_accepts_replacement_leads(
     assert changed
     assert [row["forecast"] for row in model[field]["samples"]] == [2.0]
 
-    original_parse = module._parse_datetime_or_none
+    original_parse = module.parse_utc_datetime
 
     def parse(value):
         assert value != old, "A retained row outside the observation window was parsed again"
         return original_parse(value)
 
-    monkeypatch.setattr(module, "_parse_datetime_or_none", parse)
+    monkeypatch.setattr(module, "parse_utc_datetime", parse)
     assert update_forecast_calibration(model, [snapshot], observations, now=now, index=index) == (model, False)
     replacement = {
         **snapshot,
@@ -267,7 +264,9 @@ def test_apply_forecast_calibration_requires_enabled_finite_model() -> None:
 
     assert apply_forecast_calibration(values, disabled, "pv_forecast_kw") == values
     assert apply_forecast_calibration(values, enabled, "pv_forecast_kw") == [1.3, None, 2.6]
-    assert apply_forecast_calibration([1.0], invalid, "pv_forecast_kw") == [1.0]
+    assert apply_forecast_calibration([1.23456], invalid, "pv_forecast_kw") == [1.2346]
+    invalid["pv_forecast_kw"]["buckets"]["0"]["factor"] = 10**400
+    assert apply_forecast_calibration([1.23456], invalid, "pv_forecast_kw") == [1.23456]
     assert apply_forecast_calibration([1.0], legacy, "pv_forecast_kw") == [1.0]
     assert apply_forecast_calibration([1.0], bad_buckets, "pv_forecast_kw") == [1.0]
     assert apply_forecast_calibration(
@@ -438,10 +437,6 @@ def test_forecast_calibration_rejects_malformed_evidence() -> None:
     assert changed is True
     assert model == {}
     assert _bounded_factor(float("nan")) == 1.0
-    assert _finite_float_or_none("bad") is None
-    assert _parse_datetime_or_none(datetime(2026, 6, 27, tzinfo=UTC)) == datetime(2026, 6, 27, tzinfo=UTC)
-    assert _parse_datetime_or_none(123) is None
-    assert _parse_datetime_or_none("bad") is None
 
 
 def test_calibration_storage_and_observation_helpers_reject_bad_shapes() -> None:
@@ -471,7 +466,6 @@ def test_calibration_storage_and_observation_helpers_reject_bad_shapes() -> None
         now,
     ) == [(now, 1.5)]
     assert _nearest_observation([], now) is None
-    assert _as_utc(datetime(2026, 6, 27, 12, 0)) == now
 
 
 def test_forecast_calibration_resets_legacy_and_million_scale_counters() -> None:

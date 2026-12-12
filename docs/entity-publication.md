@@ -17,7 +17,8 @@ Measurement base: `50fc72b7fbcd8b37aa91e149df39cc3e18547f3d`, including PR #167
 (refresh timing/lock contention) and PR #169 (development tooling). These entity
 property reads are separate from coordinator refresh timing.
 
-Run in the pinned HA 2026.10.0 / Python 3.14 test environment:
+The measurements below used HA 2026.10.0 and Python 3.14. To repeat the
+benchmark on the current pinned Home Assistant image, run
 
 ```sh
 scripts/docker-pytest-fast.sh -s tests/test_entity_publication.py

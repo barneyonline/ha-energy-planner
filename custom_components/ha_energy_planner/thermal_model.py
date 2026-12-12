@@ -8,6 +8,8 @@ from math import isfinite
 from statistics import median
 from typing import Any
 
+from .planner_values import parse_datetime as _parse_datetime_or_none
+
 THERMAL_MODEL_VERSION = 2
 MIN_THERMAL_SAMPLES = 12
 MIN_HVAC_LOAD_KW = 0.2
@@ -217,17 +219,6 @@ def _migrate_model(
 def _refresh_enabled(model: dict[str, Any]) -> None:
     active = dict(model.get("active_hvac_load_kw", {}))
     model["enabled"] = _int_or_zero(active.get("sample_count")) >= MIN_THERMAL_SAMPLES
-
-
-def _parse_datetime_or_none(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value
-    if not isinstance(value, str):
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 def _aligned_datetimes(left: datetime | None, right: datetime | None) -> tuple[datetime | None, datetime | None]:

@@ -235,6 +235,7 @@ from .models import (
     to_jsonable,
 )
 from .planner import DryRunPlanner
+from .planner_values import split_entity_ids
 from .preflight import (
     _control_area_report,
     _runtime_control_area_report,
@@ -962,7 +963,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if (entity := data.get(key))
         }
         for data in (entry_data, control_data):
-            entities.update(_split_entity_values(data.get(CONF_CLIMATE_ZONES)))
+            entities.update(_climate_zone_ids(data))
         entities.update(control.get("zone_states", {}))
         if not entities:
             yield
@@ -984,7 +985,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 self.executor.hvac_mode_feedback.mode_feedback_at(
                     entity_id, event.data.get("new_state"), previous=event.data.get("old_state"),
                 )
-            if (is_main or entity_id in _split_entity_values(current.get(CONF_CLIMATE_ZONES))
+            if (is_main or entity_id in _climate_zone_ids(current)
                     or entity_id in current_control.get("zone_states", {})):
                 can_supersede = (self.executor.pending_hvac_desired_state is not None
                                  or has_hvac_ownership(current_ownership))
@@ -1645,7 +1646,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     self._schedule_debounced_refresh("export_limit_feedback", debounce_seconds=0, force=True)
                 return
             is_main_climate = entity_id == entry_data.get(CONF_DAIKIN_CLIMATE)
-            is_hvac = is_main_climate or entity_id in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES))
+            is_hvac = is_main_climate or entity_id in _climate_zone_ids(entry_data)
             startup = not getattr(self.hass, "is_running", True)
             if is_hvac:
                 old, new = event.data.get("old_state"), event.data.get("new_state")
@@ -1704,7 +1705,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 hass=self.hass,
             ):
                 return
-            if (is_main_climate or entity_id in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES))) and (
+            if is_hvac and (
                 getattr(event.data.get("old_state"), "state", None)
                 != getattr(event.data.get("new_state"), "state", None)
                 or any(
@@ -6360,7 +6361,7 @@ def _configured_entity_ids(entry_data: dict[str, Any]) -> list[str]:
             entity_ids.update(value for value in mapping.values() if isinstance(value, str) and "." in value)
     for key in (*_DECISION_INPUT_ENTITY_KEYS, "hvac_arrival_entity", "hvac_humidity_entity",
                 "hvac_irradiance_entity", "hvac_irradiance_forecast_entity"):
-        for entity_id in _split_entity_values(entry_data.get(key)):
+        for entity_id in split_entity_ids(entry_data.get(key)):
             entity_ids.add(entity_id)
     return sorted(entity_ids)
 
@@ -6708,14 +6709,6 @@ def _bounded_json(value: Any, *, depth: int = 0) -> Any:
     return value
 
 
-def _split_entity_values(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if "." in item and item.strip()]
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if "." in str(item)]
-    return []
-
-
 def _has_concrete_hvac_attribute_change(old: Any, new: Any, *, fallback: State | None = None) -> bool:
     """Require two known settings rather than disappearing target telemetry."""
     old_attributes, new_attributes = getattr(old, "attributes", None) or {}, new.attributes or {}
@@ -6958,6 +6951,11 @@ def _hvac_control_from_ownership(ownership: dict[str, Any]) -> dict[str, Any]:
     return control
 
 
+def _climate_zone_ids(entry_data: Mapping[str, Any]) -> list[str]:
+    """Return configured zone entities for the current or retained control mapping."""
+    return split_entity_ids(entry_data.get(CONF_CLIMATE_ZONES))
+
+
 def _is_manual_hvac_zone_change(
     hass: HomeAssistant,
     entry_data: dict[str, Any],
@@ -6966,7 +6964,7 @@ def _is_manual_hvac_zone_change(
 ) -> bool:
     """Return whether a configured zone changed unexpectedly during takeover."""
     entity_id = event.data.get("entity_id")
-    if entity_id not in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES)):
+    if entity_id not in _climate_zone_ids(entry_data):
         return False
     ownership = store_data.get("ownership", {})
     if not isinstance(ownership, dict) or not ownership.get("hvac_control"):
@@ -7234,7 +7232,7 @@ def _matches_climate_transaction(
         )
         coupled = (
             command.get("entity_id") == entry_data.get(CONF_DAIKIN_CLIMATE)
-            and entity in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES))
+            and entity in _climate_zone_ids(entry_data)
             and str(entity).startswith("climate.")
         ) or _unambiguous_coupled_zone_entity_ids_match(entry_data, command.get("entity_id"), entity) or (
             activation_valid and entity in activation.get("zone_climates", []) and old.state == "off"
@@ -7402,7 +7400,7 @@ def _is_planner_owned_control_feedback(
         "daikin"
         if entity_id == entry_data.get(CONF_DAIKIN_CLIMATE)
         else "daikin_zone"
-        if entity_id in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES))
+        if entity_id in _climate_zone_ids(entry_data)
         else "enphase"
         if entity_id == entry_data.get(CONF_ENPHASE_PROFILE)
         else None
@@ -7649,7 +7647,7 @@ def _matches_pending_coupled_zone_hvac_feedback(
             or expected.get("actuator_entity_id") != entry_data.get(CONF_DAIKIN_CLIMATE)
             or expected_state != pending.get("hvac_mode")
             or event.data.get("entity_id") not in pending.get("deferred_zone_entities", [])
-            or event.data.get("entity_id") not in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES))
+            or event.data.get("entity_id") not in _climate_zone_ids(entry_data)
             or event_context is None
             or getattr(event_context, "user_id", None) is not None
             or getattr(event_context, "parent_id", None) not in {None, expected_context_id}
@@ -7680,7 +7678,7 @@ def _matches_pending_coupled_zone_hvac_feedback(
         old_state = event.data.get("old_state")
         new_state = event.data.get("new_state")
         if (
-            event.data.get("entity_id") not in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES))
+            event.data.get("entity_id") not in _climate_zone_ids(entry_data)
             or event_context is None
             or getattr(event_context, "user_id", None) is not None
             or getattr(event_context, "parent_id", None) not in {None, expected_context_id}
@@ -7709,7 +7707,7 @@ def _matches_pending_coupled_zone_hvac_feedback(
         and pending.get("turn_on_feedback_expected") is True
         and expected_state == "on"
         and event.data.get("entity_id") in pending.get("deferred_zone_entities", [])
-        and event.data.get("entity_id") in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES))
+        and event.data.get("entity_id") in _climate_zone_ids(entry_data)
     )
     unlinked_feedback = (
         event_context is not None
@@ -7793,7 +7791,7 @@ def _unambiguous_coupled_zone_entity_ids_match(
     climate = str(climate_entity_id or "")
     matches = {
         entity_id
-        for entity_id in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES))
+        for entity_id in _climate_zone_ids(entry_data)
         if _coupled_zone_entity_ids_match(actuator_entity_id, entity_id)
     }
     return matches == {climate}
@@ -7808,7 +7806,7 @@ def _pending_zone_hvac_manual_change_entity_id(
     entity_id = str(event.data.get("entity_id") or "")
     if (
         pending is None
-        or entity_id not in _split_entity_values(entry_data.get(CONF_CLIMATE_ZONES))
+        or entity_id not in _climate_zone_ids(entry_data)
     ):
         return None
     old_state = event.data.get("old_state")
