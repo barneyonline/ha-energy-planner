@@ -703,6 +703,15 @@ and diagnostics report the configuration conflict. An explicit measured declarat
 can qualify an otherwise unknown physical source. No sensor mapping or meter
 purchase is required for legacy preconditioning.
 
+In AI mode the local tariff policy can prepare rooms with estimated power
+while an accepted schedule covers other devices. The usual room, weather,
+occupancy, override, cycle and grid checks apply. Planner reserves the larger
+of the projected load and current estimate through the preparation window.
+It never deducts estimated watts as metered HVAC from live household demand.
+Control returns to normal at the preparation deadline or earlier if the tariff
+no longer qualifies or rooms reach target. No peak suppression follows this
+local window.
+
 Provenance is attached to every new observation and model. Old observations
 without provenance remain unknown. Source or provenance changes invalidate the
 corresponding economic readiness, predictions and training authority while preserving actuator

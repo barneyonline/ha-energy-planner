@@ -12,14 +12,14 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from .ai_schedule import Schedule, ScheduleError, async_request_schedule
+from .ai_schedule import InvalidScheduleReply, Schedule, ScheduleError, async_request_schedule
 from .const import (
     CONF_AI_PLANNING_MIN_INTERVAL,
     CONF_AI_PLANNING_PROVIDER,
     CONF_AI_PLANNING_REFRESH_INTERVAL,
     CONF_AI_TIMEOUT_SECONDS,
 )
-from .models import DecisionContext
+from .models import DecisionContext, InputHealth
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +42,9 @@ class AIPlanningRuntime:
         self.spawn = spawn
         self.refresh = refresh
         self.identity: str | None = None
+        self._projection_identity: str | None = None
+        self._targets: dict[str, str] = {}
+        self._health: InputHealth | None = None
         self.decision: Decision | None = None
         self.published: Decision | None = None
         self.pending = False
@@ -70,6 +73,7 @@ class AIPlanningRuntime:
     def reset(self, status: str) -> None:
         """Retire authority and ignore any outstanding request's result."""
         self.identity = None
+        self._projection_identity = None
         self.decision = None
         self.published = None
         self.status = status
@@ -86,11 +90,17 @@ class AIPlanningRuntime:
             await ready.wait()
         return self.decision is not None and self.valid(self.decision.revision, dt_util.utcnow())
 
-    def reject(self, reason: str) -> None:
+    def reject(self, reason: str, *, retry_after_minutes: int | None = None) -> None:
+        """Discard authority and use the minimum retry interval for a locally rejected proposal."""
         self.decision = None
         self.published = None
         self.status = reason
-        self._failures = min(self._failures + 1, 5)
+        if retry_after_minutes is None:
+            self._failures = min(self._failures + 1, 5)
+            return
+        self._failures = 0
+        self.request_replan()
+        self._next_attempt = self._last_call + retry_after_minutes * 60
 
     def valid(self, revision: Any, now: datetime, *, published_only: bool = False) -> bool:
         decisions = (self.published,) if published_only else (self.published, self.decision)
@@ -111,6 +121,8 @@ class AIPlanningRuntime:
     def consider(
         self, identity: str | None, context: DecisionContext, options: dict[str, Any],
         targets: dict[str, str], end: datetime, now: datetime, *, evidence_until: datetime | None = None,
+        request_allowed: bool = True,
+        projection_identity: str | None = None,
     ) -> Decision | None:
         """Start eligible work and return a still-valid decision for projection."""
         if self.closed:
@@ -126,8 +138,41 @@ class AIPlanningRuntime:
             self.reset("ai_forecast_horizon_expired")
             return None
         if self.identity != identity:
+            previous = self.published
+            reproject = (
+                projection_identity is not None and projection_identity == self._projection_identity
+                and self._targets == targets and self._health == context.input_health == InputHealth.HEALTHY
+                and previous is not None and self.decision is previous and not self.pending
+                and self.provider == options[CONF_AI_PLANNING_PROVIDER]
+            )
             self.reset("ai_waiting")
             self.identity = identity
+            if reproject and previous is not None:
+                # Retire the old revision before projection. Only a new, fully
+                # validated commit can authorize a command, within the old lease.
+                expires = min(previous.expires, end, evidence_until or end)
+                if expires > now:
+                    self.decision = Decision(self._sequence, previous.schedule, expires)
+                    self.request_replan()
+        elif self._targets and (self._targets != targets or self._health != context.input_health):
+            # A newly available export control cannot authorize an export
+            # command on the old plan. Reproject its original actions only.
+            export_returned = (
+                self._health in (InputHealth.DEGRADED, InputHealth.HEALTHY)
+                and context.input_health == InputHealth.HEALTHY
+                and "export_limit" not in self._targets
+                and targets == {**self._targets, "export_limit": "export"}
+                and self.published is not None
+                and self.decision is self.published
+                and not self.pending
+            )
+            if not export_returned:
+                self.reset("ai_waiting")
+                self.identity = identity
+            self.request_replan()
+        self._projection_identity = projection_identity
+        self._targets = dict(targets)
+        self._health = context.input_health
         provider = str(options[CONF_AI_PLANNING_PROVIDER])
         if self.provider != provider:
             self._failures = 0
@@ -142,7 +187,7 @@ class AIPlanningRuntime:
         else:
             delay = minimum if identity != self._requested_identity or self._manual else interval
         self._next_attempt = self._last_call + max(delay, minimum)
-        if not self.pending and monotonic() >= self._next_attempt:
+        if request_allowed and not self.pending and monotonic() >= self._next_attempt:
             self._last_call = monotonic()
             self._manual = False
             self._requested_identity = identity
@@ -181,7 +226,11 @@ class AIPlanningRuntime:
             )
         except ScheduleError as error:
             if revision == self._sequence and not self.closed and not timed_out:
-                self.reject(str(error))
+                self.reject(
+                    str(error),
+                    retry_after_minutes=int(options[CONF_AI_PLANNING_MIN_INTERVAL])
+                    if isinstance(error, InvalidScheduleReply) else None,
+                )
                 changed = True
         except Exception:
             if revision == self._sequence and not self.closed and not timed_out:

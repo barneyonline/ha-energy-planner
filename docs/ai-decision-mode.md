@@ -10,6 +10,24 @@ Energy Planner sends the selected provider the relevant tariff, solar, load, and
 
 With steady inputs, the default request interval is fifteen minutes. A material input change or **Replan** can request an earlier call after the five-minute minimum. Existing custom request intervals can be edited under **Advanced settings**. The integration sends one request at a time and combines changes while a request runs. Turning planning off or losing every usable control area stops new background requests.
 
+When zero export is already confirmed, all available export windows are negative, no controls are owned and export is the sole eligible target, unrelated sensor updates can trigger a fresh local check of the hold. A changed tariff window or setting requires a new schedule.
+
+Planner offers heating and cooling to the AI provider separately when the corresponding climate model is ready and has no blockers. Climate learning can continue while the provider schedules other eligible devices. Every proposed climate window still requires a valid temperature trajectory.
+
+With estimated HVAC power and automatic climate policy, Planner can add local
+tariff preconditioning to a valid AI schedule that leaves climate alone.
+The provider cannot use Powercalc to qualify a measured model. Planner checks the
+combined demand and keeps the accepted schedule alone if preparation would
+violate a constraint. Check the preconditioning diagnostic for `local_tariff`.
+
+Advanced settings lets you change the minimum interval between AI planning requests from the five-minute default. A shorter interval may increase provider usage and cost. It does not affect device command limits.
+
+When a proposal fails local schedule validation, Planner can request a replacement after the configured minimum interval. Provider failures continue to use the retry backoff. Device writes require an accepted schedule and the usual safety checks.
+
+When Export Limit control is enabled, Planner waits for an in-progress gateway reconciliation before starting a new AI request. That lets the request use the settled set of eligible controls.
+The request includes the minimum Export Limit hold time, the gap required between actions and tariff intervals with enough time left. Planner spaces adjacent windows when both holds fit. Each proposed export action has to fit within a single interval and use its setting.
+If all available intervals match the confirmed gateway setting and Planner has no release scheduled, the model receives an empty export interval list so it can leave the gateway alone.
+
 The selected AI Task entity must support structured data generation. Each request is limited to 192 KiB of encoded instructions and the configured AI timeout, which defaults to 20 seconds. A response can contain up to 32 actions and one supported rationale, or explicitly report no action. Actions use timezone-aware start and end times within the available forecast horizon. Windows for the same device cannot overlap. The provider can request EV charging, heating or cooling with a target in Celsius, the configured battery arbitrage profile, and zero or unrestricted export. Local limits can further restrict each setting.
 
 ## When a schedule can operate equipment
@@ -19,6 +37,14 @@ The model selects supported EV, climate, Enphase Profile, and Export Limit actio
 Each window needs enough time for its equipment hold and release. Export Limit also reserves time for gateway confirmation and the configured cooldown. Removing an export cap requires sufficient forecast evidence to verify the unrestricted flow. Whole-site cost is unavailable when an active battery profile's behavior cannot be modeled.
 
 A valid schedule can issue a due action during a routine pending refresh. An input change that supersedes the schedule, a rejected response, a failed provider, or schedule expiry suspends new discretionary actions. A fresh validated AI schedule resumes Automatic when the existing approval and live checks still permit it. After restart, new discretionary actions require a fresh plan and the normal startup gates.
+
+A routine state event schedules a fresh check of the decision inputs. The existing schedule can carry forward when the decision evidence is unchanged. Handling a provider reply uses the normal weather cache freshness rules, including when the reply is rejected.
+
+When an export cooldown ends and all other evidence still matches, Planner can keep the accepted non-export actions while requesting a joint replacement. It checks them again against current conditions. New export windows must allow for the release of any existing export control and the required gap after release.
+
+A change in household load, tariff prices, solar estimates or current outdoor temperature can trigger a new local check of a previously accepted schedule. Planner withdraws the old revision first. Both input snapshots must be healthy, the eligible devices and export policy windows must match, and the actions must pass the current price and equipment checks. A successful check cannot extend the original expiry. Pending provider replies still require matching request evidence.
+
+Small changes to the measured EV reservation use the material-change threshold for schedule identity. Planner projects with the exact load on each refresh and checks actual headroom before dispatch. Changes to the import limit always require fresh decision authority.
 
 Stops, releases, and restoration for equipment under Planner control have a local deadline committed before dispatch. They remain available when the model is unavailable. A new schedule can extend a verified window with the same device settings. A no-action result cancels queued actions and leaves committed closeout work in place. Manual overrides and equipment protections retain priority.
 

@@ -423,6 +423,9 @@ def test_ai_hvac_guard_accounts_for_live_household_load_rise(tmp_path) -> None:
             assert not executor._ai_hvac_grid_available(context, context.created_at)
             hass.states.async_set("sensor.load", "5500", {"unit_of_measurement": "W", "sampled_at_utc": hvac_at})
             assert executor._ai_hvac_grid_available(context, context.created_at)
+            context.climate_inputs["power_source_type"] = "estimated"
+            assert not executor._ai_hvac_grid_available(context, context.created_at)
+            context.climate_inputs.clear()
             hass.states.async_set("sensor.hvac_power", "2000", {"unit_of_measurement": "W", "sampled_at_utc": house_at})
             assert not executor._ai_hvac_grid_available(context, context.created_at)
         finally:

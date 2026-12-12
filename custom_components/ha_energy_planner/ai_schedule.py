@@ -14,6 +14,7 @@ import probatio
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.selector import selector
 
+from .ai_ownership import minimum_window
 from .climate_optimizer import supported_targets
 from .const import (
     CONF_AI_TIMEOUT_SECONDS,
@@ -36,7 +37,9 @@ from .const import (
     CONF_PLANNING_INTERVAL_MINUTES,
     CONF_PRIORITY_WEIGHTS,
 )
-from .models import DecisionContext, OccupancyState
+from .export_limit_cooldown import interval as export_change_interval
+from .export_limit_policy import block_time
+from .models import ActionAsset, DecisionContext, OccupancyState
 from .planner_ev import _ev_earliest_start, _next_ready_by
 from .zone_temperature import temperatures
 
@@ -58,6 +61,10 @@ _ACTION_KEYS = {"operation", "target", "start", "end", "temperature_c", "setting
 
 class ScheduleError(ValueError):
     """A response or schedule could not be used. The message is a local code."""
+
+
+class InvalidScheduleReply(ScheduleError):
+    """The provider returned a reply that failed local schedule decoding."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,16 +266,56 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
             "supported_targets_c": supported_targets(context),
             "zone_temperatures_c": [_number(room.get("temperature")) for room in temperatures(context).values()],
         }
+    export_rules = ""
     if "export_limit" in targets:
-        data["export_intervals"] = [
-            [block["start"], block["end"], "zero" if block["watts"] == 0 else "disabled"]
-            for block in context.export_limit.get("blocks", ())
-        ]
+        hold = minimum_window(ActionAsset.ENPHASE_EXPORT_LIMIT, options)
+        gap = timedelta(seconds=export_change_interval(options))
+        owned_until = data["owned_until"].get("export")
+        earliest = context.created_at
+        if owned_until:
+            earliest = max(earliest, block_time(owned_until) + gap)
+        feedback = context.export_limit.get("feedback", {})
+        confirmed = None
+        if context.export_limit.get("feedback_ready") and "watts" in feedback:
+            if feedback["watts"] is None:
+                confirmed = "disabled"
+            elif feedback["watts"] == 0:
+                confirmed = "zero"
+        data["export_confirmed_setting"] = confirmed
+        previous_end = None
+        export_intervals = []
+        for block in context.export_limit.get("blocks", ()):
+            available_from = max(block_time(block["start"]), earliest)
+            end = block_time(block["end"])
+            # Offer adjacent blocks as a usable pair when both holds fit.
+            # Otherwise keep the second block available as an alternative.
+            if previous_end is not None and end - previous_end >= gap + hold:
+                available_from = max(available_from, previous_end + gap)
+            if end - available_from >= hold:
+                setting = "zero" if block["watts"] == 0 else "disabled"
+                export_intervals.append([available_from.isoformat(), end.isoformat(), setting])
+                previous_end = end
+        if not owned_until and all(row[2] == confirmed for row in export_intervals):
+            export_intervals = []
+        data["export_intervals"] = export_intervals
+        data["export_min_hold_seconds"] = hold.total_seconds()
+        data["export_min_gap_seconds"] = gap.total_seconds()
+        export_rules = (
+            "For each export action copy the exact start, end and setting from one listed export interval. "
+            "Never shorten or merge intervals. Each must last at least export_min_hold_seconds. "
+            "Leave at least export_min_gap_seconds between "
+            "the end of one export action and the start of the next. Choose only one if both cannot fit. "
+            "Omit export actions if export_intervals is empty or no change is needed. "
+        )
     message = (
         "Create one joint energy plan in version 1. Use only listed operation and target pairs. "
         "Use the supplied absolute times with UTC offsets. The end is when control is released. "
+        "Allow the minimum dwell both during each action and between actions on the same target. "
+        "A target listed in owned_until is already controlled. Leave it alone until its release time "
+        "plus its minimum dwell. Do not repeat its existing action. "
         "Include temperature_c only for heat or cool. Include setting only for battery_profile "
-        "(arbitrage) or export_limit (zero or disabled, matching a supplied export interval). "
+        "(arbitrage) or export_limit (zero or disabled). "
+        f"{export_rules}"
         "Use no_action and an empty actions array if a supported safe schedule cannot be proposed. "
         "Respect site limits and do not assume missing evidence. Return only structured data.\n"
         + json.dumps(data, allow_nan=False, separators=(",", ":"))
@@ -317,6 +364,9 @@ async def async_request_schedule(
         raise ScheduleError("ai_provider_failed") from err
     if timeout.expired() or loop.time() >= deadline:
         raise ScheduleError("ai_timeout")
-    return decode_schedule(
-        result.as_dict(), targets=targets, start=context.created_at.replace(microsecond=0), end=end,
-    )
+    try:
+        return decode_schedule(
+            result.as_dict(), targets=targets, start=context.created_at.replace(microsecond=0), end=end,
+        )
+    except ScheduleError as error:
+        raise InvalidScheduleReply(str(error)) from error

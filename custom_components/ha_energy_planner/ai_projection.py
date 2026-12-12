@@ -34,6 +34,7 @@ from .const import (
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
     CONF_PLANNER_ENABLED,
     CONF_PLANNING_INTERVAL_MINUTES,
+    HVAC_CAPABILITY_ISSUES,
 )
 from .constraints import ConstraintValidator
 from .ev import effective_ev_soc_per_kwh
@@ -58,6 +59,7 @@ from .planner_confidence import asset_meets_confidence_threshold
 from .planner_ev import _ev_earliest_start, _next_ready_by
 from .planner_hvac import HVAC_PRECONDITION_PROJECTED_LOAD_KW
 from .planning_grid import slot_end
+from .preconditioning import planning_status
 from .thermal_model import thermal_hvac_load_kw
 from .zone_temperature import feedback_missing
 
@@ -293,6 +295,7 @@ def _retained_climate_windows(
             setting = (mode, target)
     minutes = int(planner.options[CONF_PLANNING_INTERVAL_MINUTES])
     load = thermal_hvac_load_kw(planner.hvac_policy.thermal_model, HVAC_PRECONDITION_PROJECTED_LOAD_KW)
+    load = max(load, finite(record.get("estimated_hvac_kw")) or 0)
     fixed = {}
     for index, slot in enumerate(context.slots):
         if slot.valid_at < end and slot_end(slot, minutes) > context.created_at:
@@ -456,6 +459,80 @@ def project(
     active_ends: dict[str, datetime] | None = None, new_response: bool = False,
     active_windows: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[EnergyPlan, DecisionContext]:
+    """Admit the provider plan before considering a local tariff window."""
+    def evaluate(local: PlanAction | None) -> tuple[EnergyPlan, DecisionContext]:
+        return _project(planner, original, schedule, status=status, revision=revision, ownership=ownership,
+                        active_ends=active_ends, new_response=new_response, active_windows=active_windows,
+                        local=local)
+
+    plan, context = evaluate(None)
+    if (schedule is None or "climate" in (active_ends or {})
+            or any(intent.target == "climate" for intent in schedule.actions)
+            or original.climate_inputs.get("power_source_type") != "estimated"
+            or original.input_health != InputHealth.HEALTHY
+            or original.hvac_control.keys() - {"released_until"}
+            or HVAC_CAPABILITY_ISSUES.intersection(original.input_issues)
+            or planner.options.get(CONF_HVAC_POLICY) != "automatic"
+            or not ev_load_evidence_usable(original)):
+        return plan, context
+
+    options = dict(planner.options)
+    targets = permitted_targets(original, options)
+    if "climate" not in targets.values():
+        return plan, context
+
+    # Use the unsplit tariff grid. Only preparation is authorised here.
+    # Normal thermostat control resumes at its end instead of adopting a
+    # separate peak suppression action or claiming measured energy savings.
+    candidate = deepcopy(original)
+    interval = timedelta(minutes=int(options[CONF_PLANNING_INTERVAL_MINUTES]))
+    windows = planner.hvac_policy._hvac_lifecycle_actions(
+        candidate, candidate.created_at, candidate.created_at + interval,
+    )
+    if not windows:
+        context.climate_legacy_decision = candidate.climate_legacy_decision
+        climate = plan.device_plans["climate"]
+        climate["preconditioning"] = planning_status(
+            context, plan.actions, plan.mode, climate["preconditioning"]["summary"], options,
+        )
+        return plan, context
+    action = windows[0]
+    desired = action.desired_state
+    if desired.get("phase") != "preconditioning" or targets.get(desired.get("hvac_mode", "")) != "climate":
+        return plan, context
+    start = action.execute_not_before
+    end = desired["precondition_end"]
+    desired[AI_WINDOW] = start.isoformat()
+    desired[AI_END] = end.isoformat()
+    desired["estimated_preconditioning"] = True
+    desired["projected_hvac_load_kw"] = max(
+        desired["projected_hvac_load_kw"], original.current_hvac_power_kw or 0,
+    )
+    try:
+        if end - max(start, original.created_at) < minimum_window(ActionAsset.DAIKIN, options):
+            raise ScheduleError("ai_action_dwell")
+        combined, projected = evaluate(action)
+    except ScheduleError as error:
+        plan.device_plans["climate"]["preconditioning"].update(
+            status="blocked", reason=str(error), summary="Local preconditioning failed a joint safety check.",
+            next_step="Check the reported constraint before the next planning window.",
+        )
+        return plan, context
+    combined.summary = "Local tariff preconditioning with estimated HVAC power and an accepted AI schedule."
+    combined.device_plans["climate"]["preconditioning"].update(
+        power_source_type="estimated", planning_source="local_tariff",
+        thermal_timing=candidate.climate_legacy_decision.get("thermal_timing", {}),
+        direction=candidate.climate_legacy_decision.get("direction", {}),
+    )
+    return combined, projected
+
+
+def _project(
+    planner: DryRunPlanner, original: DecisionContext, schedule: Schedule | None, *,
+    status: str, revision: int | None, ownership: OwnershipState | None,
+    active_ends: dict[str, datetime] | None, new_response: bool,
+    active_windows: dict[str, dict[str, Any]] | None, local: PlanAction | None,
+) -> tuple[EnergyPlan, DecisionContext]:
     """Make an independent projection and admit only a jointly valid plan."""
     context = deepcopy(original)
     options = dict(planner.options)
@@ -584,6 +661,13 @@ def project(
         actions.extend(_bind_action(context, action, row[0], continuing) for action, row in zip(
             climate_actions, climate_windows, strict=True,
         ))
+        if local is not None:
+            desired = local.desired_state
+            window = Intent(desired["hvac_mode"], "climate", local.execute_not_before,
+                            desired["precondition_end"], desired["target_temperature"], None)
+            for slot, _, _ in _intervals(context, window, minutes):
+                slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, desired["projected_hvac_load_kw"])
+            actions.append(local)
         actions.extend(_bind_action(context, action, row[0], continuing) for action, row in zip(
             _battery_projection(context, planner, battery_windows, owned_end=battery_end, saved_profile=saved_profile,
                                 continuing=set(continuing)),

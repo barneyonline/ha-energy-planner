@@ -1080,4 +1080,20 @@ rules:
 # tests/test_export_limit.py checks AI re-arming when both tariff entities use Home Assistant's
 # EntityStateAttribute unit key, including when an oversized attribute forces the parsed fallback.
 # tests/test_ai_schedule.py and tests/test_export_limit.py cover the schedule admission reasons.
+# tests/test_export_limit.py checks immediate AI reply validation with a fresh weather cache
+# and withholding authority when a due forecast refresh returns changed evidence.
+# It also verifies that rejected replies use fresh cached weather and state events recheck decision evidence.
+# tests/test_export_limit.py verifies EV capacity refreshes use exact measurements while filtering small identity changes.
+# tests/test_ai_schedule.py verifies minimum-interval retries after local rejection and provider backoff.
+# tests/test_coordinator.py and tests/test_ai_schedule.py cover waiting for settled export evidence before an AI request.
+# tests/test_ai_schedule.py verifies AI requests share the local Export Limit hold time and usable tariff windows.
+# Adjacent export windows are decoded and projected with default and custom release gaps.
+# tests/test_ai_schedule.py checks existing release deadlines and revalidation when export becomes available.
+# Confirmed export settings and redundant windows are covered by test_export_request_omits_redundant_confirmed_settings.
+# tests/test_ai_schedule.py covers local price checks and bounded expiry after market updates.
+# Updated meter, solar and outdoor readings are covered by test_measurement_changes_request_but_allows_fresh_projection.
+# tests/test_config_flow.py verifies the AI minimum interval can be changed from its default.
+# tests/test_ai_schedule.py verifies that unvalidated climate modes do not block export planning.
+# tests/test_export_limit.py checks revocation on tariff sign changes in both directions.
 # Full validation remains scripts/docker-validate.sh.
+# Estimated climate preparation and release are covered in tests/test_ai_schedule.py and tests/test_control_runtime.py.

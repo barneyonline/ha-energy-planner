@@ -3985,7 +3985,8 @@ class Executor:
         gross_at = load_sample_timestamp(state)
         if gross_at is None or gross_at > now or stale_load_source_since(state, now, self.options) is not None:
             return None
-        hvac = self._ai_already_metered_power(self.entry_data.get(CONF_DAIKIN_POWER), gross_at, now)
+        hvac = (0.0 if context.climate_inputs.get("power_source_type") == "estimated"
+                else self._ai_already_metered_power(self.entry_data.get(CONF_DAIKIN_POWER), gross_at, now))
         ev = self._ai_already_metered_power(self.entry_data.get("ev_power_entity"), gross_at, now)
         live_base = current - min(hvac, slot.projected_hvac_load_kw) - min(ev, slot.projected_ev_load_kw)
         upper = max(slot.baseline_load_forecast_upper_kw or 0, slot.baseline_load_forecast_kw)

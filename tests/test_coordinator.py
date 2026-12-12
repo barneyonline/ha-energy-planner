@@ -5933,7 +5933,9 @@ def test_update_data_locked_records_dry_run_comparison(
         rejected = asyncio.run(refresh_and_train())
         assert rejected.decision_audit["ai_status"] == reason
         assert rejected.decision_audit["ai_revision"] is None
-        runtime.reject.assert_called_with(reason)
+        runtime.reject.assert_called_with(
+            reason, retry_after_minutes=5 if isinstance(problem, ScheduleError) else None,
+        )
 
     superseded = True
     runtime.reject.reset_mock()
@@ -5953,6 +5955,20 @@ def test_update_data_locked_records_dry_run_comparison(
     assert runtime.consider.call_args.args[3] == {}
     sampled = runtime.consider.call_args.args[1].ev_evidence
     assert {"ai_soc_per_kwh", "ai_load_at_capture_kw", "ai_grid_limit_kw"}.isdisjoint(sampled)
+
+    targets = {"charge_ev": "vehicle"}
+    coordinator.entry.options["enphase_export_limit_control_enabled"] = True
+    coordinator._schedule_export_boundary = Mock()
+    context.export_limit = {"ready": True}
+    coordinator._export_reconcile_pending = True
+    asyncio.run(refresh_and_train())
+    assert runtime.consider.call_args.kwargs["request_allowed"] is False
+    assert runtime.consider.call_args.args[3] == targets
+
+    coordinator._export_reconcile_pending = False
+    context.export_limit = {"ready": True}
+    asyncio.run(refresh_and_train())
+    assert runtime.consider.call_args.kwargs["request_allowed"] is True
 
     coordinator.entry.options["decision_source"] = "deterministic"
     asyncio.run(refresh_and_train())
@@ -14859,17 +14875,20 @@ def test_ai_refresh_callbacks_invalidate_only_when_evidence_changes(monkeypatch:
     runtime.status = "ai_response_ready"
     owner._ai_result_ready()
     assert owner._refresh_generation == generation
-    assert owner._force_next_refresh
+    assert not getattr(owner, "_force_next_refresh", False)
     assert observed[-1][0] == 0
     runtime.status = "ai_provider_failed"
     owner._ai_result_ready()
-    assert owner._refresh_generation == generation + 1
+    assert owner._refresh_generation == generation
+    assert not getattr(owner, "_force_next_refresh", False)
 
     owner._startup_auto_recovery_validation_active = True
     owner._ai_result_ready()
-    assert owner._refresh_generation == generation + 1
+    assert owner._refresh_generation == generation
     owner._startup_auto_recovery_validation_active = False
     owner._schedule_debounced_refresh("state_change")
+    assert runtime.status == "ai_provider_failed"
+    owner._schedule_debounced_refresh("export_limit_feedback")
     assert runtime.status == "ai_inputs_changed"
     asyncio.run(owner.async_request_replan())
     assert owner._refresh_generation == generation + 2

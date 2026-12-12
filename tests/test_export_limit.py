@@ -37,7 +37,9 @@ from custom_components.ha_energy_planner.const import (
     CONF_ENPHASE_PROFILE,
     CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
     CONF_PLANNER_ENABLED,
+    CONF_PLANNING_INTERVAL_MINUTES,
     CONF_PRICE_FRESHNESS_MINUTES,
+    CONF_WEATHER,
     DEFAULT_OPTIONS,
 )
 from custom_components.ha_energy_planner.coordinator import _PlanExecution
@@ -2344,6 +2346,171 @@ def _track_initial_plan_commit(owner, monkeypatch):
 
     monkeypatch.setattr(owner, "async_refresh", record_refresh)
     return committed
+
+
+@pytest.mark.parametrize(("reply_delay", "reply_version"), [
+    pytest.param(3, 1, id="fresh-weather"),
+    pytest.param(61, 1, id="weather-refresh-due"),
+    pytest.param(3, 2, id="rejected-reply-fresh-weather"),
+])
+def test_ai_reply_respects_weather_cache_freshness(setup, monkeypatch, reply_delay, reply_version):
+    from homeassistant.components import ai_task
+
+    from custom_components.ha_energy_planner import ai_runtime, coordinator
+    from custom_components.ha_energy_planner.sensor import _mode_state, _next_actions_attrs
+
+    async def run():
+        owner = await _ai_export_startup_owner(setup, None)
+        entity_id = "weather.home"
+        owner.entry.data[CONF_WEATHER] = entity_id
+        owner.entry.options[CONF_PLANNING_INTERVAL_MINUTES] = 1
+        setup.states[entity_id] = State(entity_id, "sunny")
+
+        def forecast(temperature):
+            return {entity_id: {"forecast": [{"datetime": NOW.isoformat(), "temperature": temperature}]}}
+
+        weather = AsyncMock(return_value=forecast(19))
+        monkeypatch.setattr(setup.hass.services, "async_call", weather)
+        reply = ai_task.GenDataTaskResult("fake-session", {
+            "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
+        })
+        provider = AsyncMock(return_value=reply)
+        monkeypatch.setattr(ai_task, "async_generate_data", provider)
+        monkeypatch.setattr(ai_runtime, "monotonic", lambda: setup.clock["now"].timestamp())
+        advance_clock(setup)
+        assert await owner._async_run_startup_auto_recovery_validation() == (True, "validation_succeeded")
+        assert await owner._async_reactivate_after_startup_recovery(1) == (True, "automatic_control_reactivated")
+        assert _mode_state(owner) == "active"
+
+        provider.return_value = ai_task.GenDataTaskResult("fake-session", {
+            "version": reply_version, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
+        })
+        weather.reset_mock()
+        weather.side_effect = [forecast(20), forecast(21)]
+        response_refreshes = []
+        monkeypatch.setattr(coordinator, "async_call_later", lambda _hass, delay, callback: (
+            response_refreshes.append((delay, callback)) or (lambda: None)
+        ))
+        del owner._schedule_debounced_refresh
+
+        request_at = advance_clock(setup)
+        await owner.async_refresh()
+        assert await owner.ai_planning.async_wait_for_response() is (reply_version == 1)
+        assert provider.await_count == 2
+        assert len(response_refreshes) == 1
+        delay, refresh = response_refreshes.pop()
+        assert delay == 0
+        advance_clock(setup, reply_delay)
+        refresh(setup.clock["now"])
+        await asyncio.gather(*owner._listener_tasks)
+
+        actions = _next_actions_attrs(owner)
+        if reply_version != 1:
+            weather.assert_awaited_once()
+            assert owner.weather_forecast_diagnostics["fetch_status"] == "cache_hit"
+            assert actions["ai_schedule_status"] == "ai_invalid_version"
+            assert actions["ai_schedule_authority"] == "unavailable"
+            assert owner.ai_planning.wake_at(setup.clock["now"]) == request_at + timedelta(minutes=5)
+            assert _mode_state(owner) == "review"
+        elif reply_delay == 3:
+            assert actions["ai_schedule_status"] == "ai_accepted"
+            assert _mode_state(owner) == "active"
+            weather.assert_awaited_once()
+            assert owner.weather_forecast_diagnostics["fetch_status"] == "cache_hit"
+        else:
+            assert actions["ai_schedule_authority"] == "unavailable"
+            assert _mode_state(owner) == "review"
+            assert weather.await_count == 2
+            assert owner.weather_forecast_diagnostics["fetch_status"] == "fetched"
+        assert provider.await_count == 2
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tariff_changed", [False, True], ids=["same-evidence", "changed-evidence"])
+@pytest.mark.parametrize("negative", [False, True])
+def test_ai_state_change_rechecks_accepted_schedule_evidence(setup, monkeypatch, tariff_changed, negative):
+    from homeassistant.components import ai_task
+
+    from custom_components.ha_energy_planner import ai_runtime, coordinator
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner = await _ai_export_startup_owner(setup, None)
+        if negative:
+            setup.states["sensor.export_price"] = amber_price_state((-0.1,) * 3)
+        provider = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", {
+            "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
+        }))
+        monkeypatch.setattr(ai_task, "async_generate_data", provider)
+        monkeypatch.setattr(ai_runtime, "monotonic", lambda: setup.clock["now"].timestamp())
+        advance_clock(setup)
+        assert await owner._async_run_startup_auto_recovery_validation() == (True, "validation_succeeded")
+        assert await owner._async_reactivate_after_startup_recovery(1) == (True, "automatic_control_reactivated")
+        assert _mode_state(owner) == "active"
+
+        refreshes = []
+        monkeypatch.setattr(coordinator, "async_call_later", lambda _hass, _delay, callback: (
+            refreshes.append(callback) or (lambda: None)
+        ))
+        del owner._schedule_debounced_refresh
+        owner.async_request_refresh = owner.async_refresh
+        if tariff_changed:
+            setup.states["sensor.export_price"] = amber_price_state((0.1 if negative else -0.1,) * 3)
+
+        now = advance_clock(setup, 3)
+        generation = owner._refresh_generation
+        owner._schedule_debounced_refresh("state_change")
+        assert owner._refresh_generation > generation
+        assert len(refreshes) == 1
+        refreshes.pop()(now)
+        await asyncio.gather(*owner._listener_tasks)
+
+        assert _mode_state(owner) == ("review" if tariff_changed else "active")
+        assert owner._ai_plan_current(owner.data) is not tariff_changed
+        provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("readings", "expected_modes"), [
+    pytest.param((7.10, 6.75), ("active", "review"), id="cumulative-change"),
+    pytest.param((9.0,), ("review",), id="large-increase"),
+])
+def test_ev_capacity_feedback_replans_without_retiring_ai_for_meter_jitter(
+    setup, monkeypatch, readings, expected_modes,
+):
+    from homeassistant.components import ai_task
+
+    from custom_components.ha_energy_planner import ai_runtime
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner = await _ai_export_startup_owner(setup, None)
+        reserved_kw = 7.12
+        owner.executor.ai_grid_capacity = lambda: (reserved_kw, 0.0, 20.0)
+        provider = AsyncMock(return_value=ai_task.GenDataTaskResult("fake-session", {
+            "version": 1, "outcome": "no_action", "rationale": "no_opportunity", "actions": [],
+        }))
+        monkeypatch.setattr(ai_task, "async_generate_data", provider)
+        monkeypatch.setattr(ai_runtime, "monotonic", lambda: setup.clock["now"].timestamp())
+        advance_clock(setup)
+        assert await owner._async_run_startup_auto_recovery_validation() == (True, "validation_succeeded")
+        assert await owner._async_reactivate_after_startup_recovery(1) == (True, "automatic_control_reactivated")
+        assert _mode_state(owner) == "active"
+
+        for reserved_kw, expected_mode in zip(readings, expected_modes, strict=True):
+            advance_clock(setup, 3)
+            owner._attribute_forced_refresh("ev_capacity_feedback")
+            await owner.async_refresh()
+            assert owner._last_decision_context.ev_evidence["ai_reserved_ev_kw"] == reserved_kw
+            assert _mode_state(owner) == expected_mode
+        provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("tariff_changed_after_fingerprinting", [False, True], ids=["parsed", "mixed"])
