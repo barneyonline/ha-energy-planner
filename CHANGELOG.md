@@ -8,13 +8,35 @@
 
 ### ✨ New features
 
-- AI climate planning now compares deeper and shallower preconditioning before a price rise and reports how close rooms came to their targets on the previous observed run.
-- AI schedules now consider live power, forecast accuracy, learned climate behaviour and recent decisions. The planner explains how to compare import costs and export credits. Optional net grid and battery power sensors can be mapped under Energy.
-
-- Added **Force Active** under Configuration. Recovery shows pending areas, missing inputs and temporary overrides.
+- None
 
 ### 🐛 Bug fixes
 
+- None
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- None
+
+## 1.9.0 - 2026-12-12
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- AI climate planning now compares deeper and shallower preconditioning before a price rise and reports how close rooms came to their targets on the previous observed run.
+- AI schedules now consider live power, forecast accuracy, learned climate behaviour and recent decisions. The planner explains how to compare import costs and export credits. Optional net grid and battery power sensors can be mapped under Energy.
+- Use **Force Active** under **Configuration** to turn on Automatic control and temporarily relax forecast, confidence, history and timing requirements. Manual overrides, equipment limits and required input checks still apply. **Recovery** shows pending areas, missing inputs and temporary overrides.
+
+### 🐛 Bug fixes
+
+- Keep closed Daikin zones off during tariff preconditioning and restore only the settings Energy Planner took over.
 - Keep separate pauses for each control area across failures, restarts and partial resumes. Allow owned climate settings to be restored while new control is pending.
 - Recheck EV charging at tariff and allocation boundaries. Prefer feasible normal-price runs, stop unauthorised premium charging and retain spending when the meter contradicts delivery.
 - Preserve Enphase recovery information after uncertain commands, respect intervening selections and exclude unsent requests from command allowances.
@@ -23,6 +45,7 @@
 
 ### 🔧 Improvements
 
+- Reuse climate history lookups across AI simulations to reduce repeated work when comparing forecasts.
 - Automatic control resumes eligible areas on the first safe plan and accepts a single fresh household load reading.
 - A temporary AI provider outage preserves a matching published schedule until its original expiry.
 
