@@ -860,3 +860,14 @@ the stopped head, and returns a fresh coast intent to the ownership transaction.
 That confirmed observation establishes the next recovery-trend baseline; an older
 queued action cannot replace the latest physical completion intent or hide drift
 between execution and the following refresh.
+
+### Mixed running and closed zones
+
+For estimated-power tariff preparation with a running head, Planner can
+synchronize already-running thermostats in the same mode while leaving
+every zone switch unchanged. This requires consistent counts of open
+switches and active thermostats, observed feedback and reversible targets.
+Closed thermostats are excluded from writes and saved restoration targets.
+A change during acquisition stops the takeover. Explicit zone commands and
+verified airflow policies retain their own checks. Head-off and mode-changing
+starts still require their existing restoration evidence.

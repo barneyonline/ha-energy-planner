@@ -2578,3 +2578,11 @@ time and rechecks eligibility. `executor.py` excludes estimated power from
 meter deductions. Tests in `tests/test_ai_schedule.py` cover negative export
 prices, early release, overrides and grid constraints. The live load guard
 is exercised in `tests/test_control_runtime.py`.
+
+### Mixed-zone tariff preparation
+
+`executor.py` freezes the running subset before saving ownership.
+`hvac_adapter.py` checks zone modes through confirmation and restores only
+acquired targets. See mixed-zone regressions in `tests/test_control_runtime.py`
+and `tests/test_hvac_restoration_baseline.py`. `tests/test_ai_schedule.py`
+verifies the anonymous limits in `ai_schedule.py`.

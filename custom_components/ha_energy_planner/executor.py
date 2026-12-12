@@ -1796,6 +1796,8 @@ class Executor:
                 if self.options.get("hvac_safe_off_start") is True and callable(prepare_off_start):
                     await prepare_off_start(action)
                 ownership_before = deepcopy(dict(self.store.data.get("ownership", {})))
+                if action.desired_state.get("estimated_preconditioning"):
+                    adapter.prepare_running_zones(action.desired_state)
                 automation_snapshot, zone_snapshot = adapter.takeover_snapshot()
                 main_snapshot = adapter.main_takeover_snapshot()
                 if not action.desired_state.get("enable_zones"):

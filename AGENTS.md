@@ -45,3 +45,8 @@
 - PRs should include purpose, risk, validation commands, and links to relevant issues/spec sections.
 - Update `README.md` only when the user explicitly requests README changes. Put other documentation updates in the relevant `docs/` files.
 - Update `docs/requirements-audit.md` and `quality_scale.yaml` when user-facing behavior, validation evidence, or quality-scale claims change.
+
+## Daikin mixed zones
+- The AI scheduler can request only listed whole-system operations. Keep estimated power separate from measured model readiness.
+- For unpaired mixed-zone tariff preparation, preserve existing airflow. Never infer switch pairs, wake closed zones or use an off thermostat's displayed target as a rollback baseline. Save only active same-mode thermostat targets before dispatch.
+- Preserve explicit zone intent, installer airflow rules, manual supersession, dwell and restoration checks. Test both visible and hidden off-zone targets, mid-command changes and rollback. A scheduled action alone does not verify execution.

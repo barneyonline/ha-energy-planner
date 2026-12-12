@@ -23,6 +23,7 @@ from .const import (
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
     CONF_BATTERY_USABLE_CAPACITY_KWH,
+    CONF_CLIMATE_CONTROL_ENABLED,
     CONF_DEFAULT_READY_BY,
     CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
     CONF_EV_CHARGE_RATE_KW,
@@ -255,7 +256,24 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
             "emergency_price": _number(options.get("ev_emergency_price"))
             if options.get("ev_price_policy") == "departure_priority" else None,
         }
-    if {"heat", "cool"} & targets.keys():
+    zone_rules = ""
+    climate_offered = bool({"heat", "cool"} & targets.keys())
+    if climate_offered or (options.get(CONF_CLIMATE_CONTROL_ENABLED) is True
+                           and context.climate_inputs.get("power_source_type") == "estimated"):
+        data["zone_limits"] = {
+            "individual_control": False,
+            "climate_offered": climate_offered,
+            "thermostat_enabled": [
+                row.get("enabled") is True for entity, row in context.climate_inputs.get("zones", {}).items()
+                if entity.startswith("climate.")
+            ],
+        }
+        zone_rules = (
+            "Zone control is local only. Never request zone changes or assume disabled or unknown zones can run. "
+            "Use only listed whole-system climate operations. If climate_offered is false, leave any "
+            "preconditioning to the local controller. "
+        )
+    if climate_offered:
         data["climate"] = {
             "occupied_comfort_applies": context.occupancy_state == OccupancyState.OCCUPIED,
             "preconditioning_allowed_while_away": options.get(CONF_HVAC_PRECONDITION_WHILE_AWAY) is True,
@@ -315,7 +333,7 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
         "plus its minimum dwell. Do not repeat its existing action. "
         "Include temperature_c only for heat or cool. Include setting only for battery_profile "
         "(arbitrage) or export_limit (zero or disabled). "
-        f"{export_rules}"
+        f"{zone_rules}{export_rules}"
         "Use no_action and an empty actions array if a supported safe schedule cannot be proposed. "
         "Respect site limits and do not assume missing evidence. Return only structured data.\n"
         + json.dumps(data, allow_nan=False, separators=(",", ":"))

@@ -2056,3 +2056,20 @@ def test_local_safety_releases_ai_ownership_before_scheduled_end(
         await hass.async_stop(force=True)
 
     asyncio.run(run())
+
+
+def test_mixed_running_zones_ai_receives_only_anonymous_limits() -> None:
+    context, options = _powercalc_afternoon()
+    context.climate_inputs["zones"] = {
+        "switch.private_main": {"enabled": True},
+        "climate.private_main": {"enabled": True, "temperature": 22},
+        "climate.private_bed": {"enabled": False},
+        "climate.private_unknown": {},
+    }
+    message = instructions(context, options, {"export_limit": "export"})
+    data = json.loads(message.split("\n")[-1])
+    assert "private" not in message and "climate" not in data
+    assert "Never request zone changes" in message
+    assert data["zone_limits"] == {
+        "individual_control": False, "climate_offered": False, "thermostat_enabled": [True, False, False],
+    }
