@@ -21,7 +21,7 @@ from .ev import (
     slot_pv_and_baseline_kw,
     solar_surplus_kw,
 )
-from .ev_policy import finite, strategy
+from .ev_policy import ev_dwell, finite, strategy
 from .ev_runtime import timestamp
 from .export_limit_policy import capped_export, ev_cost_export_limit_watts
 from .models import DecisionContext
@@ -447,8 +447,9 @@ def optimise_ev(
         and not any(override.kind == "manual_ev_charging" for override in context.active_overrides)
     )
     last_transition = timestamp(context.ev_evidence.get("last_transition_at"))
+    dwell = ev_dwell(options)
     dwell_until = (
-        last_transition + timedelta(minutes=float(options.get("ev_min_dwell_minutes", 15)))
+        last_transition + dwell
         if selected_strategy == "adaptive" and last_transition is not None else None
     )
     paused_until = dwell_until if observed_charging is False else None
@@ -602,7 +603,6 @@ def optimise_ev(
                 if selected_strategy == "adaptive" and all(
                     i in by_index for i in range(max(powers, default=-1) + 1, index)
                 ):
-                    dwell = timedelta(minutes=float(options.get("ev_min_dwell_minutes", 15)))
                     dwell_violations += int(previous_end - run_start < dwell)
                     dwell_violations += int(item.start - previous_end < dwell)
                 transitions += 1

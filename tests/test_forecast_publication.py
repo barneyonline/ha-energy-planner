@@ -258,7 +258,7 @@ def test_forecast_stays_aligned_during_refresh_persistence_and_listeners(
         assert readings[-1][1]["valid_at"] == now.isoformat()
         assert readings[-1][1]["conservative_forecast_kw"] == 0.4
         assert saved[-1]["active_plan"]["plan_id"] == replacement.plan_id
-        assert saved[-1]["production"]["dry_run_ready_cycles"] == 3
+        assert saved[-1]["production"]["dry_run_ready_cycles"] == 1
         assert len(saved) == 2
         assert len(saved[-1]["forecast_snapshots"]) == 1
         # A subsequent successful refresh with genuinely absent model evidence

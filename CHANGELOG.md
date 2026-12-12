@@ -8,7 +8,7 @@
 
 ### ✨ New features
 
-- None
+- Added **Force Active** under Configuration. Recovery shows pending areas, missing inputs and temporary overrides.
 
 ### 🐛 Bug fixes
 
@@ -16,7 +16,8 @@
 
 ### 🔧 Improvements
 
-- None
+- Automatic control resumes eligible areas on the first safe plan and accepts a single fresh household load reading.
+- A temporary AI provider outage preserves a matching published schedule until its original expiry.
 
 ### 🔄 Other changes
 

@@ -8,14 +8,12 @@ from typing import Any
 from .const import CONF_LOAD_RECOVERY_MAX_AGE_MINUTES
 from .ev_policy import finite
 from .ev_runtime import timestamp
+from .safety import is_restored_state
 
 # Additional reserve on top of the model's calibrated upper bound. This is an
 # uncertainty allowance, never a replacement for electrical protection.
 LOAD_UNCERTAINTY_KW = 1.0
-RECOVERY_STABLE_SECONDS = 60
 RECOVERY_SAMPLE_MAX_AGE_SECONDS = 900
-RECOVERY_PAIR_WINDOW_SECONDS = 1800
-RECOVERY_OBSERVATION_SECONDS = 90
 
 
 def load_sample_timestamp(state: Any) -> datetime | None:
@@ -27,49 +25,50 @@ def load_sample_timestamp(state: Any) -> datetime | None:
                      or getattr(state, "last_changed", None))
 
 
+def load_sample_max_age(options: Mapping[str, Any]) -> timedelta:
+    """Use the configured meter age limit for both readiness and diagnostics."""
+    minutes = options.get(CONF_LOAD_RECOVERY_MAX_AGE_MINUTES, RECOVERY_SAMPLE_MAX_AGE_SECONDS / 60)
+    return timedelta(minutes=float(minutes))
+
+
+def load_sample_deadline(
+    state: Any, now: datetime, options: Mapping[str, Any], *, not_before: datetime | None = None,
+) -> datetime | None:
+    """Bound both planning and AI authority by the same live meter clock."""
+    sample = load_sample_timestamp(state)
+    if is_restored_state(state) or sample is None or sample > now or (not_before is not None and sample < not_before):
+        return None
+    return sample + load_sample_max_age(options)
+
+
 def stale_load_source_since(state: Any, now: datetime, options: Mapping[str, Any]) -> datetime | None:
     """Locate lost sample freshness; the coordinator persists its first occurrence."""
-    sample = load_sample_timestamp(state)
-    if "sampled_at_utc" in (getattr(state, "attributes", {}) or {}) and (sample is None or sample > now):
+    deadline = load_sample_deadline(state, now, options)
+    if deadline is None:
         return now
-    maximum_age = timedelta(minutes=float(options.get(CONF_LOAD_RECOVERY_MAX_AGE_MINUTES, 15)))
-    return sample + maximum_age if sample is not None and now > sample + maximum_age else None
+    return deadline if now > deadline else None
 
 
 def recovering_load_source(
     state: Any, previous: Any, entity_id: str, now: datetime, options: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Separate a fresh source sample from bounded observation and full recovery."""
+    """Accept the first fresh, non-restored sample since the outage."""
     if not isinstance(previous, dict) or previous.get("entity_id") != entity_id:
         return {}
     prior = dict(previous)
-    sample = load_sample_timestamp(state)
-    max_age = float((options or {}).get(
-        CONF_LOAD_RECOVERY_MAX_AGE_MINUTES, RECOVERY_SAMPLE_MAX_AGE_SECONDS / 60,
-    )) * 60
-    prior.update(recovering=True, recovery_stage="waiting_for_sample", recovery_degraded_ready=False)
-    prior["sample_max_age_seconds"] = max_age
-    if sample is None or not 0 <= (now - sample).total_seconds() <= max_age:
-        prior.pop("recovery_observed_since", None)
-        return prior
-    outage_start = timestamp(prior.get("started_at"))
-    if outage_start is not None and sample < outage_start:
-        prior.pop("recovery_observed_since", None)
-        return prior
-    first = timestamp(prior.get("recovery_first_sample"))
-    if first is None or sample < first or (now - first).total_seconds() > RECOVERY_PAIR_WINDOW_SECONDS:
-        prior["recovery_first_sample"] = sample.isoformat()
-        if first is not None and sample < first:
-            prior.pop("recovery_observed_since", None)
-    elif (sample - first).total_seconds() >= RECOVERY_STABLE_SECONDS:
+    options = options or {}
+    started = timestamp(prior.get("started_at"))
+    if started is None:
+        # Legacy missing-meter records lack the original outage clock.
+        started = now
+        prior.update(started_at=now.isoformat(), fallback_eligible=False)
+    deadline = load_sample_deadline(state, now, options, not_before=started)
+    if deadline is not None and now <= deadline:
         return {}
-    observed = timestamp(prior.get("recovery_observed_since"))
-    if observed is None or observed > now:
-        observed = now
-        prior["recovery_observed_since"] = now.isoformat()
-    ready = (now - observed).total_seconds() >= RECOVERY_OBSERVATION_SECONDS
-    prior.update(recovery_stage="bounded_degraded" if ready else "stabilizing",
-                 recovery_degraded_ready=ready)
+    for key in ("recovery_first_sample", "recovery_observed_since", "recovery_degraded_ready"):
+        prior.pop(key, None)
+    prior.update(recovering=True, recovery_stage="waiting_for_sample",
+                 sample_max_age_seconds=load_sample_max_age(options).total_seconds())
     return prior
 
 
@@ -110,9 +109,9 @@ def fallback_charging_decision(
                       and context.current_ev_soc_percent >= context.ev_target_soc_percent)
     new_start = context.ev_charging is not True
     recovery = context.ev_evidence["load_fallback"]
-    stabilizing = recovery.get("recovery_pending") and not recovery.get("recovery_degraded_ready")
+    waiting_for_sample = recovery.get("recovery_pending")
     if (manual_stop or target_reached or (new_start and not (manual_start or scheduled))
-            or (new_start and stabilizing)):
+            or (new_start and waiting_for_sample)):
         return False, 0.0, "ev_load_fallback_waiting"
     power = fallback_power(context, options)
     return power > 0, power, "ev_load_fallback_continue" if power > 0 else "ev_load_fallback_capacity_pause"
@@ -123,7 +122,7 @@ def cap_manual_fallback(action: Any, context: Any, options: Mapping[str, Any]) -
     if not context.ev_evidence.get("load_fallback", {}).get("fallback_applied"):
         return None
     fallback = context.ev_evidence["load_fallback"]
-    if fallback.get("recovery_pending") and not fallback.get("recovery_degraded_ready"):
+    if fallback.get("recovery_pending"):
         return "ev_load_recovery_stabilizing"
     power = fallback_power(context, options)
     if power <= 0:
@@ -156,7 +155,7 @@ def charging_status(context: Any, overrides: list[Any], now: datetime) -> dict[s
     elif fallback.get("recovery_stage") == "bounded_degraded" and fallback.get("fallback_applied"):
         summary = "Limited recovery; conservative charging limits remain active"
     elif fallback.get("recovery_pending"):
-        summary = "Consumption recovering; waiting for stable readings"
+        summary = "Waiting for a fresh consumption reading"
     elif fallback.get("fallback_applied"):
         summary = ("Consumption unavailable; charging with conservative forecast limits"
                    if context.ev_charging is True else "Consumption unavailable; charging paused")

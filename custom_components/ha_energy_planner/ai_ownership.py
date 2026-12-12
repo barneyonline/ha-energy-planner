@@ -21,13 +21,16 @@ from .const import (
     CONF_HVAC_POLICY,
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
     CONF_PLANNING_INTERVAL_MINUTES,
+    DEFAULT_OPTIONS,
 )
+from .ev_policy import ev_dwell
 from .export_limit_cooldown import MIN_CHANGE_SECONDS
 from .export_limit_cooldown import interval as export_change_interval
 from .export_limit_policy import READBACK_MAX_AGE
 from .hvac_direction import mode_allowed
 from .models import ActionAsset, ActionKind, DecisionContext, InputHealth, OccupancyState, PlanAction
 from .planner_hvac import HVACPlanningPolicy
+from .safety import forced
 from .zone_temperature import comfort_breached, feedback_missing
 
 if TYPE_CHECKING:
@@ -97,15 +100,25 @@ def _owned(ownership: dict[str, Any], asset: str) -> bool:
 
 def minimum_window(asset: ActionAsset, options: dict[str, Any]) -> timedelta:
     """Return the minimum remaining operating time at acquisition."""
+    if asset == ActionAsset.EV:
+        return ev_dwell(options)
+    if asset == ActionAsset.ENPHASE and forced(options, asset):
+        return timedelta(0)
+    return configured_window(asset, options)
+
+
+def configured_window(asset: ActionAsset, options: dict[str, Any]) -> timedelta:
+    """Return the operating window without scheduling exceptions."""
     if asset == ActionAsset.ENPHASE_EXPORT_LIMIT:
         return max(
             timedelta(seconds=export_change_interval(options)),
             timedelta(seconds=MIN_CHANGE_SECONDS) + READBACK_MAX_AGE,
         )
     minutes = {
-        ActionAsset.EV: ("ev_min_dwell_minutes", 15),
         ActionAsset.DAIKIN: (CONF_HVAC_MIN_CYCLE_MINUTES, 20),
-        ActionAsset.ENPHASE: (CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES, 15),
+        ActionAsset.ENPHASE: (
+            CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES, DEFAULT_OPTIONS[CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES],
+        ),
     }.get(asset)
     assert minutes is not None
     return timedelta(minutes=float(options.get(*minutes)))

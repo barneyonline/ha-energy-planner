@@ -5,15 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from .const import CONF_HOUSEHOLD_LOAD, CONF_LOAD_RECOVERY_MAX_AGE_MINUTES
-from .ev_resilience import (
-    RECOVERY_PAIR_WINDOW_SECONDS,
-    RECOVERY_SAMPLE_MAX_AGE_SECONDS,
-    RECOVERY_STABLE_SECONDS,
-)
+from .const import CONF_HOUSEHOLD_LOAD
+from .ev_resilience import load_sample_max_age, load_sample_timestamp
 from .ev_runtime import timestamp
 from .load_forecast import normalize_power_kw
-from .safety import parse_production_state
+from .preflight import _control_area_report, build_preflight_report
+from .safety import is_restored_state, parse_production_state, partition_control_areas_by_pause
 from .startup_recovery import (
     STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES,
     STARTUP_AUTO_RECOVERY_REQUIRED_RUNS,
@@ -39,25 +36,18 @@ def recovery_details(coordinator: EnergyPlannerCoordinator, now: datetime) -> di
     states = getattr(coordinator.hass, "states", None)
     state = states.get(entity_id) if states is not None and entity_id else None
     attrs = getattr(state, "attributes", {}) or {}
-    sample_raw = attrs.get("sampled_at_utc")
-    sample = timestamp(sample_raw) if sample_raw is not None else timestamp(
-        getattr(state, "last_reported", None) or getattr(state, "last_updated", None)
-        or getattr(state, "last_changed", None)
-    )
-    first = timestamp(outage.get("recovery_first_sample"))
+    sample = load_sample_timestamp(state)
     started = timestamp(outage.get("started_at"))
     age = (now - sample).total_seconds() if sample else None
-    max_age = float(coordinator.options.get(
-        CONF_LOAD_RECOVERY_MAX_AGE_MINUTES, RECOVERY_SAMPLE_MAX_AGE_SECONDS / 60,
-    )) * 60
+    max_age = load_sample_max_age(coordinator.options).total_seconds()
     pending = bool(outage) or bool(getattr(coordinator, "_load_recovery_pending", False))
     reason, summary = "inactive", "No recovery pending"
     if pending and not outage:
-        # The source pair has already passed; only the healthy-plan handoff remains.
+        # The source reading has already passed; only the healthy-plan handoff remains.
         reason, summary = "waiting_for_plan", "Consumption readings accepted; waiting for a healthy plan"
     elif outage:
         unit = str(attrs.get("unit_of_measurement") or attrs.get("unit") or "")
-        if normalize_power_kw(getattr(state, "state", None), unit) is None:
+        if is_restored_state(state) or normalize_power_kw(getattr(state, "state", None), unit) is None:
             reason, summary = "sample_unavailable", "Waiting for a valid consumption reading"
         elif sample is None:
             reason, summary = "sample_timestamp_missing", "Consumption sample timestamp is missing or invalid"
@@ -67,19 +57,13 @@ def recovery_details(coordinator: EnergyPlannerCoordinator, now: datetime) -> di
             reason, summary = "sample_too_old", "Consumption sample is too old"
         elif started is not None and sample < started:
             reason, summary = "sample_before_outage", "Waiting for a consumption sample taken after the outage"
-        elif outage and (
-            first is None or sample < first
-            or (now - first).total_seconds() > RECOVERY_PAIR_WINDOW_SECONDS
-            or (sample - first).total_seconds() < RECOVERY_STABLE_SECONDS
-        ):
-            reason, summary = "waiting_for_next_sample", "Waiting for a second advancing consumption sample"
         else:
             reason, summary = "waiting_for_plan", "Consumption readings ready; waiting for a healthy plan"
     elif retrying:
         summaries = {
             "waiting": "Waiting for startup recovery",
             "waiting_for_home_assistant": "Waiting for Home Assistant to start",
-            "grace": "Startup grace period",
+            "grace": "Checking startup dependencies",
             "validating": "Checking whether automatic control can resume",
             "restoring": "Restoring devices before automatic control resumes",
             "waiting_for_safe": "Waiting for a safe plan and ready devices",
@@ -90,7 +74,60 @@ def recovery_details(coordinator: EnergyPlannerCoordinator, now: datetime) -> di
     elif requested and status == "failed" and startup.get("last_reason") == "startup_recovery_save_failed":
         reason, summary = "startup_recovery_save_failed", "Could not save startup recovery"
     plan = coordinator.data
+    areas = list(getattr(coordinator, "pending_areas", ()))
+    forced = list(getattr(coordinator, "forced_areas", ()))
+    since = getattr(coordinator, "recovery_since", None)
+    ai = coordinator.options.get("decision_source") == "ai"
+    if areas or forced:
+        report = build_preflight_report(coordinator.hass, coordinator)
+        ai_ready = not report["current_plan"].get("waiting_for_ai")
+        entities = report["entities"]
+        required = report["control_areas"]["required"]
+    else:
+        ai_ready = not ai or (plan is not None and coordinator._ai_plan_current(plan))
+        entities = {}
+        required = _control_area_report(coordinator.entry_data, coordinator.options)["required"]
+    monitored, paused = partition_control_areas_by_pause(stored.get("control_pause"), now, required)
+    issues = list(plan.input_issues) if plan else []
+    stale, invalid = set(), set()
+    for key, entity in coordinator.entry_data.items():
+        if not isinstance(entity, str) or entity not in entities.get("configured", []):
+            continue
+        if f"{key}_stale" in issues:
+            stale.add(entity)
+        if f"{key}_invalid" in issues or f"{key}_non_numeric" in issues:
+            invalid.add(entity)
+        live = coordinator.hass.states.get(entity)
+        if live and is_restored_state(live):
+            invalid.add(entity)
+    if entity_id and reason == "sample_too_old":
+        stale.add(entity_id)
+    if entity_id and reason in {"sample_in_future", "sample_timestamp_missing", "sample_before_outage"}:
+        invalid.add(entity_id)
+    if requested and areas:
+        retrying = True
+        if not ai_ready:
+            reason, summary = "ai_schedule_unavailable", "Waiting for a valid AI schedule"
+        elif not pending and startup.get("status") not in STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES:
+            reason, summary = "waiting_for_dependencies", "Waiting for " + ", ".join(areas)
     return {
+        "paused_areas": paused,
+        "ready_areas": [area for area in monitored if area not in areas] if coordinator.effective_control else [],
+        "pending_areas": areas,
+        "missing_entities": entities.get("missing", []),
+        "unavailable_entities": entities.get("unavailable", []),
+        "stale_entities": sorted(stale),
+        "invalid_entities": sorted(invalid),
+        "ai_schedule": ("ready" if ai_ready else "waiting") if ai else "not_required",
+        "force_active": bool(forced),
+        "forced_areas": forced,
+        "bypassed_protections": {
+            area: ["confidence", "forecast_coverage", "recorder"]
+            + (["minimum_dwell"] if area == "ev" else ["profile_hold"] if area == "enphase" else [])
+            for area in forced
+        },
+        "waiting_since": since,
+        "elapsed_seconds": max(0, int((now - since).total_seconds())) if since else None,
         "summary": summary,
         "reason": reason,
         "evaluated_at": now,
@@ -99,7 +136,7 @@ def recovery_details(coordinator: EnergyPlannerCoordinator, now: datetime) -> di
         "automatic_retry": retrying,
         "retry_interval_seconds": (
             STARTUP_AUTO_RECOVERY_VALIDATION_INTERVAL_SECONDS
-            if retrying and status in {"waiting_for_safe", "validating", "restoring"}
+            if retrying and (areas or status in {"waiting_for_safe", "validating", "restoring"})
             else None
         ),
         "startup_status": status,
@@ -109,20 +146,15 @@ def recovery_details(coordinator: EnergyPlannerCoordinator, now: datetime) -> di
         "startup_started_at": startup.get("started_at"),
         "startup_grace_deadline": startup.get("deadline"),
         "recovered_at": startup.get("completed_at"),
-        "plan_issues": list(plan.input_issues) if plan else [],
+        "plan_issues": issues,
         "load_recovery_pending": pending,
         "load_recovery_stage": outage.get("recovery_stage"),
         "source_entity_id": entity_id,
         "source_state": getattr(state, "state", None),
         "source_unit": attrs.get("unit_of_measurement") or attrs.get("unit"),
-        "sample_timestamp_source": "sampled_at_utc" if sample_raw is not None else "entity_report_time",
+        "sample_timestamp_source": "sampled_at_utc" if "sampled_at_utc" in attrs else "entity_report_time",
         "sampled_at": sample,
         "sample_age_seconds": round(age, 1) if age is not None else None,
         "sample_max_age_seconds": max_age,
-        "first_sample_at": first,
-        "first_sample_age_seconds": round((now - first).total_seconds(), 1) if first else None,
-        "sample_advance_seconds": round((sample - first).total_seconds(), 1) if sample and first else None,
-        "required_sample_advance_seconds": RECOVERY_STABLE_SECONDS,
-        "sample_pair_window_seconds": RECOVERY_PAIR_WINDOW_SECONDS,
         "outage_started_at": started,
     }

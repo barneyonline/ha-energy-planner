@@ -609,7 +609,7 @@ def test_armed_sensor_explains_disarmed_and_armed_active_states() -> None:
     coordinator.active_control = True
     assert description.attrs_fn(coordinator)["reason"] == "armed"
 
-    coordinator.store.data["production"]["dry_run_ready_cycles"] = 2
+    coordinator.store.data["production"]["dry_run_ready_cycles"] = 0
     incomplete = description.attrs_fn(coordinator)
     assert incomplete["armed"] is False
     assert incomplete["reason"] == "production_dry_run_evidence_incomplete"

@@ -224,6 +224,7 @@ def setup(monkeypatch):
             )
 
     hass = SimpleNamespace(
+        bus=SimpleNamespace(async_listen=lambda *_: lambda: None),
         states=SimpleNamespace(get=states.get),
         services=SimpleNamespace(has_service=lambda domain, service: True, async_call=call),
         data={},
@@ -598,6 +599,7 @@ def test_preview_transitions_and_price_only_planning(setup):
 @pytest.mark.parametrize(
     "change,reason",
     [
+        ({"restored": True}, "export_limit_entity_unavailable"),
         ({"last_successful_readback": None}, "export_limit_entity_unavailable"),
         ({"last_successful_readback": "invalid"}, "export_limit_readback_invalid"),
         ({"last_successful_readback": 10**400}, "export_limit_readback_invalid"),
@@ -699,6 +701,40 @@ def select_setup(setup):
     setup.mapping = {**DATA, CONF_ENPHASE_EXPORT_LIMIT_ENTITY: select}
     setup.control = runtime.ExportLimitControl(setup.hass, setup.store, setup.mapping)
     return setup
+
+
+@pytest.mark.parametrize("source", ["select", "sensor", "tariff"])
+def test_export_waits_for_live_control_and_evidence(select_setup, source):
+    from custom_components.ha_energy_planner.export_limit_policy import ExportTariffCache
+    from custom_components.ha_energy_planner.inputs import InputManager
+
+    setup = select_setup
+    setup.hass.async_add_executor_job = asyncio.to_thread
+    tariff = setup.states[DATA[CONF_AMBER_EXPORT_PRICE]]
+    cache = ExportTariffCache()
+    assert cache.blocks(tariff, NOW, OPTIONS)[1] is None
+    entity = {"select": setup.select, "sensor": setup.sensor, "tariff": DATA[CONF_AMBER_EXPORT_PRICE]}[source]
+    state = setup.states[entity]
+    manager = InputManager(setup.hass, setup.mapping, OPTIONS)
+    state.attributes["restored"] = True
+    reason = "export_tariff_unavailable" if source == "tariff" else "export_limit_entity_unavailable"
+    assert runtime.evidence(setup.hass, setup.mapping, OPTIONS, NOW)["reason"] == reason
+    if source == "tariff":
+        assert cache.blocks(tariff, NOW, OPTIONS) == ([], reason)
+    else:
+        observed, _ = runtime.feedback(setup.hass, setup.select, NOW)
+        assert not runtime.pending_feedback_is_current({"sent_at": NOW.timestamp()}, observed, NOW)
+    blocked = asyncio.run(manager.async_build_context())
+    assert blocked.export_limit["reason"] == reason
+    assert not build_actions(blocked)
+
+    live = deepcopy(state)
+    live.attributes.pop("restored")
+    setup.states[entity] = live
+    if source == "tariff":
+        assert not manager.tariff_inputs_current()
+        assert cache.blocks(live, NOW, OPTIONS)[1] is None
+    assert asyncio.run(manager.async_build_context()).export_limit["ready"]
 
 
 @pytest.mark.parametrize("profile", ["select.missing_profile", "sensor.legacy_profile"])
@@ -860,7 +896,7 @@ def test_select_readback_listener_follows_registry_changes(select_setup, monkeyp
     owner._schedule_debounced_refresh = lambda *args, **kwargs: requests.append((args, kwargs))
     owner.async_start_listeners()
     assert registry_callbacks, "Select readback must track registry additions and renames"
-    event_name, registry_changed = registry_callbacks[0]
+    event_name, registry_changed = next(item for item in registry_callbacks if item[0] == "entity_registry_updated")
     assert event_name == "entity_registry_updated"
     # Unrelated changes should neither recreate listeners nor trigger a plan.
     registry_changed(SimpleNamespace(data={"entity_id": "sensor.unrelated", "action": "update"}))
@@ -1131,9 +1167,8 @@ def test_export_only_preflight_discovery_and_dry_run_evidence(setup, request, ma
         coordinator.last_refresh_metadata = {"succeeded": True, "completed_at": NOW}
         report = CapabilityDiscovery(setup.hass, mapping, OPTIONS).inspect()
         assert report.for_asset(EXPORT_ASSET).supported
-        for i in range(3):
-            await coordinator._async_update_production_evidence(plan, ["input_health_unsafe"])
-            assert coordinator.store.data["production"]["dry_run_ready_cycles"] == i + 1
+        await coordinator._async_update_production_evidence(plan, ["input_health_unsafe"])
+        assert coordinator.store.data["production"]["dry_run_ready_cycles"] == 1
         coordinator.store.data["production"]["dry_run_evidence_fingerprint"] = (
             production_evidence_fingerprint(mapping, OPTIONS))
         report = build_preflight_report(setup.hass, coordinator)
@@ -2286,7 +2321,7 @@ def test_ai_startup_recovers_when_export_limit_becomes_eligible(
             generate.assert_not_awaited()
             advance_clock(setup, seconds)
 
-        monkeypatch.setattr(startup_recovery, "_wait_for_load_recovery", wait_for_retry)
+        monkeypatch.setattr(startup_recovery, "_wait_for_recovery_wakeup", wait_for_retry)
         await owner._async_retry_startup_safe_recovery()
 
         assert setup.clock["now"] == cooldown_end
@@ -2675,7 +2710,6 @@ def test_ai_next_actions_reports_planner_is_disabled(setup):
 def test_operator_control_transition_checks_reconciled_export_plan(setup, monkeypatch, scenario):
     from unittest.mock import Mock
 
-    from homeassistant.exceptions import HomeAssistantError
     from test_coordinator import _coordinator_for_runtime_services
 
     from custom_components.ha_energy_planner import coordinator as module
@@ -2793,10 +2827,11 @@ def test_operator_control_transition_checks_reconciled_export_plan(setup, monkey
             release.set()
         try:
             if scenario == "unavailable":
-                with pytest.raises(HomeAssistantError, match="Automatic control is not ready"):
-                    await enable
-            else:
-                await enable
+                owner.async_start_startup_auto_recovery = Mock()
+            await enable
+            if scenario == "unavailable":
+                assert owner.automatic_control_requested
+                owner.async_start_startup_auto_recovery.assert_called_once()
             if stop is not None:
                 await stop
         finally:
@@ -3215,6 +3250,7 @@ def test_feedback_attribute_change_requests_fresh_plan(setup, monkeypatch):
     monkeypatch.setattr(module, "async_call_later", lambda *args: lambda: None)
     owner = _coordinator_for_runtime_services(entry_data=DATA, options=OPTIONS, hass=FakeHass())
     owner._schedule_debounced_refresh = lambda *args, **kwargs: requests.append((args, kwargs))
+    owner.hass.bus = SimpleNamespace(async_listen=lambda *_: lambda: None)
     owner.async_start_listeners()
     callbacks[0](FakeEvent(ENTITY, "pending", "pending"))
     assert requests[-1][0] == ("export_limit_feedback",)
@@ -3397,10 +3433,12 @@ def test_delayed_restoration_confirmation_and_readback_recheck(setup, monkeypatc
     asyncio.run(run())
 
 
-def test_public_feedback_unavailable():
+def test_public_feedback_unavailable(setup):
     from custom_components.ha_energy_planner.export_limit_policy import confirmed_feedback
 
     assert confirmed_feedback(None, NOW) == ({}, "export_limit_entity_unavailable")
+    assert runtime.feedback_entity_id(setup.hass, None) is None
+    assert runtime.feedback(setup.hass, None, NOW) == ({}, "export_limit_entity_unavailable")
 
 
 def test_gap_is_not_extended_into_coverage():
@@ -3600,7 +3638,8 @@ def test_resume_service_accepts_export_area(setup):
 
 @pytest.mark.parametrize(
     "change",
-    ["unarmed", "dry_run", "mapping", "registry", "pending", "external", "expired", "tariff", "nested_tariff"],
+    ["unarmed", "dry_run", "mapping", "registry", "pending", "external", "expired", "tariff", "nested_tariff",
+     "restored_tariff", "restored_readback"],
 )
 def test_dispatch_rechecks_after_persistence(setup, monkeypatch, change):
     from custom_components.ha_energy_planner.executor import Executor
@@ -3637,6 +3676,10 @@ def test_dispatch_rechecks_after_persistence(setup, monkeypatch, change):
                 monkeypatch.setattr(runtime, "datetime", SimpleNamespace(now=lambda tz: NOW.replace(minute=30)))
             elif change == "nested_tariff":
                 setup.states["sensor.export_price"].attributes["forecasts"][0]["per_kwh"] = 0.2
+            elif change == "restored_tariff":
+                setup.states["sensor.export_price"].attributes["restored"] = True
+            elif change == "restored_readback":
+                setup.states[ENTITY].attributes["restored"] = True
             else:
                 setup.states["sensor.export_price"] = price_state((0, 1, 1))
 
@@ -6006,7 +6049,7 @@ def test_operator_disarm_revokes_armed_grace_while_startup_task_drains(setup, re
                     if cleanup_fails:
                         raise RuntimeError("startup cleanup failed")
 
-        owner._async_complete_startup_grace = grace
+        owner._async_validate_armed_startup = grace
         owner._startup_auto_recovery_task = asyncio.create_task(owner._async_run_startup_auto_recovery())
         await asyncio.wait_for(entered.wait(), 1)
         try:
@@ -6047,7 +6090,6 @@ def test_operator_cancellation_cannot_be_overwritten_by_startup_progress(setup, 
     async def run():
         owner = retry_owner.create()
         owner._startup_auto_recovery_authorized = True
-        owner._startup_auto_recovery_deadline = 0
         setup.store.data["production"]["armed"] = stage in {"grace", "unsafe_restore"}
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -6093,7 +6135,7 @@ def test_operator_cancellation_cannot_be_overwritten_by_startup_progress(setup, 
             owner._async_save_production = persist
         elif stage == "reactivation":
             owner._async_reactivate_after_startup_recovery = reactivation
-        monkeypatch.setattr(startup_recovery, "_wait_for_load_recovery", AsyncMock())
+        monkeypatch.setattr(startup_recovery, "_wait_for_recovery_wakeup", AsyncMock())
         owner._startup_auto_recovery_task = asyncio.create_task(owner._async_run_startup_auto_recovery())
         await asyncio.wait_for(entered.wait(), 1)
         disarm = asyncio.create_task(owner.async_operator_disarm_production_control())
@@ -6336,7 +6378,7 @@ def test_second_restart_after_interrupted_option_change_resumes_recovery(setup, 
     asyncio.run(run())
 
 
-def test_overdue_export_retry_waits_for_home_assistant_and_startup_grace(setup, retry_owner, monkeypatch):
+def test_overdue_export_retry_waits_for_home_assistant_and_immediate_validation(setup, retry_owner, monkeypatch):
     from custom_components.ha_energy_planner import startup_recovery
 
     started_callbacks = []
@@ -6347,13 +6389,12 @@ def test_overdue_export_retry_waits_for_home_assistant_and_startup_grace(setup, 
         started_callbacks.append(callback)
         return Mock()
 
-    async def wait_for_grace(owner, delay):
-        assert delay > 0
+    async def validate():
         grace_entered.set()
         await release_grace.wait()
+        return True, "validation_succeeded"
 
     monkeypatch.setattr(startup_recovery, "async_at_started", at_started)
-    monkeypatch.setattr(startup_recovery, "_wait_for_load_recovery", wait_for_grace)
 
     async def run():
         owner = retry_owner.create()
@@ -6367,7 +6408,7 @@ def test_overdue_export_retry_waits_for_home_assistant_and_startup_grace(setup, 
         setup.hass.is_running = True
         await owner._async_retry_export_limit()
         retry_owner.upstream.async_prepare.assert_not_called()
-        owner._async_run_startup_auto_recovery_validation = AsyncMock(return_value=(True, "validation_succeeded"))
+        owner._async_run_startup_auto_recovery_validation = validate
         await started_callbacks[0](setup.hass)
         await asyncio.wait_for(grace_entered.wait(), 1)
         await owner._async_reconcile_export_limit_locked()

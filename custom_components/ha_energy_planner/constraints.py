@@ -38,7 +38,7 @@ from .models import (
     PlannerMode,
 )
 from .ownership import EnphaseProfileGuard, OwnershipState
-from .safety import strict_bool
+from .safety import forced, strict_bool
 from .zone_temperature import temperatures
 
 
@@ -210,7 +210,7 @@ class ConstraintValidator:
             min_hold=timedelta(minutes=int(self.options[CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES])),
             last_changed_at=ownership.enphase_profile_changed_at,
         )
-        if guard.can_change(now):
+        if guard.can_change(now) or forced(self.options, action.asset):
             return violations
         violations.append(
             _action_violation(

@@ -60,6 +60,7 @@ from .const import (
 )
 from .enphase_profiles import profile_name as _profile_name
 from .ev import ev_charger_control_entity, ev_charging_state, ev_vehicle_suspended
+from .ev_resilience import load_sample_deadline, stale_load_source_since
 from .ev_telemetry import measured
 from .export_limit_policy import (
     ExportTariffSource,
@@ -89,6 +90,7 @@ from .forecasts import (
 from .load_forecast import STALE_MODEL_AGE, load_forecast_from_model, normalize_power_kw
 from .models import DaylightWindow, DecisionContext, DecisionSlot, InputHealth, OccupancyState, Override
 from .planning_grid import planning_starts
+from .safety import FORCED_AREAS, is_restored_state
 from .weather import WEATHER_TEMPERATURE_KEYS, weather_issued_at
 
 _CALIBRATION_FIELDS_BY_CONFIG = {
@@ -342,8 +344,8 @@ class InputManager:
                         captured[entity_id] = _TariffInput(capture_tariff_source_attributes(attributes))
                 if self._valid_state(state):
                     captured[entity_id].price_columns.add(keys)
-                if entity_id == export_entity and state.state not in {"unknown", "unavailable"}:
-                    captured[entity_id].export_last_updated = state.last_updated
+                    if entity_id == export_entity:
+                        captured[entity_id].export_last_updated = state.last_updated
         self._tariff_inputs = {entity_id: (state, captured.get(entity_id)) for entity_id, state in states.items()}
         self._tariff_context_at = None
         cache = _InputReadCache()
@@ -373,7 +375,7 @@ class InputManager:
                     return False
                 continue
             assert snapshot is not None
-            if current.state != state.state:
+            if current.state != state.state or is_restored_state(current) != is_restored_state(state):
                 return False
             attributes = tariff_state_attributes(current.attributes or {})
             if snapshot.shares_fingerprint and tariff_snapshot_matches(
@@ -433,7 +435,7 @@ class InputManager:
                 entity_id = self.entry_data.get(key)
                 if entity_id and (captured := self._tariff_inputs.get(entity_id)) and captured[0] is not None:
                     deadlines.append(captured[0].last_updated + price_age)
-            for key in (CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY, CONF_HOUSEHOLD_LOAD):
+            for key in (CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY):
                 if (state := self._state(self.entry_data.get(key))) is not None and self._valid_state(state):
                     # Timestamped PV can remain usable through its own forecast coverage.
                     # Optional stale sources and sources already replaced by fallback are independent.
@@ -443,6 +445,10 @@ class InputManager:
             if self.load_forecast_details.get("fallback_applied"):
                 if (remaining := self.load_forecast_details.get("fallback_remaining_seconds")) is not None:
                     deadlines.append(now + timedelta(seconds=remaining))
+            elif self._valid_state(load := self._state(self.entry_data.get(CONF_HOUSEHOLD_LOAD))):
+                load_deadline = load_sample_deadline(load, now, self.options)
+                if load_deadline is not None and load_deadline >= now:
+                    deadlines.append(load_deadline)
         if {"heat", "cool"} & targets.keys():
             if (expires := context.weather_evidence.get("grace_expires_at")):
                 if (weather_deadline := dt_util.parse_datetime(str(expires))) is not None and weather_deadline.tzinfo:
@@ -696,7 +702,20 @@ class InputManager:
         occupancy_state = self._occupancy_state()
         if occupancy_state == OccupancyState.UNKNOWN:
             issues.append("occupancy_unknown")
-        input_health = self._health_from_issues(issues)
+        health_issues = issues
+        if self.options.get(FORCED_AREAS):
+            # A shorter forecast must still cover the interval being controlled.
+            current = slots[0]
+            for key, value in (
+                (CONF_AMBER_IMPORT_PRICE, current.import_price),
+                (CONF_AMBER_EXPORT_PRICE, current.export_price),
+                (CONF_PV_FORECAST, current.pv_forecast_kw),
+                (CONF_HOUSEHOLD_LOAD, current.baseline_load_forecast_kw),
+            ):
+                if value is None:
+                    issues.append(f"{key}_missing_current_interval")
+            health_issues = [issue for issue in issues if not issue.endswith("_incomplete_horizon")]
+        input_health = self._health_from_issues(health_issues)
         forecast_confidence = _combined_confidence(self._forecast_confidence_scores)
         forecast_confidence_by_source = {
             str(item["config_key"]): float(item["confidence"])
@@ -1028,7 +1047,6 @@ class InputManager:
             )
             if current_load is None:
                 source_issue = f"{CONF_HOUSEHOLD_LOAD}_non_numeric"
-        from .ev_resilience import stale_load_source_since
 
         if current_load is not None and stale_load_source_since(state, now, self.options) is not None:
             source_issue = f"{CONF_HOUSEHOLD_LOAD}_stale"
@@ -1094,18 +1112,12 @@ class InputManager:
                 None if outage_seconds is None else round(max(grace_seconds - outage_seconds, 0), 3)
             ),
             "fallback_summary": (
-                "Limited recovery; conservative limits and the original outage deadline still apply."
-                if self.load_source_outage.get("recovery_degraded_ready") and fallback_active
-                else "Consumption is recovering; waiting for advancing source samples."
+                "Waiting for a fresh consumption reading."
                 if self.load_source_outage.get("recovering")
                 else _LOAD_FALLBACK_SUMMARIES[fallback_reason]
             ),
             "recovery_pending": bool(self.load_source_outage.get("recovering")),
-            "recovery_stage": (
-                "waiting_for_capacity" if self.load_source_outage.get("recovery_degraded_ready") and not fallback_active
-                else self.load_source_outage.get("recovery_stage", "normal")
-            ),
-            "recovery_degraded_ready": bool(self.load_source_outage.get("recovery_degraded_ready")),
+            "recovery_stage": self.load_source_outage.get("recovery_stage", "normal"),
             "sample_max_age_seconds": self.load_source_outage.get("sample_max_age_seconds"),
             "uncertainty_margin_kw": LOAD_UNCERTAINTY_KW if fallback_active else 0.0,
             "cost_estimates_degraded": fallback_active,
@@ -1211,7 +1223,6 @@ class InputManager:
         upper: list[float | None],
     ) -> tuple[bool, float | None, str]:
         """Return whether a bounded live-source outage may use the safe model."""
-        from .ev_resilience import stale_load_source_since
         if state is None:
             return False, None, "source_missing"
         if source_issue is None:
@@ -1620,7 +1631,7 @@ class InputManager:
                     issues.append(issue)
         load_entity = self.entry_data.get(CONF_HOUSEHOLD_LOAD)
         load_state = self._state(load_entity) if load_entity else None
-        if (load_state and now - load_state.last_updated > forecast_timeout
+        if (load_state and stale_load_source_since(load_state, now, self.options) is not None
                 and not self.load_forecast_details.get("fallback_applied")):
             issues.append(f"{CONF_HOUSEHOLD_LOAD}_stale")
         return issues
@@ -1732,7 +1743,8 @@ class InputManager:
 
     @staticmethod
     def _valid_state(state: State | None) -> TypeGuard[State]:
-        return state is not None and state.state not in STATE_UNKNOWN_VALUES
+        return (state is not None and state.state not in STATE_UNKNOWN_VALUES
+                and not is_restored_state(state))
 
     @staticmethod
     def _health_from_issues(issues: list[str]) -> InputHealth:

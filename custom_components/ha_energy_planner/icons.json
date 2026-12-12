@@ -47,6 +47,9 @@
       "replan": {
         "default": "mdi:refresh"
       },
+      "force_active": {
+        "default": "mdi:play-fast"
+      },
       "restore_safe_state": {
         "default": "mdi:backup-restore"
       },

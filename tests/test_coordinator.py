@@ -200,8 +200,7 @@ def test_load_source_outage_retains_start_until_numeric_recovery() -> None:
     recovering = _updated_load_source_outage(
         hass, entry_data, still_retained, now=now + timedelta(minutes=7),
     )
-    assert recovering["recovering"] is True
-    assert recovering["started_at"] == first["started_at"]
+    assert recovering == {}
     states["sensor.house"].last_changed = now + timedelta(minutes=8)
     assert _updated_load_source_outage(
         hass, entry_data, recovering, now=now + timedelta(minutes=8),
@@ -226,11 +225,11 @@ def test_load_source_outage_handles_missing_and_malformed_persisted_evidence() -
         now=now + timedelta(minutes=1),
     )
 
-    assert missing["started_at"] is None
+    assert missing["started_at"] == now.isoformat()
     assert missing["last_observed_state"] == "missing"
     assert missing["fallback_eligible"] is False
     assert malformed["malformed"] is True
-    assert malformed["started_at"] == "invalid"
+    assert malformed["started_at"] == (now + timedelta(minutes=1)).isoformat()
 
 
 def test_coordinator_persists_load_source_outage_through_store_contract() -> None:
@@ -1867,7 +1866,7 @@ def test_start_listeners_schedules_configured_boundary_refresh_without_entities(
         "custom_components.ha_energy_planner.coordinator.async_call_later",
         fake_async_call_later,
     )
-    coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    coordinator = _listener_coordinator_double()
     coordinator.hass = FakeHass()
     coordinator.entry = FakeEntry({}, {CONF_PLANNING_INTERVAL_MINUTES: 15})
     coordinator._boundary_cancel = None
@@ -1878,7 +1877,7 @@ def test_start_listeners_schedules_configured_boundary_refresh_without_entities(
 
     assert len(calls) == 1
     assert 0 < calls[0] <= 900
-    assert coordinator._unsub_listeners == []
+    assert len(coordinator._unsub_listeners) == 2  # Recovery observer and retry cleanup.
 
 
 def test_startup_auto_recovery_begins_only_after_home_assistant_started(monkeypatch: object) -> None:
@@ -1922,7 +1921,7 @@ def test_startup_auto_recovery_begins_only_after_home_assistant_started(monkeypa
     coordinator._startup_auto_recovery_authorized = False
     coordinator._startup_auto_recovery_task = None
     coordinator._startup_auto_recovery_start_unsub = None
-    coordinator._startup_auto_recovery_wakeup = asyncio.Event()
+    coordinator._startup_recovery_wakeup = asyncio.Event()
     coordinator.store = FakeStore({"production": {"armed": True}})
     coordinator.executor = FakeExecutor()
     coordinator._async_update_startup_auto_recovery = AsyncMock()
@@ -1945,7 +1944,7 @@ def test_startup_auto_recovery_begins_only_after_home_assistant_started(monkeypa
     )
 
     coordinator._wake_startup_auto_recovery()
-    assert coordinator._startup_auto_recovery_wakeup.is_set()
+    assert coordinator._startup_recovery_wakeup.is_set()
 
     coordinator._tearing_down = False
     coordinator._debounce_cancel = None
@@ -1978,7 +1977,7 @@ def test_start_listeners_retries_pending_load_training_when_source_appears(monke
         "custom_components.ha_energy_planner.coordinator.async_call_later",
         fake_call_later,
     )
-    coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    coordinator = _listener_coordinator_double()
     coordinator.hass = FakeHass({"sensor.house_load": "unavailable"})
     coordinator.entry = FakeEntry(
         {CONF_HOUSEHOLD_LOAD: "sensor.house_load"},
@@ -2001,7 +2000,7 @@ def test_start_listeners_retries_pending_load_training_when_source_appears(monke
 
     assert tracked[0][0] == ["sensor.house_load"]
     assert unsubscribed == ["sensor.house_load"]
-    assert coordinator._unsub_listeners == []
+    assert len(coordinator._unsub_listeners) == 2  # Recovery observer and retry cleanup.
     assert len(scheduled) == 2
     assert scheduled[-1][0] == 0
     assert coordinator._refresh_generation == 1
@@ -2024,7 +2023,7 @@ def test_start_listeners_closes_load_source_setup_race(monkeypatch: object) -> N
         "custom_components.ha_energy_planner.coordinator.async_call_later",
         lambda hass, delay, action: scheduled.append(delay) or (lambda: None),
     )
-    coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    coordinator = _listener_coordinator_double()
     coordinator.hass = FakeHass({"sensor.house_load": "1.2"})
     coordinator.entry = FakeEntry(
         {CONF_HOUSEHOLD_LOAD: "sensor.house_load"},
@@ -2040,7 +2039,7 @@ def test_start_listeners_closes_load_source_setup_race(monkeypatch: object) -> N
     coordinator.async_start_listeners()
 
     assert unsubscribed == ["sensor.house_load"]
-    assert coordinator._unsub_listeners == []
+    assert len(coordinator._unsub_listeners) == 2  # Recovery observer and retry cleanup.
     assert len(scheduled) == 2
     assert scheduled[-1] == 0
     assert coordinator._refresh_generation == 1
@@ -2323,7 +2322,7 @@ def test_start_listeners_handles_manual_ev_and_material_changes(monkeypatch: obj
         "custom_components.ha_energy_planner.coordinator.async_call_later",
         fake_call_later,
     )
-    coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    coordinator = _listener_coordinator_double()
     coordinator.hass = FakeHass({"input_boolean.scheduler": "off"})
     coordinator.entry = FakeEntry(
         {
@@ -2378,7 +2377,38 @@ def test_start_listeners_handles_manual_ev_and_material_changes(monkeypatch: obj
     assert len(scheduled) >= 2
     callback(FakeEvent("number.limit", "3", "4"))
     assert synced == [True]
+    coordinator.pending_areas = ("hvac",)
+    coordinator.executor.ev_start_limit_feedback = ("start", 6)
+    confirmation = FakeEvent("number.limit", "4", "6")
+    confirmation.data["new_state"] = SimpleNamespace(state="6", attributes={}, context=confirmation.context)
+    generation = coordinator._refresh_generation
+    callback(confirmation)
+    assert coordinator._refresh_generation == generation
+    coordinator._last_non_manual_refresh_requested_at = coordinator_module.monotonic()
+    coordinator._schedule_debounced_refresh("ai_provider_availability", debounce_seconds=0)
+    assert coordinator._debounce_request.mode is coordinator_module._RefreshMode.IMMEDIATE
+    coordinator._debounce_cancel()
+    coordinator._debounce_cancel = None
+    coordinator.pending_areas = ("ev",)
+    coordinator.entry.options["material_change_threshold_percent"] = 10
+    coordinator.data = _plan("stale-tariff")
+    coordinator.data.input_issues = [f"{CONF_AMBER_IMPORT_PRICE}_stale"]
+    generation = coordinator._refresh_generation
+    callback(FakeEvent("sensor.ev_soc", "50", "51"))
+    assert coordinator._refresh_generation == generation
+    coordinator._last_non_manual_refresh_requested_at = coordinator_module.monotonic()
+    callback(FakeEvent("sensor.ev_soc", "51", "51", old_attributes={"restored": True}))
+    assert scheduled[-1] == 0
+    assert coordinator._debounce_request.mode is coordinator_module._RefreshMode.IMMEDIATE
+    coordinator.pending_areas = ()
     coordinator._schedule_debounced_refresh = Mock()
+    coordinator.pending_areas = ("ev",)
+    callback(FakeEvent("sensor.price", "100", "101"))
+    coordinator._schedule_debounced_refresh.assert_called_once_with(
+        "source_freshness", mode=coordinator_module._RefreshMode.IMMEDIATE, force=True, invalidate=False,
+    )
+    coordinator.pending_areas = ()
+    coordinator._schedule_debounced_refresh.reset_mock()
     offered = {"options": ["AI Optimisation", "Full Backup", "Self-Consumption"]}
     callback(FakeEvent("select.system_profile", "AI Optimisation", "AI Optimisation",
                        old_attributes=offered, new_attributes=offered))
@@ -2506,7 +2536,7 @@ def test_start_listeners_does_not_stop_expected_planner_ev_start(
         lambda hass, delay, action: lambda: None,
     )
     coordinator = _coordinator_for_runtime_services(
-        entry_data={CONF_EV_CHARGING: "sensor.ev_charging"},
+        entry_data={CONF_EV_CHARGING: "sensor.ev_charging", CONF_EV_CHARGER: "switch.ev"},
         options={
             CONF_PLANNER_ENABLED: True,
             CONF_DRY_RUN: False,
@@ -2524,7 +2554,11 @@ def test_start_listeners_does_not_stop_expected_planner_ev_start(
     coordinator._async_compensate_ev_auto_start = compensate
 
     coordinator.async_start_listeners()
+    coordinator.pending_areas = ("hvac",)
+    generation = coordinator._refresh_generation
+    callbacks[0](FakeEvent("switch.ev", "off", "on"))
     callbacks[0](FakeEvent("sensor.ev_charging", "connected", "charging"))
+    assert coordinator._refresh_generation == generation
 
     compensate.assert_not_called()
     assert coordinator.hass.created_tasks == []
@@ -2589,7 +2623,7 @@ def test_start_listeners_handles_override_helper_and_takeover_zone_changes(
         "custom_components.ha_energy_planner.coordinator.async_call_later",
         lambda hass, delay, action: (lambda: None),
     )
-    coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    coordinator = _listener_coordinator_double()
     coordinator.hass = FakeHass(
         {
             "input_boolean.override": "off",
@@ -2734,7 +2768,7 @@ def test_start_listeners_handles_override_helper_and_takeover_zone_changes(
         ("daikin_state_changed", None, True),
     ]
 
-    startup = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    startup = _listener_coordinator_double()
     startup.hass = FakeHass({"input_boolean.override": "on"})
     startup.entry = coordinator.entry
     startup.store = FakeStore({"ownership": {}})
@@ -2747,7 +2781,7 @@ def test_start_listeners_handles_override_helper_and_takeover_zone_changes(
     startup.async_start_listeners()
     assert len(startup.hass.created_tasks) == 1
 
-    startup_off = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    startup_off = _listener_coordinator_double()
     startup_off.hass = FakeHass({"input_boolean.override": "off"})
     startup_off.entry = coordinator.entry
     startup_off.store = FakeStore({"ownership": {}})
@@ -2838,7 +2872,7 @@ def test_obsolete_planner_result_does_not_save_or_execute() -> None:
     stale = _plan("stale")
     coordinator = _coordinator_for_commit(previous, current_generation=2)
     coordinator._load_recovery_pending = True
-    coordinator._load_recovery_ready = asyncio.Event()
+    coordinator._startup_recovery_wakeup = asyncio.Event()
 
     result = asyncio.run(
         coordinator._async_commit_plan_if_current(
@@ -2853,7 +2887,7 @@ def test_obsolete_planner_result_does_not_save_or_execute() -> None:
     assert coordinator.store.saved_plans == []
     assert coordinator.executor.evaluated == []
     assert coordinator._load_recovery_pending
-    assert not coordinator._load_recovery_ready.is_set()
+    assert not coordinator._startup_recovery_wakeup.is_set()
 
 
 def test_obsolete_planner_result_schedules_refresh_when_hass_present() -> None:
@@ -5880,7 +5914,7 @@ def test_update_data_locked_records_dry_run_comparison(
     })
     response = SimpleNamespace(revision=3, schedule=Schedule((), "no_opportunity"), expires=now + timedelta(hours=1))
     runtime = SimpleNamespace(
-        pending=True, status="ai_waiting", provider="ai_task.test", decision=None,
+        pending=True, status="ai_waiting", provider="ai_task.test", decision=None, published=None,
         reject=Mock(), accepted=Mock(), reset=Mock(),
         valid=lambda revision, _, **__: runtime.decision is not None and runtime.decision.revision == revision,
         consider=lambda *_, **__: runtime.decision,
@@ -5896,7 +5930,10 @@ def test_update_data_locked_records_dry_run_comparison(
     fault = None
     superseded = False
 
+    projected_as_new = []
+
     def ai_projection(planner, built_context, schedule, *, status, revision=None, **kwargs):
+        projected_as_new.append(kwargs.get("new_response"))
         if schedule is not None and fault is not None:
             if superseded:
                 runtime.decision = None
@@ -5928,6 +5965,20 @@ def test_update_data_locked_records_dry_run_comparison(
     assert accepted.decision_audit["ai_valid_until"] == response.expires.isoformat()
     runtime.accepted.assert_called_once_with(3)
 
+    # Losing provider availability alone cannot invalidate a published schedule.
+    available = False
+    assert projected_as_new[-1] is True
+    runtime.published = response
+    runtime.decision = SimpleNamespace(revision=4, schedule=response.schedule, expires=response.expires)
+    runtime.valid = lambda revision, *_args, **_kwargs: revision in {3, 4}
+    runtime.identity = "same"
+    with monkeypatch.context() as stable:
+        stable.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+        stable.setattr(coordinator_module, "_digest_decision_inputs", lambda _: "same")
+        assert asyncio.run(refresh_and_train()).decision_audit["ai_revision"] == 3
+        assert projected_as_new[-1] is False
+    runtime.decision = response
+    available = True
     for problem, reason in ((ScheduleError("ai_bad_action"), "ai_bad_action"), (OSError(), "ai_projection_failed")):
         fault = problem
         rejected = asyncio.run(refresh_and_train())
@@ -6221,11 +6272,16 @@ def test_set_ready_by_updates_configured_ev_helper(monkeypatch: object) -> None:
         entry_data={CONF_EV_SMART_CHARGING_READY_BY: "input_datetime.ev_ready_by"}
     )
 
+    coordinator.forced_areas = ("ev",)
     asyncio.run(coordinator.async_set_ready_by("23:45"))
+    assert not coordinator.forced_areas
 
     assert coordinator.ready_by == "23:45"
     assert coordinator.refresh_requested == 1
     assert calls == [(coordinator.hass, coordinator.entry_data, "23:45")]
+    coordinator.forced_areas = ("ev",)
+    asyncio.run(coordinator.async_set_ready_by("23:45"))
+    assert coordinator.forced_areas == ("ev",)
 
 
 def test_native_ev_settings_persist_and_manual_control_replans() -> None:
@@ -7116,7 +7172,7 @@ def test_effective_control_requires_active_intent_and_current_preflight(monkeypa
     assert coordinator.effective_control is False
 
 
-def test_combined_active_control_stays_in_review_until_evidence_is_ready(monkeypatch: object) -> None:
+def test_combined_active_control_stays_pending_until_evidence_is_ready(monkeypatch: object) -> None:
     class ConfigEntries:
         def async_update_entry(self, entry: FakeEntry, *, options: dict[str, object]) -> None:
             entry.options = options
@@ -7151,13 +7207,11 @@ def test_combined_active_control_stays_in_review_until_evidence_is_ready(monkeyp
         },
     )
 
-    with pytest.raises(HomeAssistantError) as error:
-        asyncio.run(coordinator.async_set_active_control(True))
-
-    assert error.value.translation_key == "active_control_not_ready"
-    assert "1/3 healthy plans" in error.value.translation_placeholders["reason"]
-    assert coordinator.entry.options[CONF_PLANNER_ENABLED] is True
-    assert coordinator.entry.options[CONF_DRY_RUN] is True
+    coordinator.async_start_startup_auto_recovery = Mock()
+    asyncio.run(coordinator.async_set_active_control(True))
+    assert coordinator.automatic_control_requested
+    assert coordinator.store.data["production"]["startup_auto_recovery"]["status"] == "waiting_for_safe"
+    coordinator.async_start_startup_auto_recovery.assert_called_once()
     assert coordinator.entry.options[CONF_CLIMATE_CONTROL_ENABLED] is True
     assert coordinator.store.data.get("production", {}).get("armed") is not True
 
@@ -8163,18 +8217,17 @@ def test_disarmed_safe_recovery_resumes_after_restart_with_counter_reset() -> No
     assert coordinator.store.data["production"]["armed"] is False
 
 
-def test_safe_startup_grace_keeps_control_armed_and_silent() -> None:
+def test_safe_startup_keeps_control_armed_and_silent() -> None:
     coordinator = _coordinator_for_runtime_services(
         options={CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False, CONF_EV_CONTROL_ENABLED: True},
         store_data={"production": {"armed": True}},
     )
     coordinator._startup_auto_recovery_authorized = True
-    coordinator._startup_auto_recovery_deadline = coordinator_module.monotonic()
     coordinator._async_run_startup_auto_recovery_validation = AsyncMock(
         return_value=(True, "validation_succeeded")
     )
 
-    assert asyncio.run(coordinator._async_complete_startup_grace()) == (
+    assert asyncio.run(coordinator._async_validate_armed_startup()) == (
         True,
         "startup_grace_completed_healthy",
     )
@@ -8189,13 +8242,12 @@ def test_safe_startup_grace_keeps_control_armed_and_silent() -> None:
     assert coordinator.executor.notification_grace_until is None
 
 
-def test_degraded_ready_area_passes_complete_startup_grace(monkeypatch: object) -> None:
+def test_degraded_ready_area_passes_armed_startup_validation(monkeypatch: object) -> None:
     coordinator = _coordinator_for_runtime_services(
         options={CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False, CONF_EV_CONTROL_ENABLED: True},
         store_data={"production": {"armed": True}},
     )
     coordinator._startup_auto_recovery_authorized = True
-    coordinator._startup_auto_recovery_deadline = coordinator_module.monotonic()
     plan = _plan("degraded-startup")
     plan.health = InputHealth.DEGRADED
 
@@ -8217,7 +8269,7 @@ def test_degraded_ready_area_passes_complete_startup_grace(monkeypatch: object) 
     monkeypatch.setattr(coordinator_module, "build_preflight_report", lambda hass, item: report)
     monkeypatch.setattr(startup_recovery_module, "build_preflight_report", lambda hass, item: report)
 
-    assert asyncio.run(coordinator._async_complete_startup_grace()) == (
+    assert asyncio.run(coordinator._async_validate_armed_startup()) == (
         True,
         "startup_grace_completed_healthy",
     )
@@ -8225,18 +8277,17 @@ def test_degraded_ready_area_passes_complete_startup_grace(monkeypatch: object) 
     assert coordinator.executor.restored == []
 
 
-def test_unsafe_startup_grace_disarms_restores_notifies_and_retains_intent() -> None:
+def test_unsafe_startup_disarms_restores_notifies_and_retains_intent() -> None:
     coordinator = _coordinator_for_runtime_services(
         options={CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: False, CONF_EV_CONTROL_ENABLED: True},
         store_data={"production": {"armed": True}},
     )
     coordinator._startup_auto_recovery_authorized = True
-    coordinator._startup_auto_recovery_deadline = coordinator_module.monotonic()
     coordinator._async_run_startup_auto_recovery_validation = AsyncMock(
         return_value=(False, "configured_entities_unavailable")
     )
 
-    safe, reason = asyncio.run(coordinator._async_complete_startup_grace())
+    safe, reason = asyncio.run(coordinator._async_validate_armed_startup())
     assert safe is False
     asyncio.run(coordinator._async_enter_startup_safe_recovery(reason))
 
@@ -8868,14 +8919,14 @@ def test_startup_recovery_orchestration_safe_unsafe_cancelled_and_error_paths(mo
     monkeypatch.setattr(startup_recovery_module.asyncio, "sleep", sleep)
     safe = _startup_recovery_test_coordinator()
     safe.store.data["production"]["armed"] = True
-    safe._async_complete_startup_grace = AsyncMock(return_value=(True, "healthy"))
+    safe._async_validate_armed_startup = AsyncMock(return_value=(True, "healthy"))
     safe._async_retry_startup_safe_recovery = AsyncMock()
     asyncio.run(safe._async_run_startup_auto_recovery())
     safe._async_retry_startup_safe_recovery.assert_not_awaited()
 
     unsafe = _startup_recovery_test_coordinator()
     unsafe.store.data["production"]["armed"] = True
-    unsafe._async_complete_startup_grace = AsyncMock(return_value=(False, "unsafe"))
+    unsafe._async_validate_armed_startup = AsyncMock(return_value=(False, "unsafe"))
     unsafe._async_enter_startup_safe_recovery = AsyncMock()
     unsafe._async_retry_startup_safe_recovery = AsyncMock()
     asyncio.run(unsafe._async_run_startup_auto_recovery())
@@ -8884,7 +8935,7 @@ def test_startup_recovery_orchestration_safe_unsafe_cancelled_and_error_paths(mo
 
     cancelled_after_check = _startup_recovery_test_coordinator()
     cancelled_after_check.store.data["production"]["armed"] = True
-    cancelled_after_check._async_complete_startup_grace = AsyncMock(return_value=(False, "cancelled"))
+    cancelled_after_check._async_validate_armed_startup = AsyncMock(return_value=(False, "cancelled"))
     cancelled_after_check._startup_auto_recovery_authorized = False
     cancelled_after_check._async_enter_startup_safe_recovery = AsyncMock()
     asyncio.run(cancelled_after_check._async_run_startup_auto_recovery())
@@ -8892,7 +8943,7 @@ def test_startup_recovery_orchestration_safe_unsafe_cancelled_and_error_paths(mo
 
     propagates = _startup_recovery_test_coordinator()
     propagates.store.data["production"]["armed"] = True
-    propagates._async_complete_startup_grace = AsyncMock(side_effect=asyncio.CancelledError())
+    propagates._async_validate_armed_startup = AsyncMock(side_effect=asyncio.CancelledError())
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(propagates._async_run_startup_auto_recovery())
 
@@ -8936,10 +8987,9 @@ def test_startup_recovery_failure_backoff_respects_stop(monkeypatch: object, sto
     assert not coordinator.hass.created_tasks
 
 
-def test_startup_grace_default_deadline_sleep_and_cancel(monkeypatch: object) -> None:
+def test_armed_startup_validates_without_sleep_and_honours_cancellation(monkeypatch: object) -> None:
     coordinator = _startup_recovery_test_coordinator()
     coordinator.store.data["production"]["armed"] = True
-    coordinator._startup_auto_recovery_deadline = None
     coordinator._async_run_startup_auto_recovery_validation = AsyncMock(
         return_value=(True, "validation_succeeded")
     )
@@ -8947,13 +8997,12 @@ def test_startup_grace_default_deadline_sleep_and_cancel(monkeypatch: object) ->
     monkeypatch.setattr(coordinator_module.asyncio, "sleep", sleep)
     monkeypatch.setattr(startup_recovery_module, "STARTUP_AUTO_RECOVERY_TIMEOUT_SECONDS", 1)
 
-    assert asyncio.run(coordinator._async_complete_startup_grace())[0] is True
-    sleep.assert_awaited_once()
+    assert asyncio.run(coordinator._async_validate_armed_startup())[0] is True
+    sleep.assert_not_awaited()
 
     cancelled = _startup_recovery_test_coordinator()
     cancelled._startup_auto_recovery_authorized = False
-    cancelled._startup_auto_recovery_deadline = coordinator_module.monotonic()
-    assert asyncio.run(cancelled._async_complete_startup_grace()) == (
+    assert asyncio.run(cancelled._async_validate_armed_startup()) == (
         False,
         "startup_recovery_cancelled",
     )
@@ -8985,10 +9034,10 @@ def test_startup_safe_recovery_restore_failure_paths() -> None:
 def test_startup_safe_recovery_stops_if_cancelled_during_interval(monkeypatch: object) -> None:
     coordinator = _startup_recovery_test_coordinator()
 
-    async def cancel_on_sleep(delay: float) -> None:
+    async def cancel_on_wait() -> None:
         coordinator._startup_auto_recovery_authorized = False
 
-    monkeypatch.setattr(coordinator_module.asyncio, "sleep", cancel_on_sleep)
+    monkeypatch.setattr(coordinator._startup_recovery_wakeup, "wait", cancel_on_wait)
     coordinator._async_run_startup_auto_recovery_validation = AsyncMock()
 
     asyncio.run(coordinator._async_retry_startup_safe_recovery())
@@ -9183,7 +9232,7 @@ def test_production_evidence_rejects_malformed_counters_and_saturates() -> None:
     coordinator = _coordinator_for_runtime_services()
     for _index in range(5):
         asyncio.run(coordinator._async_update_production_evidence(dry_run, []))
-    assert coordinator.store.data["production"]["dry_run_ready_cycles"] == 3
+    assert coordinator.store.data["production"]["dry_run_ready_cycles"] == 1
 
 
 @pytest.mark.parametrize(("mode", "export_pending"), [
@@ -9426,6 +9475,18 @@ def _coordinator_for_restore() -> EnergyPlannerCoordinator:
     return coordinator
 
 
+def _initialize_listener_double(owner, hass=None, **kwargs):
+    owner.data = None
+    owner.async_add_listener = Mock(return_value=Mock())
+    owner._startup_recovery_wakeup = asyncio.Event()
+
+
+def _listener_coordinator_double():
+    owner = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    _initialize_listener_double(owner)
+    return owner
+
+
 def _coordinator_for_runtime_services(
     *,
     entry_data: dict[str, object] | None = None,
@@ -9433,7 +9494,7 @@ def _coordinator_for_runtime_services(
     hass: FakeHass | None = None,
     store_data: dict[str, object] | None = None,
 ) -> EnergyPlannerCoordinator:
-    coordinator = EnergyPlannerCoordinator.__new__(EnergyPlannerCoordinator)
+    coordinator = _listener_coordinator_double()
     coordinator.data = None
     coordinator.hass = hass or FakeHass()
     coordinator.entry = FakeEntry(entry_data or {}, options or {})
@@ -9476,14 +9537,13 @@ def _startup_recovery_test_coordinator() -> EnergyPlannerCoordinator:
         store_data={"production": {"armed": False}},
     )
     coordinator._startup_auto_recovery_authorized = True
-    coordinator._startup_auto_recovery_wakeup = asyncio.Event()
     coordinator._startup_auto_recovery_task = None
     return coordinator
 
 
 def _startup_recovery_report(coordinator: EnergyPlannerCoordinator) -> dict[str, object]:
     production = coordinator.store.data.get("production", {})
-    evidence_complete = production.get("dry_run_ready_cycles") == 3
+    evidence_complete = production.get("dry_run_ready_cycles") == 1
     armed = production.get("armed") is True
     return {
         "entities": {"missing": [], "unavailable": []},
@@ -10503,7 +10563,7 @@ def test_charge_now_does_not_allow_queued_auto_start_compensation_to_reverse_int
     coordinator.executor.async_compensate_ev_auto_start.assert_awaited_once()
 
 
-def test_recovery_flap_retains_outage_age_and_power_ceiling() -> None:
+def test_restored_reading_retains_outage_age_and_power_ceiling() -> None:
     now = datetime(2026, 9, 22, tzinfo=UTC)
     states = {"sensor.load": SimpleNamespace(state="unavailable", attributes={}, last_changed=now)}
     hass = SimpleNamespace(states=SimpleNamespace(get=states.get))
@@ -10511,9 +10571,9 @@ def test_recovery_flap_retains_outage_age_and_power_ceiling() -> None:
     outage = _updated_load_source_outage(hass, data, {}, now=now)
     outage["ev_power_ceiling_kw"] = 4.6
     states["sensor.load"] = SimpleNamespace(state="1000", attributes={"unit_of_measurement": "W",
-                                            "sampled_at_utc": (now+timedelta(minutes=10)).isoformat()})
+                                            "restored": True, "sampled_at_utc": now.isoformat()})
     recovering = _updated_load_source_outage(hass, data, outage, now=now+timedelta(minutes=10))
-    assert recovering["recovering"]
+    assert recovering["started_at"] == outage["started_at"]
     states["sensor.load"] = SimpleNamespace(state="unavailable", attributes={}, last_changed=now+timedelta(minutes=11))
     flapped = _updated_load_source_outage(hass, data, recovering, now=now+timedelta(minutes=11))
     assert flapped["started_at"] == outage["started_at"]
@@ -10525,47 +10585,45 @@ def test_recovery_flap_retains_outage_age_and_power_ceiling() -> None:
 def test_committed_full_load_recovery_wakes_validation_but_degraded_plan_does_not():
     async def run():
         coordinator = _coordinator_for_runtime_services()
-        coordinator._load_recovery_ready = asyncio.Event()
+        coordinator._startup_recovery_wakeup = asyncio.Event()
         coordinator._load_recovery_pending = True
         context = SimpleNamespace(ev_evidence={"load_recovery_completed": True})
         plan = _plan("recovering")
         plan.health = InputHealth.DEGRADED
         await coordinator._async_commit_plan_if_current(0, plan, context, {}, execute=False)
-        assert not coordinator._load_recovery_ready.is_set()
+        assert not coordinator._startup_recovery_wakeup.is_set()
         assert coordinator._load_recovery_pending
-        waiter = asyncio.create_task(startup_recovery_module._wait_for_load_recovery(coordinator, 60))
+        waiter = asyncio.create_task(startup_recovery_module._wait_for_recovery_wakeup(coordinator, 60))
         await asyncio.sleep(0)
         assert not waiter.done()
         plan.health = InputHealth.HEALTHY
         await coordinator._async_commit_plan_if_current(0, plan, context, {}, execute=False)
         await asyncio.wait_for(waiter, 1)
-        assert not coordinator._load_recovery_ready.is_set()
+        assert not coordinator._startup_recovery_wakeup.is_set()
         assert not coordinator._load_recovery_pending
         # A wake-up never arms or dispatches a device; the existing full
         # validation and restore/preflight boundaries still decide authority.
         assert not coordinator.store.data.get("production", {}).get("armed")
         assert coordinator._deferred_plan_execution.plan is plan
-        await startup_recovery_module._wait_for_load_recovery(coordinator, 0.001)
-        assert not coordinator._load_recovery_ready.is_set()
+        await startup_recovery_module._wait_for_recovery_wakeup(coordinator, 0.001)
+        assert not coordinator._startup_recovery_wakeup.is_set()
     asyncio.run(run())
 
 
-def test_full_sample_recovery_interrupts_startup_grace_without_bypassing_validation():
+def test_startup_validates_before_any_meter_wakeup():
     async def run():
         coordinator = _startup_recovery_test_coordinator()
-        coordinator._load_recovery_ready = asyncio.Event()
-        coordinator._startup_auto_recovery_deadline = coordinator_module.monotonic()+600
+        coordinator._startup_recovery_wakeup = asyncio.Event()
         coordinator._async_run_startup_auto_recovery_validation = AsyncMock(return_value=(False, "still_unsafe"))
-        task = asyncio.create_task(coordinator._async_complete_startup_grace())
-        await asyncio.sleep(0)
-        coordinator._load_recovery_ready.set()
-        assert await asyncio.wait_for(task, 1) == (False, "still_unsafe")
+        result = await asyncio.wait_for(coordinator._async_validate_armed_startup(), 1)
+        assert result == (False, "still_unsafe")
+        assert not coordinator._startup_recovery_wakeup.is_set()
         coordinator._async_run_startup_auto_recovery_validation.assert_awaited_once()
         assert coordinator.store.data["production"]["armed"] is False
     asyncio.run(run())
 
 
-def test_recovery_flap_resets_observation_but_retains_capacity_budget():
+def test_first_valid_reading_ends_outage_and_next_outage_has_own_budget():
     now = datetime(2026, 9, 22, tzinfo=UTC)
     states = {"sensor.load": SimpleNamespace(state="unavailable", attributes={}, last_changed=now)}
     hass = SimpleNamespace(states=SimpleNamespace(get=states.get))
@@ -10575,10 +10633,10 @@ def test_recovery_flap_resets_observation_but_retains_capacity_budget():
                                             "sampled_at_utc": (now+timedelta(minutes=1)).isoformat()})
     first = _updated_load_source_outage(hass, data, prior, now=now+timedelta(minutes=1))
     stable = _updated_load_source_outage(hass, data, first, now=now+timedelta(minutes=3))
-    assert stable["recovery_degraded_ready"]
+    assert first == stable == {}
     states["sensor.load"] = SimpleNamespace(state="unavailable", attributes={}, last_changed=now+timedelta(minutes=4))
     flapped = _updated_load_source_outage(hass, data, stable, now=now+timedelta(minutes=4))
-    assert flapped["started_at"] == prior["started_at"]
+    assert flapped["started_at"] != prior["started_at"]
     assert "recovery_observed_since" not in flapped
     assert "recovery_first_sample" not in flapped
 
@@ -10619,16 +10677,14 @@ def test_weather_waits_for_available_entity_and_preserves_cache_freshness(
     assert details["fetch_status"] == ("fetched" if cache_age_minutes != 121 else "failed")
 
 
-def test_startup_warmup_waits_thirty_minutes_before_validation(monkeypatch: Any) -> None:
+def test_startup_validation_does_not_wait_for_notification_grace(monkeypatch: Any) -> None:
     coordinator = _startup_recovery_test_coordinator()
     coordinator.store.data["production"]["armed"] = True
-    coordinator._startup_auto_recovery_deadline = None
     coordinator._async_run_startup_auto_recovery_validation = AsyncMock(return_value=(True, "healthy"))
-    monkeypatch.setattr(startup_recovery_module, "monotonic", lambda: 100.0)
     wait = AsyncMock()
-    monkeypatch.setattr(startup_recovery_module, "_wait_for_load_recovery", wait)
-    assert asyncio.run(coordinator._async_complete_startup_grace()) == (True, "startup_grace_completed_healthy")
-    wait.assert_awaited_once_with(coordinator, 1800.0)
+    monkeypatch.setattr(startup_recovery_module, "_wait_for_recovery_wakeup", wait)
+    assert asyncio.run(coordinator._async_validate_armed_startup()) == (True, "startup_grace_completed_healthy")
+    wait.assert_not_awaited()
     coordinator._async_run_startup_auto_recovery_validation.assert_awaited_once()
     assert coordinator.executor.startup_recovery_notifications == []
 
@@ -10839,10 +10895,7 @@ def test_calendar_observation_captures_queued_start_and_stop_without_replanning(
     clock = [datetime(2026, 9, 30, 12, tzinfo=UTC)]
     monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: clock[0])
 
-    def initialize(self, hass, **kwargs):
-        self.data = None
-
-    monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "__init__", initialize)
+    monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "__init__", _initialize_listener_double)
 
     async def run():
         hass = FakeHass({"sensor.charging": "off"})
@@ -10888,7 +10941,7 @@ def test_equivalent_calendar_feedback_merges_once_and_flushes_only_changes(monke
                         lambda hass, ids, callback: callbacks.append(callback) or (lambda: None))
     monkeypatch.setattr(coordinator_module, "async_call_later", lambda *args: lambda: None)
     monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "__init__",
-                        lambda self, hass, **kwargs: setattr(self, "data", None))
+                        _initialize_listener_double)
     started = datetime(2026, 9, 30, 12, tzinfo=UTC)
     clock = [started + timedelta(seconds=10)]
     monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: clock[0])
@@ -11039,7 +11092,7 @@ def test_calendar_confirmation_retries_failed_background_save(monkeypatch, retry
                         lambda hass, ids, callback: callbacks.append(callback) or (lambda: None))
     monkeypatch.setattr(coordinator_module, "async_call_later", lambda *args: lambda: None)
     monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "__init__",
-                        lambda self, hass, **kwargs: setattr(self, "data", None))
+                        _initialize_listener_double)
     started = datetime(2026, 9, 30, 12, tzinfo=UTC)
     monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: started + timedelta(seconds=10))
 
@@ -11260,7 +11313,7 @@ def test_calendar_feedback_during_plan_proposal_keeps_confirmed_history(monkeypa
     clock = [datetime(2026, 9, 30, 12, tzinfo=UTC)]
     monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: clock[0])
     monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "__init__",
-                        lambda self, hass, **kwargs: setattr(self, "data", None))
+                        _initialize_listener_double)
 
     async def run():
         hass = FakeHass({"sensor.charging": "off"})
@@ -11406,7 +11459,7 @@ def test_setup_observes_calendar_feedback_during_first_plan_save(monkeypatch, fa
                             lambda *args: timers.append(args) or (lambda: None))
         monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: clock[0])
         monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "__init__",
-                            lambda self, hass, **kwargs: setattr(self, "data", None))
+                            _initialize_listener_double)
         monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "async_shutdown", AsyncMock())
         monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "async_config_entry_first_refresh", first_refresh)
         monkeypatch.setattr(EnergyPlannerCoordinator, "async_reconcile_production_evidence_contract", AsyncMock())
@@ -11844,7 +11897,7 @@ def test_stop_feedback_captures_old_state_only_with_committed_phase_proof(monkey
     now = started + timedelta(seconds=30)
     monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
     monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "__init__",
-                        lambda self, hass, **kwargs: setattr(self, "data", None))
+                        _initialize_listener_double)
 
     async def run():
         hass = FakeHass({"climate.main": "off"})
@@ -13352,7 +13405,9 @@ def test_zone_feedback_mapping_change_releases_only_hvac_and_refreshes_sensor_li
     refreshed = []
     if has_listener:
         coordinator._refresh_input_subscription = lambda: refreshed.append(True)
+    coordinator.forced_areas = ("hvac",)
     asyncio.run(coordinator.async_handle_zone_mapping_update())
+    assert not coordinator.forced_areas
     asyncio.run(coordinator.async_handle_zone_mapping_update())
     assert coordinator.executor.hvac_releases == ['hvac_configuration_changed']
     assert coordinator.executor.restored == []
@@ -14754,7 +14809,7 @@ def test_calendar_feedback_uses_newest_plan_while_commit_flush_is_pending(monkey
     clock = [datetime(2026, 9, 30, 12, tzinfo=UTC)]
     monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: clock[0])
     monkeypatch.setattr(coordinator_module.DataUpdateCoordinator, "__init__",
-                        lambda self, hass, **kwargs: setattr(self, "data", None))
+                        _initialize_listener_double)
 
     async def run():
         hass = FakeHass({"sensor.charging": "off"})
@@ -14819,6 +14874,7 @@ def test_ai_effective_control_requires_a_current_published_schedule(monkeypatch:
 def test_ai_state_listener_rebinds_and_reacts_to_provider_availability(monkeypatch: pytest.MonkeyPatch) -> None:
     provider_id = "ai_task.schedule"
     watched = []
+    monkeypatch.setattr(coordinator_module, "async_track_state_report_event", Mock(return_value=Mock()))
     monkeypatch.setattr(coordinator_module, "async_call_later", lambda *_: lambda: None)
     monkeypatch.setattr(coordinator_module, "async_track_state_change_event", lambda _, ids, callback: (
         watched.append((ids, callback)) or (lambda: None)
@@ -14827,6 +14883,7 @@ def test_ai_state_listener_rebinds_and_reacts_to_provider_availability(monkeypat
         entry_data={CONF_HOUSEHOLD_LOAD: "sensor.house", "daikin_power_entity": "sensor.climate_power"},
         options={"decision_source": "ai", "ai_planning_provider": provider_id},
     )
+    owner.hass.bus = Mock()
     old = owner.ai_planning
     old.stop()
     owner._schedule_debounced_refresh = Mock()
@@ -14836,31 +14893,63 @@ def test_ai_state_listener_rebinds_and_reacts_to_provider_availability(monkeypat
     assert {provider_id, "sensor.house", "sensor.climate_power"} <= set(ids)
     listener(FakeEvent(provider_id, "unknown", "idle"))
     owner._schedule_debounced_refresh.assert_not_called()
+    owner._startup_auto_recovery_authorized = True
+    owner._startup_recovery_wakeup = asyncio.Event()
     listener(FakeEvent(provider_id, "idle", "unavailable"))
+    assert owner._startup_recovery_wakeup.is_set()
     assert owner.ai_planning.status == "ai_provider_unavailable"
     listener(FakeEvent(provider_id, "unavailable", "idle"))
     assert owner._schedule_debounced_refresh.call_count == 2
     owner._schedule_debounced_refresh.assert_called_with("ai_provider_availability", debounce_seconds=0)
+    registered = owner.hass.bus.async_listen.call_args.args[1]
+    service = SimpleNamespace(data={"domain": "ai_task", "service": "generate_data"})
+    owner._startup_recovery_wakeup.clear()
+    registered(SimpleNamespace(data={"domain": "other"}))
+    assert not owner._startup_recovery_wakeup.is_set()
+    registered(service)
+    assert owner._startup_recovery_wakeup.is_set()
+    owner._startup_auto_recovery_authorized = False
+    owner._schedule_debounced_refresh.reset_mock()
+    registered(service)
+    owner._schedule_debounced_refresh.assert_not_called()
+    owner.pending_areas = ("ev",)
+    registered(service)
+    owner._schedule_debounced_refresh.assert_called_once_with(
+        "service_registered", mode=coordinator_module._RefreshMode.IMMEDIATE, force=True,
+    )
+    owner.entry.options["decision_source"] = "deterministic"
+    registered(service)
+    owner._schedule_debounced_refresh.assert_called_once()
+    owner.entry.options["enphase_export_limit_control_enabled"] = True
+    for service_name in ("set_export_limit", "disable_export_limit"):
+        registered(SimpleNamespace(data={"domain": "enphase_ev", "service": service_name}))
+    assert owner._schedule_debounced_refresh.call_count == 3
 
 
 def test_ai_material_change_checks_the_last_admitted_load_anchor(monkeypatch: pytest.MonkeyPatch) -> None:
     callbacks = []
+    monkeypatch.setattr(coordinator_module, "async_track_state_report_event", Mock(return_value=Mock()))
     monkeypatch.setattr(coordinator_module, "async_call_later", lambda *_: lambda: None)
     monkeypatch.setattr(coordinator_module, "async_track_state_change_event", lambda _, ids, callback: (
         callbacks.append(callback) or (lambda: None)
     ))
     owner = _coordinator_for_runtime_services(
-        entry_data={CONF_HOUSEHOLD_LOAD: "sensor.house"},
+        entry_data={CONF_HOUSEHOLD_LOAD: "sensor.house", "ev_energy_entity": "sensor.energy"},
         options={"decision_source": "ai", "material_change_threshold_percent": 10},
     )
     owner._schedule_debounced_refresh = Mock()
     owner._ai_material_values = {"sensor.house": 100.0}
     owner.async_start_listeners()
-    callbacks[-1](FakeEvent("sensor.house", "104", "108"))
+    listener = next(cb for cb in callbacks if cb.__name__ == "_handle_state_change")
+    listener(FakeEvent("sensor.house", "104", "108"))
     owner._schedule_debounced_refresh.assert_not_called()
-    callbacks[-1](FakeEvent("sensor.house", "108", "112"))
+    listener(FakeEvent("sensor.house", "108", "112"))
     owner._schedule_debounced_refresh.assert_called_once_with("state_change")
     assert "sensor.house" not in owner._ai_material_values
+    listener(FakeEvent("sensor.energy", "1", "2"))
+    owner._schedule_debounced_refresh.assert_called_with("ev_meter_telemetry", invalidate=False)
+    listener(FakeEvent("sensor.energy", "2", "unavailable"))
+    owner._schedule_debounced_refresh.assert_called_with("state_change")
 
 
 def test_ai_refresh_callbacks_invalidate_only_when_evidence_changes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -15309,3 +15398,16 @@ def test_zone_mode_changes_release_only_hvac_and_rebind_production_evidence(shar
     assert _entry_topology_signature(coordinator.entry) != old_signature
     coordinator.entry.data["hvac_zone_control"] = {"enabled": False}
     assert _entry_topology_signature(coordinator.entry) != old_signature
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_pre_outage_meter_sample_cannot_recover_missing_or_invalid_reading(missing):
+    now = datetime.now(UTC)
+    hass = FakeHass({} if missing else {"sensor.house": "invalid"})
+    data = {CONF_HOUSEHOLD_LOAD: "sensor.house"}
+    outage = _updated_load_source_outage(hass, data, {}, now=now)
+    assert not outage["fallback_eligible"]
+    hass.states.values["sensor.house"] = FakeState("1", {"unit_of_measurement": "kW"}, now - timedelta(seconds=1))
+    assert _updated_load_source_outage(hass, data, outage, now=now)["recovering"]
+    hass.states.values["sensor.house"].last_updated = now
+    assert _updated_load_source_outage(hass, data, outage, now=now) == {}

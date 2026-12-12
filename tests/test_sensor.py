@@ -101,7 +101,8 @@ def test_mode_sensor_exposes_operational_control_mode() -> None:
     )
 
     assert description.device_class == SensorDeviceClass.ENUM
-    assert description.options == ["review", "recovery", "active"]
+    assert description.options == ["review", "recovery", "active", "active_partial", "active_forced",
+                                   "active_forced_partial", "recovery_forced"]
     assert description.value_fn(review) == "review"
     assert description.value_fn(active) == "active"
 

@@ -13,6 +13,7 @@ from homeassistant.exceptions import ServiceValidationError
 
 from .climate_inputs import climate_storage_value, finite
 from .const import CONF_ENPHASE_PROFILE_CONTROL_SERVICE, STATE_UNKNOWN_VALUES
+from .safety import is_restored_state
 
 DEVICE_SERVICE_TIMEOUT_SECONDS = 30.0
 
@@ -67,7 +68,8 @@ async def async_call_device_service(
 def service_entity_available(hass: HomeAssistant, entity_id: str, *, allow_unknown: bool = False) -> bool:
     """Check a service target without rejecting buttons that were never pressed."""
     state = hass.states.get(entity_id)
-    if state is None or state.state in {STATE_UNAVAILABLE, None}:
+    if (state is None or state.state in {STATE_UNAVAILABLE, None}
+            or is_restored_state(state)):
         return False
     return allow_unknown or state.state != STATE_UNKNOWN or entity_id.split(".", 1)[0] in {"button", "input_button"}
 
@@ -77,7 +79,7 @@ def available_state(hass: HomeAssistant, entity_id: str | None) -> State | None:
     if not entity_id:
         return None
     state = hass.states.get(entity_id)
-    if state is None or state.state in STATE_UNKNOWN_VALUES:
+    if state is None or state.state in STATE_UNKNOWN_VALUES or is_restored_state(state):
         return None
     return state
 

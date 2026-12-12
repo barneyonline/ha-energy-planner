@@ -31,6 +31,7 @@ from .models import (
     PlanAction,
 )
 from .planner_values import finite_float as _finite_number
+from .safety import forced
 
 
 def confidence_from_health(input_health: InputHealth) -> float:
@@ -212,7 +213,7 @@ def _confidence_values_meet_threshold(
     for key, option in _confidence_checks(asset):
         threshold = float(options.get(option, DEFAULT_OPTIONS.get(option, 0.0)) or 0.0) / 100.0
         actual = _finite_number(breakdown.get(key))
-        if actual is None or actual < threshold:
+        if actual is None or (actual < threshold and not forced(options, asset)):
             return False
     return True
 

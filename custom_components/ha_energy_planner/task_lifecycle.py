@@ -116,7 +116,6 @@ def _begin_shutdown(self: EnergyPlannerCoordinator) -> None:
         recovery_start_unsub()
     self._startup_auto_recovery_start_unsub = None
     self._startup_auto_recovery_authorized = False
-    self._startup_auto_recovery_deadline = None
     if hasattr(self, "executor"):
         self.executor.notification_grace_until = None
     while self._unsub_listeners:

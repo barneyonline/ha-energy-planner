@@ -316,8 +316,9 @@ def _project_existing_climate(
         return None
     model = context.climate_engine.get("model", {})
     options = dict(planner.options)
-    expected = simulate(context, model, options, mode=mode, fixed_windows=retained)
-    upper = simulate(context, model, options, mode=mode, conservative=True, fixed_windows=retained)
+    cache: dict[Any, Any] = {}
+    expected = simulate(context, model, options, mode=mode, cache=cache, fixed_windows=retained)
+    upper = simulate(context, model, options, mode=mode, cache=cache, conservative=True, fixed_windows=retained)
     if upper is None:
         estimate = thermal_hvac_load_kw(planner.thermal_model, HVAC_PRECONDITION_PROJECTED_LOAD_KW)
         powers = (estimate,) * len(context.slots)

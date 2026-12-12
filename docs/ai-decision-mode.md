@@ -36,7 +36,7 @@ The model selects supported EV, climate, Enphase Profile, and Export Limit actio
 
 Each window needs enough time for its equipment hold and release. Export Limit also reserves time for gateway confirmation and the configured cooldown. Removing an export cap requires sufficient forecast evidence to verify the unrestricted flow. Whole-site cost is unavailable when an active battery profile's behavior cannot be modeled.
 
-A valid schedule can issue a due action during a routine pending refresh. An input change that supersedes the schedule, a rejected response, a failed provider, or schedule expiry suspends new discretionary actions. A fresh validated AI schedule resumes Automatic when the existing approval and live checks still permit it. After restart, new discretionary actions require a fresh plan and the normal startup gates.
+A valid published schedule can issue a due action during a pending refresh or temporary provider outage until its original expiry. A change in provider or relevant inputs, a rejected proposal or expiry suspends new discretionary actions. Even **Force Active** requires a valid AI schedule. A fresh validated AI schedule resumes Automatic when the existing approval and live checks still permit it. After restart, new discretionary actions require a fresh plan and the normal startup gates.
 
 A routine state event schedules a fresh check of the decision inputs. The existing schedule can carry forward when the decision evidence is unchanged. Handling a provider reply uses the normal weather cache freshness rules, including when the reply is rejected.
 

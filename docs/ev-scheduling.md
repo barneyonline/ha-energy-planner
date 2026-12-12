@@ -260,16 +260,11 @@ waiting for confirmation. A dispatched start that reaches its deadline requires
 a safe stop; delayed successful feedback cannot renew authority. An unconfirmed
 stop retains recovery ownership and capacity for the existing retry policy.
 
-Full recovery needs two advancing samples at least 60 seconds apart. Retain the first
-sample for up to 30 minutes; require only the newest to meet the configurable 1–30 minute
-sample-age limit (default 15). Source timestamps take precedence over HA report times.
-A single fresh sample stable for 90 seconds permits bounded degraded operation when the
-original outage budget and model are eligible. Existing eligible model continuations
-retain their original allowance during stabilization; new explicit starts wait for that
-stability check. Stopped EVs do not gain new automatic start authority. All limits and
-price ceilings remain enforced, and repeated samples cannot grant full recovery.
-Flapping resets observation but preserves outage age and power ceilings. Budget expiry
-pauses charging even if a single sample remains numeric. Unknown outage age fails closed.
+The first valid household consumption reading ends an outage. Its source timestamp
+must be at or after the outage start, no later than now and within the configured
+sample age (1–30 minutes, default 15). Use Home Assistant report times only when
+the source provides no sample timestamp. Restored states cannot end an outage.
+Invalid readings retain the existing outage budget and power ceiling.
 
 Committed full sample recovery wakes startup recovery immediately. One fresh safety
 validation, safe-state restoration, final preflight and activation verification are still

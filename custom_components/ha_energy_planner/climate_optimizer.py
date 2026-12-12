@@ -10,6 +10,7 @@ from typing import Any
 from .climate_economics import site_cost
 from .climate_inputs import finite, instant
 from .climate_learning import (
+    NormalHistoryIndex,
     electrical_power,
     humidity_rate,
     neighbours,
@@ -28,6 +29,7 @@ from .zone_temperature import comfort_breached, temperatures
 # Bound the generated comparison set before evaluating it. Every generated
 # candidate is checked; insufficient budget for mandatory coverage fails closed.
 MAX_SEARCH_SLOT_EVALUATIONS = 500_000
+_NORMAL_HISTORY_INDEX_KEY = "normal_history_index"
 
 
 def simulate(
@@ -45,7 +47,10 @@ def simulate(
     cache: dict[Any, Any] | None = None,
     fixed_windows: dict[int, tuple[str, float]] | None = None,
 ) -> ClimateTrajectory | None:
-    """Carry thermal state through normal operation and bounded interventions."""
+    """Carry thermal state through normal operation and bounded interventions.
+
+    A cache belongs to one context and model for related trajectories.
+    """
     temperature = context.current_hvac_temperature_c
     low, high = context.occupied_temperature_low_c, context.occupied_temperature_high_c
     if temperature is None or low is None or high is None:
@@ -96,7 +101,9 @@ def simulate(
         query = {**row, "mode": normal_mode, "temperature": normal_temperature(temperature)}
         pool_key = ("normal_pool", row["at"], row["occupied"], normal_mode)
         if pool_key not in cache:
-            cache[pool_key] = normal_history_for_slot(model.get("normal", []), query, context.local_timezone)
+            if _NORMAL_HISTORY_INDEX_KEY not in cache:
+                cache[_NORMAL_HISTORY_INDEX_KEY] = NormalHistoryIndex(model.get("normal", []), context.local_timezone)
+            cache[pool_key] = normal_history_for_slot(cache[_NORMAL_HISTORY_INDEX_KEY], query, context.local_timezone)
         cache_key = (row["at"], query["temperature"], row["occupied"], normal_mode)
         if cache_key not in cache:
             cache[cache_key] = neighbours(cache[pool_key], query, context.local_timezone)
