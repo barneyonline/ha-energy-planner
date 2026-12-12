@@ -27,6 +27,7 @@ from .adapter_helpers import (
 )
 from .climate_inputs import (
     climate_storage_value,
+    configured_zones,
     finite,
     hvac_feedback_is_assumed,
     hvac_feedback_is_observed,
@@ -36,7 +37,6 @@ from .const import (
     CONF_CLIMATE_AUTOMATIONS,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
     CONF_CLIMATE_SCHEDULER_GUARD_TIMER,
-    CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
     DAIKIN_ZONE_TARGET_DELTA_C,
     HVAC_DRY_ZONE_TARGETS_ABSENT,
@@ -178,6 +178,8 @@ class DaikinHVACAdapter:
         self._off_start_memory: dict[str, Any] | None = None
         self._zone_options: dict[str, Any] = {}
         self._zone_baseline: dict[str, Any] = {}
+        self._fixed_zone_modes: dict[str, str | None] = {}
+        self._zone_subset_invalid = False
         self._awaiting_hvac_actuator = False
         self._pending_automation_off: str | None = None
         self._checking_takeover_readback = False
@@ -235,9 +237,38 @@ class DaikinHVACAdapter:
                 }
             self._deferred_zone_entities = None
 
+    def prepare_running_zones(self, desired: dict[str, Any]) -> str | None:
+        """Freeze existing airflow before saving an unpaired, same-mode tariff takeover."""
+        mode = desired.get("hvac_mode")
+        if (desired.get("phase") != "preconditioning" or mode not in {"cool", "heat"}
+                or self._state_value(self.entry_data.get(CONF_DAIKIN_CLIMATE)) != mode
+                or not desired.get("enable_zones")
+                or self._zone_baseline.get("main_state") or self._off_start_memory
+                or desired.keys() & {"zone_intent", "zone_power", "zone_targets", "zone_control_blocked"}):
+            return None
+        # Never infer a switch/thermostat pairing. Keep every switch untouched
+        # and exclude closed thermostats from both writes and crash restoration.
+        thermostats = {entity: self._state_value(entity) for entity in self._zone_climate_entities()}
+        switches = {entity: self._state_value(entity) for entity in self._zone_entities() if entity not in thermostats}
+        if "off" not in thermostats.values() and "off" not in switches.values():
+            return None
+        if (set(thermostats.values()) != {mode, "off"} or set(switches.values()) != {"on", "off"}
+                or list(thermostats.values()).count(mode) != list(switches.values()).count("on")
+                or len(thermostats) != len(switches)):
+            self._zone_subset_invalid = True
+            return "climate_zone_baseline_mode_mismatch"
+        self._fixed_zone_modes = {**thermostats, **switches}
+        self._deferred_zone_entities = {entity for entity, value in self._fixed_zone_modes.items() if value != mode}
+        return None
+
     def _zone_control_rejection(self) -> str | None:
         from .weather_control import intent_rejection
         from .zone_control import live_rejection
+        if self._zone_subset_invalid or (self._fixed_zone_modes and (
+            self._state_value(self.entry_data.get(CONF_DAIKIN_CLIMATE)) != self._zone_desired.get("hvac_mode")
+            or any(self._state_value(entity) != mode for entity, mode in self._fixed_zone_modes.items())
+        )):
+            return "climate_zone_baseline_mode_mismatch"
         lease = self._zone_desired.get("weather_continuation")
         if lease:
             if lease.get("entity_id") != self.entry_data.get("weather_entity"):
@@ -1168,6 +1199,8 @@ class DaikinHVACAdapter:
             self._acquisition_guard = None
             self._awaiting_hvac_actuator = False
             self._deferred_zone_entities = None
+            self._fixed_zone_modes = {}
+            self._zone_subset_invalid = False
 
     async def _async_persist_pre_dispatch_recovery(
         self, automations: dict[str, str], unsent: dict[str, Any] | None,
@@ -1278,7 +1311,7 @@ class DaikinHVACAdapter:
         )
         requested_zones = [
             entity for entity in self._zone_climate_entities()
-            if entity not in {
+            if self._fixed_zone_modes.get(entity) != "off" and entity not in {
                 climate for actuator, climate in action.desired_state.get("zone_intent", {}).get("pairs", {}).items()
                 if action.desired_state.get("zone_power", {}).get(actuator) == "off"
             }
@@ -1477,6 +1510,8 @@ class DaikinHVACAdapter:
             self._raise_if_manual_override_requested()
             if state_confirmed:
                 self._check_followup_takeover()
+                if self._fixed_zone_modes and self._zone_control_rejection() is not None:
+                    raise _HVACStateConfirmationError("zone mode changed during confirmation")
         except _HVACTakeoverBlocked as blocked:
             blocked.record_automation_work(changed_automations, dispatched=automation_dispatched)
             raise
@@ -2145,6 +2180,9 @@ class DaikinHVACAdapter:
         restore_main: bool = True,
     ) -> tuple[bool, dict[str, str], dict[str, Any], dict[str, Any]]:
         """Release every actuator acquired before a climate command failed."""
+        # The frozen modes gate acquisition only. Compensation uses the saved
+        # active targets and the usual manual-supersession checks.
+        self._fixed_zone_modes = {}
         self._acquisition_guard = None
         await self._async_persist_requested_manual_supersessions()
         # Supersession persistence can deliver the first Dry feedback.
@@ -3236,12 +3274,7 @@ class DaikinHVACAdapter:
         return [entity_id for entity_id in self._zone_entities() if entity_id.split(".", 1)[0] == "climate"]
 
     def _zone_entities(self) -> list[str]:
-        configured = self.entry_data.get(CONF_CLIMATE_ZONES, "")
-        if isinstance(configured, str):
-            return [entity_id.strip() for entity_id in configured.split(",") if entity_id.strip()]
-        if isinstance(configured, list):
-            return [str(entity_id).strip() for entity_id in configured if str(entity_id).strip()]
-        return []
+        return configured_zones(self.entry_data)
 
     def _snapshot(self) -> dict[str, Any]:
         climate_entity = self.entry_data.get(CONF_DAIKIN_CLIMATE)

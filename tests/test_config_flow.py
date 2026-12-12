@@ -1089,6 +1089,17 @@ def test_ai_decision_settings_require_a_selected_ai_task_and_preserve_it_on_reop
     assert reopened[CONF_AI_PLANNING_PROVIDER] == provider
 
 
+def test_default_ai_minimum_can_be_changed_in_advanced_settings() -> None:
+    flow = OptionsFlow(SimpleNamespace(data={}, options={}))
+    flow.hass = SimpleNamespace(config_entries=FakeConfigEntries())
+    schema = flow._settings_schema(advanced=True)
+    section = next(value for marker, value in schema.schema.items() if marker.schema == INPUT_STEP_AI)
+    assert CONF_AI_PLANNING_MIN_INTERVAL in {field.schema for field in section.schema.schema}
+    result = asyncio.run(flow.async_step_advanced({INPUT_STEP_AI: {CONF_AI_PLANNING_MIN_INTERVAL: 1}}))
+    assert result["type"] == "create_entry"
+    assert result["data"][CONF_AI_PLANNING_MIN_INTERVAL] == 1
+
+
 @pytest.mark.parametrize("choices,reason", [
     ({CONF_DECISION_SOURCE: "unknown"}, "invalid_decision_source"),
     ({CONF_AI_PLANNING_MIN_INTERVAL: 20, CONF_AI_PLANNING_REFRESH_INTERVAL: 10}, "invalid_ai_planning_cadence"),

@@ -107,6 +107,21 @@ def climate_identity(
     return sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _zone_enabled(zone: State | None) -> bool:
+    """Use the same observed state for mapped rooms and anonymous thermostats."""
+    return hvac_feedback_is_observed(zone) and zone.state != "off"
+
+
+def configured_zones(data: dict[str, Any]) -> list[str]:
+    """Normalize configured actuator and thermostat IDs for capture and dispatch."""
+    configured = data.get(CONF_CLIMATE_ZONES, [])
+    if isinstance(configured, str):
+        configured = configured.split(",")
+    if not isinstance(configured, list):
+        return []
+    return [value.strip() for value in configured if isinstance(value, str) and value.strip()]
+
+
 def validate_climate_config(data: dict[str, Any]) -> dict[str, str]:
     """Validate structured optional mappings before they reach a model."""
     errors: dict[str, str] = {}
@@ -142,9 +157,7 @@ def validate_climate_config(data: dict[str, Any]) -> dict[str, str]:
                     errors[CONF_HVAC_COP_TABLE] = "invalid_climate_configuration"
                 previous = temperature
     zones = data.get(CONF_HVAC_ZONE_MAPPINGS, {})
-    configured = data.get(CONF_CLIMATE_ZONES, [])
-    if isinstance(configured, str):
-        configured = [value.strip() for value in configured.split(",")]
+    configured = configured_zones(data)
     if not isinstance(zones, dict) or len(zones) > 16:
         errors[CONF_HVAC_ZONE_MAPPINGS] = "invalid_climate_configuration"
     else:
@@ -305,7 +318,7 @@ def read_climate_inputs(
                 "maximum_humidity": finite(mapping.get("maximum_humidity")),
                 **({"cooling_equipment_offset_c": finite(mapping["cooling_equipment_offset_c"])}
                    if "cooling_equipment_offset_c" in mapping else {}),
-                "enabled": hvac_feedback_is_observed(zone) and zone.state != "off",
+                "enabled": _zone_enabled(zone),
             }
     forecast: list[dict[str, Any]] = []
     forecast_state = state(data.get(CONF_HVAC_IRRADIANCE_FORECAST))
@@ -351,6 +364,10 @@ def read_climate_inputs(
         "irradiance": number(data.get(CONF_HVAC_IRRADIANCE), "irradiance"),
         "irradiance_forecast": forecast,
         "zones": zones,
+        "thermostat_enabled": [
+            _zone_enabled(state(entity))
+            for entity in configured_zones(data) if entity.startswith("climate.")
+        ],
         "zone_topology": read_topology(hass, data),
         "zone_actuator_states": {
             entity: current.state if hvac_feedback_is_observed(current := state(entity)) else None

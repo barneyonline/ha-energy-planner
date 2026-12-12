@@ -10,6 +10,7 @@ from typing import Any
 
 from .const import (
     CONF_HVAC_MIN_CYCLE_MINUTES,
+    CONF_HVAC_POLICY,
     CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY,
     CONF_HVAC_PRECONDITION_LEAD_MINUTES,
     CONF_HVAC_PRECONDITION_MIN_PRICE_DELTA,
@@ -23,6 +24,7 @@ from .models import (
     ActionAsset,
     ActionKind,
     DecisionContext,
+    InputHealth,
     OccupancyState,
     PlanAction,
 )
@@ -80,6 +82,27 @@ class HVACPlanningPolicy:
             expected_cost_delta=None,
             confidence=confidence_from_context(context),
         )
+
+    def permits_estimated_preparation(self, context: DecisionContext) -> bool:
+        """Use the same prerequisites for local acquisition and retention."""
+        return (
+            context.input_health == InputHealth.HEALTHY
+            and context.climate_inputs.get("power_source_type") == "estimated"
+            and self.options.get(CONF_HVAC_POLICY) == "automatic"
+        )
+
+    def tariff_preparation(self, context: DecisionContext) -> PlanAction | None:
+        """Return only the current preparation, excluding coast and release."""
+        now = context.created_at
+        interval = timedelta(minutes=int(self.options[CONF_PLANNING_INTERVAL_MINUTES]))
+        # On the private projection copy, require the peak to justify both
+        # the original preparation price and what cooling or heating costs now.
+        baseline = _finite_number(context.hvac_control.get("baseline_price"))
+        current = _finite_number(context.slots[0].import_price) if context.slots else None
+        if baseline is not None and current is not None:
+            context.hvac_control["baseline_price"] = max(baseline, current)
+        actions = self._hvac_lifecycle_actions(context, now, now + interval)
+        return actions[0] if actions and actions[0].desired_state.get("phase") == "preconditioning" else None
 
     def _hvac_lifecycle_actions(
         self,

@@ -76,6 +76,31 @@ def mixed_site_snapshot(start: datetime) -> tuple[DecisionContext, dict[str, Any
     return context, options, response, at(horizon)
 
 
+def powercalc_afternoon(start: datetime) -> tuple[DecisionContext, dict[str, Any]]:
+    """An occupied afternoon with estimated cooling power and a peak in 90 minutes."""
+    context = DecisionContext(
+        created_at=start, plan_id="local-plan-id", current_battery_soc_percent=60,
+        current_ev_soc_percent=None,
+        occupancy_state=OccupancyState.OCCUPIED, input_health=InputHealth.HEALTHY, slots=[],
+    )
+    context.current_hvac_mode = "cool"
+    context.current_hvac_power_kw = 4.64
+    context.current_hvac_temperature_c = 22
+    context.occupied_temperature_low_c = 19
+    context.occupied_temperature_high_c = 22
+    context.climate_inputs = {"power_source_type": "estimated", "power_source_reason": "synthetic_source"}
+    context.export_limit = {"ready": True, "feedback_ready": True, "feedback": {"watts": 0}}
+    context.slots = [
+        DecisionSlot(start + timedelta(minutes=i * 5), 0.045 if i < 18 else 0.34,
+                     -0.017 if i < 18 else 0.08, 1.0, 2.0, outdoor_temperature_forecast_c=29)
+        for i in range(48)
+    ]
+    options = {**DEFAULT_OPTIONS, CONF_PLANNER_ENABLED: True, "dry_run": False,
+               "climate_control_enabled": True, "decision_source": "ai",
+               "hvac_precondition_lead_minutes": 240, "ev_control_enabled": False,
+               "enphase_export_limit_control_enabled": True}
+    return context, options
+
 
 def request_snapshot(instructions: str) -> dict[str, Any]:
     """Decode the structured snapshot appended to the provider instructions."""

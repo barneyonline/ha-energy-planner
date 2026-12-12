@@ -67,7 +67,14 @@ from .ai_ownership import active_ends as ai_active_ends
 from .ai_projection import permitted_targets
 from .ai_projection import project as project_ai_schedule
 from .ai_runtime import AIPlanningRuntime
-from .ai_schedule import ScheduleError, ev_power_kw, forecast_errors, provider_available, recent_results
+from .ai_schedule import (
+    ScheduleError,
+    confirmed_export_setting,
+    ev_power_kw,
+    forecast_errors,
+    provider_available,
+    recent_results,
+)
 from .availability import AvailabilityIdentity, availability_details
 from .calendar_history import calendar_feedback_recheck_delay
 from .climate_inputs import climate_identity, finite, hvac_feedback_is_assumed, hvac_feedback_is_observed
@@ -78,6 +85,7 @@ from .command_models import ev_action_wants_power as _ev_action_wants_power
 from .const import (
     AI_CONTINUATION,
     AI_PLANNING_OPTIONS,
+    CONF_AI_PLANNING_MIN_INTERVAL,
     CONF_AI_PLANNING_PROVIDER,
     CONF_AI_PLANNING_PROVIDER_INHERITED,
     CONF_AI_TASK_ENTITY,
@@ -2174,8 +2182,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     ) -> None:
         """Coalesce refreshes without delaying higher-priority deadlines."""
         runtime = self.__dict__.get("ai_planning")
+        # A routine state refresh fences old commands below. Let the refresh
+        # compare the decision evidence before retiring a still-valid schedule.
         if runtime is not None and trigger in {
-            "state_change", "export_limit_feedback", "hvac_availability", "load_forecast_source_available",
+            "export_limit_feedback", "hvac_availability", "load_forecast_source_available",
             "history_training", "execution_inputs_changed",
         } and self.options.get(CONF_DECISION_SOURCE) == "ai":
             runtime.reset("ai_inputs_changed")
@@ -3392,6 +3402,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         tariff_fingerprints: dict[str, _TariffFingerprint] = {}
         ai_mode = options.get(CONF_DECISION_SOURCE) == "ai"
         tariff_fingerprint_issues: dict[str, dict[str, str]] = {}
+        market_and_load: dict[str, Any] = {}
+        anchors = self.__dict__.setdefault("_ai_material_values", {})
         decision_fingerprint = _decision_input_fingerprint(
             self.hass,
             _decision_mapping(entry_data),
@@ -3402,14 +3414,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             tariff_fingerprints=tariff_fingerprints,
             tariff_fingerprint_issues=tariff_fingerprint_issues if ai_mode else None,
             previous_tariff_fingerprints=getattr(self, "_last_tariff_fingerprints", {}),
-            ai_material_values=(
-                self.__dict__.setdefault("_ai_material_values", {})
-                if ai_mode else None
-            ),
+            ai_material_values=anchors if ai_mode else None,
             dry_hvac=dry_hvac,
             dry_takeover_revision=getattr(self, "_dry_takeover_revision", 0),
             dry_during_provisional_off_start=dry_during_provisional_off_start,
             include_time_bucket=not ai_mode,
+            market_and_load=market_and_load if ai_mode else None,
         )
         self._last_tariff_fingerprints = tariff_fingerprints
         if (
@@ -3649,15 +3659,23 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             context.ev_evidence["ai_supported_areas"] = [
                 area for area in ("ev", "hvac", "enphase") if discovery_report.get(area, {}).get("supported") is True
             ]
+            reservation_identity = None
             if callable(grid_capacity := getattr(self.executor, "ai_grid_capacity", None)):
                 own, other, limit = grid_capacity()
                 context.ev_evidence.update(ai_reserved_ev_kw=own, ai_other_ev_kw=other, ai_grid_limit_kw=limit)
+                # Filter small readings in identity while keeping exact loads
+                # and the configured limit for projection and live checks.
+                reservation_identity = (
+                    _ai_material_value(anchors, "ai_reserved_ev_kw", own, options),
+                    _ai_material_value(anchors, "ai_other_ev_kw", other, options),
+                    limit,
+                )
             context.ai_results = recent_results(self.store.data.get("execution_audit", []), context.created_at)
             context.ai_forecast_errors = forecast_errors(forecast_calibration, context.ev_evidence["load_fallback"])
             context.ai_power_kw = manager.ai_power_snapshot(context.created_at)
             if callable(sampled_load := getattr(manager, "sampled_household_power_kw", None)):
                 context.ev_evidence["ai_load_at_capture_kw"] = sampled_load()
-            targets = permitted_targets(context, options) if options[CONF_PLANNER_ENABLED] else {}
+            targets = _ai_request_targets(context, options) if options[CONF_PLANNER_ENABLED] else {}
             if "charge_ev" in targets:
                 context.ev_evidence["ai_soc_per_kwh"], _ = effective_ev_soc_per_kwh(
                     ev_charge_calibration, float(options[CONF_EV_SOC_PER_KWH]),
@@ -3671,39 +3689,55 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                             if (end := _parse_datetime_or_none(block.get("end"))) is not None)
             horizon = max(coverage, default=context.created_at)
             parsed_tariffs = manager.ai_tariff_identity() if tariff_fingerprint_issues else {}
-            ai_input_identity = (
+            # A confirmed zero-export hold has no discretionary change to make.
+            # Preserve the exact request digest, but unrelated room and weather
+            # observations need not withdraw an already validated hold.
+            projection_inputs = decision_fingerprint
+            if _confirmed_export_hold(context, targets, active_ends):
+                market_and_load["observations"] = decision_fingerprint
+                projection_inputs = _digest_decision_inputs({
+                    "options": _decision_options(options, ai_identity=True), "overrides": self.overrides,
+                })
+            projection_identity = (
                 _digest_decision_inputs({
-                    "inputs": decision_fingerprint, "parsed_tariffs": parsed_tariffs,
-                    "targets": targets, "vehicle": context.ev_vehicle_id,
+                    "inputs": projection_inputs, "parsed_tariffs": parsed_tariffs,
+                    "export_policy": [(block["start"], block["end"], block["watts"])
+                                      for block in context.export_limit.get("blocks", ())],
+                    "vehicle": context.ev_vehicle_id,
                     "session": context.ev_session_generation,
                     "mapping": _decision_mapping(mapped_entry_data),
-                    "health": context.input_health, "climate": context.climate_inputs.get("identity"),
+                    "climate": context.climate_inputs.get("identity"),
                     "export_setting": {
                         key: context.export_limit.get("feedback", {}).get(key)
                         for key in ("watts", "slew_rate", "gateway_identity")
                     },
-                    "reserved_ev": [context.ev_evidence.get(key) for key in
-                                    ("ai_reserved_ev_kw", "ai_other_ev_kw", "ai_grid_limit_kw")],
+                    "reserved_ev": reservation_identity,
                     "forecast_training": load_forecast_model.get("trained_at"),
                     "battery_above_reserve": context.current_battery_soc_percent is not None
                     and context.current_battery_soc_percent >= float(options[CONF_BATTERY_MIN_SOC_PERCENT]),
                 }) if decision_fingerprint is not None and parsed_tariffs is not None else None
             )
+            ai_input_identity = _digest_decision_inputs({
+                "projection": projection_identity, "market_and_load": market_and_load,
+            }) if projection_identity is not None else None
             evidence_deadline = getattr(manager, "ai_evidence_deadline", None)
             if not options[CONF_PLANNER_ENABLED]:
                 self.ai_planning.reset("ai_disabled")
             elif targets and not provider_available(self.hass, planning_provider):
-                published = self.ai_planning.published
-                if (published is not None and published.expires > dt_util.utcnow()
-                        and ai_input_identity and self.ai_planning.identity == ai_input_identity
-                        and self.ai_planning.provider == planning_provider):
-                    decision = published
-                else:
+                decision = self.ai_planning.offline_decision(
+                    ai_input_identity, planning_provider, targets, context.input_health, dt_util.utcnow(),
+                )
+                if decision is None:
                     self.ai_planning.reset("ai_provider_unavailable")
             else:
                 decision = self.ai_planning.consider(
                     ai_input_identity, deepcopy(context), options, targets, horizon, dt_util.utcnow(),
+                    projection_identity=projection_identity,
                     evidence_until=evidence_deadline(context, targets) if callable(evidence_deadline) else None,
+                    request_allowed=not (
+                        options[CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED]
+                        and context.export_limit.get("reconciliation_pending")
+                    ),
                 )
                 new_ai_response = self.ai_planning.status == "ai_response_ready"
             ai_status = ("ai_accepted" if decision is not None else
@@ -3733,9 +3767,14 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         except Exception as error:
             if not ai_mode:
                 raise
-            reason = str(error) if isinstance(error, ScheduleError) else "ai_projection_failed"
+            locally_rejected = isinstance(error, ScheduleError)
+            reason = str(error) if locally_rejected else "ai_projection_failed"
             if self.ai_planning.decision is decision:
-                self.ai_planning.reject(reason)
+                self.ai_planning.reject(
+                    reason,
+                    retry_after_minutes=int(options[CONF_AI_PLANNING_MIN_INTERVAL])
+                    if locally_rejected else None,
+                )
             plan, context = await self.hass.async_add_executor_job(
                 partial(project_ai_schedule, planner, planning_context, None, status=reason,
                         ownership=ownership, active_ends=active_ends, active_windows=active_windows)
@@ -4001,6 +4040,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     @callback
     def _ai_result_ready(self) -> None:
         if not self._tearing_down and not getattr(self, "_startup_auto_recovery_validation_active", False):
+            # The runtime already retires rejected authority. Refresh immediately
+            # without invalidating input capture or forcing the weather cache.
             if (getattr(self, "_startup_auto_recovery_authorized", False)
                     and self.ai_planning.status == "ai_response_ready" and not self.active_control):
                 # The disarmed loop owns validation and activation. Wake it
@@ -4008,8 +4049,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 self._wake_startup_auto_recovery()
                 return
             self._schedule_debounced_refresh(
-                "ai_schedule_response", mode=_RefreshMode.IMMEDIATE, force=True,
-                invalidate=self.ai_planning.status != "ai_response_ready",
+                "ai_schedule_response", mode=_RefreshMode.IMMEDIATE, invalidate=False,
             )
 
     def _ai_plan_current(self, plan: EnergyPlan, *, allow_candidate: bool = False) -> bool:
@@ -6359,6 +6399,7 @@ def _decision_input_fingerprint(
     dry_takeover_revision: int = 0,
     dry_during_provisional_off_start: bool = False,
     include_time_bucket: bool = True,
+    market_and_load: dict[str, Any] | None = None,
 ) -> str | None:
     """Fingerprint decision state and optionally retain its tariff evidence."""
     interval_seconds = max(int(options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)), 1) * 60
@@ -6388,7 +6429,15 @@ def _decision_input_fingerprint(
                 continue
             if tariff_fingerprints is not None:
                 tariff_fingerprints[entity_id] = fingerprint
-            states[entity_id] = fingerprint.digest
+            if market_and_load is None:
+                states[entity_id] = fingerprint.digest
+            else:
+                market_and_load[entity_id] = fingerprint.digest
+                states[entity_id] = {
+                    "unit": (fingerprint.attributes or {}).get("unit_of_measurement"),
+                    "freshness": (fingerprint.evidence or {}).get("freshness"),
+                    "export_freshness": (fingerprint.evidence or {}).get("export_freshness"),
+                }
         elif not include_time_bucket and entity_id in meter_entities:
             # Fast power/energy telemetry is consumed by local checks and
             # load learning. Individual readings do not supersede a model call.
@@ -6402,12 +6451,25 @@ def _decision_input_fingerprint(
                     if value is None:
                         ai_material_values.pop(entity_id, None)
                     else:
-                        previous = ai_material_values.get(entity_id)
-                        threshold = float(options.get(CONF_MATERIAL_CHANGE_THRESHOLD_PERCENT, 0))
-                        if previous and abs(value - previous) * 100 < abs(previous) * threshold:
-                            value = previous
-                        evidence["state"] = ai_material_values[entity_id] = float(value)
+                        evidence["state"] = _ai_material_value(ai_material_values, entity_id, value, options)
             states[entity_id] = evidence
+    if market_and_load is not None:
+        # Rebuild the projection with the latest measurements. Keep availability,
+        # units, confidence and the fetched weather forecast in the strict key.
+        keys = (CONF_HOUSEHOLD_LOAD, CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY, CONF_WEATHER)
+        for source in dict.fromkeys(str(entry_data.get(key) or "") for key in keys):
+            weather = source == entry_data.get(CONF_WEATHER)
+            sample = states.get(source)
+            if (source in tariffs or not isinstance(sample, dict)
+                    or sample["state"] in (None, "unknown", "unavailable")):
+                continue
+            market_and_load[source] = sample
+            states[source] = {
+                "state": sample["state"] if weather else "available",
+                "attributes": {k: v for k, v in sample["attributes"].items()
+                               if k not in {"temperature", "native_temperature", "current_temperature"}
+                               and (weather or "unit" in k or "confidence" in k or "interval" in k)},
+            }
     payload = {
         "interval_bucket": int(now.timestamp()) // interval_seconds if include_time_bucket else None,
         "states": states,
@@ -6420,6 +6482,38 @@ def _decision_input_fingerprint(
     if dry_hvac is not None:
         payload["hvac_in_dry"] = dry_hvac
     return _digest_decision_inputs(payload)
+
+
+def _confirmed_export_hold(
+    context: DecisionContext, targets: dict[str, str], active_ends: dict[str, datetime],
+) -> bool:
+    export = context.export_limit
+    blocks = export.get("blocks")
+    return bool(
+        targets == {"export_limit": "export"} and not active_ends
+        and confirmed_export_setting(context) == "zero" and blocks
+        and all(block["watts"] == 0 and block["price"] < 0 for block in blocks)
+    )
+
+
+def _ai_request_targets(context: DecisionContext, options: dict[str, Any]) -> dict[str, str]:
+    """Offer only validated climate directions without blocking other assets."""
+    modes = context.climate_engine.get("modes", {})
+    return {
+        operation: target for operation, target in permitted_targets(context, options).items()
+        if target != "climate" or (
+            modes.get(operation, {}).get("ready") is True and not modes[operation].get("blockers")
+        )
+    }
+
+
+def _ai_material_value(anchors: dict[str, float], key: str, value: float, options: dict[str, Any]) -> float:
+    """Retain the last material value so small reports can accumulate."""
+    previous = anchors.get(key)
+    if previous is not None and not _material_numeric_change(previous, value, options):
+        return previous
+    anchors[key] = float(value)
+    return anchors[key]
 
 
 def _decision_entity_inputs(state: Any) -> dict[str, Any] | None:

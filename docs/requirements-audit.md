@@ -981,6 +981,40 @@ use throughout; the Docker and pull-request gates enforce that result.
   `EntityStateAttribute.UNIT_OF_MEASUREMENT` keys on both Amber tariffs.
   AI requests and re-arms with those keys whether it uses the raw tariff
   fingerprint or falls back to validated rows.
+  After startup, a ready AI reply triggers immediate validation using the normal
+  weather cache. `tests/test_export_limit.py` verifies that Planner accepts a
+  reply with still-fresh weather and withholds authority if a forecast refresh
+  is due and returns changed evidence.
+  The same coverage verifies that a rejected reply leaves fresh cached weather
+  in place and that a routine state event preserves an accepted schedule only
+  when the decision evidence is unchanged.
+  EV capacity refreshes use the exact measured load and retain the schedule
+  for small reservation variations. The same tests cover a large change and
+  several small changes that accumulate past the material-change threshold.
+  `tests/test_ai_schedule.py` verifies that a locally rejected proposal loses
+  authority and can be replaced at the configured minimum request interval.
+  This also applies to an invalid reply caught during local decoding. Provider
+  failures retain their separate retry backoff.
+  A pending Export Limit reconciliation defers new AI requests until the
+  coordinator has settled gateway evidence. `tests/test_coordinator.py` and
+  `tests/test_ai_schedule.py` verify that other eligible controls cannot start
+  a partial request during reconciliation and planning resumes afterward.
+  `tests/test_ai_schedule.py` also verifies that the request gives the model the
+  same minimum Export Limit hold time as local validation and omits tariff
+  intervals with insufficient remaining time, including with a custom limit.
+  The same tests pass adjacent windows through schedule decoding and projection
+  to verify the release gap, including when only one window can be selected.
+  The owned-window regression also checks the gap from an existing release.
+  Confirmed zero and disabled settings suppress redundant export windows, while
+  an unrelated wattage is kept distinct from both settings in the request.
+  Meter, solar and weather tests distinguish updated readings from unavailable sensors.
+  Export hold tests require confirmed zero watts and revoke authority on a tariff sign change in either direction.
+  The AI request tests verify independent heating and cooling readiness and continued export eligibility.
+  The advanced settings test verifies the default minimum AI request interval can be edited.
+  The market-change regression checks withdrawal of the old revision, new
+  projection, expiry limits and rejection above the EV price cap.
+  The cooldown regression verifies that adding export eligibility alone keeps
+  existing authority and requests a replacement, while losing eligibility revokes it.
   `tests/test_inputs.py` checks that mutable provider objects in tariff point,
   row, or confidence data cannot grant AI authority.
   Recovery rejects replies after a same-State change to a native price,
@@ -2601,3 +2635,23 @@ the revision and completing its existing CI reporting workflow.
 - Opportunistic EV charging and priority edits replan in place and retain unrelated ownership. Deterministic preconditioning timing changes preserve scheduled AI authority and climate learning that matches the installation's configuration. See `tests/test_coordinator.py` and `tests/test_climate_engine.py`.
 - Room changes retain saved safety limits and verified layouts. Replacing room hardware requires a newly verified layout and checks for actuator conflicts. Changing paired actuators or verified safe-open sets revalidates the physical layout. Switching room control mode refreshes HVAC policy without disarming unrelated controls. Changes to the native dedicated vehicle deadline replan in place. For a legacy helper, the effective deadline follows the helper's reported value. Charger limits remapped to amps require explicit voltage and phase confirmation. Enphase profile acquisition requires distinct configured roles. Profile writes and confirmation use the current Select options, including changes made while Planner saves the original profile. Coverage lives in `tests/test_config_flow.py`, `tests/test_conditional_ev_options_runtime.py`, `tests/test_coordinator.py`, `tests/test_discovery.py` and `tests/test_enphase_adapter.py`.
 - The charging strategy editor reads the legacy EV strategy without changing the existing safety fingerprint. Version 5.3 of the config entry retires the saved AI Task service string and safety bypass. The normal upgrade leaves device mappings, custom planner values, ownership records and automation interfaces available. Entries with the bypass enabled return to Review and require normal preflight. See `tests/test_upgrade_runtime.py` and `tests/test_conditional_ev_options_runtime.py`.
+
+### Estimated HVAC power in AI mode
+
+`ai_projection.py` evaluates local tariff preparation after AI admission and
+checks the combined projection. `ai_ownership.py` persists the load and end
+time and rechecks eligibility. `executor.py` excludes estimated power from
+meter deductions. Tests in `tests/test_ai_schedule.py` cover negative export
+prices, early release, overrides and grid constraints. The live load guard
+is exercised in `tests/test_control_runtime.py`.
+
+### Mixed-zone tariff preparation
+
+`executor.py` freezes the running subset before saving ownership.
+`hvac_adapter.py` checks zone modes through confirmation and restores only
+acquired targets. See mixed-zone regressions in `tests/test_control_runtime.py`
+and `tests/test_hvac_restoration_baseline.py`. `tests/test_ai_schedule.py`
+verifies the anonymous limits in `ai_schedule.py` using `climate_inputs.py`
+without room mappings. Both Shared and synchronized modes are covered,
+including inspection of persisted snapshots before dispatch.
+Paired-room completion and loss of airflow proof are checked by `test_estimated_climate_rechecks_owned_window`.

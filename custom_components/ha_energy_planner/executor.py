@@ -37,6 +37,7 @@ from .command_models import ev_action_wants_power as _ev_action_wants_power
 from .const import (
     AI_CONTINUATION,
     AI_END,
+    AI_ESTIMATED_PRECONDITIONING,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_SOC,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
@@ -1870,6 +1871,8 @@ class Executor:
                 if self.options.get("hvac_safe_off_start") is True and callable(prepare_off_start):
                     await prepare_off_start(action)
                 ownership_before = deepcopy(dict(self.store.data.get("ownership", {})))
+                if action.desired_state.get(AI_ESTIMATED_PRECONDITIONING):
+                    acquisition_rejection = adapter.prepare_running_zones(action.desired_state)
                 automation_snapshot, zone_snapshot = adapter.takeover_snapshot()
                 main_snapshot = adapter.main_takeover_snapshot()
                 if not action.desired_state.get("enable_zones"):
@@ -1953,7 +1956,7 @@ class Executor:
                 provisional_ownership_data = ownership_transaction.prepare(
                     action.desired_state, automation_snapshot, zone_snapshot, main_snapshot
                 )
-                acquisition_rejection = preparation_rejection()
+                acquisition_rejection = acquisition_rejection or preparation_rejection()
                 if acquisition_rejection is None:
                     try:
                         await self.store.async_save_ownership(provisional_ownership_data)
@@ -4089,7 +4092,8 @@ class Executor:
         gross_at = load_sample_timestamp(state)
         if gross_at is None or gross_at > now or stale_load_source_since(state, now, self.options) is not None:
             return None
-        hvac = self._ai_already_metered_power(self.entry_data.get(CONF_DAIKIN_POWER), gross_at, now)
+        hvac = (0.0 if context.climate_inputs.get("power_source_type") == "estimated"
+                else self._ai_already_metered_power(self.entry_data.get(CONF_DAIKIN_POWER), gross_at, now))
         ev = self._ai_already_metered_power(self.entry_data.get("ev_power_entity"), gross_at, now)
         live_base = current - min(hvac, slot.projected_hvac_load_kw) - min(ev, slot.projected_ev_load_kw)
         upper = max(slot.baseline_load_forecast_upper_kw or 0, slot.baseline_load_forecast_kw)

@@ -450,3 +450,57 @@ def test_failed_owned_refresh_restores_pre_command_targets_without_losing_origin
         assert final.applied
         assert hass.head_targets["cool"] == 23 and hass.zone_targets["cool"] == [24, 24]
     asyncio.run(run())
+
+
+def _mixed_preparation() -> dict:
+    request = desired()
+    request.pop("zone_targets")
+    request.update(phase="preconditioning", estimated_preconditioning=True)
+    return request
+
+
+@pytest.mark.parametrize("change", ["before", "during", "intent", "conflicting", "lagging"])
+def test_mixed_running_zones_fail_closed(change):
+    hass = RememberedDaikin("cool")
+    adapter = DaikinHVACAdapter(hass, entry_data(False))
+    request = _mixed_preparation()
+    if change == "intent":
+        request["zone_targets"] = dict.fromkeys(ZONES, 17)
+    if change == "conflicting":
+        hass.states.values["switch.bed"] = "on"
+    if change == "lagging":
+        hass.states.values[ZONES[1]] = FakeState("cool", {"temperature": 23})
+    adapter.prepare_running_zones(request)
+    adapter.takeover_snapshot()
+    if change == "before":
+        hass.power["switch.bed"] = "on"
+        hass.publish()
+    if change == "during":
+        confirm = adapter._async_confirm_complete_hvac_state
+
+        async def changed(*args):
+            result = await confirm(*args)
+            hass.power["switch.bed"] = "on"
+            hass.publish()
+            return result
+
+        adapter._async_confirm_complete_hvac_state = changed
+    result = asyncio.run(adapter.async_execute(_action(request)))
+    assert not result.applied
+    if change != "during":
+        assert not hass.services.calls
+    else:
+        assert hass.services.calls
+        assert hass.head_targets["cool"] == 23 and hass.zone_targets["cool"] == [24, 24]
+        assert hass.power["switch.bed"] == "on"
+
+
+def test_mixed_running_zones_all_open_keep_synchronized_targets():
+    hass = RememberedDaikin("cool")
+    hass.power = dict.fromkeys(PAIRS, "on")
+    hass.publish()
+    adapter = DaikinHVACAdapter(hass, entry_data(False))
+    request = _mixed_preparation()
+    adapter.prepare_running_zones(request)
+    assert (asyncio.run(adapter.async_execute(_action(request)))).applied
+    assert hass.zone_targets["cool"] == [17, 17]

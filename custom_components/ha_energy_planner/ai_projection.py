@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -16,6 +16,7 @@ from .climate_optimizer import baseline_mode, revalidate_fixed_windows, simulate
 from .const import (
     AI_CONTINUATION,
     AI_END,
+    AI_ESTIMATED_PRECONDITIONING,
     AI_WINDOW,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_CLIMATE_CONTROL_ENABLED,
@@ -34,6 +35,7 @@ from .const import (
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
     CONF_PLANNER_ENABLED,
     CONF_PLANNING_INTERVAL_MINUTES,
+    HVAC_CAPABILITY_ISSUES,
 )
 from .constraints import ConstraintValidator
 from .ev import effective_ev_soc_per_kwh
@@ -58,6 +60,7 @@ from .planner_confidence import asset_meets_confidence_threshold
 from .planner_ev import _ev_earliest_start, _next_ready_by
 from .planner_hvac import HVAC_PRECONDITION_PROJECTED_LOAD_KW
 from .planning_grid import slot_end
+from .preconditioning import planning_status
 from .thermal_model import thermal_hvac_load_kw
 from .zone_temperature import feedback_missing
 
@@ -305,6 +308,7 @@ def _retained_climate_windows(
             setting = ClimateSetting.from_intent(mode, target, settings.get("zones", {}))
     minutes = int(planner.options[CONF_PLANNING_INTERVAL_MINUTES])
     load = thermal_hvac_load_kw(planner.hvac_policy.thermal_model, HVAC_PRECONDITION_PROJECTED_LOAD_KW)
+    load = max(load, finite(record.get("estimated_hvac_kw")) or 0)
     fixed = {}
     for index, slot in enumerate(context.slots):
         if slot.valid_at < end and slot_end(slot, minutes) > context.created_at:
@@ -461,20 +465,99 @@ def _bind_action(
     return action
 
 
+@dataclass(frozen=True, slots=True)
+class _ProjectionAuthority:
+    """Keep provider and ownership evidence identical across both projections."""
+
+    status: str
+    revision: int | None
+    ownership: OwnershipState | None
+    active_ends: dict[str, datetime]
+    new_response: bool
+    active_windows: dict[str, dict[str, Any]]
+
+
 def project(
     planner: DryRunPlanner, original: DecisionContext, schedule: Schedule | None, *,
     status: str, revision: int | None = None, ownership: OwnershipState | None = None,
     active_ends: dict[str, datetime] | None = None, new_response: bool = False,
     active_windows: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[EnergyPlan, DecisionContext]:
+    """Admit the provider plan before considering a local tariff window."""
+    authority = _ProjectionAuthority(
+        status, revision, ownership, active_ends or {}, new_response, active_windows or {},
+    )
+    plan, context = _project(planner, original, schedule, authority)
+    if (schedule is None or "climate" in authority.active_ends
+            or any(intent.target == "climate" for intent in schedule.actions)
+            or not planner.hvac_policy.permits_estimated_preparation(original)
+            or original.hvac_control.keys() - {"released_until"}
+            or HVAC_CAPABILITY_ISSUES.intersection(original.input_issues)
+            or not ev_load_evidence_usable(original)):
+        return plan, context
+
+    options = dict(planner.options)
+    targets = permitted_targets(original, options)
+    if "climate" not in targets.values():
+        return plan, context
+
+    # Use the unsplit tariff grid. Only preparation is authorised here.
+    # Normal thermostat control resumes at its end instead of adopting a
+    # separate peak suppression action or claiming measured energy savings.
+    candidate = deepcopy(original)
+    action = planner.hvac_policy.tariff_preparation(candidate)
+    if action is None:
+        context.climate_legacy_decision = candidate.climate_legacy_decision
+        climate = plan.device_plans["climate"]
+        climate["preconditioning"] = planning_status(
+            context, plan.actions, plan.mode, climate["preconditioning"]["summary"], options,
+        )
+        return plan, context
+    desired = action.desired_state
+    if targets.get(desired.get("hvac_mode", "")) != "climate":
+        return plan, context
+    start = action.execute_not_before
+    end = desired["precondition_end"]
+    desired[AI_WINDOW] = start.isoformat()
+    desired[AI_END] = end.isoformat()
+    desired[AI_ESTIMATED_PRECONDITIONING] = True
+    desired["projected_hvac_load_kw"] = max(
+        desired["projected_hvac_load_kw"], original.current_hvac_power_kw or 0,
+    )
+    try:
+        if blocker := desired.get("zone_control_blocked"):
+            raise ScheduleError(blocker)
+        if end - max(start, original.created_at) < minimum_window(ActionAsset.DAIKIN, options):
+            raise ScheduleError("ai_action_dwell")
+        combined, projected = _project(planner, original, schedule, authority, local=action)
+    except ScheduleError as error:
+        plan.device_plans["climate"]["preconditioning"].update(
+            status="blocked", reason=str(error), summary="Local preconditioning failed a joint safety check.",
+            next_step="Check the reported constraint before the next planning window.",
+        )
+        return plan, context
+    combined.summary = "Local tariff preconditioning with estimated HVAC power and an accepted AI schedule."
+    combined.device_plans["climate"]["preconditioning"].update(
+        power_source_type="estimated", planning_source="local_tariff",
+        thermal_timing=candidate.climate_legacy_decision.get("thermal_timing", {}),
+        direction=candidate.climate_legacy_decision.get("direction", {}),
+    )
+    return combined, projected
+
+
+def _project(
+    planner: DryRunPlanner, original: DecisionContext, schedule: Schedule | None,
+    authority: _ProjectionAuthority, *, local: PlanAction | None = None,
+) -> tuple[EnergyPlan, DecisionContext]:
     """Make an independent projection and admit only a jointly valid plan."""
+    ownership = authority.ownership
     context = deepcopy(original)
     options = dict(planner.options)
     minutes = int(options[CONF_PLANNING_INTERVAL_MINUTES])
     targets = permitted_targets(context, options)
     actions: list[PlanAction] = []
     validation_contexts: dict[tuple[ActionAsset, datetime], DecisionContext] = {}
-    owned_ends = active_ends or {}
+    owned_ends = authority.active_ends
     if context.export_limit:
         context.export_limit["scheduled_blocks"] = []
         if (export_end := owned_ends.get("export")) is not None:
@@ -498,14 +581,15 @@ def project(
         for slot in context.slots:
             slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, context.current_hvac_power_kw)
     retained_climate = _retained_climate_windows(
-        context, planner, end=owned_ends.get("climate"), record=(active_windows or {}).get("climate", {}),
+        context, planner, end=owned_ends.get("climate"), record=authority.active_windows.get("climate", {}),
     )
     if schedule is not None:
         current_soc = float(context.current_ev_soc_percent or 0)
         if ev_end is not None and context.ev_charging is True:
             renewed_at = min(
                 (intent.start for intent in schedule.actions if intent.target == "vehicle"
-                 and intent.start < ev_end and intent.end >= ev_end and (new_response or intent.end != ev_end)),
+                 and intent.start < ev_end and intent.end >= ev_end
+                 and (authority.new_response or intent.end != ev_end)),
                 default=ev_end,
             )
             hours = max((renewed_at - context.created_at).total_seconds(), 0) / 3600
@@ -534,7 +618,7 @@ def project(
         for intent in sorted(schedule.actions, key=lambda item: (order[item.target], item.start)):
             end = min(intent.end, intent.start + timedelta(minutes=minutes))
             owned_end = owned_ends.get(intent.target)
-            if (owned_end is not None and not new_response
+            if (owned_end is not None and not authority.new_response
                     and intent.end == owned_end and owned_end > context.created_at):
                 previous_end[intent.target] = owned_end
                 if intent.operation == "export_limit":
@@ -548,11 +632,11 @@ def project(
                             break
                 continue
             if end <= context.created_at:
-                if new_response:
+                if authority.new_response:
                     raise ScheduleError("ai_execution_window_elapsed")
                 continue
             if owned_end is not None and intent.start < owned_end:
-                record = (active_windows or {}).get(intent.target)
+                record = authority.active_windows.get(intent.target)
                 if (record is None or not record.get("intent") or intent.end < owned_end
                         or owned_end <= context.created_at):
                     raise ScheduleError("ai_control_window_reserved")
@@ -602,6 +686,13 @@ def project(
         actions.extend(_bind_action(context, action, row[0], continuing) for action, row in zip(
             climate_actions, climate_windows, strict=True,
         ))
+        if local is not None:
+            desired = local.desired_state
+            window = Intent(desired["hvac_mode"], "climate", local.execute_not_before,
+                            desired["precondition_end"], desired["target_temperature"], None)
+            for slot, _, _ in _intervals(context, window, minutes):
+                slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, desired["projected_hvac_load_kw"])
+            actions.append(local)
         actions.extend(_bind_action(context, action, row[0], continuing) for action, row in zip(
             _battery_projection(context, planner, battery_windows, owned_end=battery_end, saved_profile=saved_profile,
                                 continuing=set(continuing)),
@@ -654,7 +745,7 @@ def project(
         if ActionAsset.ENPHASE_EXPORT_LIMIT in plan.control_area_health:
             plan.control_area_health[ActionAsset.ENPHASE_EXPORT_LIMIT]["ready"] = False
     plan.decision_audit.update({
-        "source": "ai", "ai_status": status, "ai_revision": revision,
+        "source": "ai", "ai_status": authority.status, "ai_revision": authority.revision,
         "ai_rationale": RATIONALES[schedule.rationale] if schedule is not None else None,
     })
     return plan, context

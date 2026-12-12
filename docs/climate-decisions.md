@@ -703,6 +703,15 @@ and diagnostics report the configuration conflict. An explicit measured declarat
 can qualify an otherwise unknown physical source. No sensor mapping or meter
 purchase is required for legacy preconditioning.
 
+In AI mode the local tariff policy can prepare rooms with estimated power
+while an accepted schedule covers other devices. The usual room, weather,
+occupancy, override, cycle and grid checks apply. Planner reserves the larger
+of the projected load and current estimate through the preparation window.
+It never deducts estimated watts as metered HVAC from live household demand.
+Control returns to normal at the preparation deadline or earlier if the tariff
+no longer qualifies or rooms reach target. No peak suppression follows this
+local window.
+
 Provenance is attached to every new observation and model. Old observations
 without provenance remain unknown. Source or provenance changes invalidate the
 corresponding economic readiness, predictions and training authority while preserving actuator
@@ -851,3 +860,22 @@ the stopped head, and returns a fresh coast intent to the ownership transaction.
 That confirmed observation establishes the next recovery-trend baseline; an older
 queued action cannot replace the latest physical completion intent or hide drift
 between execution and the following refresh.
+
+### Mixed running and closed zones
+
+For estimated-power tariff preparation with a running head, Planner can
+synchronize already-running thermostats in the same mode while leaving
+every zone switch unchanged. This requires consistent counts of open
+switches and active thermostats, observed feedback and reversible targets.
+In Shared mode only the head receives a new target. With synchronized
+targets, active thermostats also receive the target. Closed thermostats
+are excluded from writes and saved restoration targets. Inconsistent
+feedback blocks the takeover before Planner saves a restoration baseline.
+A change during acquisition stops the takeover. Explicit zone commands and
+verified airflow policies retain their own checks. Head-off and mode-changing
+starts still require their existing restoration evidence.
+
+For an owned estimated-power window with explicit zone intent, Planner
+rechecks the requested settings against the saved command. If a room needs
+to close, the intent changes or airflow proof is lost, Planner releases the
+window and restores normal control instead of continuing the old demand.

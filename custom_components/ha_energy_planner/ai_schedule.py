@@ -24,6 +24,7 @@ from .ai_climate import (
     qualified_active_power,
     target_timing,
 )
+from .ai_ownership import minimum_window
 from .climate_inputs import instant
 from .climate_optimizer import supported_targets
 from .const import (
@@ -33,6 +34,7 @@ from .const import (
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
     CONF_BATTERY_USABLE_CAPACITY_KWH,
+    CONF_CLIMATE_CONTROL_ENABLED,
     CONF_DEFAULT_READY_BY,
     CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
     CONF_EV_CHARGE_RATE_KW,
@@ -51,8 +53,10 @@ from .const import (
     CONF_PRIORITY_WEIGHTS,
     CONF_PV_FORECAST,
 )
+from .export_limit_cooldown import interval as export_change_interval
+from .export_limit_policy import block_time
 from .forecast_calibration import solar_holdout_mape_percent
-from .models import ActionKind, DecisionContext, OccupancyState, OutcomeResult
+from .models import ActionAsset, ActionKind, DecisionContext, OccupancyState, OutcomeResult
 from .planner_ev import _ev_earliest_start, _next_ready_by
 from .zone_temperature import bounds, temperatures
 
@@ -74,6 +78,10 @@ _ACTION_KEYS = {"operation", "target", "start", "end", "temperature_c", "setting
 
 class ScheduleError(ValueError):
     """A response or schedule could not be used. The message is a local code."""
+
+
+class InvalidScheduleReply(ScheduleError):
+    """The provider returned a reply that failed local schedule decoding."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +224,48 @@ def ev_power_kw(context: DecisionContext, options: dict[str, Any]) -> float:
     return 0.0 if context.ev_evidence.get("power_limit_mapped") else power
 
 
+def confirmed_export_setting(context: DecisionContext) -> str | None:
+    """Return the supported setting established by gateway feedback."""
+    feedback = context.export_limit.get("feedback", {})
+    confirmed = None
+    if context.export_limit.get("feedback_ready") and "watts" in feedback:
+        if feedback["watts"] is None:
+            confirmed = "disabled"
+        elif feedback["watts"] == 0:
+            confirmed = "zero"
+    return confirmed
+
+
+def _export_constraints(context: DecisionContext, options: dict[str, Any], owned_until: str | None) -> dict[str, Any]:
+    """Offer feasible tariff windows with the required release gap."""
+    hold = minimum_window(ActionAsset.ENPHASE_EXPORT_LIMIT, options)
+    gap = timedelta(seconds=export_change_interval(options))
+    earliest = context.created_at
+    if owned_until:
+        earliest = max(earliest, block_time(owned_until) + gap)
+    confirmed = confirmed_export_setting(context)
+    previous_end = None
+    export_intervals = []
+    for block in context.export_limit.get("blocks", ()):
+        setting = "zero" if block["watts"] == 0 else "disabled"
+        if previous_end is None and not owned_until and setting == confirmed:
+            # Holding a confirmed setting needs no command or release gap.
+            continue
+        available_from = max(block_time(block["start"]), earliest)
+        end = block_time(block["end"])
+        # Offer adjacent blocks as a usable pair when both holds fit.
+        # Otherwise keep the second block available as an alternative.
+        if previous_end is not None and end - previous_end >= gap + hold:
+            available_from = max(available_from, previous_end + gap)
+        if end - available_from >= hold:
+            export_intervals.append([available_from.isoformat(), end.isoformat(), setting])
+            previous_end = end
+    return {
+        "export_confirmed_setting": confirmed, "export_intervals": export_intervals,
+        "export_min_hold_seconds": hold.total_seconds(), "export_min_gap_seconds": gap.total_seconds(),
+    }
+
+
 def _preparation_evidence(
     context: DecisionContext, options: dict[str, Any], targets: dict[str, str],
 ) -> dict[str, Any]:
@@ -337,7 +387,23 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
             "emergency_price": _number(options.get("ev_emergency_price"))
             if options.get("ev_price_policy") == "departure_priority" else None,
         }
-    if {"heat", "cool"} & targets.keys():
+    zone_rules = ""
+    climate_offered = bool({"heat", "cool"} & targets.keys())
+    if climate_offered or (options.get(CONF_CLIMATE_CONTROL_ENABLED) is True
+                           and context.climate_inputs.get("power_source_type") == "estimated"):
+        data["zone_limits"] = {
+            "individual_control": False,
+            "climate_offered": climate_offered,
+            "thermostat_enabled": [
+                enabled is True for enabled in context.climate_inputs.get("thermostat_enabled", ())
+            ],
+        }
+        zone_rules = (
+            "Zone control is local only. Never request zone changes or assume disabled or unknown zones can run. "
+            "Use only listed whole-system climate operations. If climate_offered is false, leave any "
+            "preconditioning to the local controller. "
+        )
+    if climate_offered:
         mode = context.current_hvac_mode
         source = context.climate_inputs.get("power_source_type")
         data["climate"] = {
@@ -357,11 +423,16 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
             "min_cycle_minutes": _number(options.get(CONF_HVAC_MIN_CYCLE_MINUTES)),
             "zone_temperatures_c": [_number(room.get("temperature")) for room in temperatures(context).values()],
         }
+    export_rules = ""
     if "export_limit" in targets:
-        data["export_intervals"] = [
-            [block["start"], block["end"], "zero" if block["watts"] == 0 else "disabled"]
-            for block in context.export_limit.get("blocks", ())
-        ]
+        data.update(_export_constraints(context, options, data["owned_until"].get("export")))
+        export_rules = (
+            "For each export action copy the exact start, end and setting from one listed export interval. "
+            "Never shorten or merge intervals. Each must last at least export_min_hold_seconds. "
+            "Leave at least export_min_gap_seconds between "
+            "the end of one export action and the start of the next. Choose only one if both cannot fit. "
+            "Omit export actions if export_intervals is empty or no change is needed. "
+        )
     message = (
         "Create one joint energy plan in version 1. Use only listed operation and target pairs. "
         + (OBJECTIVE if "climate" in data else "")
@@ -374,8 +445,12 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
         "Previous windows are advisory, not proof of execution. Recheck current evidence, avoid rejected "
         "choices and unnecessary switching, and respect owned_until. Return a complete replacement plan. "
         "Use the supplied absolute times with UTC offsets. The end is when control is released. "
+        "Allow the minimum dwell both during each action and between actions on the same target. "
+        "A target listed in owned_until is already controlled. Leave it alone until its release time "
+        "plus its minimum dwell. Do not repeat its existing action. "
         "Include temperature_c only for heat or cool. Include setting only for battery_profile "
-        "(arbitrage) or export_limit (zero or disabled, matching a supplied export interval). "
+        "(arbitrage) or export_limit (zero or disabled). "
+        f"{zone_rules}{export_rules}"
         "Use no_action and an empty actions array if a supported safe schedule cannot be proposed. "
         "Respect site limits and do not assume missing evidence. Return only structured data.\n"
         + json.dumps(data, allow_nan=False, separators=(",", ":"))
@@ -434,6 +509,9 @@ async def async_request_schedule(
         raise ScheduleError("ai_provider_failed") from err
     if timeout.expired() or loop.time() >= deadline:
         raise ScheduleError("ai_timeout")
-    return decode_schedule(
-        result.as_dict(), targets=targets, start=context.created_at.replace(microsecond=0), end=end,
-    )
+    try:
+        return decode_schedule(
+            result.as_dict(), targets=targets, start=context.created_at.replace(microsecond=0), end=end,
+        )
+    except ScheduleError as error:
+        raise InvalidScheduleReply(str(error)) from error

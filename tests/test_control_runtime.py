@@ -423,6 +423,9 @@ def test_ai_hvac_guard_accounts_for_live_household_load_rise(tmp_path) -> None:
             assert not executor._ai_hvac_grid_available(context, context.created_at)
             hass.states.async_set("sensor.load", "5500", {"unit_of_measurement": "W", "sampled_at_utc": hvac_at})
             assert executor._ai_hvac_grid_available(context, context.created_at)
+            context.climate_inputs["power_source_type"] = "estimated"
+            assert not executor._ai_hvac_grid_available(context, context.created_at)
+            context.climate_inputs.clear()
             hass.states.async_set("sensor.hvac_power", "2000", {"unit_of_measurement": "W", "sampled_at_utc": house_at})
             assert not executor._ai_hvac_grid_available(context, context.created_at)
         finally:
@@ -10237,4 +10240,73 @@ def test_queued_power_event_preserves_peak_but_not_superseded_evidence(tmp_path,
             unsubscribe()
             await coordinator.async_shutdown()
             await hass.async_stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+@pytest.mark.parametrize("synchronized", [True, False])
+@pytest.mark.parametrize("conflict", [True, False])
+def test_mixed_running_zones_precondition_and_restore(tmp_path, hidden, synchronized, conflict, monkeypatch):
+    """Exercise the real executor, HA service bus, persistence and fresh-adapter release."""
+    from ai_schedule_test_helpers import powercalc_afternoon
+
+    from custom_components.ha_energy_planner.ai_projection import project
+
+    start = datetime.fromisoformat("2026-12-11T00:00:00+00:00")
+    monkeypatch.setattr(dt_util, "utcnow", lambda: start)
+
+    async def run():
+        hass = HomeAssistant(str(tmp_path))
+        try:
+            calls = _devices(hass)
+            store = PlannerStore(hass, "mixed")
+            executor = _executor(hass, store)
+            executor.entry_data[CONF_CLIMATE_ZONES] = "switch.zone,switch.bed,climate.zone,climate.bed"
+            hass.states.async_set("climate.home", "cool", {"temperature": 24})
+            hass.states.async_set("switch.zone", "on")
+            hass.states.async_set("switch.bed", "on" if conflict else "off")
+            hass.states.async_set("climate.zone", "cool", {"temperature": 23})
+            hass.states.async_set("climate.bed", "off", {"temperature": None if hidden else 23})
+            context, options = powercalc_afternoon(start)
+            options["hvac_precondition_configured_zones_only"] = synchronized
+            snapshots = []
+            save = store.async_save_ownership
+
+            async def capture(ownership):
+                snapshots.append(set(ownership.get("hvac_control", {}).get("zone_states", {})))
+                await save(ownership)
+
+            monkeypatch.setattr(store, "async_save_ownership", capture)
+            executor.options.update(options)
+            _arm(store, executor)
+            plan, projected = project(
+                DryRunPlanner(options), context, Schedule((), "no_opportunity"), status="ai_accepted",
+            )
+            assert plan.actions[0].desired_state["estimated_preconditioning"]
+            result = await executor.async_evaluate(plan, projected, plan_is_current=lambda: True)
+            if conflict:
+                assert not calls
+                assert snapshots and not any(snapshots)
+                assert "hvac_control" not in store.data["ownership"]
+                assert not active_ends(store.data["ownership"])
+                return
+            assert hass.states.get("climate.home").attributes["temperature"] == 19, (result, calls)
+            assert hass.states.get("climate.zone").attributes["temperature"] == (19 if synchronized else 23)
+            assert not any("climate.bed" in snapshot for snapshot in snapshots)
+            assert hass.states.get("automation.climate").state == "off"
+            expected = {"climate.zone"} if synchronized else set()
+            assert set(store.data["ownership"]["hvac_control"]["zone_states"]) == expected
+            end = start + timedelta(minutes=90)
+            assert active_ends(store.data["ownership"]) == {"climate": end}
+            await async_finish_ends(executor, end)
+            assert hass.states.get("climate.home").attributes["temperature"] == 24
+            assert hass.states.get("climate.zone").attributes["temperature"] == 23
+            assert hass.states.get("automation.climate").state == "on"
+            assert not any(data["entity_id"] in {"switch.zone", "switch.bed", "climate.bed"}
+                           for _, _, data in calls)
+            assert hass.states.get("switch.bed").state == "off"
+            assert "hvac_control" not in store.data["ownership"]
+        finally:
+            await hass.async_stop(force=True)
+
     asyncio.run(run())

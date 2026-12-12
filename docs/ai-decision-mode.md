@@ -8,6 +8,29 @@ In Review, the calendar shows the proposed schedule and Next actions shows wheth
 
 Energy Planner sends the selected provider the relevant tariff, solar, load, and weather forecast intervals, and the readings and targets needed by enabled devices. Climate planning uses derived comfort state and generic zone information. Vehicle and device labels are generic. Entity names, names of people, locations, credentials, and raw history stay local. Scheduled requests use Home Assistant's AI Task helper directly so raw prompts stay off the service-call event bus. A remotely hosted provider may process the request outside Home Assistant and apply its own logging policy.
 
+With steady inputs, the default request interval is fifteen minutes. A material input change or **Replan** can request an earlier call after the configured minimum interval, which defaults to five minutes. You can change the minimum interval under **Advanced settings**. The regular refresh interval appears there only if it was previously customized. A shorter minimum may increase provider usage and cost. Device command limits stay the same. The integration sends one request at a time and combines changes while a request runs. Turning planning off or losing every usable control area stops new background requests.
+
+When zero export is already confirmed, all available export windows are negative, no controls are owned and export is the sole eligible target, unrelated sensor updates can trigger a fresh local check of the hold. A changed tariff window or setting requires a new schedule.
+
+Planner offers heating and cooling to the AI provider separately when the corresponding climate model is ready and has no blockers. Climate learning can continue while the provider schedules other eligible devices. Every proposed climate window still requires a valid temperature trajectory.
+
+With estimated HVAC power and automatic climate policy, Planner can add local
+tariff preconditioning to a valid AI schedule that leaves climate alone.
+Powercalc alone cannot qualify a measured model. Without a ready climate model,
+another control such as Export Limit must be eligible for the provider to return
+a schedule. With only estimated climate enabled, AI mode waits for eligible inputs.
+Planner checks the
+combined demand and keeps the accepted schedule alone if preparation would
+violate a constraint. Check the preconditioning diagnostic for `local_tariff`.
+
+When a proposal fails local schedule validation, Planner can request a replacement after the configured minimum interval. Provider failures continue to use the retry backoff. Device writes require an accepted schedule and the usual safety checks.
+
+When Export Limit control is enabled, Planner waits for an in-progress gateway reconciliation before starting a new AI request. That lets the request use the settled set of eligible controls.
+The request includes the minimum Export Limit hold time, the gap required between actions and tariff intervals with enough time left. Planner spaces adjacent windows when both holds fit. Each proposed export action has to fit within a single interval and use its setting.
+A temporary zero-export action ends at its approved boundary even when the next price is negative. Restoring an unrestricted baseline and waiting for the gateway cooldown can allow export during the next interval. A confirmed zero setting that Planner does not own needs no restoration.
+
+If all available intervals match the confirmed gateway setting and Planner has no release scheduled, the model receives an empty export interval list so it can leave the gateway alone.
+
 The request asks the model to follow the configured priorities. For cost it compares import charges less export credits across the whole horizon, including negative prices, battery losses and the value of solar that could have been exported. It asks the model to check feasibility against the lower solar and upper consumption forecasts. Local validation still decides whether the schedule can run.
 
 ### Measurements and decision history
@@ -28,8 +51,6 @@ The passive comfort estimate uses each room’s learned drift from its predicted
 
 The provider can also see the most recent observed preparation within seven days. Continuous five-minute readings during confirmed preparation and a reading at coast or release supply the observed duration, temperature change and target attainment for each anonymous room. This measures the observed part of the run. It cannot prove how much energy the action saved. Duration uses the actual sampling times. Each reading needs a source report in its own observation interval and after any recorded phase transition. Cached readings and older observations without timestamps or a preparation target do not qualify.
 
-With steady inputs, the default request interval is fifteen minutes. A material input change or **Replan** can request an earlier call after the five-minute minimum. Existing custom request intervals can be edited under **Advanced settings**. The integration sends one request at a time and combines changes while a request runs. Turning planning off or losing every usable control area stops new background requests.
-
 The selected AI Task entity must support structured data generation. Each request is limited to 192 KiB of encoded instructions and the configured AI timeout, which defaults to 20 seconds and covers both request preparation and generation. A response can contain up to 32 actions and one supported rationale, or explicitly report no action. Actions use timezone-aware start and end times within the available forecast horizon. Windows for the same device cannot overlap. The provider can request EV charging, heating or cooling with a target in Celsius, the configured battery arbitrage profile, and zero or unrestricted export. Local limits can further restrict each setting.
 
 ## When a schedule can operate equipment
@@ -39,6 +60,14 @@ The model selects supported EV, climate, Enphase Profile, and Export Limit actio
 Each window needs enough time for its equipment hold and release. Export Limit also reserves time for gateway confirmation and the configured cooldown. Removing an export cap requires sufficient forecast evidence to verify the unrestricted flow. Whole-site cost is unavailable when an active battery profile's behavior cannot be modeled.
 
 A valid published schedule can issue a due action during a pending refresh or temporary provider outage until its original expiry. A change in provider or relevant inputs, a rejected proposal or expiry suspends new discretionary actions. Even **Force Active** requires a valid AI schedule. A fresh validated AI schedule resumes Automatic when the existing approval and live checks still permit it. After restart, new discretionary actions require a fresh plan and the normal startup gates.
+
+A routine state event schedules a fresh check of the decision inputs. The existing schedule can carry forward when the decision evidence is unchanged. Handling a provider reply uses the normal weather cache freshness rules, including when the reply is rejected.
+
+When an export cooldown ends and all other evidence still matches, Planner can keep the accepted non-export actions while requesting a joint replacement. It checks them again against current conditions. New export windows must allow for the release of any existing export control and the required gap after release.
+
+A change in household load, tariff prices, solar estimates or current outdoor temperature can trigger a new local check of a previously accepted schedule. Planner withdraws the old revision first. Both input snapshots must be healthy, the eligible devices and export policy windows must match, and the actions must pass the current price and equipment checks. A successful check cannot extend the original expiry. Pending provider replies still require matching request evidence.
+
+Small changes to the measured EV reservation use the material-change threshold for schedule identity. Planner projects with the exact load on each refresh and checks actual headroom before dispatch. Changes to the import limit always require fresh decision authority.
 
 Stops, releases, and restoration for equipment under Planner control have a local deadline committed before dispatch. They remain available when the model is unavailable. A new schedule can extend a verified window with the same device settings. A no-action result cancels queued actions and leaves committed closeout work in place. Manual overrides and equipment protections retain priority.
 
@@ -65,3 +94,10 @@ See the [offline comparison with deterministic planning](ai-decision-comparison.
 - If Next actions shows an unavailable provider or an invalid response, verify that the selected AI planning provider is available in Home Assistant and supports structured AI Task generation. Restore or replace the provider and use **Replan** in Review. The minimum request interval still applies. An accepted no-action result means the provider supplied a valid empty schedule.
 - After changing the source or provider, check the selected decision source and schedule authority in Next actions. Wait for a newly accepted schedule from the selected source before judging the calendar or expecting Automatic to issue a new action. If authority expires repeatedly, inspect the input health and forecast coverage for stale or missing readings.
 - If Automatic stays in Review or Recovery after a valid schedule arrives, check the **Mode** and **Recovery** sensors for the current blocking input, ownership recovery, or production approval. Follow the regular arming workflow if approval is required. If Recovery reports an unconfirmed closeout, check the device's actual state and the configured feedback entity before handing it back to Automatic.
+
+The AI request includes anonymous thermostat availability flags in
+`zone_limits` for offered climate operations or estimated climate planning.
+Flags follow the configured thermostats even without room sensor mappings.
+Closed, missing and assumed readings are ineligible. The model cannot
+command individual zones or assume a closed zone can run.
+Only the local controller can authorize a takeover and restore saved targets.
