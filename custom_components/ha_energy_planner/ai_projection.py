@@ -7,11 +7,12 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 
+from .ai_climate import climate_available_from, maximum_preparation, preparation_context, recovery_boundary
 from .ai_ownership import control_signature, ev_load_evidence_usable, minimum_window
 from .ai_schedule import RATIONALES, Intent, Schedule, ScheduleError, ev_power_kw
 from .climate_inputs import finite, instant
-from .climate_models import ClimateTrajectory
-from .climate_optimizer import revalidate_fixed_windows, simulate
+from .climate_models import ClimateSetting, ClimateTrajectory
+from .climate_optimizer import baseline_mode, revalidate_fixed_windows, simulate
 from .const import (
     AI_CONTINUATION,
     AI_END,
@@ -29,7 +30,6 @@ from .const import (
     CONF_EV_PRICE_LIMIT_ENABLED,
     CONF_EV_SOC_PER_KWH,
     CONF_GRID_EXPORT_LIMIT_KW,
-    CONF_HVAC_MIN_CYCLE_MINUTES,
     CONF_HVAC_POLICY,
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
     CONF_PLANNER_ENABLED,
@@ -91,6 +91,7 @@ def permitted_targets(context: DecisionContext, options: dict[str, Any]) -> dict
         and (context.occupancy_state == OccupancyState.OCCUPIED or (
             context.occupancy_state == OccupancyState.AWAY and options.get(CONF_HVAC_PRECONDITION_WHILE_AWAY) is True
         ))
+        and maximum_preparation(options) > timedelta(0)
         and "hvac" in available and asset_meets_confidence_threshold(ActionAsset.DAIKIN, context, options)
         and context.current_hvac_mode is not None and not feedback_missing(context)
         and not context.hvac_control.get("required_evidence_lost")
@@ -214,36 +215,47 @@ def _ev_action(
 
 def _climate_actions(
     context: DecisionContext, planner: DryRunPlanner, windows: list[_Window],
-    retained: dict[int, tuple[str, float]],
+    retained: dict[int, ClimateSetting], validation_contexts: dict[tuple[ActionAsset, datetime], DecisionContext],
 ) -> tuple[list[PlanAction], dict[str, Any]]:
     if not windows:
         return [], {}
     indices = {slot.valid_at: index for index, slot in enumerate(context.slots)}
-    fixed = dict(retained)
+    fixed: dict[int, ClimateSetting] = {}
     actions = []
-    minimum = timedelta(minutes=int(planner.options[CONF_HVAC_MIN_CYCLE_MINUTES]))
-    minutes = int(planner.options[CONF_PLANNING_INTERVAL_MINUTES])
     for intent, end, intervals in windows:
         temperature = intent.temperature_c
         assert temperature is not None
-        release = next((slot.valid_at for slot in context.slots if slot.valid_at > intent.end), None)
-        if (release is None or release - intent.end > timedelta(minutes=minutes)
-                or not any(slot_end(slot, minutes) >= intent.end + minimum for slot in context.slots)):
+        if intent.end - intent.start > maximum_preparation(dict(planner.options)):
+            raise ScheduleError("ai_hvac_maximum_lead")
+        if max(context.created_at, intent.start) < climate_available_from(context):
+            raise ScheduleError("ai_hvac_release_hold")
+        release = recovery_boundary(context, dict(planner.options), intent.end)
+        if release is None:
             raise ScheduleError("ai_hvac_recovery_coverage")
+        at_start = preparation_context(
+            context, dict(planner.options), intent.operation, indices[intervals[0][0].valid_at], fixed=retained | fixed,
+        )
+        if at_start is None:
+            raise ScheduleError("ai_hvac_trajectory_unproven")
         action = planner.hvac_policy._hvac_control_action(
-            context, intent.start, end, phase="preconditioning", mode=intent.operation,
+            at_start, intent.start, end, phase="preconditioning", mode=intent.operation,
             target=temperature, period_start=intent.end, period_end=release, precondition_end=intent.end,
             baseline_price=float(intervals[-1][0].import_price or 0), precondition_min_price_delta=0,
             suppression_min_price_delta=0,
         )
+        setting = ClimateSetting.resolve(intent.operation, temperature, action.desired_state)
+        if isinstance(setting, str):
+            raise ScheduleError("ai_hvac_trajectory_unproven")
+        validation_contexts[action.asset, action.execute_not_before] = at_start
         for slot, _, _ in intervals:
-            fixed[indices[slot.valid_at]] = (intent.operation, temperature)
+            fixed[indices[slot.valid_at]] = setting
             slot.projected_hvac_load_kw = max(
                 slot.projected_hvac_load_kw, action.desired_state["projected_hvac_load_kw"],
             )
         actions.append(action)
     result = revalidate_fixed_windows(
-        context, dict(planner.options), context.climate_engine.get("model", {}), fixed, retained_windows=retained,
+        context, dict(planner.options), context.climate_engine.get("model", {}), fixed,
+        retained_windows=retained,
     )
     if result is None:
         raise ScheduleError("ai_hvac_trajectory_unproven")
@@ -281,7 +293,7 @@ def _comfort_outcome(context: DecisionContext, trajectory: ClimateTrajectory | N
 
 def _retained_climate_windows(
     context: DecisionContext, planner: DryRunPlanner, *, end: datetime | None, record: dict[str, Any],
-) -> dict[int, tuple[str, float]]:
+) -> dict[int, ClimateSetting]:
     """Carry an owned setting and its active demand through the recorded end."""
     if end is None or end <= context.created_at:
         return {}
@@ -290,7 +302,7 @@ def _retained_climate_windows(
     if isinstance(settings, dict):
         mode = settings.get("hvac_mode")
         if mode in ("heat", "cool") and (target := finite(settings.get("target_temperature"))) is not None:
-            setting = (mode, target)
+            setting = ClimateSetting.from_intent(mode, target, settings.get("zones", {}))
     minutes = int(planner.options[CONF_PLANNING_INTERVAL_MINUTES])
     load = thermal_hvac_load_kw(planner.hvac_policy.thermal_model, HVAC_PRECONDITION_PROJECTED_LOAD_KW)
     fixed = {}
@@ -303,13 +315,11 @@ def _retained_climate_windows(
 
 
 def _project_existing_climate(
-    context: DecisionContext, planner: DryRunPlanner, retained: dict[int, tuple[str, float]],
+    context: DecisionContext, planner: DryRunPlanner, retained: dict[int, ClimateSetting],
 ) -> ClimateTrajectory | None:
     """Carry normal HVAC demand and any held thermostat settings."""
-    mode = context.current_hvac_mode
-    if retained and mode not in {"heat", "cool"}:
-        mode = next(iter(retained.values()))[0]
-    if mode is None or mode not in {"heat", "cool"} or not context.climate_inputs.get("load_excludes_hvac"):
+    mode = baseline_mode(context, retained, "")
+    if mode not in {"heat", "cool"} or not context.climate_inputs.get("load_excludes_hvac"):
         return None
     model = context.climate_engine.get("model", {})
     options = dict(planner.options)
@@ -463,6 +473,7 @@ def project(
     minutes = int(options[CONF_PLANNING_INTERVAL_MINUTES])
     targets = permitted_targets(context, options)
     actions: list[PlanAction] = []
+    validation_contexts: dict[tuple[ActionAsset, datetime], DecisionContext] = {}
     owned_ends = active_ends or {}
     if context.export_limit:
         context.export_limit["scheduled_blocks"] = []
@@ -545,6 +556,10 @@ def project(
                 if (record is None or not record.get("intent") or intent.end < owned_end
                         or owned_end <= context.created_at):
                     raise ScheduleError("ai_control_window_reserved")
+                if intent.target == "climate":
+                    original_start = instant(record.get("start"))
+                    if original_start is None or intent.end - original_start > maximum_preparation(options):
+                        raise ScheduleError("ai_hvac_maximum_lead")
                 continuing[intent] = record
             if targets.get(intent.operation) != intent.target:
                 raise ScheduleError("ai_target_no_longer_available")
@@ -576,7 +591,9 @@ def project(
                     battery_windows.append((intent, end, intervals))
                     continue
             actions.append(_bind_action(context, action, intent, continuing))
-        climate_actions, comfort = _climate_actions(context, planner, climate_windows, retained_climate)
+        climate_actions, comfort = _climate_actions(
+            context, planner, climate_windows, retained_climate, validation_contexts,
+        )
         if not climate_actions:
             normal = _project_existing_climate(context, planner, retained_climate)
             if "climate" not in owned_ends and {"heat", "cool"} & targets.keys():
@@ -612,7 +629,8 @@ def project(
         validating_ownership = ownership
         if ownership and action.asset == ActionAsset.ENPHASE and AI_CONTINUATION in action.desired_state:
             validating_ownership = replace(ownership, enphase_profile_changed_at=None)
-        if violations := validator.validate_action(context, plan, action, now=when, ownership=validating_ownership):
+        at_start = validation_contexts.get((action.asset, action.execute_not_before), context)
+        if violations := validator.validate_action(at_start, plan, action, now=when, ownership=validating_ownership):
             raise ScheduleError(violations[0])
     if actions and any(action.asset != ActionAsset.ENPHASE_EXPORT_LIMIT for action in actions):
         if violations := validator.validate_plan(context, plan):

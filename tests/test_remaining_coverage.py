@@ -176,6 +176,8 @@ def test_remaining_preflight_helpers() -> None:
         "ai_advisor_service": "ok.service",
     }
 
+    optional = {"grid_net_power_entity": "sensor.grid", "battery_net_power_entity": "sensor.battery"}
+    assert _entity_report(hass, {**entry_data, **optional}) == _entity_report(hass, entry_data)
     assert _entity_report(hass, entry_data)["unavailable"] == ["button.ev_unavailable", "sensor.a"]
     assert _service_report(hass, []) == {"configured": [], "missing": [], "unavailable": []}
     assert _service_report(hass, ["enphase_export_limit"])["unavailable"] == ["enphase_ev.disable_export_limit"]

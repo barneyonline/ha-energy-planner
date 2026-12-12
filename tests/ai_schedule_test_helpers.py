@@ -74,3 +74,9 @@ def mixed_site_snapshot(start: datetime) -> tuple[DecisionContext, dict[str, Any
         action["start"] = at(action.pop("start_minute")).isoformat()
         action["end"] = at(action.pop("end_minute")).isoformat()
     return context, options, response, at(horizon)
+
+
+
+def request_snapshot(instructions: str) -> dict[str, Any]:
+    """Decode the structured snapshot appended to the provider instructions."""
+    return json.loads(instructions.splitlines()[-1])

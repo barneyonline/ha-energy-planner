@@ -18,7 +18,7 @@ from .const import (
     CONF_PLANNING_INTERVAL_MINUTES,
 )
 from .models import DecisionContext
-from .zone_temperature import bounds, temperatures
+from .zone_temperature import bounds, room_progress, temperatures
 
 MODEL_VERSION = 3
 MIN_WINDOWS = 12
@@ -317,6 +317,8 @@ def timing(context: DecisionContext, options: Mapping[str, Any], mode: str,
     base = float(options.get(CONF_HVAC_PRECONDITION_LEAD_MINUTES, 90))
     maximum = max(base, float(options.get(CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES, 180)))
     rows = temperatures(context) or {"head": {"temperature": context.current_hvac_temperature_c}}
+    explicit_target = target is not None
+    use_candidate = explicit_target or context.climate_inputs.get("zone_topology", {}).get("supported")
     proposed_target = target if target is not None else (
         context.occupied_temperature_high_c if mode == "heat" else context.occupied_temperature_low_c
     )
@@ -327,10 +329,9 @@ def timing(context: DecisionContext, options: Mapping[str, Any], mode: str,
         current = finite(room.get("temperature"))
         low, high = bounds(context, room)
         target = high if mode == "heat" else low
-        if (context.climate_inputs.get("zone_topology", {}).get("supported")
-                and low is not None and high is not None and proposed_target is not None):
-            explicit = finite(room.get("high" if mode == "heat" else "low"))
-            target = explicit if explicit is not None else min(high, max(low, proposed_target))
+        if use_candidate and low is not None and high is not None and proposed_target is not None:
+            target, _ = room_progress(mode, current if current is not None else proposed_target,
+                                      room, min(high, max(low, proposed_target)))
         item = model.get("sources", {}).get(zone, {})
         candidate = _candidate_conditions(context, mode, proposed_target, room.get("temperature_entity"))
         # Regime-aware sources cannot fall through to an observed idle/legacy
@@ -352,15 +353,20 @@ def timing(context: DecisionContext, options: Mapping[str, Any], mode: str,
         if usable:
             assert current is not None and target is not None and learned is not None
             assert projected_start is not None
-            delta = max(target - projected_start if mode == "heat" else projected_start - target, 0)
-            minutes = delta * 60 / learned
+            delta = target - projected_start if mode == "heat" else projected_start - target
+            minutes = max(delta, 0) * 60 / learned
             if deadline_minutes is not None and drift is not None:
                 passive_gain = drift if mode == "heat" else -drift
                 # Solve rate*lead = gap - passive_gain*(deadline-lead).
                 # A solution beyond the deadline cannot assume a negative wait.
                 net_gain = learned - passive_gain
-                if net_gain > 0:
-                    solved = max((delta * 60 - passive_gain * deadline_minutes) / net_gain, 0)
+                remaining = delta * 60 - passive_gain * deadline_minutes
+                # Without a proposed setpoint, keep the conservative fallback
+                # lead when running the equipment offers no gain over drift.
+                if remaining <= 0 and (net_gain > 0 or explicit_target):
+                    minutes = 0.0
+                elif net_gain > 0:
+                    solved = remaining / net_gain
                     if solved <= deadline_minutes:
                         minutes = solved
             required = max(required, minutes)

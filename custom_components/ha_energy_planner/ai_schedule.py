@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
@@ -14,6 +15,16 @@ import probatio
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.selector import selector
 
+from .ai_climate import (
+    OBJECTIVE,
+    RoomPrediction,
+    compare_and_adjust_timing,
+    last_preparation,
+    price_window,
+    qualified_active_power,
+    target_timing,
+)
+from .climate_inputs import instant
 from .climate_optimizer import supported_targets
 from .const import (
     CONF_AI_TIMEOUT_SECONDS,
@@ -31,14 +42,19 @@ from .const import (
     CONF_EV_SOC_PER_KWH,
     CONF_GRID_EXPORT_LIMIT_KW,
     CONF_GRID_IMPORT_LIMIT_KW,
+    CONF_HOUSEHOLD_LOAD,
     CONF_HVAC_MIN_CYCLE_MINUTES,
+    CONF_HVAC_MIN_SAVING,
+    CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES,
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
     CONF_PLANNING_INTERVAL_MINUTES,
     CONF_PRIORITY_WEIGHTS,
+    CONF_PV_FORECAST,
 )
-from .models import DecisionContext, OccupancyState
+from .forecast_calibration import solar_holdout_mape_percent
+from .models import ActionKind, DecisionContext, OccupancyState, OutcomeResult
 from .planner_ev import _ev_earliest_start, _next_ready_by
-from .zone_temperature import temperatures
+from .zone_temperature import bounds, temperatures
 
 MAX_ACTIONS = 32
 MAX_REQUEST_BYTES = 196_608
@@ -168,12 +184,70 @@ def _number(value: Any) -> float | None:
     return float(value) if type(value) in (int, float) and abs(value) < 1e12 and isfinite(value) else None
 
 
+def recent_results(audit: list[dict[str, Any]], now: datetime) -> list[dict[str, str]]:
+    """Share only recent AI execution codes, never raw audit details."""
+    return [
+        {"at": at.isoformat(), "kind": row["kind"], "result": row["result"]}
+        for row in audit[-32:]
+        if row.get("decision_source") == "ai" and row.get("kind") in ActionKind
+        and row.get("result") in OutcomeResult and row["result"] != OutcomeResult.PENDING
+        and (at := instant(row.get("attempted_at"))) is not None
+        and timedelta(0) <= now - at <= timedelta(hours=24)
+    ][-5:]
+
+
+def forecast_errors(calibration: dict[str, Any], load_details: dict[str, Any]) -> dict[str, float | None]:
+    """Allowlist aggregate forecast errors for scheduled requests."""
+    validation = load_details.get("validation") if (
+        load_details.get("status") == "ready" and not load_details.get("fallback_applied")
+    ) else None
+    load_error = _number(validation.get("mae_kw")) if isinstance(validation, dict) else None
+    return {
+        "solar_holdout_mape_percent": solar_holdout_mape_percent(calibration),
+        "load_validation_mae_kw": load_error if load_error is not None and load_error >= 0 else None,
+    }
+
+
 def ev_power_kw(context: DecisionContext, options: dict[str, Any]) -> float:
     """Return the same feasible charging rate for authoring and projection."""
     power = float(options[CONF_EV_CHARGE_RATE_KW])
     if capability := context.ev_evidence.get("power_capability"):
         return float(capability.power(power))
     return 0.0 if context.ev_evidence.get("power_limit_mapped") else power
+
+
+def _preparation_evidence(
+    context: DecisionContext, options: dict[str, Any], targets: dict[str, str],
+) -> dict[str, Any]:
+    """Keep room keys local until all timing and comparison data have been aligned."""
+    supported = supported_targets(context)
+    peak = price_window(context, options)
+    deadline = (context.slots[peak.peak_start].valid_at - context.created_at).total_seconds() / 60 if peak else None
+    rooms = temperatures(context)
+    learned = {}
+    examples = {}
+    for mode in ("heat", "cool"):
+        if mode not in targets:
+            continue
+        power = _number(qualified_active_power(context.climate_engine, mode))
+        ordered = supported if mode == "cool" else supported[::-1]
+        deep = ordered[0] if ordered else None
+        prediction = target_timing(context, options, mode, deep, deadline)
+        zones = {}
+        for zone, row in prediction["zones"].items():
+            low, high = bounds(context, rooms.get(zone, {}))
+            zones[zone] = RoomPrediction(
+                low_c=_number(low), high_c=_number(high),
+                temperature=_number(row.get("temperature")),
+                target=_number(row.get("target")),
+                rate_c_per_hour=_number(row.get("rate_c_per_hour")),
+                passive_drift_c_per_hour=_number(row.get("passive_drift_c_per_hour")),
+                required_minutes=_number(row.get("required_minutes")),
+            )
+        examples[mode] = (compare_and_adjust_timing(context, options, mode, ordered, peak, zones)
+                          if power is not None else None)
+        learned[mode] = {"mean_active_kw": power, "zones": list(zones.values())}
+    return {"supported_targets_c": supported, "learned": learned, "preconditioning": examples}
 
 
 def instructions(context: DecisionContext, options: dict[str, Any], targets: dict[str, str]) -> str:
@@ -193,6 +267,21 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
     data: dict[str, Any] = {
         "now": context.created_at.isoformat(),
         "allowed_operations": targets,
+        "live_kw": {key: _number(context.ai_power_kw.get(key)) for key in (
+            "household", "solar", "grid", "battery",
+        )},
+        "continuity": {
+            "previous_windows": context.ai_previous_windows,
+            "last_rejection": context.ai_last_rejection,
+            "recent_results": context.ai_results,
+        },
+        "forecast_quality": {
+            "overall_confidence": _number(context.forecast_confidence),
+            "solar_confidence": _number(context.forecast_confidence_by_source.get(CONF_PV_FORECAST)),
+            "load_confidence": _number(context.forecast_confidence_by_source.get(CONF_HOUSEHOLD_LOAD)),
+            "solar_holdout_mape_percent": _number(context.ai_forecast_errors.get("solar_holdout_mape_percent")),
+            "load_validation_mae_kw": _number(context.ai_forecast_errors.get("load_validation_mae_kw")),
+        },
         "slot_fields": [
             "start", "end", "import_price", "export_price", "solar_kw", "solar_lower_kw",
             "load_kw", "load_upper_kw", "outdoor_c", "carbon_g_per_kwh",
@@ -249,14 +338,23 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
             if options.get("ev_price_policy") == "departure_priority" else None,
         }
     if {"heat", "cool"} & targets.keys():
+        mode = context.current_hvac_mode
+        source = context.climate_inputs.get("power_source_type")
         data["climate"] = {
+            "mode": mode if mode in ("off", "heat", "cool", "auto", "heat_cool", "fan_only", "dry") else None,
+            "power_source": source if source in ("measured", "estimated") else "unknown",
+            "live_kw": _number(context.ai_power_kw.get("hvac")),
+            "last_preparation": last_preparation(context),
+            "load_excludes_hvac": context.climate_inputs.get("load_excludes_hvac") is True,
+            **_preparation_evidence(context, options, targets),
             "occupied_comfort_applies": context.occupancy_state == OccupancyState.OCCUPIED,
             "preconditioning_allowed_while_away": options.get(CONF_HVAC_PRECONDITION_WHILE_AWAY) is True,
             "min_c": _number(context.occupied_temperature_low_c),
             "max_c": _number(context.occupied_temperature_high_c),
             "head_temperature_c": _number(context.current_hvac_temperature_c),
+            "maximum_minutes": options[CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES],
+            "minimum_saving": _number(options[CONF_HVAC_MIN_SAVING]),
             "min_cycle_minutes": _number(options.get(CONF_HVAC_MIN_CYCLE_MINUTES)),
-            "supported_targets_c": supported_targets(context),
             "zone_temperatures_c": [_number(room.get("temperature")) for room in temperatures(context).values()],
         }
     if "export_limit" in targets:
@@ -266,6 +364,15 @@ def instructions(context: DecisionContext, options: dict[str, Any], targets: dic
         ]
     message = (
         "Create one joint energy plan in version 1. Use only listed operation and target pairs. "
+        + (OBJECTIVE if "climate" in data else "")
+        + "Follow priorities in order. For cost, minimize total net electricity cost over the horizon: "
+        "sum imported kWh times import_price minus exported kWh times export_price for each interval. "
+        "Respect negative prices, lost export revenue, battery losses, reserve, comfort and EV deadlines. "
+        "Use lower solar and upper load to check feasibility under uncertainty. "
+        "Live kW is a snapshot, not extra forecast demand. Positive grid means import, positive battery "
+        "means discharge. Null means unknown. "
+        "Previous windows are advisory, not proof of execution. Recheck current evidence, avoid rejected "
+        "choices and unnecessary switching, and respect owned_until. Return a complete replacement plan. "
         "Use the supplied absolute times with UTC offsets. The end is when control is released. "
         "Include temperature_c only for heat or cool. Include setting only for battery_profile "
         "(arbitrage) or export_limit (zero or disabled, matching a supplied export interval). "
@@ -291,26 +398,36 @@ def provider_available(hass: HomeAssistant, provider: str) -> bool:
 async def async_request_schedule(
     hass: HomeAssistant, provider: str, context: DecisionContext,
     options: dict[str, Any], targets: dict[str, str], end: datetime,
+    deadline: float | None = None, current: Callable[[], bool] | None = None,
 ) -> Schedule:
     """Request a bounded response from the explicitly selected AI Task."""
     if not provider_available(hass, provider):
         raise ScheduleError("ai_provider_unavailable")
-    message = instructions(context, options, targets)
-    structure = probatio.Schema({
-        probatio.Required(field): selector(details["selector"])
-        for field, details in schedule_structure().items()
-    }, extra=probatio.PREVENT_EXTRA)
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + int(options[CONF_AI_TIMEOUT_SECONDS])
+    if deadline is None:
+        deadline = loop.time() + int(options[CONF_AI_TIMEOUT_SECONDS])
     try:
         async with asyncio.timeout_at(deadline) as timeout:
+            message = (
+                await hass.async_add_executor_job(instructions, context, options, targets)
+                if {"heat", "cool"} & targets.keys() else instructions(context, options, targets)
+            )
+            structure = probatio.Schema({
+                probatio.Required(field): selector(details["selector"])
+                for field, details in schedule_structure().items()
+            }, extra=probatio.PREVENT_EXTRA)
             # A service call would put the raw prompt on the Recorder event bus.
-            # Entries using deterministic planning do not need the AI Task stack.
             ai_task = import_module("homeassistant.components.ai_task")
+            if timeout.expired() or loop.time() >= deadline:
+                raise TimeoutError
+            if (current is not None and not current()) or not provider_available(hass, provider):
+                raise ScheduleError("ai_provider_unavailable")
             result = await ai_task.async_generate_data(
                 hass, entity_id=provider, task_name="Energy Planner schedule", instructions=message,
                 structure=structure,
             )
+    except ScheduleError:
+        raise
     except TimeoutError as err:
         raise ScheduleError("ai_timeout") from err
     except Exception as err:
