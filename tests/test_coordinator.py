@@ -52,6 +52,8 @@ from custom_components.ha_energy_planner.const import (
     CONF_EV_SMART_CHARGING_TARGET_SOC,
     CONF_EV_SOC,
     CONF_HOUSEHOLD_LOAD,
+    CONF_HVAC_IRRADIANCE,
+    CONF_HVAC_IRRADIANCE_FORECAST,
     CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY,
     CONF_PLANNER_ENABLED,
     CONF_PLANNING_INTERVAL_MINUTES,
@@ -65,10 +67,10 @@ from custom_components.ha_energy_planner.coordinator import (
     _active_control_not_ready_reason,
     _ai_advice_notification_message,
     _bounded_reason,
-    _configured_entity_ids,
     _consume_expected_ev_start_feedback,
     _coupled_zone_entity_ids_match,
     _decision_input_fingerprint,
+    _decision_input_groups,
     _ev_start_feedback_is_expected,
     _event_reports_ev_charging_started,
     _expired_manual_hvac_state,
@@ -546,7 +548,7 @@ def test_hourly_weather_helpers_fail_closed_on_malformed_shapes() -> None:
 
 
 def test_configured_entity_ids_excludes_services_and_splits_lists() -> None:
-    entity_ids = _configured_entity_ids(
+    entity_ids = _decision_input_groups(
         {
             "haeo_optimize_service": "haeo.optimize",
             "enphase_profile_control_service": "select.select_option",
@@ -562,7 +564,7 @@ def test_configured_entity_ids_excludes_services_and_splits_lists() -> None:
             "pv_forecast_secondary_entity": "sensor.pv_tomorrow",
             "empty_entity": "",
         }
-    )
+    ).all_ids
     assert entity_ids == [
         "person.cath",
         "person.james",
@@ -10423,9 +10425,9 @@ def test_climate_training_publication_and_nested_input_listeners() -> None:
             assert coordinator.store.data["climate_engine"]["model"] == {"identity": identity}
 
     asyncio.run(run())
-    values = coordinator_module._configured_entity_ids({'hvac_zone_mappings': {
+    values = coordinator_module._decision_input_groups({'hvac_zone_mappings': {
         'climate.room': {'temperature': 'sensor.room', 'maximum_humidity': 60}, 'invalid': None}})
-    assert values == ['sensor.room']
+    assert values.all_ids == ['sensor.room']
 
 
 def test_ev_allocation_deadline_is_serialized_and_stale_callbacks_cannot_stop_new_plan(monkeypatch) -> None:
@@ -12306,7 +12308,7 @@ def test_ev_continuation_switch_is_visible_to_the_input_fingerprint(mapping_key:
     fingerprint = _decision_input_fingerprint(hass, data, {}, [], now=now)
     hass.states.values[charger] = FakeState("off")
 
-    assert charger in _configured_entity_ids(data)
+    assert charger in _decision_input_groups(data).all_ids
     assert _decision_input_fingerprint(hass, data, {}, [], now=now) != fingerprint
 
 
@@ -14951,21 +14953,122 @@ def test_ai_state_listener_rebinds_and_reacts_to_provider_availability(monkeypat
     assert owner._schedule_debounced_refresh.call_count == 3
 
 
-def test_ai_material_change_checks_the_last_admitted_load_anchor(monkeypatch: pytest.MonkeyPatch) -> None:
-    callbacks = []
+def _decision_input_listener(monkeypatch, entry_data, decision_source="ai", threshold=10):
+    from ai_schedule_test_helpers import start_state_listener
+
     monkeypatch.setattr(coordinator_module, "async_track_state_report_event", Mock(return_value=Mock()))
     monkeypatch.setattr(coordinator_module, "async_call_later", lambda *_: lambda: None)
-    monkeypatch.setattr(coordinator_module, "async_track_state_change_event", lambda _, ids, callback: (
-        callbacks.append(callback) or (lambda: None)
-    ))
     owner = _coordinator_for_runtime_services(
-        entry_data={CONF_HOUSEHOLD_LOAD: "sensor.house", "ev_energy_entity": "sensor.energy"},
-        options={"decision_source": "ai", "material_change_threshold_percent": 10},
+        entry_data=entry_data,
+        options={"decision_source": decision_source, "material_change_threshold_percent": threshold},
     )
     owner._schedule_debounced_refresh = Mock()
+    return owner, start_state_listener(owner, monkeypatch)
+
+
+@pytest.mark.parametrize(("keys", "old", "new", "refresh"), [
+    (("battery_soc_entity",), "10", "9.9", True),
+    (("battery_soc_entity",), "51", "52", False),
+    (("ev_soc_entity",), "79", "80", True),
+    (("ev_soc_entity",), "51", "52", False),
+    (("ev_smart_charging_target_soc_entity",), "80", "79", True),
+    (("hvac_humidity_entity",), "99", "101", True),
+    (("battery_soc_entity", "hvac_humidity_entity"), "10", "9.9", True),
+    (("ev_soc_entity", "hvac_humidity_entity"), "79", "80", True),
+])
+def test_ai_sensor_safety_boundaries_bypass_threshold(monkeypatch, keys, old, new, refresh):
+    sensor = "sensor.reading"
+    mapping = {"ev_smart_charging_target_soc_entity": "sensor.target", **dict.fromkeys(keys, sensor)}
+    owner, listener = _decision_input_listener(monkeypatch, mapping)
+    owner.hass.states = FakeStates({"sensor.target": "80"})
+    attrs = {"unit_of_measurement": "%"}
+    listener(FakeEvent(sensor, old, new, old_attributes=attrs, new_attributes=attrs))
+    assert owner._schedule_debounced_refresh.called == refresh
+
+
+@pytest.mark.parametrize("source", ["ai", "deterministic"])
+@pytest.mark.parametrize("meter", [None, "ev_power_entity", "ev_energy_entity"])
+def test_irradiance_forecast_reissue_only_refreshes_ai(monkeypatch, source, meter):
+    fixture = Path(__file__).parent / "fixtures/climate/irradiance_reissue.json"
+    previous, current = json.loads(fixture.read_text())
+    mapping = {CONF_HVAC_IRRADIANCE_FORECAST: "sensor.sun"}
+    if meter:
+        mapping[meter] = "sensor.sun"
+    owner, listener = _decision_input_listener(monkeypatch, mapping, source)
+    owner.executor.sync_ev_grid_reservation = Mock(return_value=False)
+    listener(FakeEvent(
+        "sensor.sun", previous["state"], current["state"],
+        old_attributes=previous["attributes"], new_attributes=current["attributes"],
+    ))
+    if source == "ai":
+        owner._schedule_debounced_refresh.assert_called_once_with("state_change")
+    else:
+        owner._schedule_debounced_refresh.assert_not_called()
+
+
+@pytest.mark.parametrize(("before", "after"), [(210, 180), (0, False), (1, True)])
+def test_shared_tariff_listener_rechecks_irradiance_row_change(monkeypatch, before, after):
+    mapping = {CONF_HVAC_IRRADIANCE_FORECAST: "sensor.sun", CONF_AMBER_IMPORT_PRICE: "sensor.sun"}
+    owner, listener = _decision_input_listener(monkeypatch, mapping)
+    listener(FakeEvent(
+        "sensor.sun", "0.2", "0.2",
+        old_attributes={"forecast": [{"valid_at": "2026-12-13T03:00:00Z", "irradiance": before}], "poll": 1},
+        new_attributes={"forecast": [{"valid_at": "2026-12-13T03:00:00Z", "irradiance": after}], "poll": 2},
+    ))
+    owner._schedule_debounced_refresh.assert_called_once_with("state_change")
+
+
+@pytest.mark.parametrize(("threshold", "readings", "final_attributes"), [
+    pytest.param(0, ("200", "200", "199"), {}, id="metadata-only-then-change"),
+    pytest.param(5, ("200", "194", "188"), {}, id="cumulative-decrease"),
+    pytest.param(5, ("200", "194", "204", "205"), {"unit_of_measurement": "W/m2"}, id="reversal-then-unit-change"),
+])
+def test_ai_irradiance_changes_accumulate_from_the_admitted_reading(monkeypatch, threshold, readings, final_attributes):
+    sensor = "sensor.sun"
+    owner, listener = _decision_input_listener(monkeypatch, {CONF_HVAC_IRRADIANCE: sensor}, threshold=threshold)
+    owner._ai_material_values = {sensor: float(readings[0])}
+    units = {"unit_of_measurement": "W/m²"}
+    for index in range(1, len(readings) - 1):
+        listener(FakeEvent(
+            sensor, readings[index - 1], readings[index], old_attributes=units, new_attributes={**units, "poll": index},
+        ))
+    owner._schedule_debounced_refresh.assert_not_called()
+    assert owner._ai_material_values[sensor] == float(readings[0])
+    listener(FakeEvent(
+        sensor, readings[-2], readings[-1], old_attributes=units, new_attributes={**units, **final_attributes},
+    ))
+    owner._schedule_debounced_refresh.assert_called_once_with("state_change")
+    assert sensor not in owner._ai_material_values
+
+
+@pytest.mark.parametrize("meter", ["ev_power_entity", "ev_energy_entity"])
+def test_shared_forecast_and_target_never_use_ev_telemetry_shortcut(monkeypatch, meter):
+    sensor = "sensor.target"
+    mapping = {CONF_HVAC_IRRADIANCE_FORECAST: sensor, "climate_target_high_entity": sensor, meter: sensor}
+    owner, listener = _decision_input_listener(monkeypatch, mapping)
+    owner.executor.sync_ev_grid_reservation = Mock(return_value=False)
+    listener(FakeEvent(sensor, "21", "24"))
+    owner._schedule_debounced_refresh.assert_called_once_with("state_change")
+
+
+@pytest.mark.parametrize("target", [
+    {"climate_target_high_entity": "sensor.target"},
+    {"hvac_zone_mappings": {"climate.room": {"low": "sensor.target"}}},
+])
+def test_irradiance_anchor_does_not_override_shared_target_changes(monkeypatch, target):
+    sensor = "sensor.target"
+    mapping = {CONF_HVAC_IRRADIANCE: sensor, **target}
+    owner, listener = _decision_input_listener(monkeypatch, mapping, threshold=5)
+    owner._ai_material_values = {sensor: 21.0}
+    listener(FakeEvent(sensor, "21", "22"))
+    owner._schedule_debounced_refresh.assert_called_once_with("state_change")
+
+
+def test_ai_material_change_checks_the_last_admitted_load_anchor(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, listener = _decision_input_listener(
+        monkeypatch, {CONF_HOUSEHOLD_LOAD: "sensor.house", "ev_energy_entity": "sensor.energy"},
+    )
     owner._ai_material_values = {"sensor.house": 100.0}
-    owner.async_start_listeners()
-    listener = next(cb for cb in callbacks if cb.__name__ == "_handle_state_change")
     listener(FakeEvent("sensor.house", "104", "108"))
     owner._schedule_debounced_refresh.assert_not_called()
     listener(FakeEvent("sensor.house", "108", "112"))

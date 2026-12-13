@@ -1,4 +1,4 @@
-"""Build the same mixed-site replay inputs for AI schedule and comparison tests."""
+"""Shared AI schedule replay and state listener helpers."""
 
 from __future__ import annotations
 
@@ -16,6 +16,17 @@ from custom_components.ha_energy_planner.const import (
 from custom_components.ha_energy_planner.models import DecisionContext, DecisionSlot, InputHealth, OccupancyState
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "ai_schedule" / "mixed_site.json"
+
+
+def start_state_listener(owner: Any, monkeypatch: Any) -> Any:
+    """Capture the coordinator's decision listener separately from meter listeners."""
+    callbacks = []
+    monkeypatch.setattr(
+        "custom_components.ha_energy_planner.coordinator.async_track_state_change_event",
+        lambda hass, ids, callback: callbacks.append(callback) or (lambda: None),
+    )
+    owner.async_start_listeners()
+    return next(callback for callback in callbacks if callback.__name__ == "_handle_state_change")
 
 
 def mixed_site_snapshot(start: datetime) -> tuple[DecisionContext, dict[str, Any], dict[str, Any], datetime]:

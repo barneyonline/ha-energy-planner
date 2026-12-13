@@ -23,7 +23,7 @@ from custom_components.ha_energy_planner.const import (
     CONF_EV_SOC_PER_KWH,
     DEFAULT_OPTIONS,
 )
-from custom_components.ha_energy_planner.coordinator import EnergyPlannerCoordinator, _configured_entity_ids
+from custom_components.ha_energy_planner.coordinator import EnergyPlannerCoordinator, _decision_input_groups
 from custom_components.ha_energy_planner.entry_data import combined_entry_data
 from custom_components.ha_energy_planner.ev_adapter import EVChargerAdapter
 from custom_components.ha_energy_planner.executor import Executor
@@ -45,7 +45,6 @@ from custom_components.ha_energy_planner.vehicles import (
     home_state,
     identify,
     valid_soc,
-    vehicle_entity_ids,
 )
 
 
@@ -135,6 +134,30 @@ def test_invalid_target_never_uses_fallback(value: str) -> None:
     assert session.reason == "vehicle_soc_or_target_unavailable"
     assert CONF_EV_SOC not in session.resolve(data)
     assert not valid_soc(hass, None)
+
+
+def test_only_soc_changes_can_reuse_a_vehicle_projection() -> None:
+    hass, data = setup()
+    session = VehicleSession()
+    session.update(hass, data)
+    first = session.generation
+    hass.states.values["sensor.a_soc"] = "33"
+    assert session.update(hass, data)
+    assert session.generation > first == session.projection_generation
+    for key, value in (("sensor.a_target", "79"), ("sensor.a_soc", "unavailable"),
+                       ("sensor.a_soc", "34"), ("binary_sensor.plug", "off")):
+        previous = session.projection_generation
+        hass.states.values[key] = value
+        assert session.update(hass, data)
+        assert session.projection_generation == session.generation > previous
+
+
+def test_vehicle_target_takes_precedence_over_shared_soc_measurement() -> None:
+    _, data = setup()
+    data[VEHICLES][1][CONF_EV_SMART_CHARGING_TARGET_SOC] = "sensor.a_soc"
+    groups = _decision_input_groups(data)
+    assert "sensor.a_soc" not in groups.measurements
+    assert groups.measurements["sensor.b_soc"] == "soc"
 
 
 def test_auto_swap_and_manual_guest_reset_with_reload() -> None:
@@ -279,7 +302,10 @@ def test_adapter_cannot_stop_or_write_helpers_after_identity_is_lost() -> None:
 def test_all_vehicles_listened_to_and_production_identity_stays_stable() -> None:
     hass, data = setup()
     coordinator = make_coordinator(hass, data)
-    assert vehicle_entity_ids(data) <= set(_configured_entity_ids(coordinator.entry_data))
+    observed = set(_decision_input_groups(coordinator.entry_data).all_ids)
+    for vehicle in data[VEHICLES]:
+        keys = (PORT, HOME, CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC)
+        assert {vehicle[key] for key in keys} <= observed
     expected = production_evidence_fingerprint(data, coordinator.options)
     assert production_evidence_fingerprint(coordinator.entry_data, coordinator.planner_options) == expected
     coordinator.vehicle_session.selection = "B"
@@ -956,6 +982,41 @@ def test_vehicle_swap_clears_manual_override_before_context_is_built() -> None:
     assert [override.kind for override in coordinator.overrides] == ["manual_hvac"]
 
 
+def _vehicle_state_listener(coordinator, monkeypatch):
+    from ai_schedule_test_helpers import start_state_listener
+
+    coordinator._schedule_next_boundary_refresh = Mock()
+    coordinator._start_load_forecast_source_listener = Mock()
+    coordinator._wake_startup_auto_recovery = Mock()
+    coordinator._schedule_debounced_refresh = Mock()
+    coordinator._unsub_listeners = []
+    return start_state_listener(coordinator, monkeypatch)
+
+
+@pytest.mark.parametrize("guard_first", [True, False])
+def test_small_selected_soc_change_queues_local_check(monkeypatch, guard_first):
+    async def run():
+        hass, data = setup()
+        coordinator = make_coordinator(hass, data)
+        coordinator.entry.options.update(decision_source="ai", material_change_threshold_percent=10)
+        guard = coordinator._ev_command_guard()
+        await coordinator.store.async_save_vehicle_session(coordinator.vehicle_session.snapshot())
+        listener = _vehicle_state_listener(coordinator, monkeypatch)
+        sensor = "sensor.a_soc"
+        coordinator._ai_material_values = {sensor: 30.0}
+        hass.states.values[sensor] = "31"
+        if guard_first:
+            assert not guard()
+        listener(SimpleNamespace(data={
+            "entity_id": sensor, "old_state": State(sensor, "30"), "new_state": State(sensor, "31"),
+        }))
+        assert not guard()
+        assert coordinator._ai_material_values[sensor] == 30.0
+        coordinator._schedule_debounced_refresh.assert_called_once_with("state_change", invalidate=False)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("interruption", ["off", "unavailable"])
 def test_queued_charging_interruption_drops_calibration_interval(monkeypatch: Any, interruption: str) -> None:
     async def run() -> None:
@@ -966,21 +1027,11 @@ def test_queued_charging_interruption_drops_calibration_interval(monkeypatch: An
         await coordinator.store.async_save_vehicle_session(coordinator.vehicle_session.snapshot())
         now = datetime(2026, 9, 12, tzinfo=UTC)
         coordinator.vehicle_calibration.observe(hass, coordinator.vehicle_session, data, {}, now)
-        callbacks = []
-        monkeypatch.setattr(
-            "custom_components.ha_energy_planner.coordinator.async_track_state_change_event",
-            lambda hass, ids, cb: callbacks.append(cb) or (lambda: None),
-        )
-        coordinator._schedule_next_boundary_refresh = Mock()
-        coordinator._start_load_forecast_source_listener = Mock()
-        coordinator._wake_startup_auto_recovery = Mock()
-        coordinator._schedule_debounced_refresh = Mock()
-        coordinator._unsub_listeners = []
-        coordinator.async_start_listeners()
+        listener = _vehicle_state_listener(coordinator, monkeypatch)
         # HA has already received the resume; replay both queued events without
         # a planner refresh between them.
         for old, new in [("on", interruption), (interruption, "on")]:
-            callbacks[0](SimpleNamespace(data={
+            listener(SimpleNamespace(data={
                 "entity_id": "binary_sensor.charging",
                 "old_state": State("binary_sensor.charging", old),
                 "new_state": State("binary_sensor.charging", new),

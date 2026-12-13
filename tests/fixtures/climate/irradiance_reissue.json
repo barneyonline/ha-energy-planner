@@ -1,0 +1,18 @@
+[
+  {
+    "state": "180",
+    "attributes": {
+      "unit_of_measurement": "W/m²",
+      "issued_at": "2026-12-13T01:00:00Z",
+      "forecast": [{"valid_at": "2026-12-13T03:00:00Z", "irradiance": 210}]
+    }
+  },
+  {
+    "state": "180",
+    "attributes": {
+      "unit_of_measurement": "W/m²",
+      "issued_at": "2026-12-13T02:00:00Z",
+      "forecast": [{"valid_at": "2026-12-13T03:00:00Z", "irradiance": 210}]
+    }
+  }
+]

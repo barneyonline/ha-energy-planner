@@ -6,7 +6,7 @@ import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 from .const import (
     CONF_AMBER_IMPORT_PRICE,
@@ -54,6 +54,34 @@ def hvac_feedback_is_observed(state: State | None) -> TypeGuard[State]:
 def finite(value: Any) -> float | None:
     """Return a finite numerical input, rejecting booleans."""
     return None if isinstance(value, bool) else finite_float(value)
+
+
+ClimateMeasurementKind = Literal["temperature", "humidity", "irradiance"]
+
+
+def climate_measurement(
+    kind: ClimateMeasurementKind, reading: Any, unit: Any, *, helper: bool = False,
+) -> float | None:
+    """Validate a mapped climate reading and normalize temperatures to Celsius."""
+    value = finite(reading)
+    if value is None:
+        return None
+    if kind == "temperature":
+        if unit in ("°F", "F"):
+            return (value - 32) * 5 / 9
+        return value if helper or unit in ("°C", "C") else None
+    if kind == "humidity":
+        return value if unit == "%" and 0 <= value <= 100 else None
+    return value if kind == "irradiance" and value >= 0 and unit in ("W/m²", "W/m2") else None
+
+
+def irradiance_forecast_rows(state: Any) -> list[dict[str, Any]]:
+    """Select the fields used by climate planning, independent of attribute order."""
+    rows = (getattr(state, "attributes", None) or {}).get("forecast", [])
+    return [
+        {"valid_at": row.get("valid_at"), "irradiance": row.get("irradiance")}
+        for row in rows[:288] if isinstance(row, dict)
+    ] if isinstance(rows, list) else []
 
 
 def temperature_targets_match(observed: Any, expected: Any) -> bool:
@@ -247,32 +275,24 @@ def read_climate_inputs(
     def state(entity: Any) -> Any:
         return get_state(entity) if isinstance(entity, str) and entity else None
 
-    def number(entity: Any, kind: str) -> float | None:
+    def number(entity: Any, kind: ClimateMeasurementKind) -> float | None:
         item = state(entity)
         if item is None:
             if isinstance(entity, str) and entity:
                 sources[entity] = {"updated_at": None, "fresh": False, "status": "missing"}
             return None
         updated = instant(getattr(item, "last_reported", getattr(item, "last_updated", None)))
-        valid = str(entity).startswith("input_number.") or (
+        helper = str(entity).startswith("input_number.")
+        valid = helper or (
             updated is not None and timedelta(0) <= now - updated <= freshness
         )
         sources[str(entity)] = {"updated_at": updated.isoformat() if updated else None, "fresh": valid}
-        value = finite(item.state)
+        value = climate_measurement(
+            kind, item.state, (getattr(item, "attributes", None) or {}).get("unit_of_measurement"), helper=helper,
+        )
         sources[str(entity)]["fresh"] = False
         sources[str(entity)]["status"] = "invalid" if valid else "stale"
         if not valid or value is None:
-            return None
-        unit = item.attributes.get("unit_of_measurement")
-        if kind == "temperature":
-            if unit in {"°F", "F"}:
-                value = (value - 32) * 5 / 9
-            elif unit not in {"°C", "C"} and not str(entity).startswith("input_number."):
-                return None
-        elif kind == "humidity":
-            if unit != "%" or not 0 <= value <= 100:
-                return None
-        elif unit not in {"W/m²", "W/m2"} or value < 0:
             return None
         sources[str(entity)]["fresh"] = True
         sources[str(entity)]["status"] = "ready"
@@ -324,11 +344,8 @@ def read_climate_inputs(
     forecast_state = state(data.get(CONF_HVAC_IRRADIANCE_FORECAST))
     if forecast_state is not None:
         issued = instant(forecast_state.attributes.get("issued_at"))
-        rows = forecast_state.attributes.get("forecast", [])
-        if issued and timedelta(0) <= now - issued <= freshness and isinstance(rows, list):
-            for row in rows[:288]:
-                if not isinstance(row, dict):
-                    continue
+        if issued and timedelta(0) <= now - issued <= freshness:
+            for row in irradiance_forecast_rows(forecast_state):
                 at, value = instant(row.get("valid_at")), finite(row.get("irradiance"))
                 if at and value is not None and value >= 0 and now - freshness <= at <= end:
                     forecast.append({"at": at.isoformat(), "value": value})

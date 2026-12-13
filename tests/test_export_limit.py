@@ -2534,57 +2534,197 @@ def _assert_revalidated(owner, original):
     assert published.expires == original.expires
 
 
-def test_daikin_power_change_rechecks_scheduled_heat_before_republishing(setup, monkeypatch):
+@pytest.mark.parametrize(("initial", "reading", "unit", "revalidate"), [
+    ("209.31", "196.84", "W/m²", True),
+    ("196.84", "184.77", "W/m²", True),
+    ("184.77", "175.06", "W/m2", True),
+    ("209.31", "unavailable", "W/m²", False),
+    ("209.31", "nan", "W/m²", False),
+    ("209.31", "-1", "W/m²", False),
+    ("209.31", "196.84", "kW", False),
+])
+def test_ai_irradiance_refresh(setup, monkeypatch, initial, reading, unit, revalidate):
+    _check_ai_sensor_refresh(
+        setup, monkeypatch, "hvac_irradiance_entity",
+        (initial, "W/m2" if unit == "W/m2" else "W/m²"), (reading, unit), revalidate,
+    )
+
+
+@pytest.mark.parametrize(("key", "initial", "reading", "unit", "revalidate"), [
+    ("hvac_humidity_entity", "58", "55", "%", True),
+    ("zone_humidity", "58", "55", "%", True),
+    ("zone_temperature", "23.41", "24.61", "°C", True),
+    ("battery_soc_entity", "40", "42", "%", True),
+    ("ev_soc_entity", "50", "53", "%", True),
+    ("weather_entity", "cloudy", "sunny", None, True),
+    ("hvac_humidity_entity", "99", "101", "%", False),
+    ("zone_temperature", "23.41", "unavailable", "°C", False),
+    ("battery_soc_entity", "10", "9.9", "%", False),
+    ("ev_soc_entity", "99", "101", "%", False),
+    ("weather_entity", "cloudy", "exceptional", None, False),
+    ("weather_entity", "cloudy", "unknown", None, False),
+])
+def test_ai_sensor_refresh(setup, monkeypatch, key, initial, reading, unit, revalidate):
+    _check_ai_sensor_refresh(setup, monkeypatch, key, (initial, unit), (reading, unit), revalidate)
+
+
+def _check_ai_sensor_refresh(setup, monkeypatch, key, before, after, revalidate):
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner = await _ai_revalidation_owner(setup, monkeypatch)
+        owner.entry.options.update(material_change_threshold_percent=5, ai_planning_min_interval=1)
+        entity = "weather.home" if key == "weather_entity" else "sensor.reading"
+        if key.startswith("zone_"):
+            owner.entry.data["hvac_zone_mappings"] = {"climate.room": {key.removeprefix("zone_"): entity}}
+        else:
+            owner.entry.data[key] = entity
+        initial, initial_unit = before
+        reading, unit = after
+        setup.states[entity] = State(entity, initial, {"unit_of_measurement": initial_unit})
+        await _activate_ai_export_owner(setup, monkeypatch, owner)
+        original = owner.ai_planning.published
+        advance_clock(setup, 61)
+        setup.states[entity] = State(entity, reading, {"unit_of_measurement": unit})
+        await owner.async_refresh()
+        owner._observe_recovery()
+        assert not owner.ai_planning.valid(original.revision, setup.clock["now"])
+        if revalidate:
+            assert _mode_state(owner) == "active"
+            _assert_revalidated(owner, original)
+            assert owner._ai_plan_current(owner.data)
+        else:
+            assert _mode_state(owner) == "recovery"
+            assert not owner._ai_plan_current(owner.data)
+        assert all(call[:2] == ("weather", "get_forecasts") for call in setup.calls)
+
+    asyncio.run(run())
+
+
+def test_ai_sensor_refresh_with_selected_vehicle(setup, monkeypatch):
+    from test_vehicles import setup as vehicle_setup
+
+    from custom_components.ha_energy_planner.vehicles import VehicleCalibration, VehicleSession
+
+    async def run():
+        owner = await _ai_revalidation_owner(setup, monkeypatch)
+        hass, data = vehicle_setup()
+        owner.entry.data.update(data)
+        owner.vehicle_session = VehicleSession()
+        owner.vehicle_calibration = VehicleCalibration()
+        owner.store.async_save_vehicle_session = AsyncMock()
+        for entity, value in hass.states.values.items():
+            setup.states[entity] = State(entity, value)
+        await _activate_ai_export_owner(setup, monkeypatch, owner)
+        original = owner.ai_planning.published
+        guard = owner._ev_command_guard()
+        advance_clock(setup, 61)
+        setup.states["sensor.a_soc"] = State("sensor.a_soc", "35")
+        assert not guard()
+        await owner.async_refresh()
+        _assert_revalidated(owner, original)
+        assert owner._ai_plan_current(owner.data)
+        advance_clock(setup, 61)
+        setup.states["sensor.a_target"] = State("sensor.a_target", "79")
+        owner._update_vehicle_session()
+        await owner.async_refresh()
+        assert not owner._ai_plan_current(owner.data)
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+async def _scheduled_heat_site(setup, monkeypatch):
     from ai_schedule_test_helpers import mixed_site_snapshot
 
     from custom_components.ha_energy_planner.climate_learning import observe
-    from custom_components.ha_energy_planner.const import CONF_CLIMATE_CONTROL_ENABLED, CONF_DAIKIN_POWER
+    from custom_components.ha_energy_planner.const import (
+        CONF_CLIMATE_CONTROL_ENABLED,
+        CONF_DAIKIN_POWER,
+        CONF_HVAC_IRRADIANCE,
+    )
     from custom_components.ha_energy_planner.discovery import CapabilityDiscovery, CapabilityEvidence
     from custom_components.ha_energy_planner.inputs import InputManager
+    from custom_components.ha_energy_planner.models import ActionAsset
+
+    owner = await _ai_export_startup_owner(setup, None)
+    owner.entry.options[CONF_CLIMATE_CONTROL_ENABLED] = True
+    meter = "sensor.daikin_power"
+    owner.entry.data[CONF_DAIKIN_POWER] = meter
+    setup.states[meter] = State(meter, "600", {"unit_of_measurement": "W"})
+    monkeypatch.setattr(CapabilityDiscovery, "_inspect_hvac", lambda _: CapabilityEvidence(True))
+    start = setup.clock["now"] + timedelta(minutes=5)
+    sun = "sensor.solar_radiation"
+    owner.entry.data[CONF_HVAC_IRRADIANCE] = sun
+    setup.states[sun] = State(sun, "209", {"unit_of_measurement": "W/m²"}, last_reported=start)
+    site, _, reply, _ = mixed_site_snapshot(start)
+    site.climate_inputs.update(power_source_type="measured", identity="home")
+    model = site.climate_engine["model"]
+    model.update(identity="home", power_source_type="measured", baseline_version=1, validation_version=1)
+    model["physical"]["version"] = 1
+    owner.store.data["climate_engine"] = {
+        **observe({}, site, 20), "model": model,
+        "modes": {"heat": {"ready": True, "passes": 2, "last_good": start.isoformat()}},
+    }
+    capture = InputManager.async_build_context
+
+    async def replay(manager, overrides):
+        live = await capture(manager, overrides)
+        snapshot = deepcopy(site)
+        snapshot.export_limit = live.export_limit
+        snapshot.current_hvac_power_kw = live.current_hvac_power_kw
+        snapshot.climate_inputs["sources"] = {sun: live.climate_inputs["sources"][sun]}
+        snapshot.climate_inputs["irradiance"] = live.climate_inputs["irradiance"]
+        snapshot.input_issues = [issue for issue in live.input_issues if CONF_DAIKIN_POWER in issue]
+        snapshot.input_health = manager._health_from_issues(snapshot.input_issues)
+        return snapshot
+
+    monkeypatch.setattr(InputManager, "async_build_context", replay)
+    reply["actions"] = [row for row in reply["actions"] if row["operation"] == "heat"]
+    provider = await _activate_ai_export_owner(setup, monkeypatch, owner, reply=reply)
+    original = owner.ai_planning.published
+    assert any(action.asset == ActionAsset.DAIKIN for action in owner.data.actions)
+    return owner, provider, original
+
+
+@pytest.mark.parametrize(("sensor", "value", "unit"), [
+    ("sensor.daikin_power", "830", "W"),
+    ("sensor.solar_radiation", "180", "W/m²"),
+])
+def test_measurement_change_rechecks_scheduled_heat_before_republishing(setup, monkeypatch, sensor, value, unit):
     from custom_components.ha_energy_planner.models import ActionAsset
     from custom_components.ha_energy_planner.sensor import _mode_state
 
     async def run():
-        owner = await _ai_export_startup_owner(setup, None)
-        owner.entry.options[CONF_CLIMATE_CONTROL_ENABLED] = True
-        meter = "sensor.daikin_power"
-        owner.entry.data[CONF_DAIKIN_POWER] = meter
-        setup.states[meter] = State(meter, "600", {"unit_of_measurement": "W"})
-        monkeypatch.setattr(CapabilityDiscovery, "_inspect_hvac", lambda _: CapabilityEvidence(True))
-        start = setup.clock["now"] + timedelta(minutes=5)
-        site, _, reply, _ = mixed_site_snapshot(start)
-        site.climate_inputs.update(power_source_type="measured", identity="home")
-        model = site.climate_engine["model"]
-        model.update(identity="home", power_source_type="measured", baseline_version=1, validation_version=1)
-        model["physical"]["version"] = 1
-        owner.store.data["climate_engine"] = {
-            **observe({}, site, 20), "model": model,
-            "modes": {"heat": {"ready": True, "passes": 2, "last_good": start.isoformat()}},
-        }
-        capture = InputManager.async_build_context
-
-        async def replay(manager, overrides):
-            live = await capture(manager, overrides)
-            snapshot = deepcopy(site)
-            snapshot.export_limit = live.export_limit
-            snapshot.current_hvac_power_kw = live.current_hvac_power_kw
-            snapshot.input_issues = [issue for issue in live.input_issues if CONF_DAIKIN_POWER in issue]
-            snapshot.input_health = manager._health_from_issues(snapshot.input_issues)
-            return snapshot
-
-        monkeypatch.setattr(InputManager, "async_build_context", replay)
-        reply["actions"] = [row for row in reply["actions"] if row["operation"] == "heat"]
-        provider = await _activate_ai_export_owner(setup, monkeypatch, owner, reply=reply)
-        original = owner.ai_planning.published
-        assert any(action.asset == ActionAsset.DAIKIN for action in owner.data.actions)
-        setup.states[meter] = State(meter, "830", {"unit_of_measurement": "W"})
+        owner, provider, original = await _scheduled_heat_site(setup, monkeypatch)
+        setup.states[sensor] = State(sensor, value, {"unit_of_measurement": unit}, last_reported=setup.clock["now"])
         await owner.async_refresh()
-        assert owner._last_decision_context.current_hvac_power_kw == pytest.approx(0.83)
-        assert owner._last_decision_context.climate_engine["modes"]["heat"]["ready"]
+        context = owner._last_decision_context
+        assert context.current_hvac_power_kw == pytest.approx(float(setup.states["sensor.daikin_power"].state) / 1000)
+        assert context.climate_inputs["irradiance"] == float(setup.states["sensor.solar_radiation"].state)
+        assert context.climate_engine["modes"]["heat"]["ready"]
         _assert_revalidated(owner, original)
         assert _mode_state(owner) == "active"
         assert any(action.asset == ActionAsset.DAIKIN for action in owner.data.actions)
         provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+def test_stale_irradiance_retires_scheduled_heat(setup, monkeypatch):
+    from custom_components.ha_energy_planner.models import ActionAsset
+
+    async def run():
+        owner, _, original = await _scheduled_heat_site(setup, monkeypatch)
+        sun = "sensor.solar_radiation"
+        setup.states[sun] = State(
+            sun, "180", {"unit_of_measurement": "W/m²"}, last_reported=setup.clock["now"] - timedelta(days=1),
+        )
+        await owner.async_refresh()
+        assert not owner._last_decision_context.climate_engine["modes"]["heat"]["ready"]
+        assert not owner.ai_planning.valid(original.revision, setup.clock["now"])
+        assert not any(action.asset == ActionAsset.DAIKIN for action in owner.data.actions)
         assert not setup.calls
 
     asyncio.run(run())
