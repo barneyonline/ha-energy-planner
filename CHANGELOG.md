@@ -12,7 +12,7 @@
 
 ### 🐛 Bug fixes
 
-- Keep automatic control active when solar radiation, humidity, zone temperature, battery or EV charge levels, or routine weather conditions change and the existing AI schedule passes local safety checks.
+- None
 
 ### 🔧 Improvements
 
@@ -21,6 +21,28 @@
 ### 🔄 Other changes
 
 - None
+
+## 1.9.2 - 2026-12-13
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Prevent unnecessary switches from Active to Recovering in AI mode after routine changes in solar radiation, humidity, room temperature, weather or battery and EV charge levels. Energy Planner keeps the existing schedule only if it passes local safety checks, with its original expiry.
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- Removed AirBase start-from-Off guidance from the README. AirBase behaviour is unchanged.
 
 ## 1.9.1 - 2026-12-13
 
