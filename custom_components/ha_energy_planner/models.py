@@ -8,6 +8,14 @@ from enum import StrEnum
 from typing import Any
 
 
+@dataclass(frozen=True, slots=True)
+class AIEvidence:
+    """Fixed input limits and separately renewable live meter freshness."""
+
+    fixed_until: datetime | None = None
+    meter_until: datetime | None = None
+
+
 class OccupancyState(StrEnum):
     """Known occupancy states."""
 

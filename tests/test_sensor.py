@@ -1991,3 +1991,146 @@ def test_pending_restore_health_preserves_legacy_non_mapping_main_snapshots(main
     assert attrs["pending_hvac_restore"]["main_target"] == main_snapshot
     assert attrs["pending_hvac_restore"]["zone_targets"] == {"climate.zone": {"target_temperature": 24}}
     assert "recovery_blocker" not in attrs["pending_hvac_restore"]
+
+
+def test_recovery_reports_once_for_identical_household_meter_samples(status_hass, attach_status_entity):
+    async def run():
+        async with status_hass() as hass:
+            meter = SimpleNamespace(state="1200", attributes={"unit": "W"}, last_reported=datetime.now(UTC))
+            coordinator = _coordinator(None, entry_data={"household_load_entity": "sensor.house"},
+                                       hass=SimpleNamespace(states={"sensor.house": meter}))
+            coordinator.last_update_success = True
+            description = next(item for item in SENSORS if item.key == "recovery")
+            entity = sensor_module.RecoverySensor(coordinator, replace(description, translation_key=None))
+            attach_status_entity(hass, entity, "sensor")
+            meter.last_reported -= timedelta(minutes=2)
+            with patch.object(sensor_module, "recovery_details", wraps=sensor_module.recovery_details) as details:
+                entity.async_write_ha_state()
+                reported = hass.states.get(entity.entity_id).last_reported
+                meter.last_reported += timedelta(minutes=1)
+                entity._handle_coordinator_update()
+                assert hass.states.get(entity.entity_id).last_reported == reported
+                coordinator.store.data["load_source_outage"] = {"entity_id": "sensor.house"}
+                meter.last_reported -= timedelta(hours=1)
+                entity._handle_coordinator_update()
+                assert hass.states.get(entity.entity_id).attributes["reason"] == "sample_too_old"
+                assert details.call_count == 3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("key", ["current_state", "next_actions", "decision_summary", "plan_health"])
+def test_equivalent_plans_keep_published_snapshot(key, monkeypatch):
+    def make_plan(identifier, minute):
+        start = datetime(2026, 6, 27, 1, minute, tzinfo=UTC)
+        action = PlanAction(
+            action_id=f"{identifier}-ai-ev-{start.isoformat()}", plan_id=identifier,
+            execute_not_before=start, execute_not_after=start + timedelta(minutes=5),
+            asset=ActionAsset.EV, kind=ActionKind.EV_START, desired_state={},
+            hard_constraints=[], reason_codes=[], expected_cost_delta=0.1, confidence=0.9,
+        )
+        plan = _plan(actions=[action])
+        plan.plan_id = identifier
+        plan.device_plans["climate"] = {
+            "preconditioning": {"evaluated_at": plan.created_at.isoformat(), "reason": "ready"}
+        }
+        plan.decision_audit["accepted"] = [{"action_id": action.action_id}]
+        return plan
+
+    coordinator = _coordinator(
+        make_plan("first", 0), options={"ev_control_enabled": True},
+        entry_data={"weather_entity": "weather.home", "enphase_export_limit_entity": "number.export"},
+    )
+    coordinator.weather_forecast_diagnostics = {"cache_age_seconds": 30, "grace_remaining_seconds": 60}
+    pending = {"elapsed_seconds": 5, "requested_watts": 500}
+    monkeypatch.setattr(sensor_module, "export_limit_status", lambda _: {"pending_request": pending})
+    model = {"model_age_hours": 1.0, "status": "ready", "fallback_remaining_seconds": 60}
+    row = {"expected_kw": 1.5, "action_id": coordinator.data.actions[0].action_id,
+           "valid_at": coordinator.data.created_at.isoformat()}
+    snapshot = {"plan_id": coordinator.data.plan_id, "built_in_load_forecast": model, "action_load_forecasts": [row]}
+    coordinator.store.data["forecast_snapshots"] = [snapshot]
+    description = next(item for item in SENSORS if item.key == key)
+    sensor = description.sensor_type(coordinator, description)
+    first = sensor._status_attributes()
+    coordinator.data = make_plan("second", 0)
+    model.update(model_age_hours=1.1, fallback_remaining_seconds=50)
+    snapshot["plan_id"] = coordinator.data.plan_id
+    coordinator.data.created_at += timedelta(seconds=5)
+    preconditioning = coordinator.data.device_plans["climate"]["preconditioning"]
+    preconditioning["evaluated_at"] = coordinator.data.created_at.isoformat()
+    row["valid_at"] = coordinator.data.created_at.isoformat()
+    row["action_id"] = coordinator.data.actions[0].action_id
+    pending["elapsed_seconds"] = 6
+    coordinator.weather_forecast_diagnostics.update(cache_age_seconds=40, grace_remaining_seconds=50)
+    assert sensor._status_attributes() == first
+    if key == "next_actions":
+        row["valid_at"] = (coordinator.data.created_at + timedelta(minutes=5)).isoformat()
+        assert sensor._status_attributes() != first
+        row["valid_at"] = coordinator.data.created_at.isoformat()
+        row["expected_kw"] = 2
+        assert sensor._status_attributes() != first
+        row["expected_kw"] = 1.5
+    if key == "decision_summary":
+        preconditioning["reason"] = "climate_daily_action_cap_reached"
+        assert sensor._status_attributes() != first
+        preconditioning["reason"] = "ready"
+    else:
+        pending["requested_watts"] = 600
+        assert sensor._status_attributes() != first
+        pending["requested_watts"] = 500
+    if key in {"current_state", "next_actions"}:
+        coordinator.weather_forecast_diagnostics["availability"] = "cached"
+        assert sensor._status_attributes() != first
+        coordinator.weather_forecast_diagnostics.pop("availability")
+    assert sensor.extra_state_attributes["plan_id"] == "second"
+    if key in {"next_actions", "decision_summary"}:
+        coordinator.data = make_plan("third", 5)
+        assert sensor._status_attributes() != first
+    elif key == "current_state":
+        model["status"] = "degraded"
+        assert sensor._status_attributes() != first
+
+
+def test_forecast_reports_model_changes_independently_of_snapshot_clocks(monkeypatch):
+    coordinator = _coordinator(_plan())
+    snapshot = {"plan_id": "a", "created_at": coordinator.data.created_at}
+    model = {"model_age_hours": 1.0, "first_expected_kw": 1.2, "status": "ready"}
+    monkeypatch.setattr(sensor_module, "latest_forecast_snapshot", lambda _: snapshot)
+    monkeypatch.setattr(sensor_module, "built_in_load_forecast_attrs", lambda _: model)
+    description = next(item for item in SENSORS if item.key == "current_load_forecast")
+    sensor = description.sensor_type(coordinator, description)
+    first = sensor._status_attributes()
+    snapshot.update(plan_id="b", created_at=coordinator.data.created_at + timedelta(seconds=10))
+    model.update(model_age_hours=1.1, fallback_remaining_seconds=300)
+    assert sensor._status_attributes() == first
+    model["status"] = "degraded"
+    assert sensor._status_attributes() != first
+
+
+def test_ev_status_write_uses_one_summary(status_hass, attach_status_entity, monkeypatch):
+    async def run():
+        async with status_hass() as hass:
+            coordinator = _coordinator(None)
+            coordinator.last_update_success = True
+            description = next(item for item in SENSORS if item.key == "ev_charging_status")
+            sensor = description.sensor_type(coordinator, replace(description, translation_key=None))
+            attach_status_entity(hass, sensor, "sensor")
+            reports = iter([{"summary": "Charge now active"}, {"summary": "Not charging"}])
+            monkeypatch.setattr(sensor_module, "_ev_charging_status", lambda _: next(reports))
+            for expected in ("Charge now active", "Not charging"):
+                sensor._handle_coordinator_update()
+                state = hass.states.get(sensor.entity_id)
+                assert state.state == state.attributes["summary"] == expected
+
+    asyncio.run(run())
+
+
+def test_current_state_ignores_refresh_clocks_but_publishes_stalls():
+    attrs = {"planning_status": {"stalled": False, "plan_age_seconds": 2}}
+    description = next(item for item in SENSORS if item.key == "current_state")
+    sensor = description.sensor_type(_coordinator(_plan()), replace(description, attrs_fn=lambda _: attrs))
+    first = sensor._status_attributes()
+    attrs["planning_status"].update(last_completed_at="later", plan_age_seconds=3)
+    assert sensor._status_attributes() == first
+    attrs["planning_status"]["stalled"] = True
+    assert sensor._status_attributes() != first

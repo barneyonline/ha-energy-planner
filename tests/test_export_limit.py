@@ -25,6 +25,7 @@ from custom_components.ha_energy_planner.calendar_history import confirm_calenda
 from custom_components.ha_energy_planner.const import (
     AI_END,
     CONF_AI_PLANNING_PROVIDER,
+    CONF_AI_PLANNING_REFRESH_INTERVAL,
     CONF_AMBER_EXPORT_PRICE,
     CONF_BYPASS_SAFETY_GATES,
     CONF_COMMAND_RATE_LIMIT_SECONDS,
@@ -2417,6 +2418,7 @@ def test_ai_reply_respects_weather_cache_freshness(setup, monkeypatch, reply_del
         entity_id = "weather.home"
         owner.entry.data[CONF_WEATHER] = entity_id
         owner.entry.options[CONF_PLANNING_INTERVAL_MINUTES] = 1
+        owner.entry.options[CONF_AI_PLANNING_REFRESH_INTERVAL] = 5
         setup.states[entity_id] = State(entity_id, "sunny")
 
         def forecast(temperature):
@@ -2523,8 +2525,10 @@ async def _ai_revalidation_owner(setup, monkeypatch, *, healthy=True):
     return owner
 
 
-async def _active_revalidation_site(setup, monkeypatch):
+async def _active_revalidation_site(setup, monkeypatch, *, interval_minutes: int | None = None):
     owner = await _ai_revalidation_owner(setup, monkeypatch)
+    if interval_minutes is not None:
+        owner.entry.options[CONF_AI_PLANNING_REFRESH_INTERVAL] = interval_minutes
     return owner, await _activate_ai_export_owner(setup, monkeypatch, owner)
 
 
@@ -2856,11 +2860,66 @@ def test_superseded_revalidation_retries_once_before_reporting_recovery(setup, m
     asyncio.run(run())
 
 
+def test_ai_wait_retains_initial_evidence_after_recovery(setup, monkeypatch):
+    from custom_components.ha_energy_planner.recovery_presentation import recovery_details
+
+    async def run():
+        owner, _ = await _active_revalidation_site(setup, monkeypatch)
+        owner._observe_recovery()
+        assert recovery_details(owner, setup.clock["now"])["last_ai_wait"] is None
+        original = owner.ai_planning.published
+        owner.ai_planning.published = None
+        owner.data.decision_audit.update(ai_status="ai_waiting", ai_change="inputs_changed")
+        start = advance_clock(setup, 3)
+        owner._observe_recovery()
+        initial = recovery_details(owner, start)["last_ai_wait"]
+        assert initial["started_at"] == start
+        assert initial["change"] == "inputs_changed"
+        assert initial["status"] == "ai_waiting"
+        assert initial["previous_valid_until"] == original.expires.isoformat()
+        owner.data.decision_audit.update(ai_status="ai_pending", ai_change=None)
+        advance_clock(setup, 30)
+        owner._observe_recovery()
+        assert owner.last_ai_wait == initial
+        owner.ai_planning.published = original
+        end = advance_clock(setup, 30)
+        owner._observe_recovery()
+        assert initial["ended_at"] is None
+        assert recovery_details(owner, end)["last_ai_wait"] == {**initial, "ended_at": end}
+        assert owner.recovery_since is None
+        owner.ai_planning.published = None
+        owner._observe_recovery()
+        assert owner.last_ai_wait["started_at"] == end
+        # Pausing all areas cancels the wait without claiming AI recovered.
+        owner.store.data["control_pause"] = {"active": True, "assets": [EXPORT_ASSET]}
+        owner.ai_planning.published = original
+        owner._observe_recovery()
+        assert owner.last_ai_wait is None
+        owner._observe_recovery()
+        assert owner.last_ai_wait is None
+        owner.store.data.pop("control_pause")
+        owner.ai_planning.published = None
+        owner._observe_recovery()
+        assert owner.last_ai_wait["ended_at"] is None
+        owner.entry.options["dry_run"] = True
+        owner._observe_recovery()
+        assert owner.last_ai_wait is None
+        owner._observe_recovery()
+        assert owner.last_ai_wait is None
+        owner.entry.options["dry_run"] = False
+        owner.data = None
+        owner._observe_recovery()
+        assert owner.last_ai_wait["refresh_pending"] is None
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
 def test_fast_reply_during_amber_revalidation_keeps_current_mode(setup, monkeypatch):
     from custom_components.ha_energy_planner.sensor import _mode_state
 
     async def run():
-        owner, provider = await _active_revalidation_site(setup, monkeypatch)
+        owner, provider = await _active_revalidation_site(setup, monkeypatch, interval_minutes=5)
         original = owner.ai_planning.published
         setup.states["sensor.export_price"] = amber_price_state((0.2, 0.1, 0.1))
         advance_clock(setup)
@@ -8834,3 +8893,197 @@ def test_pending_restoration_cannot_fund_profile_after_cooldown(price):
     assert DryRunPlanner(OPTIONS)._estimate_cost(ctx) == -expected
     result = _forecast_solar_export_value(ctx, 15, OPTIONS)
     assert result["value"] == round(expected * result["battery_round_trip_efficiency"], 4)
+
+
+def test_routine_readings_do_not_poll_provider_every_minute(setup, monkeypatch):
+    from custom_components.ha_energy_planner.const import CONF_AI_PLANNING_MIN_INTERVAL, CONF_DAIKIN_CLIMATE
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        owner = await _ai_revalidation_owner(setup, monkeypatch)
+        owner.entry.options[CONF_AI_PLANNING_MIN_INTERVAL] = 1
+        entity = "climate.head"
+        owner.entry.data[CONF_DAIKIN_CLIMATE] = entity
+        setup.states[entity] = State(entity, "off", {"current_temperature": 19, "temperature": 23})
+        provider = await _activate_ai_export_owner(setup, monkeypatch, owner)
+        # Saving an unchanged legacy entry drops the retired minimum.
+        publication = owner.ai_planning.published
+        owner.entry.options.pop(CONF_AI_PLANNING_MIN_INTERVAL)
+        await owner.async_refresh()
+        assert owner.ai_planning.published is publication
+        assert owner.effective_control
+        for reading in (19.1, 19.2, 19.3):
+            advance_clock(setup, 61)
+            setup.states[entity] = State(entity, "off", {"current_temperature": reading, "temperature": 23})
+            await owner.async_refresh()
+            owner._observe_recovery()
+            assert _mode_state(owner) == "active"
+            assert owner.effective_control
+        await owner.async_request_replan()
+        provider.assert_awaited_once()
+        advance_clock(setup, 900 - 3 * 61)
+        await owner.async_refresh()
+        assert await owner.ai_planning.async_wait_for_response()
+        assert provider.await_count == 2
+
+    asyncio.run(run())
+
+
+def _capture_ai_timers(owner, monkeypatch):
+    from custom_components.ha_energy_planner import coordinator
+
+    timers = []
+
+    def schedule(_, delay, callback):
+        timer = (delay, callback)
+        timers.append(timer)
+        return lambda: timers.remove(timer)
+
+    monkeypatch.setattr(coordinator, "async_call_later", schedule)
+    del owner._schedule_next_boundary_refresh
+    del owner._schedule_debounced_refresh
+    owner.async_update_listeners = Mock()
+    return timers
+
+
+async def _fire_ai_boundary(owner, timers, now):
+    assert len(timers) == 1
+    _, boundary = timers.pop()
+    boundary(now)
+    # One immediate refresh, then a future boundary, never a zero-delay loop.
+    assert len(timers) == 2
+    delay, refresh = timers.pop(0)
+    assert delay == 0
+    assert timers[0][0] > 0
+    refresh(now)
+    await asyncio.gather(*owner._listener_tasks)
+
+
+@pytest.mark.parametrize(("fresh", "slow"), [(True, False), (False, False), (True, True), (False, True)])
+def test_meter_boundary_rechecks_local_evidence_without_provider(setup, monkeypatch, fresh, slow):
+    from custom_components.ha_energy_planner.inputs import InputManager
+    from custom_components.ha_energy_planner.models import AIEvidence
+    from custom_components.ha_energy_planner.sensor import _mode_state
+
+    async def run():
+        deadline = setup.clock["now"] + timedelta(seconds=390)
+        monkeypatch.setattr(InputManager, "ai_evidence", lambda *_: AIEvidence(meter_until=deadline))
+        owner, provider = await _active_revalidation_site(setup, monkeypatch)
+        original = owner.ai_planning.published
+        assert original.expires == deadline
+        timers = _capture_ai_timers(owner, monkeypatch)
+        owner._schedule_next_boundary_refresh()
+        assert timers[-1][0] == 30
+        if slow:
+            advance_clock(setup, 29)
+
+            async def slow_commit():
+                setup.clock["now"] += timedelta(seconds=2)
+
+            with monkeypatch.context() as nested:
+                _before_ai_commit(owner, nested, slow_commit)
+                await owner.async_refresh()
+            assert timers[-1][0] == 0
+            now = setup.clock["now"]
+        else:
+            now = advance_clock(setup, 30)
+        if fresh:
+            deadline = now + timedelta(minutes=15)
+        await _fire_ai_boundary(owner, timers, now)
+        owner._observe_recovery()
+        assert _mode_state(owner) == "active"
+        assert owner.ai_planning.published.schedule_until == original.schedule_until
+        if fresh:
+            assert owner.ai_planning.published.expires > original.expires
+            advance_clock(setup, 60)
+            assert owner._ai_plan_current(owner.data)
+        else:
+            remaining = (deadline - now).total_seconds()
+            assert timers[-1][0] == remaining
+            await _fire_ai_boundary(owner, timers, advance_clock(setup, remaining))
+            owner._observe_recovery()
+            assert _mode_state(owner) == "recovery"
+            assert not owner._ai_plan_current(owner.data)
+        provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+def test_ai_interval_edit_preserves_original_authority(setup, monkeypatch):
+    async def run():
+        owner, provider = await _active_revalidation_site(setup, monkeypatch)
+        original = owner.ai_planning.published
+        advance_clock(setup, 60)
+        owner.entry.options[CONF_AI_PLANNING_REFRESH_INTERVAL] = 240
+        await owner.async_request_replan()
+        assert owner.ai_planning.published == original
+        assert owner._ai_plan_current(owner.data)
+        assert owner.ai_planning.wake_at(setup.clock["now"]) == original.expires
+        provider.assert_awaited_once()
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cross_deadline", [False, True])
+def test_ai_timer_renews_without_sensor_activity(setup, monkeypatch, cross_deadline):
+    async def run():
+        owner, provider = await _active_revalidation_site(setup, monkeypatch, interval_minutes=1)
+        timers = _capture_ai_timers(owner, monkeypatch)
+        owner._schedule_next_boundary_refresh()
+        assert timers[-1][0] == 60
+        if cross_deadline:
+            advance_clock(setup, 59)
+
+            async def slow_commit():
+                setup.clock["now"] += timedelta(seconds=2)
+
+            _before_ai_commit(owner, monkeypatch, slow_commit)
+            await owner.async_refresh()
+            assert timers[-1][0] == 0
+        else:
+            advance_clock(setup, 60)
+        provider.assert_awaited_once()
+        await _fire_ai_boundary(owner, timers, setup.clock["now"])
+        assert await owner.ai_planning.async_wait_for_response()
+        assert provider.await_count == 2
+        assert not setup.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("offline_through_expiry", [False, True])
+def test_offline_ai_renewal_wakes_at_expiry_without_polling(setup, monkeypatch, offline_through_expiry):
+    async def run():
+        owner, provider = await _active_revalidation_site(setup, monkeypatch, interval_minutes=1)
+        runtime_ai = owner.ai_planning
+        expiry = runtime_ai.published.expires
+        entity = owner.entry.options[CONF_AI_PLANNING_PROVIDER]
+        setup.states[entity] = State(entity, "unavailable")
+        now = advance_clock(setup, 60)
+        await owner.async_refresh()
+        assert owner._ai_plan_current(owner.data)
+        assert runtime_ai.wake_at(now, catch_up=True) == expiry > now
+        provider.assert_awaited_once()
+        if offline_through_expiry:
+            timers = _capture_ai_timers(owner, monkeypatch)
+            owner._schedule_next_boundary_refresh()
+            assert timers[-1][0] == (expiry - now).total_seconds()
+            advance_clock(setup, timers[-1][0])
+            await _fire_ai_boundary(owner, timers, expiry)
+            assert not owner.effective_control
+            assert runtime_ai.published is None
+            provider.assert_awaited_once()
+        setup.states[entity] = State(entity, "ready")
+        advance_clock(setup, 3)
+        await owner.async_refresh()
+        assert not runtime_ai.pending
+        provider.assert_awaited_once()
+        advance_clock(setup, (now + timedelta(minutes=1) - setup.clock["now"]).total_seconds())
+        await owner.async_refresh()
+        assert await runtime_ai.async_wait_for_response()
+        assert provider.await_count == 2
+        assert not setup.calls
+
+    asyncio.run(run())

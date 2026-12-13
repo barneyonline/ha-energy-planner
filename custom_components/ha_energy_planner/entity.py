@@ -9,6 +9,7 @@ from enum import StrEnum
 from itertools import islice
 from typing import Any
 
+from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -58,6 +59,47 @@ class EnergyPlannerEntity(CoordinatorEntity[EnergyPlannerCoordinator]):
             model=INTEGRATION_NAME,
             name=str(getattr(entry, "title", "") or INTEGRATION_NAME),
         )
+
+
+class PlannerStatusEntity(EnergyPlannerEntity):
+    """Skip identical coordinator reports for control status indicators."""
+
+    _status_clocks: tuple[str, ...] = ()
+    _coordinator_report = False
+    _last_status: tuple[Any, ...] | None = None
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Allow explicit writes, including registry updates, to bypass deduplication."""
+        previous = self._coordinator_report
+        self._coordinator_report = True
+        try:
+            super()._handle_coordinator_update()
+        finally:
+            self._coordinator_report = previous
+
+    def _status_attributes(self) -> dict[str, Any]:
+        """Compare the published attributes without snapshot clocks."""
+        attributes = dict(self.extra_state_attributes or {})
+        for name in self._status_clocks:
+            attributes.pop(name, None)
+        return attributes
+
+    @callback
+    def _async_write_ha_state(self) -> None:
+        """Keep availability transitions and every change in control evidence."""
+        status: tuple[Any, ...] = ()
+        if self.available:
+            status = (self.state, self._status_attributes(), self.capability_attributes)
+        if self._coordinator_report and status == self._last_status:
+            return
+        # A nested report during publication must retain the newest status.
+        self._last_status = status
+        try:
+            super()._async_write_ha_state()
+        except Exception:
+            self._last_status = None
+            raise
 
 
 def recorder_safe_attributes(attributes: dict[str, Any]) -> dict[str, Any]:

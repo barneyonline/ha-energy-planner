@@ -36,7 +36,7 @@
       "invalid_climate_configuration": "Check the climate mappings, humidity range and ordered positive COP values.",
       "invalid_decision_source": "Select Deterministic or AI for the decision source.",
       "ai_planning_provider_required": "Select an available Home Assistant AI Task entity for AI planning.",
-      "invalid_ai_planning_cadence": "Set whole-minute intervals and a refresh interval at least as long as the minimum.",
+      "invalid_ai_planning_cadence": "Enter a whole number of minutes from 1 to 240.",
       "invalid_ev_policy": "Enter valid EV limits; departure priority requires an emergency ceiling above the normal ceiling and a positive extra-spending budget.",
       "retry_not_ready": "Migration is already running or is not ready for repair. Wait for setup to finish, then try again.",
       "invalid_export_limit_entity": "Select the Export Limit Select entity supplied by the Enphase integration. Previously mapped Export Limit sensors are also supported."
@@ -167,12 +167,14 @@
             "data": {
               "decision_source": "Decision source",
               "ai_planning_provider": "Separate scheduled planning provider",
+              "ai_planning_refresh_interval": "AI update interval (minutes)",
               "ai_task_entity": "AI Task provider",
               "plan_fallback_notifications_enabled": "Enable plan fallback notifications"
             },
             "data_description": {
               "decision_source": "AI sends forecasts, energy readings, equipment and comfort targets to the selected AI Task provider automatically in Review or Automatic. Deterministic planning runs locally.",
               "ai_planning_provider": "Optional override for scheduled planning only.",
+              "ai_planning_refresh_interval": "Request a schedule every 1 to 240 minutes. The default is 15. Sensor changes and Replan run local checks without requesting an early AI update.",
               "ai_task_entity": "Provider for Explain and, when enabled, scheduled planning.",
               "plan_fallback_notifications_enabled": "Shows persistent notifications only for problems that normally require user action, such as broken required mappings or a configured grid hard limit. Routine changes and successful recovery do not notify."
             }
@@ -397,8 +399,6 @@
           "ai_inputs": {
             "name": "Safety and troubleshooting",
             "data": {
-              "ai_planning_min_interval": "Minimum minutes between AI planning requests",
-              "ai_planning_refresh_interval": "Minutes between AI requests with steady inputs",
               "ai_timeout_seconds": "AI request timeout",
               "command_rate_limit_seconds": "Device command cooldown",
               "max_daily_ev_actions": "Maximum daily EV actions",
@@ -407,8 +407,6 @@
               "max_daily_export_limit_actions": "Maximum daily Export Limit actions"
             },
             "data_description": {
-              "ai_planning_min_interval": "Limit how often changed inputs or Replan can request an AI schedule.",
-              "ai_planning_refresh_interval": "Refresh an AI schedule during steady conditions. Set this at or above the minimum request interval.",
               "ai_timeout_seconds": "Maximum time to wait for Explain or a scheduled AI reply.",
               "command_rate_limit_seconds": "Cooldown between repeated commands to the same device target.",
               "max_daily_ev_actions": "Maximum EV control attempts allowed in a rolling 24-hour window. Set to 0 for no cap.",
@@ -506,7 +504,7 @@
       "invalid_climate_configuration": "Check the climate mappings, humidity range and ordered positive COP values.",
       "invalid_decision_source": "Select Deterministic or AI for the decision source.",
       "ai_planning_provider_required": "Select an available Home Assistant AI Task entity for AI planning.",
-      "invalid_ai_planning_cadence": "Set whole-minute intervals and a refresh interval at least as long as the minimum.",
+      "invalid_ai_planning_cadence": "Enter a whole number of minutes from 1 to 240.",
       "invalid_ev_policy": "Enter valid EV limits; departure priority requires an emergency ceiling above the normal ceiling and a positive extra-spending budget.",
       "vehicle_name_in_use": "Choose a unique vehicle name other than Auto or Manual.",
       "entity_not_found": "Choose an existing entity of the supported type.",

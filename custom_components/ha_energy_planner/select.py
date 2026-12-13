@@ -8,7 +8,7 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .entity import EnergyPlannerEntity
+from .entity import PlannerStatusEntity
 from .entry_data import combined_entry_data
 from .type_defs import EnergyPlannerConfigEntry
 from .vehicles import AUTO, MANUAL, VEHICLES
@@ -27,7 +27,7 @@ async def async_setup_entry(
 PARALLEL_UPDATES = 0
 
 
-class VehicleSelect(EnergyPlannerEntity, SelectEntity):
+class VehicleSelect(PlannerStatusEntity, SelectEntity):
     """Select Auto, a tracked vehicle, or unmanaged guest charging."""
 
     _attr_translation_key = "ev_vehicle"

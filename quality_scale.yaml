@@ -1,3 +1,5 @@
+# Meter renewal and duplicate control status reports are covered by
+# tests/test_ai_schedule.py, tests/test_inputs.py and tests/test_binary_sensor.py.
 # tests/test_planner_values.py checks oversized readings. tests/test_forecast_calibration.py
 # verifies unchanged forecasts for overflowing factors and rounding for nonfinite factors.
 # Control and recovery evidence in docs/requirements-audit.md includes
@@ -1114,7 +1116,7 @@ rules:
 # and withholding authority when a due forecast refresh returns changed evidence.
 # It also verifies that rejected replies use fresh cached weather and state events recheck decision evidence.
 # tests/test_export_limit.py verifies EV capacity refreshes use exact measurements while filtering small identity changes.
-# tests/test_ai_schedule.py verifies minimum-interval retries after local rejection and provider backoff.
+# tests/test_ai_schedule.py verifies scheduled retries after local rejection and provider backoff.
 # tests/test_coordinator.py and tests/test_ai_schedule.py cover waiting for settled export evidence before an AI request.
 # tests/test_ai_schedule.py verifies AI requests share the local Export Limit hold time and usable tariff windows.
 # Adjacent export windows are decoded and projected with default and custom release gaps.
@@ -1122,7 +1124,7 @@ rules:
 # Confirmed export settings and redundant windows are covered by test_export_request_omits_redundant_confirmed_settings.
 # tests/test_ai_schedule.py covers local price checks and bounded expiry after market updates.
 # Updated meter, solar and outdoor readings are covered by test_measurement_changes_request_but_allows_fresh_projection.
-# tests/test_config_flow.py verifies the AI minimum interval can be changed from its default.
+# tests/test_config_flow.py verifies the AI timer range in Decision source. tests/test_export_limit.py checks local refreshes between requests.
 # tests/test_ai_schedule.py verifies that unvalidated climate modes do not block export planning.
 # tests/test_export_limit.py checks revocation on tariff sign changes in both directions.
 # Full validation remains scripts/docker-validate.sh.
@@ -1142,3 +1144,5 @@ rules:
 # AI forecast reissue: tests/test_coordinator.py::test_irradiance_forecast_reissue_only_refreshes_ai.
 # Climate readiness: tests/test_export_limit.py::test_stale_irradiance_retires_scheduled_heat.
 # Paired running AirBase sequencing and rollback in both scheduling modes are covered by tests/test_daikin_memory.py.
+
+# tests/test_export_limit.py verifies the Recovery sensor retains the latest AI wait across retries.

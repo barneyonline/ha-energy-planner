@@ -16,13 +16,18 @@ LOAD_UNCERTAINTY_KW = 1.0
 RECOVERY_SAMPLE_MAX_AGE_SECONDS = 900
 
 
-def load_sample_timestamp(state: Any) -> datetime | None:
+def _load_sample_clock(state: Any) -> tuple[datetime | None, bool]:
     """Prefer the source sample clock over an entity publication timestamp."""
     attrs = getattr(state, "attributes", {}) or {}
     if "sampled_at_utc" in attrs:
-        return timestamp(attrs["sampled_at_utc"])
+        return timestamp(attrs["sampled_at_utc"]), True
     return timestamp(getattr(state, "last_reported", None) or getattr(state, "last_updated", None)
-                     or getattr(state, "last_changed", None))
+                     or getattr(state, "last_changed", None)), False
+
+
+def load_sample_timestamp(state: Any) -> datetime | None:
+    """Read the preferred sample clock for diagnostics and synchronized power."""
+    return _load_sample_clock(state)[0]
 
 
 def load_sample_max_age(options: Mapping[str, Any]) -> timedelta:
@@ -33,9 +38,12 @@ def load_sample_max_age(options: Mapping[str, Any]) -> timedelta:
 
 def load_sample_deadline(
     state: Any, now: datetime, options: Mapping[str, Any], *, not_before: datetime | None = None,
+    observed_at: datetime | None = None,
 ) -> datetime | None:
     """Bound both planning and AI authority by the same live meter clock."""
-    sample = load_sample_timestamp(state)
+    sample, source_clock = _load_sample_clock(state)
+    if not source_clock and observed_at is not None:
+        now = max(now, observed_at)
     if is_restored_state(state) or sample is None or sample > now or (not_before is not None and sample < not_before):
         return None
     return sample + load_sample_max_age(options)

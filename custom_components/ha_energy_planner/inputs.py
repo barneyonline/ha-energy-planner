@@ -90,7 +90,7 @@ from .forecasts import (
     tariff_source_attributes,
 )
 from .load_forecast import STALE_MODEL_AGE, load_forecast_from_model, normalize_power_kw
-from .models import DaylightWindow, DecisionContext, DecisionSlot, InputHealth, OccupancyState, Override
+from .models import AIEvidence, DaylightWindow, DecisionContext, DecisionSlot, InputHealth, OccupancyState, Override
 from .planner_values import finite_float as _finite_float_or_none
 from .planner_values import split_entity_values as _split_entity_values
 from .planning_grid import planning_starts
@@ -294,6 +294,7 @@ class InputManager:
         self.weather_forecast = dict(weather_forecast or {})
         self.weather_forecast_details = dict(weather_forecast_details or {})
         self.load_forecast_details: dict[str, Any] = {}
+        self._fallback_until: datetime | None = None
         self.forecast_training_slots: list[dict[str, Any]] = []
         self.forecast_confidence_details: list[dict[str, Any]] = []
         self.forecast_coverage_details: list[dict[str, Any]] = []
@@ -411,9 +412,10 @@ class InputManager:
             }
         return identity
 
-    def ai_evidence_deadline(self, context: DecisionContext, targets: dict[str, str]) -> datetime | None:
+    def ai_evidence(self, context: DecisionContext, targets: dict[str, str]) -> AIEvidence:
         """Bound AI authority by the freshness of evidence used for offered areas."""
         now = context.created_at
+        meter_until = None
         deadlines: list[datetime] = []
         price_age = timedelta(minutes=int(self.options[CONF_PRICE_FRESHNESS_MINUTES]))
         forecast_age = timedelta(minutes=int(self.options[CONF_FORECAST_FRESHNESS_MINUTES]))
@@ -438,17 +440,22 @@ class InputManager:
                     if deadline >= now:
                         deadlines.append(deadline)
             if self.load_forecast_details.get("fallback_applied"):
-                if (remaining := self.load_forecast_details.get("fallback_remaining_seconds")) is not None:
-                    deadlines.append(now + timedelta(seconds=remaining))
-            elif self._valid_state(load := self._state(self.entry_data.get(CONF_HOUSEHOLD_LOAD))):
-                load_deadline = load_sample_deadline(load, now, self.options)
-                if load_deadline is not None and load_deadline >= now:
-                    deadlines.append(load_deadline)
+                # Never reconstruct authority from a rounded display countdown.
+                deadlines.append(self._fallback_until or now)
+            elif entity_id := self.entry_data.get(CONF_HOUSEHOLD_LOAD):
+                # Only an unmapped or explicitly substituted meter is optional.
+                load = self._state(entity_id)
+                meter_until = now
+                if self.sampled_household_power_kw() is not None:
+                    # HA can advance last_reported on the cached State while
+                    # the coordinator awaits other work after building context.
+                    # Source timestamps still belong to the captured reading.
+                    meter_until = load_sample_deadline(load, now, self.options, observed_at=dt_util.utcnow()) or now
         if {"heat", "cool"} & targets.keys():
             if (expires := context.weather_evidence.get("grace_expires_at")):
                 if (weather_deadline := dt_util.parse_datetime(str(expires))) is not None and weather_deadline.tzinfo:
                     deadlines.append(weather_deadline)
-        return min(deadlines, default=None)
+        return AIEvidence(min(deadlines, default=None), meter_until)
 
     def ai_power_snapshot(self, now: datetime) -> dict[str, float | None]:
         """Read optional telemetry without changing input health or dispatch evidence."""
@@ -1246,6 +1253,7 @@ class InputManager:
         upper: list[float | None],
     ) -> tuple[bool, float | None, str]:
         """Return whether a bounded live-source outage may use the safe model."""
+        self._fallback_until = None
         if state is None:
             return False, None, "source_missing"
         if source_issue is None:
@@ -1278,11 +1286,11 @@ class InputManager:
         if outage_seconds < 0:
             return False, None, "outage_start_in_future"
         grace_minutes = max(int(self.options.get(CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES, 360)), 0)
-        elapsed_seconds = outage_seconds
+        fallback_until = dt_util.as_utc(changed_at) + timedelta(minutes=grace_minutes)
         outage_seconds = round(outage_seconds, 3)
         if grace_minutes == 0:
             return False, outage_seconds, "grace_disabled"
-        if elapsed_seconds >= grace_minutes * 60:
+        if dt_util.as_utc(now) >= fallback_until:
             return False, outage_seconds, "grace_expired"
         if model_status != "ready":
             return False, outage_seconds, "model_not_ready"
@@ -1291,6 +1299,7 @@ class InputManager:
         )
         if not complete:
             return False, outage_seconds, "forecast_incomplete"
+        self._fallback_until = fallback_until
         return True, outage_seconds, "model_covering_outage"
 
     def _optional_series(

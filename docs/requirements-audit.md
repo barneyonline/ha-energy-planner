@@ -1002,11 +1002,11 @@ use throughout; the Docker and pull-request gates enforce that result.
   for small reservation variations. The same tests cover a large change and
   several small changes that accumulate past the material-change threshold.
   `tests/test_ai_schedule.py` verifies that a locally rejected proposal loses
-  authority and can be replaced at the configured minimum request interval.
+  authority and can be replaced on the next scheduled request.
   This also applies to an invalid reply caught during local decoding. Provider
   failures retain their separate retry backoff.
-  A pending Export Limit reconciliation defers new AI requests until the
-  coordinator has settled gateway evidence. `tests/test_coordinator.py` and
+  A pending Export Limit reconciliation blocks AI requests. Once scheduling
+  has started, missed slots are skipped during reconciliation or a provider outage. `tests/test_coordinator.py` and
   `tests/test_ai_schedule.py` verify that other eligible controls cannot start
   a partial request during reconciliation and planning resumes afterward.
   `tests/test_ai_schedule.py` also verifies that the request gives the model the
@@ -1036,7 +1036,12 @@ use throughout; the Docker and pull-request gates enforce that result.
   exactly, even when a target is shared with a meter or forecast sensor.
   A replacement request in progress or awaiting validation cannot
   displace that fallback when another reading arrives. The old revision retires,
-  and the new revision needs a successful commit within the original expiry.
+  and the new revision needs a successful commit within the original schedule expiry.
+  A live household meter sample can renew only the meter deadline before expiry.
+  Tests in `tests/test_ai_schedule.py` exercise identical watts, changed watts,
+  missing and late samples. `tests/test_binary_sensor.py` checks that Mode,
+  Recovery and Armed skip duplicate reports while exposing availability and
+  readiness changes.
   If a provider reply arrives while a price update is being checked, the local
   validation can finish. The reply must then pass its own validation and commit.
   If a reading interrupts this check, the coordinator retries once before
@@ -1049,7 +1054,11 @@ use throughout; the Docker and pull-request gates enforce that result.
   See `tests/test_ai_schedule.py` and `tests/test_export_limit.py`.
   Export hold tests require confirmed zero watts and revoke authority on a tariff sign change in either direction.
   The AI request tests verify independent heating and cooling readiness and continued export eligibility.
-  The advanced settings test verifies the default minimum AI request interval can be edited.
+  The Decision source settings tests cover a 15-minute default and whole minutes from 1 to 240.
+  The routine temperature replay in `tests/test_export_limit.py` verifies sensor updates and Replan
+  cannot advance the timer. AI boundaries bypass the ordinary sensor debounce in `coordinator.py`.
+  `test_ai_timer_renews_without_sensor_activity` covers automatic renewal and a deadline
+  crossed during publication. Reconciliation defers requests without scheduling a busy loop.
   The market-change regression checks withdrawal of the old revision, new
   projection, expiry limits and rejection above the EV price cap.
   The cooldown regression verifies that adding export eligibility alone keeps
@@ -2092,7 +2101,10 @@ Climate and AI projection tests compare complete trajectories and projected load
 
 - `recovery_presentation.py` and the **Recovery** sensor in `sensor.py` explain source
   availability, timestamp validity, source age, pending areas, usable areas,
-  AI schedule readiness, temporary overrides and elapsed time. Mode shows
+  AI schedule readiness, temporary overrides and elapsed time at the last published snapshot. The coordinator
+  retains one runtime AI wait across retries and recovery, verified by
+  `test_ai_wait_retains_initial_evidence_after_recovery` in `tests/test_export_limit.py`.
+  Mode shows
   Recovering or Active with partial and forced variants where applicable.
 - `entity_registry_migration.py` removes only this entry's retired Charge now, Stop charge
   now and Resume climate planning buttons, including renamed entities. Corresponding
