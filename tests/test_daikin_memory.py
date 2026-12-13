@@ -3027,3 +3027,21 @@ def test_running_zone_failed_controller_is_not_an_unsupported_device(system, fai
         assert not s.hass.services.calls
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("display", [None, 26])
+def test_tighter_bedroom_margin_never_clamps_closed_native_memory(system, display):
+    s = system
+    _running_cooling(s, display)
+    s.c.climate_inputs["ai_mode"] = True
+    s.c.occupied_temperature_low_c = 19
+    s.c.climate_inputs["zones"][BED].update(temperature=21.92, low=21, high=22)
+    s.modes["cool"]["zones"][BED_CLIMATE] = 21
+    s.publish()
+    s.hass.states.values[BED_CLIMATE].attributes["temperature"] = display
+    desired = {**s.desired, "precondition_target": 19, **desired_fields(s.c, "cool", 19, "preconditioning")}
+    assert desired["zone_power"] == {MAIN: "on", BED: "off"}
+    assert desired["target_temperature"] == 17
+    assert asyncio.run(s.adapter.async_prepare_paired_zones(desired)) == "climate_zone_baseline_mode_mismatch"
+    assert not s.hass.services.calls
+    assert s.modes["cool"]["zones"][BED_CLIMATE] == 21

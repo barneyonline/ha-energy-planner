@@ -132,7 +132,7 @@ async def async_get_config_entry_diagnostics(
         "ai_execution": _redact([
             {key: row.get(key) for key in (
                 "attempted_at", "last_attempted_at", "occurrence_count", "plan_id",
-                "asset", "kind", "result", "reason", "command_sent",
+                "asset", "kind", "result", "reason", "command_sent", "planning_source",
             )}
             for row in audit_records(store_data)[-EXECUTION_AUDIT_LIMIT:] if row.get("decision_source") == "ai"
         ]),

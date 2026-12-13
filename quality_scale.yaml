@@ -1142,3 +1142,6 @@ rules:
 # AI forecast reissue: tests/test_coordinator.py::test_irradiance_forecast_reissue_only_refreshes_ai.
 # Climate readiness: tests/test_export_limit.py::test_stale_irradiance_retires_scheduled_heat.
 # Paired running AirBase sequencing and rollback in both scheduling modes are covered by tests/test_daikin_memory.py.
+# AI local tariff evidence in tests/test_ai_schedule.py covers import deadlines,
+# room margins, verified airflow, uncapped export holds and local attribution.
+# See docs/requirements-audit.md and scripts/docker-validate.sh.

@@ -1,0 +1,34 @@
+{
+  "kind": "climate_inputs",
+  "name": "amber_expired_import_interval",
+  "now": "2026-12-13T16:00:31+11:00",
+  "end": "2026-12-13T17:00:00+11:00",
+  "data": {
+    "amber_import_price_entity": "sensor.import",
+    "daikin_power_entity": "sensor.estimated_power"
+  },
+  "states": {
+    "sensor.estimated_power": {
+      "state": "0",
+      "attributes": {"unit_of_measurement": "W", "integration": "powercalc", "calculation_mode": "fixed"},
+      "last_updated": "2026-12-13T16:00:29+11:00"
+    },
+    "sensor.import": {
+      "state": "0.0742",
+      "last_updated": "2026-12-13T15:59:55+11:00",
+      "attributes": {
+        "unit_of_measurement": "AUD/kWh",
+        "start_time": "2026-12-13T15:30:00+11:00",
+        "end_time": "2026-12-13T16:00:00+11:00",
+        "detailedForecast": [
+          {"start_time": "2026-12-13T16:00:00+11:00", "end_time": "2026-12-13T16:30:00+11:00", "duration": 30, "per_kwh": 0.0742},
+          {"start_time": "2026-12-13T16:30:00+11:00", "end_time": "2026-12-13T17:00:00+11:00", "duration": 30, "per_kwh": 0.38}
+        ]
+      }
+    }
+  },
+  "expected": {
+    "power_source_type": "estimated",
+    "import_interval": {"price": 0.0742, "start_time": "2026-12-13T04:30:00+00:00", "end_time": "2026-12-13T05:00:00+00:00"}
+  }
+}

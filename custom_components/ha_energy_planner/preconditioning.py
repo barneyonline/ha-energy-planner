@@ -87,8 +87,9 @@ def planning_status(
         ):
             status, code, reason = "blocked", "comfort_inputs_missing", "Required room comfort inputs are unavailable."
         elif code in {"forecast_gap", "forecast_too_short", "release_hold", "minimum_cycle", "lead_time_disabled",
-                      "zone_temperature_unavailable", "zone_comfort_boundary"}:
-            status = "blocked"
+                      "zone_temperature_unavailable", "zone_comfort_boundary", "shared_room_margin",
+                      "import_interval_pending"}:
+            status, reason = "blocked", legacy.get("summary", reason)
     if controls:
         status, code, reason = (
             "scheduled",

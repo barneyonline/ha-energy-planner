@@ -15154,6 +15154,7 @@ def test_ai_owned_end_timer_closes_control_without_refresh(
         owner._schedule_debounced_refresh.assert_called_once_with(
             "interval_boundary", debounce_seconds=0, invalidate=False,
         )
+        assert close.await_args.kwargs == {"due_only": True}
         closed_context = close.await_args.args[2]
         if context_available:
             assert closed_context.active_overrides == owner.overrides
@@ -15664,3 +15665,53 @@ def test_ai_owned_ev_feedback_survives_projection_without_a_second_start() -> No
     coordinator._ev_restore_allowed = lambda: True
     record["end"] = now.isoformat()
     assert not coordinator._ev_charging_matches_owned_plan(now)
+
+
+@pytest.mark.parametrize("successor_minutes", [4, 30])
+def test_owned_local_price_forces_expiry_and_grace_checks(monkeypatch, successor_minutes):
+    from test_executor import _context
+
+    now = datetime(2026, 11, 4, 12, tzinfo=UTC)
+    boundary = now + timedelta(minutes=2)
+    clock = [now]
+    timers = []
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: clock[0])
+    monkeypatch.setattr(coordinator_module, "async_call_later", lambda _, delay, cb: (
+        timers.append((delay, cb)) or (lambda: None)
+    ))
+    owner = _coordinator_for_runtime_services(
+        options={"decision_source": "ai", "planning_interval_minutes": 5},
+        store_data={"ownership": {"ai_control_ends": {"daikin": {
+            "end": (now + timedelta(hours=1)).isoformat(), "estimated_hvac_kw": 3,
+        }}}},
+    )
+    owner._schedule_debounced_refresh = Mock()
+    owner.async_update_listeners = Mock()
+    owner._last_decision_context = _context(now)
+    owner._last_decision_context.climate_inputs.update(
+        import_interval={"start_time": now.isoformat(), "end_time": boundary.isoformat(), "price": 0.1},
+        tariff_intervals=[{"start": boundary.isoformat(), "price": 0.1,
+                           "end": (boundary + timedelta(minutes=successor_minutes)).isoformat()}],
+    )
+    owner._schedule_next_boundary_refresh()
+    for minute in (2, 5, 2 + min(5, successor_minutes)):
+        expected = now + timedelta(minutes=minute)
+        assert timers[-1][0] == (expected - clock[0]).total_seconds()
+        clock[0] = expected
+        timers[-1][1](expected)
+        if minute != 5:
+            owner._schedule_debounced_refresh.assert_called_with(
+                "interval_boundary", mode=coordinator_module._RefreshMode.IMMEDIATE, force=True,
+            )
+    assert owner._local_tariff_check_at is None
+
+    # A final write confirmed after expiry with no successor requires immediate review.
+    owner._last_decision_context.climate_inputs["tariff_intervals"] = []
+    owner._schedule_next_boundary_refresh(plan=SimpleNamespace(created_at=now))
+    assert timers[-1][0] == 0
+    owner._schedule_debounced_refresh.reset_mock()
+    timers[-1][1](clock[0])
+    owner._schedule_debounced_refresh.assert_called_once_with(
+        "interval_boundary", mode=coordinator_module._RefreshMode.IMMEDIATE, force=True,
+    )
+    assert timers[-1][0] > 0

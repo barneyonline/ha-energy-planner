@@ -75,6 +75,7 @@ def test_diagnostics_redacts_sensitive_keys() -> None:
                     "execution_audit": [{"decision_source": "ai", "plan_id": "plan-1", "reason": "ai_action_dwell",
                                          "attempted_at": "2026-12-12T08:00:00+00:00", "occurrence_count": 2,
                                          "last_attempted_at": "2026-12-12T08:05:00+00:00",
+                                         "planning_source": "local_tariff",
                                          "command_sent": False, "pre_state": {"unneeded": 42}}],
                     "discovery": {"longitude": 145.1, "status": "ok"},
                     "forecast_snapshots": [{"plan_id": "plan-1", "built_in_load_forecast": {
@@ -119,6 +120,7 @@ def test_diagnostics_redacts_sensitive_keys() -> None:
     assert diagnostics["ai_decisions"][0]["summary"]["status"] == "ai_accepted"
     assert "raw-ai-text" not in str(diagnostics["ai_decisions"])
     outcome, = diagnostics["ai_execution"]
+    assert outcome["planning_source"] == "local_tariff"
     assert outcome["reason"] == "ai_action_dwell" and outcome["command_sent"] is False
     assert outcome["occurrence_count"] == 2
     assert outcome["last_attempted_at"] == "2026-12-12T08:05:00+00:00"

@@ -62,7 +62,14 @@ from .advice_runtime import (
 from .advice_runtime import (
     _material_preview as _material_preview,
 )
-from .ai_ownership import acquisition_rejection, async_finish_ends, async_schedule_inherited_release, control_windows
+from .ai_ownership import (
+    acquisition_rejection,
+    async_finish_ends,
+    async_schedule_inherited_release,
+    control_windows,
+    local_tariff_window,
+    next_local_tariff_check,
+)
 from .ai_ownership import active_ends as ai_active_ends
 from .ai_projection import permitted_targets
 from .ai_projection import project as project_ai_schedule
@@ -210,6 +217,7 @@ from .export_limit_cooldown import interval as export_change_interval
 from .export_limit_policy import (
     EXPORT_ASSET,
     ExportTariffCache,
+    allows_uncapped_export,
     area_safe,
     aware_time,
     block_time,
@@ -2405,6 +2413,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._export_reconciled_for = None
             self._export_boundary_followup_due = True
             self._schedule_debounced_refresh("export_tariff_boundary", mode=_RefreshMode.IMMEDIATE, force=True)
+        elif getattr(self, "_local_tariff_check_at", None) == deadline:
+            self._schedule_debounced_refresh("interval_boundary", mode=_RefreshMode.IMMEDIATE, force=True)
         elif self.options.get(CONF_DECISION_SOURCE) == "ai":
             self._schedule_debounced_refresh("interval_boundary", debounce_seconds=0, invalidate=False)
         elif getattr(self, "_action_boundary_at", None) == deadline:
@@ -2491,7 +2501,20 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             reference,
             int(self.options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)),
         ))
-        deadlines = ai_active_ends(getattr(getattr(self, "store", None), "data", {}).get("ownership", {})).values()
+        ownership = getattr(getattr(self, "store", None), "data", {}).get("ownership", {})
+        deadlines = ai_active_ends(ownership).values()
+        self._local_tariff_check_at = None
+        context = getattr(self, "_last_decision_context", None)
+        if context is not None and local_tariff_window(control_windows(ownership).get("climate", {})):
+            # Confirmation can finish after the price used for acquisition expired.
+            # Catch up once on publication, then rearm from the delivered clock.
+            check_at = next_local_tariff_check(
+                context, plan.created_at if plan is not None else reference,
+                int(self.options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)),
+            )
+            if check_at is not None:
+                self._local_tariff_check_at = max(reference, check_at)
+                deadline = min(deadline, self._local_tariff_check_at)
         deadline = min([deadline, *(end for end in deadlines if end > reference)])
         selected = plan or getattr(self, "data", None)
         if (runtime := self.__dict__.get("ai_planning")) is not None:
@@ -3739,11 +3762,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                             if (end := _parse_datetime_or_none(block.get("end"))) is not None)
             horizon = max(coverage, default=context.created_at)
             parsed_tariffs = manager.ai_tariff_identity() if tariff_fingerprint_issues else {}
-            # A confirmed zero-export hold has no discretionary change to make.
+            # A confirmed unchanged export setting has no discretionary change to make.
             # Preserve the exact request digest, but unrelated room and weather
             # observations need not withdraw an already validated hold.
             strict_input_digest = decision_fingerprint
-            if _confirmed_export_hold(context, targets, active_ends):
+            if _confirmed_export_hold(context, targets, active_windows):
                 refreshable_readings["observations"] = decision_fingerprint
                 strict_input_digest = _digest_decision_inputs({
                     "options": _decision_options(options, ai_identity=True), "overrides": self.overrides,
@@ -4149,7 +4172,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 context = getattr(self, "_last_decision_context", None)
                 if context is not None:
                     context = replace(context, active_overrides=list(self.overrides))
-                await async_finish_ends(self.executor, dt_util.utcnow(), context)
+                await async_finish_ends(self.executor, dt_util.utcnow(), context, due_only=True)
 
     async def async_reconcile_production_evidence_contract(self) -> bool:
         """Prepare startup control without discarding prior active intent."""
@@ -6706,15 +6729,19 @@ def _decision_input_fingerprint(
 
 
 def _confirmed_export_hold(
-    context: DecisionContext, targets: dict[str, str], active_ends: dict[str, datetime],
+    context: DecisionContext, targets: dict[str, str], windows: dict[str, dict[str, Any]],
 ) -> bool:
-    export = context.export_limit
-    blocks = export.get("blocks")
-    return bool(
-        targets == {"export_limit": "export"} and not active_ends
-        and confirmed_export_setting(context) == "zero" and blocks
-        and all(block["watts"] == 0 and block["price"] < 0 for block in blocks)
-    )
+    """Local tariff preparation retains its own deadline and independent checks."""
+    if targets != {"export_limit": "export"}:
+        return False
+    if windows and (windows.keys() != {"climate"} or not local_tariff_window(windows["climate"])):
+        return False
+    blocks = context.export_limit.get("blocks")
+    setting = confirmed_export_setting(context)
+    return bool(blocks and (
+        (setting == "zero" and all(block["watts"] == 0 and block["price"] < 0 for block in blocks))
+        or (setting == "disabled" and all(map(allows_uncapped_export, blocks)))
+    ))
 
 
 def _ai_request_targets(context: DecisionContext, options: dict[str, Any]) -> dict[str, str]:

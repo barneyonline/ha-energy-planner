@@ -38,6 +38,7 @@ from .const import (
     AI_CONTINUATION,
     AI_END,
     AI_ESTIMATED_PRECONDITIONING,
+    CONF_AMBER_IMPORT_PRICE,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_SOC,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
@@ -64,6 +65,7 @@ from .const import (
     CONF_EV_SOC,
     CONF_GRID_IMPORT_LIMIT_KW,
     CONF_HOUSEHOLD_LOAD,
+    CONF_HVAC_ZONE_MAPPINGS,
     CONF_MAX_DAILY_CLIMATE_ACTIONS,
     CONF_MAX_DAILY_ENPHASE_ACTIONS,
     CONF_MAX_DAILY_EV_ACTIONS,
@@ -152,6 +154,7 @@ from .ev_telemetry import (
     vehicle_suspension_evidence,
 )
 from .export_limit_policy import EXPORT_ASSET, matches_export_tariff
+from .forecasts import import_interval_status, live_import_interval
 from .hvac_adapter import DaikinHVACAdapter, HVACCommandResult
 from .hvac_control import (
     HVACOwnershipTransaction,
@@ -178,7 +181,7 @@ from .notifications import cancel_deferred_persistent_notification, defer_persis
 from .ownership import OwnershipState
 from .planner import asset_meets_confidence_threshold
 from .planner_values import as_utc, parse_datetime, parse_utc_datetime
-from .planning_grid import slot_end
+from .planning_grid import slot_end, slots_from
 from .preflight import production_evidence_fingerprint
 from .safety import (
     DRY_RUN_READY_CYCLES_REQUIRED,
@@ -191,7 +194,7 @@ from .safety import (
 from .storage import PlannerStore
 from .vehicles import connection, state_value
 from .zone_control import live_rejection as live_zone_control_rejection
-from .zone_control import superseded_entities
+from .zone_control import shared_room_rejection, superseded_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1838,13 +1841,29 @@ class Executor:
                     ) if str(entity_id)} | getattr(adapter, "native_zone_overrides", set()),
                 )
 
+            def window_rejection(current: datetime) -> str | None:
+                if not _inside_execution_window(action, current):
+                    return "hvac_action_outside_execution_window"
+                if AI_END in action.desired_state and (price := self.entry_data.get(CONF_AMBER_IMPORT_PRICE)):
+                    state = available_state(hass, price)
+                    live = live_import_interval(state.attributes, state.state) if state is not None else {}
+                    valid, _ = import_interval_status(live, current, self._dispatch_import_price(context, current))
+                    captured = context.climate_inputs.get("import_interval") if context else None
+                    if state is None or not valid or (captured is not None and captured != live):
+                        return "import_interval_pending"
+                if (action.desired_state.get(AI_ESTIMATED_PRECONDITIONING)
+                        and not action.desired_state.get("zone_intent")
+                        and self.entry_data.get(CONF_HVAC_ZONE_MAPPINGS)):
+                    return shared_room_rejection(hass, self.entry_data, self.options, action.desired_state, current)
+                return None
+
             def preparation_rejection() -> str | None:
                 if (pending_hvac_desired_state.get(_PENDING_HVAC_MANUAL_OVERRIDE_KEY)
                         or pending_hvac_desired_state.get(_PENDING_HVAC_MANUAL_ZONE_IDS_KEY)):
                     return "manual_hvac_override_detected"
                 current = dt_util.utcnow()
-                if not _inside_execution_window(action, current):
-                    return "hvac_action_outside_execution_window"
+                if refusal := window_rejection(current):
+                    return refusal
                 helper_entity = self.entry_data.get(CONF_CLIMATE_MANUAL_OVERRIDE)
                 helper = self.hass.states.get(helper_entity) if self.hass and helper_entity else None
                 if helper is not None and helper.state == "on":
@@ -1862,9 +1881,7 @@ class Executor:
                 # Our own automation and zone feedback can invalidate the input
                 # generation. The phase deadline still bounds every later write.
                 if not first_write:
-                    return None if _inside_execution_window(action, dt_util.utcnow()) else (
-                        "hvac_action_outside_execution_window"
-                    )
+                    return window_rejection(dt_util.utcnow())
                 first_write = False
                 acquisition_rejection = preparation_rejection()
                 return acquisition_rejection
@@ -2040,7 +2057,9 @@ class Executor:
                     if not (no_change or admission_refused):
                         await self._async_record_command_attempt(action, now)
                     if (not hvac_result.applied and not admission_refused
-                            and hvac_result.reason != "hvac_action_outside_execution_window"):
+                            and hvac_result.reason not in {
+                                "hvac_action_outside_execution_window", "import_interval_pending",
+                            }):
                         await self._async_pause_asset_control(
                             action.asset, now, hvac_result.reason, ACTION_BACKOFF_DURATION,
                         )
@@ -4076,10 +4095,8 @@ class Executor:
         if context is None:
             return None
         minutes = int(self.options.get(CONF_PLANNING_INTERVAL_MINUTES, 5))
-        for index, sample in enumerate(context.slots):
-            if sample.valid_at <= at < slot_end(sample, minutes):
-                return context if index == 0 else replace(context, slots=context.slots[index:])
-        return replace(context, slots=[])
+        slots = slots_from(context.slots, at, minutes)
+        return context if slots is context.slots else replace(context, slots=slots)
 
     def _ai_live_load_slot(self, context: DecisionContext) -> DecisionSlot | None:
         """Retain forecast margins and add any increase in measured household draw."""

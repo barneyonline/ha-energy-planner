@@ -12,7 +12,8 @@
 
 ### 🐛 Bug fixes
 
-- None
+- In AI mode, wait for a current import interval before local tariff preparation and identify locally added climate actions in diagnostics.
+- Protect tighter room limits during estimated-power preparation and recheck unchanged export settings locally when all feed-in windows allow unrestricted export.
 
 ### 🔧 Improvements
 

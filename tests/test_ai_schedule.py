@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import json
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import AsyncMock, Mock
@@ -31,6 +34,7 @@ from custom_components.ha_energy_planner.ai_ownership import (
     async_reserve_end,
     async_schedule_inherited_release,
     control_signature,
+    control_windows,
 )
 from custom_components.ha_energy_planner.ai_projection import permitted_targets, project
 from custom_components.ha_energy_planner.ai_schedule import (
@@ -451,7 +455,7 @@ def _configure_rooms(context, options, *, bed: int, require_both: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "case", ["tariff", "price_rise", "no_slots", "source", "target", "room_complete", "airflow_blocked"],
+    "case", ["tariff", "price_rise", "no_slots", "source", "target", "room_complete", "airflow_blocked", "expired"],
 )
 def test_estimated_climate_rechecks_owned_window(tmp_path, case) -> None:
     async def run() -> None:
@@ -473,10 +477,45 @@ def test_estimated_climate_rechecks_owned_window(tmp_path, case) -> None:
         restore.assert_not_called()
         context.current_hvac_power_kw = 0
         ownership = store.data["ownership"]
-        _, retained = project(planner, context, _decode(_reply()), status="ai_accepted",
-                              active_ends=active_ends(ownership),
-                              active_windows={"climate": ownership["ai_control_ends"][ActionAsset.DAIKIN]})
+        held, retained = project(
+            planner, context, _decode(_reply()), status="ai_accepted",
+            active_ends=active_ends(ownership), active_windows=control_windows(ownership),
+        )
         assert retained.slots[0].projected_hvac_load_kw >= 4.64
+        assert "remains reserved" in held.decision_audit["ai_rationale"]
+        if case == "expired":
+            context.climate_inputs["import_interval"] = {
+                "start_time": _NOW.isoformat(), "end_time": (_NOW + timedelta(minutes=2)).isoformat(),
+            }
+            boundary = _NOW + timedelta(minutes=2)
+            ownership["ai_control_ends"][ActionAsset.ENPHASE_EXPORT_LIMIT] = {"end": boundary.isoformat()}
+            await async_finish_ends(executor, boundary, context, due_only=True)
+            restore.assert_not_called()
+            assert active_ends(store.data["ownership"]) == {"climate": _NOW + timedelta(minutes=90)}
+            # Planning began before the boundary. Keep the expired first
+            # slot in the original snapshot to exercise dispatch-time alignment.
+            context.slots[0].end_at = boundary
+            context.slots[1].valid_at = boundary
+            context.slots[1].end_at = context.slots[2].valid_at
+            context.climate_inputs["tariff_intervals"] = [{
+                "start": boundary.isoformat(), "end": (boundary + timedelta(minutes=30)).isoformat(),
+                "price": context.slots[0].import_price,
+            }]
+            context.hvac_tariff_slots = powercalc_afternoon(_NOW)[0].slots
+            await async_finish_ends(executor, boundary, context)
+            restore.assert_not_called()
+            assert context.created_at == _NOW and context.slots[0].valid_at == _NOW
+            waiting, _ = project(
+                planner, context, None, status="ai_waiting",
+                active_ends=active_ends(ownership), active_windows=control_windows(ownership),
+            )
+            assert "remains reserved" in waiting.decision_audit["ai_rationale"]
+            assert "Waiting" in waiting.summary
+            context.climate_inputs["tariff_intervals"].clear()
+            await async_finish_ends(executor, boundary, context)
+            restore.assert_awaited_once_with(ActionAsset.DAIKIN, "import_interval_pending")
+            await hass.async_stop(force=True)
+            return
         if case in {"tariff", "price_rise"}:
             for slot in context.slots:
                 slot.import_price = 0.045 if case == "tariff" else 0.34
@@ -523,6 +562,13 @@ def test_joint_preparation_retains_requested_transition_to_zero_export(blocked) 
         assert preparation["reason"] == "minimum_airflow_unproven"
     else:
         expected.add(ActionKind.SET_HVAC)
+        assert "Local tariff" in plan.decision_audit["ai_rationale"]
+        assert "export limit" in plan.decision_audit["ai_rationale"]
+        assert "vehicle readiness" not in plan.decision_audit["ai_rationale"]
+        joint, _ = project(DryRunPlanner(options), context, replace(schedule, rationale="lower_cost"),
+                           status="ai_accepted")
+        assert "lower energy cost" in joint.decision_audit["ai_rationale"]
+        assert "Local tariff" in joint.decision_audit["ai_rationale"]
     assert {action.kind for action in plan.actions} == expected
     deadlines = {action.kind: action.desired_state[AI_END] for action in plan.actions}
     assert deadlines[ActionKind.SET_EXPORT_LIMIT] == end
@@ -539,7 +585,7 @@ def test_zero_export_hold_requires_settled_negative_windows_and_no_other_control
         "feedback_ready": True, "feedback": {"watts": 0}, "blocks": [{"watts": 0, "price": -0.03}],
     }
     assert _confirmed_export_hold(context, targets, {})
-    assert not _confirmed_export_hold(context, targets, {"export": _NOW})
+    assert not _confirmed_export_hold(context, targets, {"export": {"end": _NOW}})
     assert not _confirmed_export_hold(context, {**targets, "cool": "climate"}, {})
     context.export_limit["blocks"].append({"watts": None, "price": 0.01})
     assert not _confirmed_export_hold(context, targets, {})
@@ -2776,3 +2822,220 @@ def test_ai_positive_export_pair_keeps_one_deadline_and_checks_both_blocks(tmp_p
     executor.async_restore_device_control.assert_awaited_once()
     with pytest.raises(ScheduleError, match="ai_export_tariff_mismatch"):
         project(planner, context, schedule, status="ai_accepted", new_response=True)
+
+
+def test_cooling_schedule_cannot_claim_no_opportunity() -> None:
+    reply = _reply({**_action(), "operation": "cool", "target": "climate", "temperature_c": 19})
+    reply["data"]["rationale"] = "no_opportunity"
+    with pytest.raises(ScheduleError, match="ai_invalid_rationale"):
+        decode_schedule(reply, targets={"cool": "climate"}, start=_NOW, end=_NOW + timedelta(hours=1))
+
+
+@asynccontextmanager
+async def _local_store(tmp_path: Path) -> AsyncIterator[PlannerStore]:
+    hass = HomeAssistant(str(tmp_path))
+    try:
+        yield PlannerStore(hass, "local")
+    finally:
+        await hass.async_stop(force=True)
+
+
+def test_local_preparation_tariff_boundary_and_audit(tmp_path) -> None:
+    from custom_components.ha_energy_planner.climate_inputs import read_climate_inputs
+
+    context, options = powercalc_afternoon(_NOW)
+    planner = DryRunPlanner(options)
+    tariff = SimpleNamespace(state="0.045", attributes={})
+    hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: tariff))
+
+    def project_with_import_interval(start, end):
+        tariff.attributes = {"start_time": start, "end_time": end}
+        inputs = read_climate_inputs(
+            hass, {"amber_import_price_entity": "sensor.price"}, options, _NOW,
+            _NOW + timedelta(hours=4), {}, tariff_intervals=[],
+        )
+        context.climate_inputs["import_interval"] = inputs["import_interval"]
+        return project(planner, context, _decode(_reply()), status="ai_accepted")[0]
+
+    for start, end in [(_NOW - timedelta(minutes=30), _NOW), (_NOW, "bad"),
+                       (_NOW + timedelta(seconds=1), _NOW + timedelta(minutes=30))]:
+        plan = project_with_import_interval(start, end)
+        assert not plan.actions
+        assert plan.device_plans["climate"]["preconditioning"]["reason"] == "import_interval_pending"
+        assert "Waiting for an import price" in plan.device_plans["climate"]["preconditioning"]["summary"]
+    deadline = _NOW + timedelta(seconds=25)
+    for price in ("0.04505", "0.04495"):
+        tariff.state = price
+        assert project_with_import_interval(_NOW, deadline).actions
+    tariff.state = "0.045051"
+    assert not project_with_import_interval(_NOW.isoformat(), deadline.isoformat()).actions
+    tariff.state = "0.045"
+    plan = project_with_import_interval(_NOW.isoformat(), deadline.isoformat())
+    assert not _inside_execution_window(plan.actions[0], deadline)
+    assert "Local tariff" in plan.decision_audit["ai_rationale"]
+
+    from custom_components.ha_energy_planner.storage import _audit_entry
+
+    audit = _audit_entry({"decision_source": "ai", "desired_state": plan.actions[0].desired_state})
+    assert _audit_entry(audit)["planning_source"] == "local_tariff"
+
+    async def check_history():
+        async with _local_store(tmp_path) as store:
+            plan.decision_audit["ai_rationale"] = "Reworded display summary"
+            store.record_plan(plan, calendar_events=None)
+            assert store.data["ai_decisions"][-1]["summary"]["rationale"] == "local_tariff"
+
+    asyncio.run(check_history())
+
+
+def test_shared_airflow_respects_tighter_bedroom_band() -> None:
+    context, options = powercalc_afternoon(_NOW)
+    bedroom = {"temperature": 21.92, "low": 21, "high": 22}
+    context.climate_inputs["zones"] = {"switch.main": {"temperature": 23.4}, "switch.bed": bedroom}
+    planner = DryRunPlanner(options)
+    plan, _ = project(planner, context, _decode(_reply()), status="ai_accepted")
+    assert not plan.actions
+    assert plan.device_plans["climate"]["preconditioning"]["reason"] == "shared_room_margin"
+    assert "sharing airflow" in plan.device_plans["climate"]["preconditioning"]["summary"]
+    bedroom["temperature"] = 22.2
+    plan, _ = project(planner, context, _decode(_reply()), status="ai_accepted")
+    assert plan.actions
+    context.hvac_control = dict(plan.actions[0].desired_state)
+    bedroom["temperature"] = 21.8
+    assert planner.hvac_policy.tariff_preparation(deepcopy(context))
+    bedroom["temperature"] = 21.3
+    assert not planner.hvac_policy.tariff_preparation(deepcopy(context))
+
+
+def test_positive_export_hold_reprojects_only_when_settled(tmp_path) -> None:
+    context, options = powercalc_afternoon(_NOW)
+    context.export_limit.update(feedback={"watts": None}, blocks=[{
+        "watts": None, "price": 0.08, "confidence": 1.0,
+        "start": _NOW.isoformat(), "end": (_NOW + timedelta(minutes=30)).isoformat(),
+    }])
+    targets = {"export_limit": "export"}
+    assert _confirmed_export_hold(context, targets, {})
+    assert not _confirmed_export_hold(context, targets, {"climate": {}})
+
+    async def check_owned_hold():
+        async with _local_store(tmp_path) as store:
+            plan, _ = project(DryRunPlanner(options), context, _decode(_reply()), status="ai_accepted")
+            assert await async_reserve_end(SimpleNamespace(store=store), plan.actions[0], _NOW)
+            assert _confirmed_export_hold(context, targets, control_windows(store.data["ownership"]))
+
+    asyncio.run(check_owned_hold())
+    context.export_limit["blocks"].append({"watts": 0, "price": -0.01})
+    assert not _confirmed_export_hold(context, targets, {})
+
+
+def test_shared_heating_margin_and_missing_bounds() -> None:
+    from custom_components.ha_energy_planner.zone_control import shared_room_at_limit
+
+    context, _ = powercalc_afternoon(_NOW)
+    context.occupied_temperature_high_c = None
+    context.climate_inputs["zones"] = {
+        "switch.main": {"temperature": 19}, "switch.bed": {"temperature": 21.4, "high": 22},
+    }
+    assert shared_room_at_limit(context, {"hvac_mode": "heat", "target_temperature": 24})
+
+
+@pytest.mark.parametrize("require_both", [False, True])
+def test_tighter_paired_room_waits_for_headroom(require_both) -> None:
+    context, options = powercalc_afternoon(_NOW)
+    _configure_rooms(context, options, bed=22, require_both=require_both)
+    bedroom = context.climate_inputs["zones"]["switch.bed"]
+    context.climate_inputs["ai_mode"] = True
+    context.climate_inputs["zones"]["switch.main"]["cooling_equipment_offset_c"] = -2
+    bedroom.update(temperature=21.92, low=21, high=22)
+    planner = DryRunPlanner(options)
+    plan, _ = project(planner, context, _decode(_reply()), status="ai_accepted")
+    if require_both:
+        assert not plan.actions
+        assert plan.device_plans["climate"]["preconditioning"]["reason"] == "minimum_airflow_unproven"
+    else:
+        assert plan.actions[0].desired_state["zone_power"] == {"switch.main": "on", "switch.bed": "off"}
+        bedroom["temperature"] = 22.0
+        action = planner.hvac_policy.tariff_preparation(deepcopy(context))
+        assert action.desired_state["zone_power"]["switch.bed"] == "off"
+        bedroom["temperature"] = 22.1
+        action = planner.hvac_policy.tariff_preparation(deepcopy(context))
+        assert action.desired_state["zone_power"]["switch.bed"] == "on"
+        context.hvac_control = action.desired_state
+        bedroom["temperature"] = 21.8
+        updated = planner.hvac_policy.tariff_preparation(deepcopy(context))
+        assert updated.desired_state["zone_power"]["switch.bed"] == "on"
+        bedroom["temperature"] = 21.3
+        updated = planner.hvac_policy.tariff_preparation(deepcopy(context))
+        assert updated.desired_state["zone_power"]["switch.bed"] == "off"
+
+
+def test_expired_live_import_blocks_local_start_despite_valid_forecast() -> None:
+    from custom_components.ha_energy_planner.climate_inputs import read_climate_inputs
+    from custom_components.ha_energy_planner.forecasts import live_import_interval
+
+    path = Path(__file__).parent / "fixtures/live_schema/amber_expired_import_interval.json"
+    fixture = json.loads(path.read_text())
+    states = {key: SimpleNamespace(**row) for key, row in fixture["states"].items()}
+    now = datetime.fromisoformat(fixture["now"])
+    context, options = powercalc_afternoon(now)
+    context.climate_inputs = read_climate_inputs(
+        SimpleNamespace(states=states), fixture["data"], options, now, datetime.fromisoformat(fixture["end"]), {},
+    )
+    current = context.climate_inputs["tariff_intervals"][0]
+    context.slots[0].import_price = current["price"]
+    assert current["price"] == context.climate_inputs["import_interval"]["price"]
+    plan, _ = project(DryRunPlanner(options), context, _decode(_reply()), status="ai_accepted")
+    assert not plan.actions
+    assert plan.device_plans["climate"]["preconditioning"]["reason"] == "import_interval_pending"
+    context.climate_inputs["import_interval"].update(start_time=current["start"], end_time=current["end"])
+    fresh, _ = project(DryRunPlanner(options), context, _decode(_reply()), status="ai_accepted")
+    assert fresh.actions
+    assert live_import_interval({"startTime": now, "start_time": _NOW}, None) == {"start_time": None}
+
+
+def test_expired_price_bridge_rejects_missing_or_late_evidence() -> None:
+    from custom_components.ha_energy_planner.ai_ownership import _owned_price_context
+
+    context, options = powercalc_afternoon(_NOW)
+    context.climate_inputs["import_interval"] = {"end_time": _NOW.isoformat()}
+    assert not _owned_price_context(context, _NOW, options)
+    context.climate_inputs["import_interval"]["start_time"] = (_NOW - timedelta(minutes=30)).isoformat()
+    context.climate_inputs["tariff_intervals"] = [{
+        "start": _NOW.isoformat(), "end": (_NOW + timedelta(minutes=30)).isoformat(), "price": 0.38,
+    }]
+    assert not _owned_price_context(context, _NOW, options)
+    context.slots[0].import_price = 0.38
+    assert _owned_price_context(context, _NOW, options)
+    context.slots[0].valid_at = _NOW + timedelta(minutes=options["planning_interval_minutes"])
+    assert not _owned_price_context(context, context.slots[0].valid_at, options)
+
+
+def test_unrelated_comfort_priority_does_not_explain_vehicle_charging() -> None:
+    schedule = replace(_decode(_reply(_action())), rationale="comfort")
+    assert schedule.display_code({"vehicle"}, battery_evidence=False) == "device_actions"
+    empty = replace(schedule, actions=())
+    plan, _ = project(DryRunPlanner(_OPTIONS), _context(), empty, status="ai_accepted")
+    assert plan.decision_audit["ai_rationale_code"] == "no_action"
+    assert plan.summary == "The model proposed no device changes."
+
+
+def test_elapsed_vehicle_priority_does_not_explain_local_preparation() -> None:
+    context, options = powercalc_afternoon(_NOW + timedelta(hours=1))
+    plan, _ = project(DryRunPlanner(options), context, _decode(_reply(_action())), status="ai_accepted")
+    assert plan.decision_audit["ai_rationale_code"] == "local_tariff"
+    assert "vehicle" not in plan.summary
+    context.climate_inputs = {}
+    ended, _ = project(DryRunPlanner(options), context, _decode(_reply(_action())), status="ai_accepted")
+    assert ended.summary == "No proposed device changes remain."
+    reserve = Schedule((), "battery_reserve")
+    assert reserve.display_code(set(), battery_evidence=False) == "no_action"
+    assert reserve.display_code(set(), battery_evidence=True) == "battery_reserve"
+
+
+def test_elapsed_battery_priority_does_not_explain_export() -> None:
+    window = _decode(_reply(_action())).actions[0]
+    battery = replace(window, target="battery", operation="battery_profile", setting="arbitrage")
+    export = replace(window, target="export", operation="export_limit", setting="disabled")
+    schedule = Schedule((battery, export), "battery_reserve")
+    assert schedule.display_code({"battery", "export"}, battery_evidence=True) == "battery_reserve"
+    assert schedule.display_code({"export"}, battery_evidence=True) == "export_action"

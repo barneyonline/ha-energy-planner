@@ -94,6 +94,36 @@ def superseded_entities(data: dict[str, Any], entities: set[str]) -> set[str]:
     return result
 
 
+def shared_room_at_limit(context: DecisionContext, desired: dict[str, Any]) -> bool:
+    """Protect rooms with tighter limits when the head cannot isolate them."""
+    from .zone_temperature import bounds, temperatures
+
+    if (desired.get("hvac_mode") not in {"heat", "cool"}
+            or desired.get("zone_intent") or desired.get("zone_control_blocked")):
+        return False
+    target = desired["target_temperature"]
+    running = context.hvac_control.get("phase") == "preconditioning"
+    for room in temperatures(context).values():
+        low, high = bounds(context, room)
+        if low is None or high is None:
+            continue
+        if room_margin_exhausted(
+            desired["hvac_mode"], target=target, low=low, high=high, value=float(room["temperature"]), running=running,
+        ):
+            return True
+    return False
+
+
+def room_margin_exhausted(
+    mode: str, *, target: float, low: float, high: float, value: float, running: bool,
+) -> bool:
+    """Allow for shutdown latency when a shared target exceeds a room's limits."""
+    margin = HYSTERESIS_C if running else min(1.0, high - low)
+    if mode == "cool":
+        return target < low and value <= low + margin
+    return target > high and value >= high - margin
+
+
 def evaluate(context: DecisionContext, mode: str, target: float, *, check_airflow: bool = True) -> dict[str, Any]:
     """Compute desired zone power; persistence belongs to the ownership transaction."""
     from .zone_temperature import bounds, feedback_missing, room_progress
@@ -140,6 +170,12 @@ def evaluate(context: DecisionContext, mode: str, target: float, *, check_airflo
         if paused and not reached:
             blocker = ("pause_dwell" if restart_at is None or context.created_at < restart_at
                        else "hysteresis" if not margin else None)
+        if (context.climate_inputs.get("ai_mode")
+                and context.climate_inputs.get("power_source_type") == "estimated" and not reached and not blocker
+                and room_margin_exhausted(
+                    mode, target=target, low=low, high=high, value=value, running=old.get("status") == "active",
+                )):
+            blocker = "room_margin"
         stopped = reached or bool(blocker)
         power[actuator] = "off" if stopped else "on"
         targets[climate] = limit + offset if mode == "cool" else limit
@@ -294,6 +330,18 @@ def live_rejection(hass: Any, data: dict[str, Any], options: dict[str, Any], des
     ):
         return "zone_equipment_target_superseded"
     return None
+
+
+def shared_room_rejection(
+    hass: Any, data: dict[str, Any], options: dict[str, Any], desired: dict[str, Any], now: Any,
+) -> str | None:
+    """Require fresh startup headroom throughout an unpaired takeover."""
+    from .zone_temperature import bounds, feedback_missing, temperatures
+
+    context = _live_context(hass, data, options, {}, now)
+    if feedback_missing(context) or any(None in bounds(context, room) for room in temperatures(context).values()):
+        return "zone_temperature_unavailable"
+    return "shared_room_margin" if shared_room_at_limit(context, desired) else None
 
 
 def _live_context(hass: Any, data: dict[str, Any], options: dict[str, Any],

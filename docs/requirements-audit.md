@@ -1044,10 +1044,10 @@ use throughout; the Docker and pull-request gates enforce that result.
   the normal follow-up refresh. A superseding measurement or temporary request
   failure during the check cannot grant authority before commit. Climate plans
   require unchanged thermostat targets, available measurements and matching
-  eligibility. A confirmed zero-export hold with no other eligible controls
+  eligibility. A confirmed export hold with no other eligible provider controls
   can ignore unrelated room observations.
   See `tests/test_ai_schedule.py` and `tests/test_export_limit.py`.
-  Export hold tests require confirmed zero watts and revoke authority on a tariff sign change in either direction.
+  Export holds require confirmed zero watts for negative blocks or a disabled limit for nonnegative blocks. Changing policy ends reuse.
   The AI request tests verify independent heating and cooling readiness and continued export eligibility.
   The advanced settings test verifies the default minimum AI request interval can be edited.
   The market-change regression checks withdrawal of the old revision, new
@@ -2717,3 +2717,27 @@ The synthetic AirBase replay in `tests/fixtures/hvac/airbase_running_zone_memory
 exercises retained values after a head change. The running-zone tests also cover
 late native head feedback, contradictory active feedback before persistence,
 and explicit AI cooling alongside estimated-power local preparation.
+
+### AI tariff boundaries and room limits
+
+`climate_inputs.py` captures the import interval. `planner_hvac.py` checks it
+at local acquisition and caps dispatch at its exclusive end. `executor.py`
+checks live pricing and shared-room startup margins before each takeover write.
+The automation-pause tests in `tests/test_ai_execution_edges.py` verify rollback
+on expiry, missing feedback and changed room demand. For an owned run, `ai_ownership.py`
+checks the successor price during a delayed update and rechecks the existing
+window without extending its deadline.
+`zone_control.py` checks tighter comfort bands and installer airflow.
+`coordinator.py` permits local revalidation of an export-only hold when the
+gateway is uncapped and every block allows it. Expiry and joint validation
+still apply. `ai_schedule.py`, `ai_projection.py`, `storage.py` and
+`diagnostics.py` distinguish provider decisions from local preparation.
+See the tariff, shared-room, paired-room, export-hold and rationale tests in
+`tests/test_ai_schedule.py`. The Amber interval fixture and the adapter tests in `tests/test_daikin_memory.py` cover delayed updates and closed-room protection. These are simulated checks.
+
+The deadline callback in `coordinator.py` uses `async_finish_ends` in
+`ai_ownership.py` to close due windows only. Fresh planning passes check
+all owned windows. Tests in `tests/test_coordinator.py` and
+`tests/test_ai_schedule.py` exercise simultaneous export and climate windows.
+`tests/test_ai_execution_edges.py` checks rollback across a price boundary.
+`tests/test_diagnostics.py` checks execution attribution.

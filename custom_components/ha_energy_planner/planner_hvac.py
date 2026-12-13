@@ -19,6 +19,7 @@ from .const import (
     CONF_HVAC_SUPPRESSION_MIN_PRICE_DELTA,
     CONF_PLANNING_INTERVAL_MINUTES,
 )
+from .forecasts import import_interval_status
 from .hvac_direction import mapped_direction, mode_allowed
 from .models import (
     ActionAsset,
@@ -40,7 +41,7 @@ from .thermal_model import (
     thermal_model_summary,
 )
 from .weather_control import bound_weather_actions, continuation_rejection, weather_degraded
-from .zone_control import desired_fields
+from .zone_control import desired_fields, shared_room_at_limit
 from .zone_temperature import bounds, comfort_breached, control_temperature, feedback_missing, temperatures
 from .zone_temperature import target_reached as rooms_reached
 
@@ -91,18 +92,33 @@ class HVACPlanningPolicy:
             and self.options.get(CONF_HVAC_POLICY) == "automatic"
         )
 
-    def tariff_preparation(self, context: DecisionContext) -> PlanAction | None:
+    def tariff_preparation(self, context: DecisionContext, *, retaining: bool = False) -> PlanAction | None:
         """Return only the current preparation, excluding coast and release."""
         now = context.created_at
         interval = timedelta(minutes=int(self.options[CONF_PLANNING_INTERVAL_MINUTES]))
+        # An Amber update may arrive after the clock crosses the price boundary.
+        # Forecast-only integrations without a live interval retain their existing checks.
+        live = context.climate_inputs.get("import_interval", {})
+        current = _finite_number(context.slots[0].import_price) if context.slots else None
+        valid, end = import_interval_status(live, now, current)
+        if not retaining and not valid:
+            _hvac_reject(context, "import_interval_pending", {})
+            return None
         # On the private projection copy, require the peak to justify both
         # the original preparation price and what cooling or heating costs now.
         baseline = _finite_number(context.hvac_control.get("baseline_price"))
-        current = _finite_number(context.slots[0].import_price) if context.slots else None
         if baseline is not None and current is not None:
             context.hvac_control["baseline_price"] = max(baseline, current)
         actions = self._hvac_lifecycle_actions(context, now, now + interval)
-        return actions[0] if actions and actions[0].desired_state.get("phase") == "preconditioning" else None
+        if not actions or actions[0].desired_state.get("phase") != "preconditioning":
+            return None
+        action = actions[0]
+        if not retaining and end is not None:
+            action.execute_not_after = min(action.execute_not_after, end)
+        if shared_room_at_limit(context, action.desired_state):
+            _hvac_reject(context, "shared_room_margin", {})
+            return None
+        return action
 
     def _hvac_lifecycle_actions(
         self,
@@ -1180,6 +1196,8 @@ _LEGACY_REASONS = {
     "comfort_inputs_missing": "Climate temperature or comfort limits are unavailable.",
     "lead_time_disabled": "The configured preconditioning lead time is zero.",
     "release_hold": "A previous comfort handoff is holding off preconditioning until this tariff period ends.",
+    "import_interval_pending": "Waiting for an import price covering the current interval.",
+    "shared_room_margin": "A room sharing airflow is too close to its comfort limit for preconditioning.",
     "zone_comfort_boundary": "A participating room is beyond the opposite comfort boundary; takeover is withheld.",
 }
 

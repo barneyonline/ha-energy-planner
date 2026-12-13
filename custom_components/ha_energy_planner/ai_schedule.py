@@ -73,6 +73,30 @@ RATIONALES = {
     "no_opportunity": "The model found no suitable action.",
     "limited_evidence": "The model identified limited planning evidence.",
 }
+LOCAL_RATIONALES = {
+    "local_tariff_reserved": "A local tariff preconditioning window remains reserved pending its safety checks.",
+    "local_tariff": "Local tariff rules added preconditioning with estimated power to the accepted AI schedule.",
+}
+DISPLAY_RATIONALES = {
+    **RATIONALES,
+    "no_action": "The model proposed no device changes.",
+    "elapsed": "No proposed device changes remain.",
+    "export_action": "The model proposed changing the export limit.",
+    "device_actions": "The model proposed device actions without a matching explanation.",
+}
+
+
+def joint_rationale_code(local: str, provider: str) -> str:
+    """Build the shared display and audit key for a combined schedule."""
+    return f"{local}_{provider}"
+
+
+AUDIT_RATIONALES = {
+    **DISPLAY_RATIONALES, **LOCAL_RATIONALES,
+    **{joint_rationale_code(local, provider): f"{message} {explanation}"
+       for local, message in LOCAL_RATIONALES.items()
+       for provider, explanation in DISPLAY_RATIONALES.items() if provider != "no_opportunity"},
+}
 OPERATIONS = ("charge_ev", "heat", "cool", "battery_profile", "export_limit")
 _ACTION_KEYS = {"operation", "target", "start", "end", "temperature_c", "setting"}
 
@@ -103,6 +127,19 @@ class Schedule:
 
     actions: tuple[Intent, ...]
     rationale: str
+
+    def display_code(self, targets: set[str], *, battery_evidence: bool) -> str:
+        """Describe only provider windows still proposed or reserved."""
+        required = {"ready_by": "vehicle", "comfort": "climate"}.get(self.rationale)
+        if self.rationale == "battery_reserve" and (
+            not battery_evidence or any(action.target == "battery" for action in self.actions)
+        ):
+            required = "battery"
+        if (required and required not in targets) or (self.actions and not targets):
+            if not targets:
+                return "elapsed" if self.actions else "no_action"
+            return "export_action" if targets == {"export"} else "device_actions"
+        return self.rationale
 
 
 def _instant(value: Any) -> datetime:
@@ -163,6 +200,8 @@ def decode_schedule(
         if action.start < previous_end.get(action.target, start):
             raise ScheduleError("ai_overlapping_actions")
         previous_end[action.target] = action.end
+    if actions and rationale == "no_opportunity":
+        raise ScheduleError("ai_invalid_rationale")
     return Schedule(tuple(actions), rationale)
 
 
@@ -520,6 +559,7 @@ def _schedule_request(
         "Include temperature_c only for heat or cool. Include setting only for battery_profile "
         "(arbitrage) or export_limit (zero or disabled). "
         f"{zone_rules}{export_rules}"
+        "Reserve no_opportunity for no_action. "
         "Use no_action and an empty actions array if a supported safe schedule cannot be proposed. "
         "Respect site limits and do not assume missing evidence. Return only structured data.\n"
         + json.dumps(data, allow_nan=False, separators=(",", ":"))
