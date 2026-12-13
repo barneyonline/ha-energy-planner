@@ -18,7 +18,7 @@ from functools import cached_property, partial
 from itertools import islice
 from math import isfinite
 from time import monotonic, perf_counter
-from typing import Any, cast
+from typing import Any, Literal, NamedTuple, cast
 
 from homeassistant.const import EVENT_SERVICE_REGISTERED
 from homeassistant.core import HomeAssistant, State, callback
@@ -77,7 +77,15 @@ from .ai_schedule import (
 )
 from .availability import AvailabilityIdentity, availability_details
 from .calendar_history import calendar_feedback_recheck_delay
-from .climate_inputs import climate_identity, finite, hvac_feedback_is_assumed, hvac_feedback_is_observed
+from .climate_inputs import (
+    ClimateMeasurementKind,
+    climate_identity,
+    climate_measurement,
+    finite,
+    hvac_feedback_is_assumed,
+    hvac_feedback_is_observed,
+    irradiance_forecast_rows,
+)
 from .climate_inputs import temperature_targets_match as _matching_hvac_target
 from .climate_learning import observe, rebind_climate_timing_identity
 from .climate_runtime import update_readiness
@@ -127,6 +135,10 @@ from .const import (
     CONF_GRID_IMPORT_LIMIT_KW,
     CONF_HOUSEHOLD_LOAD,
     CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
+    CONF_HVAC_ARRIVAL,
+    CONF_HVAC_HUMIDITY,
+    CONF_HVAC_IRRADIANCE,
+    CONF_HVAC_IRRADIANCE_FORECAST,
     CONF_HVAC_ZONE_CONTROL,
     CONF_HVAC_ZONE_MAPPINGS,
     CONF_LOAD_RECOVERY_MAX_AGE_MINUTES,
@@ -300,7 +312,7 @@ from .vehicles import (
     VehicleSession,
     connection,
     state_value,
-    vehicle_entity_ids,
+    vehicle_inputs,
     vehicle_power_options,
 )
 from .weather import (
@@ -426,31 +438,27 @@ _ACTIVE_HVAC_MODES = frozenset(
 # charging-feedback entity is also observed so an unsolicited plug-in start can
 # be stopped promptly; other command/result and high-frequency observation
 # entities are sampled on the scheduled planning boundary.
+_TARIFF_KEYS = (CONF_AMBER_IMPORT_PRICE, CONF_AMBER_EXPORT_PRICE)
+_EV_METER_KEYS = ("ev_power_entity", "ev_energy_entity")
+_PV_FORECAST_KEYS = (CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY)
+_CLIMATE_TARGET_KEYS = (CONF_CLIMATE_TARGET_LOW, CONF_CLIMATE_TARGET_HIGH)
 _DECISION_INPUT_ENTITY_KEYS = frozenset(
     {
-        "ev_power_entity", "ev_energy_entity", "ev_power_limit_entity",
-        CONF_AMBER_IMPORT_PRICE,
-        CONF_AMBER_EXPORT_PRICE,
-        CONF_PV_FORECAST,
+        "ev_power_limit_entity",
+        CONF_HVAC_ARRIVAL,
         CONF_CARBON_INTENSITY_FORECAST,
-        CONF_BATTERY_SOC,
         CONF_ENPHASE_PROFILE,
         CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
         CONF_DAIKIN_CLIMATE,
         CONF_CLIMATE_MANUAL_OVERRIDE,
         CONF_CLIMATE_ZONES,
-        CONF_CLIMATE_TARGET_LOW,
-        CONF_CLIMATE_TARGET_HIGH,
         CONF_PERSON_ENTITIES,
         CONF_EV_CHARGER,
-        CONF_EV_SOC,
         CONF_EV_CHARGING,
         CONF_EV_CONNECTED,
         CONF_EV_SMART_CHARGING,
         CONF_EV_SMART_CHARGING_READY_BY,
         CONF_EV_SMART_CHARGING_TARGET_SOC,
-        CONF_PV_FORECAST_SECONDARY,
-        CONF_WEATHER,
     }
 )
 
@@ -802,7 +810,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         old_signature = self.vehicle_session.signature
         changed = self.vehicle_session.update(self.hass, data)
         if changed and self.vehicle_session.signature is not None and (
-            old_signature is None or self.vehicle_session.signature[:4] != old_signature[:4]
+            old_signature is None or self.vehicle_session.signature.ownership != old_signature.ownership
         ):
             self.vehicle_calibration.pending = None
             # Reset before InputManager builds the new vehicle's context. Waiting
@@ -832,14 +840,14 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return True
         self._update_vehicle_session()
         signature = self.vehicle_session.signature
-        return bool(signature and self._vehicle_ownership_key == signature[:4] and self.vehicle_session.allowed)
+        return bool(signature and self._vehicle_ownership_key == signature.ownership and self.vehicle_session.allowed)
 
     async def _async_reconcile_vehicle_ownership(self) -> None:
         """Drop old session control without changing the charger state."""
         if VEHICLES not in combined_entry_data(self.entry):
             return
         self._update_vehicle_session()
-        key = self.vehicle_session.signature[:4] if self.vehicle_session.signature else None
+        key = self.vehicle_session.signature.ownership if self.vehicle_session.signature else None
         unplug_generation = getattr(self, "_ev_unplug_generation", 0)
         unplugged = unplug_generation != getattr(self, "_ev_reconciled_unplug_generation", 0)
         if key != self._vehicle_ownership_key or unplugged:
@@ -1837,9 +1845,38 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             ):
                 self._schedule_debounced_refresh("enphase_profile_options_changed", force=True)
                 return
-            tariff = entity_id in {entry_data.get(CONF_AMBER_IMPORT_PRICE), entry_data.get(CONF_AMBER_EXPORT_PRICE)}
             options = self.options
-            if not _is_material_state_change(event, options, tariff=tariff):
+            ai_inputs = _decision_input_groups(entry_data, include_load=True) if (
+                options.get(CONF_DECISION_SOURCE) == "ai"
+            ) else None
+            tariff = entity_id in (ai_inputs.tariff_ids if ai_inputs else _mapped_entity_ids(entry_data, *_TARIFF_KEYS))
+            irradiance_forecast_changed = (
+                ai_inputs is not None and entity_id == ai_inputs.irradiance_forecast
+                and _irradiance_forecast_digest(event.data.get("old_state"))
+                != _irradiance_forecast_digest(event.data.get("new_state"))
+            )
+            anchors = self.__dict__.get("_ai_material_values", {})
+            anchor = anchors.get(entity_id)
+            kind = ai_inputs.measurements.get(entity_id) if ai_inputs is not None else None
+            boundary_changed = kind and _measurement_boundary_changed(
+                kind, entity_id, event, entry_data, options, self.hass,
+            )
+            state_changed = (
+                getattr(event.data.get("old_state"), "state", None)
+                != getattr(event.data.get("new_state"), "state", None)
+            )
+            exact_state_changed = ai_inputs is not None and entity_id in ai_inputs.exact_states and state_changed
+            bypass_threshold = exact_state_changed or boundary_changed or irradiance_forecast_changed
+            if not bypass_threshold and not _is_material_state_change(
+                event, options, tariff=tariff, measurement_anchor=anchor if kind else None,
+            ):
+                # A selected vehicle's SOC can fence pending commands before this
+                # event arrives. Recheck even subthreshold reports without moving
+                # the material reading anchor or invalidating unrelated work again.
+                if (ai_inputs is not None and state_changed and VEHICLES in raw_data
+                        and entity_id == entry_data.get(CONF_EV_SOC)):
+                    self._schedule_debounced_refresh("state_change", invalidate=False)
+                    return
                 # A small change can refresh a stale source timestamp. Recheck
                 # just the blocked source without superseding unrelated work.
                 if self.pending_areas and self.data and any(
@@ -1850,14 +1887,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         "source_freshness", mode=_RefreshMode.IMMEDIATE, force=True, invalidate=False,
                     )
                     return
-                anchor = self.__dict__.get("_ai_material_values", {}).get(entity_id)
                 current = finite(getattr(event.data.get("new_state"), "state", None))
                 if (entity_id not in _ai_load_entity_ids(entry_data) or anchor is None or current is None
                         or not _material_numeric_change(anchor, current, options)):
                     return
-            self.__dict__.get("_ai_material_values", {}).pop(entity_id, None)
-            if (options.get(CONF_DECISION_SOURCE) == "ai"
-                    and entity_id in (entry_data.get("ev_power_entity"), entry_data.get("ev_energy_entity"))
+            anchors.pop(entity_id, None)
+            if (ai_inputs is not None and not irradiance_forecast_changed
+                    and entity_id in ai_inputs.ev_telemetry
                     and all(finite(getattr(state, "state", None)) is not None and not is_restored_state(state)
                             for state in (event.data.get("old_state"), event.data.get("new_state")))):
                 # Numeric telemetry is checked locally and does not change AI
@@ -3718,7 +3754,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     "export_policy": [(block["start"], block["end"], block["watts"])
                                       for block in context.export_limit.get("blocks", ())],
                     "vehicle": context.ev_vehicle_id,
-                    "session": context.ev_session_generation,
+                    "session": (self.vehicle_session.projection_generation if VEHICLES in mapped_entry_data
+                                else context.ev_session_generation),
                     "mapping": _decision_mapping(mapped_entry_data),
                     "climate": context.climate_inputs.get("identity"),
                     "export_setting": {
@@ -3733,6 +3770,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             )
             ai_input_identity = _digest_decision_inputs({
                 "projection": projection_identity, "refreshable_readings": refreshable_readings,
+                "command_generation": context.ev_session_generation,
             }) if projection_identity is not None else None
             ai_change = self.ai_planning.publication_change(ai_input_identity, targets, context.input_health)
             evidence_deadline = getattr(manager, "ai_evidence_deadline", None)
@@ -6411,17 +6449,98 @@ def _updated_load_source_outage(
     }
 
 
-def _configured_entity_ids(entry_data: dict[str, Any]) -> list[str]:
-    """Return explicit decision-input entity IDs that may trigger replanning."""
-    entity_ids: set[str] = vehicle_entity_ids(entry_data)
-    for mapping in entry_data.get("hvac_zone_mappings", {}).values():
+def _mapped_entity_ids(entry_data: dict[str, Any], *keys: str) -> set[str]:
+    """Collect all entities mapped to the specified roles, including multi-entity settings."""
+    return {entity_id for key in keys for entity_id in split_entity_ids(entry_data.get(key))}
+
+
+_MeasurementKind = ClimateMeasurementKind | Literal["soc"]
+
+
+class _DecisionInputGroups(NamedTuple):
+    all_ids: list[str]
+    refreshable_sources: list[str]
+    ev_telemetry: set[str]
+    tariff_ids: set[str]
+    strict_tariff_aliases: set[str]
+    exact_states: set[str]
+    irradiance_forecast: str | None
+    measurements: dict[str, _MeasurementKind]
+
+
+def _decision_input_groups(
+    entry_data: dict[str, Any], *, include_load: bool = False,
+) -> _DecisionInputGroups:
+    """Separate control inputs from measurements that allow local revalidation."""
+    control_and_context_ids = _mapped_entity_ids(entry_data, *_DECISION_INPUT_ENTITY_KEYS)
+    profiles = vehicle_inputs(entry_data)
+    control_and_context_ids.update(profiles.connection)
+    exact_targets = _mapped_entity_ids(entry_data, *_CLIMATE_TARGET_KEYS, CONF_EV_SMART_CHARGING_TARGET_SOC)
+    roles: dict[_MeasurementKind, set[str]] = {
+        "irradiance": _mapped_entity_ids(entry_data, CONF_HVAC_IRRADIANCE),
+        "humidity": _mapped_entity_ids(entry_data, CONF_HVAC_HUMIDITY),
+        "temperature": set[str](),
+        "soc": _mapped_entity_ids(entry_data, CONF_BATTERY_SOC, CONF_EV_SOC),
+    }
+    roles["soc"].update(profiles.soc)
+    exact_targets.update(profiles.targets)
+    for mapping in entry_data.get(CONF_HVAC_ZONE_MAPPINGS, {}).values():
         if isinstance(mapping, dict):
-            entity_ids.update(value for value in mapping.values() if isinstance(value, str) and "." in value)
-    for key in (*_DECISION_INPUT_ENTITY_KEYS, "hvac_arrival_entity", "hvac_humidity_entity",
-                "hvac_irradiance_entity", "hvac_irradiance_forecast_entity"):
-        for entity_id in split_entity_ids(entry_data.get(key)):
-            entity_ids.add(entity_id)
-    return sorted(entity_ids)
+            exact_targets.update(_mapped_entity_ids(mapping, "low", "high"))
+            roles["temperature"].update(_mapped_entity_ids(mapping, "temperature"))
+            roles["humidity"].update(_mapped_entity_ids(mapping, "humidity"))
+            control_and_context_ids.update(
+                value for key, value in mapping.items()
+                if key not in ("temperature", "humidity") and isinstance(value, str) and "." in value
+            )
+    control_and_context_ids.update(exact_targets)
+    tariff_ids = _mapped_entity_ids(entry_data, *_TARIFF_KEYS)
+    numeric_ids = {entity for ids in roles.values() for entity in ids}
+    forecast_ids = _mapped_entity_ids(entry_data, CONF_HVAC_IRRADIANCE_FORECAST)
+    pv_ids = _mapped_entity_ids(entry_data, *_PV_FORECAST_KEYS)
+    measurement_ids = _mapped_entity_ids(entry_data, CONF_WEATHER)
+    if include_load:
+        measurement_ids.update(_ai_load_entity_ids(entry_data))
+    meters = _mapped_entity_ids(entry_data, *_EV_METER_KEYS)
+    forecast = entry_data.get(CONF_HVAC_IRRADIANCE_FORECAST)
+    # A measurement exception cannot relax another role's control requirements.
+    excluded_from_generic_refresh = control_and_context_ids | numeric_ids
+    strict_state_ids = excluded_from_generic_refresh | tariff_ids
+    measurements = {
+        entity: kind for kind, ids in roles.items()
+        for entity in ids - control_and_context_ids - tariff_ids - measurement_ids - meters
+        if sum(entity in group for group in roles.values()) == 1
+    }
+    # Ambiguous readings must still trigger a check on even a small boundary crossing.
+    exact_states = exact_targets | (numeric_ids - measurements.keys())
+    return _DecisionInputGroups(
+        all_ids=sorted(strict_state_ids | forecast_ids | pv_ids | measurement_ids | meters),
+        refreshable_sources=sorted((measurement_ids | pv_ids) - strict_state_ids - meters),
+        ev_telemetry=meters - strict_state_ids,
+        exact_states=exact_states,
+        tariff_ids=tariff_ids,
+        strict_tariff_aliases=tariff_ids & excluded_from_generic_refresh,
+        irradiance_forecast=forecast if isinstance(forecast, str) else None,
+        measurements=measurements,
+    )
+
+
+def _valid_measurement(kind: _MeasurementKind, state: Any) -> bool:
+    """Validate raw evidence before applying the material change threshold."""
+    if is_restored_state(state):
+        return False
+    raw = getattr(state, "state", None)
+    unit = (getattr(state, "attributes", None) or {}).get("unit_of_measurement")
+    if kind != "soc":
+        return climate_measurement(kind, raw, unit) is not None
+    value = finite(raw)
+    return value is not None and 0 <= value <= 100 and unit in ("%", None)
+
+
+_ROUTINE_WEATHER = (
+    "clear-night", "cloudy", "fog", "partlycloudy", "rainy", "snowy", "snowy-rainy",
+    "sunny", "windy", "windy-variant",
+)
 
 
 def _ai_load_entity_ids(entry_data: dict[str, Any]) -> tuple[str, ...]:
@@ -6437,9 +6556,29 @@ def _state_listener_targets(
     from .daikin_memory import owned_control_data
 
     control_data = owned_control_data(entry_data, hvac_control)
-    configured = dict.fromkeys([*_configured_entity_ids(entry_data), *_configured_entity_ids(control_data)])
+    configured = dict.fromkeys([
+        *_decision_input_groups(entry_data).all_ids, *_decision_input_groups(control_data).all_ids,
+    ])
     retained_zones = frozenset(hvac_control.get("zone_states", {})).difference(configured)
     return [*configured, *sorted(retained_zones)], retained_zones
+
+
+def _irradiance_forecast_digest(state: Any) -> str:
+    """Distinguish numeric sunlight readings from invalid booleans in state events."""
+    attributes = getattr(state, "attributes", None) or {}
+    return _digest_decision_inputs({
+        "unit": _bounded_material_value(attributes.get("unit_of_measurement")),
+        "issued_at": _bounded_material_value(attributes.get("issued_at")),
+        "rows": _bounded_material_value(irradiance_forecast_rows(state)),
+    })
+
+
+def _move_measurement_and_mark_present(
+    readings: dict[str, Any], entity_id: str, evidence: dict[str, Any], field: Literal["state", "current_temperature"],
+) -> None:
+    """Keep the observed value in the request and its availability in the strict comparison."""
+    readings.setdefault(entity_id, {})[field] = evidence[field]
+    evidence[field] = {"measured": True}
 
 
 def _decision_input_fingerprint(
@@ -6465,14 +6604,18 @@ def _decision_input_fingerprint(
     price_timeout = _fingerprint_price_timeout(options)
     states: dict[str, Any] = {}
     export_entity = entry_data.get(CONF_AMBER_EXPORT_PRICE)
-    tariffs = {entry_data.get(CONF_AMBER_IMPORT_PRICE), export_entity}
-    meter_entities = {entry_data.get("ev_power_entity"), entry_data.get("ev_energy_entity")}
-    entity_ids = _configured_entity_ids(entry_data)
-    if not include_time_bucket:
-        entity_ids = list(dict.fromkeys([*entity_ids, *_ai_load_entity_ids(entry_data)]))
-    for entity_id in entity_ids:
+    inputs = _decision_input_groups(entry_data, include_load=not include_time_bucket)
+    for entity_id in inputs.all_ids:
         state = hass.states.get(entity_id)
-        if entity_id in tariffs:
+        # Keep solar evidence independent of EV telemetry and parsed tariff fallback.
+        if not include_time_bucket and entity_id == inputs.irradiance_forecast:
+            states["irradiance_forecast"] = _irradiance_forecast_digest(state)
+        if entity_id in inputs.tariff_ids:
+            if refreshable_readings is not None and entity_id in inputs.strict_tariff_aliases:
+                states[f"shared:{entity_id}"] = {
+                    "state": getattr(state, "state", None),
+                    "unit": (getattr(state, "attributes", None) or {}).get("unit_of_measurement"),
+                }
             try:
                 fingerprint = _tariff_state_fingerprint(
                     state, now=now, price_timeout=price_timeout,
@@ -6497,7 +6640,7 @@ def _decision_input_fingerprint(
                     "freshness": (fingerprint.evidence or {}).get("freshness"),
                     "export_freshness": (fingerprint.evidence or {}).get("export_freshness"),
                 }
-        elif not include_time_bucket and entity_id in meter_entities:
+        elif not include_time_bucket and entity_id in inputs.ev_telemetry:
             # Fast power/energy telemetry is consumed by local checks and
             # load learning. Individual readings do not supersede a model call.
             states[entity_id] = getattr(state, "state", None) not in (None, "unknown", "unavailable")
@@ -6505,12 +6648,20 @@ def _decision_input_fingerprint(
             evidence = _decision_entity_inputs(state)
             if not include_time_bucket and evidence is not None:
                 evidence.pop("last_updated", None)
-                if ai_material_values is not None:
+                kind = inputs.measurements.get(entity_id)
+                if kind and not _valid_measurement(kind, state):
+                    if ai_material_values is not None:
+                        ai_material_values.pop(entity_id, None)
+                    states[entity_id] = evidence
+                    continue
+                if ai_material_values is not None and entity_id not in inputs.exact_states:
                     value = finite(evidence["state"])
                     if value is None:
                         ai_material_values.pop(entity_id, None)
                     else:
                         evidence["state"] = _ai_material_value(ai_material_values, entity_id, value, options)
+                if kind and refreshable_readings is not None:
+                    _move_measurement_and_mark_present(refreshable_readings, entity_id, evidence, "state")
             states[entity_id] = evidence
     if refreshable_readings is not None:
         # Rebuild the projection with the latest measurements. Keep availability,
@@ -6522,19 +6673,20 @@ def _decision_input_fingerprint(
                 continue
             attributes = sample.get("attributes", {})
             if finite(attributes.get("current_temperature")) is not None:
-                refreshable_readings[entity_id] = {"current_temperature": attributes["current_temperature"]}
-                attributes["current_temperature"] = {"measured": True}
-        keys = (CONF_HOUSEHOLD_LOAD, CONF_DAIKIN_POWER, CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY, CONF_WEATHER)
-        for source in dict.fromkeys(str(entry_data.get(key) or "") for key in keys):
+                _move_measurement_and_mark_present(refreshable_readings, entity_id, attributes, "current_temperature")
+        for source in inputs.refreshable_sources:
             weather = source == entry_data.get(CONF_WEATHER)
             sample = states.get(source)
-            if (source in tariffs or not isinstance(sample, dict)
+            if (not isinstance(sample, dict)
                     or (source == entry_data.get(CONF_DAIKIN_POWER) and finite(sample["state"]) is None)
                     or sample["state"] in (None, "unknown", "unavailable")):
                 continue
             refreshable_readings[source] = sample
+            condition = sample["state"] if weather else "available"
+            if weather and condition in _ROUTINE_WEATHER and not is_restored_state(hass.states.get(source)):
+                condition = {"measured": True}
             states[source] = {
-                "state": sample["state"] if weather else "available",
+                "state": condition,
                 "attributes": {k: v for k, v in sample["attributes"].items()
                                if k not in {"temperature", "native_temperature", "current_temperature"}
                                and (weather or "unit" in k or "confidence" in k or "interval" in k)},
@@ -7969,7 +8121,30 @@ def _matches_hvac_command_feedback(
     return matched_command_change
 
 
-def _is_material_state_change(event: Any, options: dict[str, Any], *, tariff: bool = False) -> bool:
+def _measurement_boundary_changed(
+    kind: _MeasurementKind, entity: str, event: Any, data: dict[str, Any], options: dict[str, Any], hass: HomeAssistant,
+) -> bool:
+    """Never debounce invalid evidence or a reserve or charge target crossing."""
+    old, new = event.data.get("old_state"), event.data.get("new_state")
+    valid = _valid_measurement(kind, new)
+    if _valid_measurement(kind, old) != valid:
+        return True
+    if kind != "soc" or not valid:
+        return False
+    before, after = float(old.state), float(new.state)
+    if entity == data.get(CONF_BATTERY_SOC):
+        reserve = float(options[CONF_BATTERY_MIN_SOC_PERCENT])
+        if (before >= reserve) != (after >= reserve):
+            return True
+    if entity == data.get(CONF_EV_SOC):
+        target = _percent_float_or_none(state_value(hass, data.get(CONF_EV_SMART_CHARGING_TARGET_SOC)))
+        return target is not None and (before >= target) != (after >= target)
+    return False
+
+
+def _is_material_state_change(
+    event: Any, options: dict[str, Any], *, tariff: bool = False, measurement_anchor: float | None = None,
+) -> bool:
     """Return whether a state-change event should trigger replanning."""
     old_state = event.data.get("old_state")
     new_state = event.data.get("new_state")
@@ -7994,6 +8169,8 @@ def _is_material_state_change(event: Any, options: dict[str, Any], *, tariff: bo
         return True
     if not isfinite(old_number) or not isfinite(new_number):
         return True
+    if measurement_anchor is not None:
+        return measurement_anchor != new_number and _material_numeric_change(measurement_anchor, new_number, options)
     return _material_numeric_change(old_number, new_number, options)
 
 

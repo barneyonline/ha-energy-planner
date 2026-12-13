@@ -1018,9 +1018,23 @@ use throughout; the Docker and pull-request gates enforce that result.
   Confirmed zero and disabled settings suppress redundant export windows, while
   an unrelated wattage is kept distinct from both settings in the request.
   Meter, solar and weather tests distinguish updated readings from unavailable sensors.
-  With healthy inputs and unchanged eligibility, Daikin power and measured
-  thermostat temperature updates trigger local revalidation of the last published
-  AI schedule. A replacement request in progress or awaiting validation cannot
+  With healthy inputs and unchanged eligibility, changes to Daikin power,
+  measured thermostat or zone temperature, humidity, solar irradiance, battery
+  or EV state of charge and routine weather conditions trigger local revalidation
+  of the last published AI schedule. Small numeric changes accumulate against
+  the last admitted reading. Battery reserve and EV target crossings, changed
+  charge targets and changes in reading validity bypass the percentage threshold.
+  A selected vehicle's charge updates invalidate in-flight charger commands and
+  queue a local check even below the threshold, including when a command guard
+  observes the new charge level before the event listener. Vehicle
+  selection, connection, target and deadline changes prevent schedule reuse.
+  Weather forecasts and severe or unrecognised conditions remain strict. Only finite, nonnegative irradiance readings
+  in W/m² or W/m2 qualify. Unit changes, forecast rows and the irradiance forecast
+  issue time remain part of the strict comparison. AI mode rechecks a reissued
+  forecast even when the rows are unchanged because the issue time determines
+  freshness. AI mode compares configured household and zone climate targets
+  exactly, even when a target is shared with a meter or forecast sensor.
+  A replacement request in progress or awaiting validation cannot
   displace that fallback when another reading arrives. The old revision retires,
   and the new revision needs a successful commit within the original expiry.
   If a provider reply arrives while a price update is being checked, the local

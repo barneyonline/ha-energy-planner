@@ -70,6 +70,8 @@ from custom_components.ha_energy_planner.const import (
     CONF_GRID_EXPORT_LIMIT_KW,
     CONF_GRID_IMPORT_LIMIT_KW,
     CONF_HOUSEHOLD_LOAD,
+    CONF_HVAC_IRRADIANCE,
+    CONF_HVAC_IRRADIANCE_FORECAST,
     CONF_PLANNER_ENABLED,
     CONF_PRICE_FRESHNESS_MINUTES,
     CONF_PV_FORECAST,
@@ -706,6 +708,130 @@ def test_measurement_changes_request_but_allows_fresh_projection(source) -> None
         assert identities()[0] != current
 
 
+def _make_sensor_fingerprint_probe(*roles, tariff_issues=None, track_changes=True):
+    sensor = "sensor.sun"
+    mapping = dict.fromkeys(roles, sensor)
+    reading = SimpleNamespace(state="210", attributes={
+        "unit_of_measurement": "W/m²", "issued_at": _NOW.isoformat(),
+        "forecast": [{"valid_at": _NOW.isoformat(), "irradiance": 200}],
+    })
+    hass = SimpleNamespace(states={sensor: reading})
+
+    anchors = {} if track_changes else None
+
+    def fingerprint():
+        return _decision_input_fingerprint(
+            hass, mapping, _OPTIONS, [], now=_NOW, include_time_bucket=False,
+            refreshable_readings={}, tariff_fingerprint_issues=tariff_issues, ai_material_values=anchors,
+        )
+
+    return reading, fingerprint
+
+
+@pytest.mark.parametrize("roles", [(), (CONF_PV_FORECAST,)])
+def test_irradiance_refresh_preserves_strict_evidence(roles) -> None:
+    reading, fingerprint = _make_sensor_fingerprint_probe(CONF_HVAC_IRRADIANCE, CONF_HVAC_IRRADIANCE_FORECAST, *roles)
+    original = fingerprint()
+    reading.state = "180"
+    assert fingerprint() == original
+    for invalid in ("-1", "nan", "inf"):
+        reading.state = invalid
+        assert fingerprint() != original
+    reading.state = "180"
+    assert fingerprint() == original
+    reading.attributes["unit_of_measurement"] = "W/m2"
+    assert fingerprint() != original
+
+
+@pytest.mark.parametrize("roles", [(), (CONF_PV_FORECAST,), ("ev_power_entity",), (CONF_AMBER_IMPORT_PRICE,)])
+def test_irradiance_forecast_stays_strict_across_shared_mappings(roles) -> None:
+    reading, fingerprint = _make_sensor_fingerprint_probe(CONF_HVAC_IRRADIANCE_FORECAST, *roles)
+    original = fingerprint()
+    reading.attributes["issued_at"] = (_NOW - timedelta(days=1)).isoformat()
+    assert fingerprint() != original
+    reading.attributes["issued_at"] = _NOW.isoformat()
+    assert fingerprint() == original
+    reading.attributes["forecast"][0]["irradiance"] = 150
+    assert fingerprint() != original
+
+
+@pytest.mark.parametrize("meter", [CONF_DAIKIN_POWER, CONF_HOUSEHOLD_LOAD])
+def test_meter_change_can_revalidate_with_a_shared_irradiance_forecast(meter) -> None:
+    reading, fingerprint = _make_sensor_fingerprint_probe(CONF_HVAC_IRRADIANCE_FORECAST, meter)
+    reading.attributes["unit_of_measurement"] = "W"
+    original = fingerprint()
+    reading.state = "700"
+    assert fingerprint() == original
+    reading.attributes["issued_at"] = (_NOW - timedelta(days=1)).isoformat()
+    assert fingerprint() != original
+
+
+@pytest.mark.parametrize("role", [CONF_HVAC_IRRADIANCE_FORECAST, CONF_DAIKIN_POWER, CONF_HOUSEHOLD_LOAD])
+def test_ev_meter_telemetry_preserves_shared_measurement_identity(role) -> None:
+    reading, fingerprint = _make_sensor_fingerprint_probe(role, "ev_power_entity")
+    original = fingerprint()
+    reading.state = "510"
+    assert fingerprint() == original
+    reading.state = "unavailable"
+    assert fingerprint() != original
+
+
+def test_weather_temperature_and_irradiance_forecast_have_independent_identity() -> None:
+    reading, fingerprint = _make_sensor_fingerprint_probe(CONF_HVAC_IRRADIANCE_FORECAST, "weather_entity")
+    reading.state = "sunny"
+    reading.attributes["temperature"] = 20
+    original = fingerprint()
+    reading.attributes["temperature"] = 22
+    assert fingerprint() == original
+    reading.attributes["forecast"][0]["irradiance"] = 210
+    assert fingerprint() != original
+
+
+@pytest.mark.parametrize("roles", [
+    (), (CONF_PV_FORECAST,), (CONF_HOUSEHOLD_LOAD,), (CONF_DAIKIN_POWER,),
+    ("ev_power_entity",), ("ev_energy_entity",), ("ev_power_entity", CONF_PV_FORECAST),
+    (CONF_AMBER_IMPORT_PRICE,), (CONF_AMBER_EXPORT_PRICE,),
+])
+@pytest.mark.parametrize("solar_roles", [(), (CONF_HVAC_IRRADIANCE,), (CONF_HVAC_IRRADIANCE_FORECAST,)])
+def test_irradiance_refresh_keeps_shared_control_target_strict(roles, solar_roles) -> None:
+    reading, fingerprint = _make_sensor_fingerprint_probe("climate_target_high_entity", *roles, *solar_roles)
+    reading.state = "21"
+    original = fingerprint()
+    reading.state = "22"
+    assert fingerprint() != original
+
+
+def test_tariff_cannot_hide_a_shared_irradiance_measurement() -> None:
+    reading, fingerprint = _make_sensor_fingerprint_probe(CONF_HVAC_IRRADIANCE, CONF_AMBER_IMPORT_PRICE)
+    original = fingerprint()
+    reading.state = "unavailable"
+    assert fingerprint() != original
+
+
+def test_incomplete_tariff_fingerprint_retains_shared_irradiance_forecast() -> None:
+    issues = {}
+    reading, fingerprint = _make_sensor_fingerprint_probe(
+        CONF_HVAC_IRRADIANCE_FORECAST, CONF_AMBER_IMPORT_PRICE, tariff_issues=issues,
+    )
+    reading.attributes["detailedForecast"] = [{"per_kwh": "9" * 257}]
+    original = fingerprint()
+    assert "sensor.sun" in issues
+    reading.attributes["forecast"][0]["irradiance"] = 180
+    assert fingerprint() != original
+
+
+def test_shared_irradiance_forecast_compares_named_fields_in_wide_rows() -> None:
+    from custom_components.ha_energy_planner.forecasts import MAX_FORECAST_SOURCE_ROWS
+
+    reading, fingerprint = _make_sensor_fingerprint_probe(CONF_HVAC_IRRADIANCE_FORECAST, CONF_PV_FORECAST)
+    row = {str(index): 0 for index in range(MAX_FORECAST_SOURCE_ROWS)}
+    row.update(valid_at=_NOW.isoformat(), irradiance=200)
+    reading.attributes["forecast"] = [row]
+    original = fingerprint()
+    row["irradiance"] = 180
+    assert fingerprint() != original
+
+
 def test_unchanged_tariff_reporting_time_keeps_ai_material_identity() -> None:
     tariff = SimpleNamespace(state="0.2", attributes={"unit_of_measurement": "AUD/kWh"}, last_updated=_NOW)
     hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: tariff))
@@ -716,6 +842,16 @@ def test_unchanged_tariff_reporting_time_keeps_ai_material_identity() -> None:
     assert _decision_input_fingerprint(hass, mapping, _OPTIONS, [], now=later, include_time_bucket=False) == fingerprint
     tariff.state = "0.3"
     assert _decision_input_fingerprint(hass, mapping, _OPTIONS, [], now=later, include_time_bucket=False) != fingerprint
+
+
+@pytest.mark.parametrize("key", ["battery_soc_entity", "ev_soc_entity", "hvac_humidity_entity", "weather_entity"])
+def test_restored_sensor_cannot_revalidate_live_schedule(key):
+    reading, fingerprint = _make_sensor_fingerprint_probe(key, track_changes=False)
+    reading.state = "sunny" if key == "weather_entity" else "42"
+    reading.attributes = {"unit_of_measurement": "%"}
+    live = fingerprint()
+    reading.attributes["restored"] = True
+    assert fingerprint() != live
 
 
 def test_battery_telemetry_below_material_threshold_preserves_request_identity() -> None:

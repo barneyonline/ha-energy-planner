@@ -12,7 +12,7 @@
 
 ### 🐛 Bug fixes
 
-- None
+- Keep automatic control active when solar radiation, humidity, zone temperature, battery or EV charge levels, or routine weather conditions change and the existing AI schedule passes local safety checks.
 
 ### 🔧 Improvements
 

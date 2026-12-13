@@ -1130,4 +1130,15 @@ rules:
 # Mixed-zone preparation, restoration and AI limits: tests/test_control_runtime.py, tests/test_hvac_restoration_baseline.py, tests/test_ai_schedule.py.
 # Shared and synchronized control reject inconsistent mixed zones before saving ownership (tests/test_control_runtime.py).
 # AI refresh overlap and HVAC measurement revalidation: tests/test_ai_schedule.py and tests/test_export_limit.py.
+# Selected EV state changes: tests/test_vehicles.py::test_small_selected_soc_change_queues_local_check.
+# AI measurement revalidation and safety boundaries: tests/test_export_limit.py::test_ai_sensor_refresh,
+# tests/test_coordinator.py::test_ai_sensor_safety_boundaries_bypass_threshold,
+# tests/test_vehicles.py::test_only_soc_changes_can_reuse_a_vehicle_projection.
+# Solar irradiance updates and invalid readings: tests/test_export_limit.py::test_ai_irradiance_refresh.
+# Cumulative changes: tests/test_coordinator.py::test_ai_irradiance_changes_accumulate_from_the_admitted_reading.
+# Irradiance units: tests/test_ai_schedule.py::test_irradiance_refresh_preserves_strict_evidence.
+# Forecast rows and issue time: tests/test_ai_schedule.py::test_irradiance_forecast_stays_strict_across_shared_mappings.
+# Shared controls: tests/test_ai_schedule.py::test_irradiance_refresh_keeps_shared_control_target_strict.
+# AI forecast reissue: tests/test_coordinator.py::test_irradiance_forecast_reissue_only_refreshes_ai.
+# Climate readiness: tests/test_export_limit.py::test_stale_irradiance_retires_scheduled_heat.
 # Paired running AirBase sequencing and rollback in both scheduling modes are covered by tests/test_daikin_memory.py.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from math import isfinite
-from typing import Any
+from typing import Any, NamedTuple
 
 from .const import (
     CONF_DEFAULT_READY_BY,
@@ -63,14 +63,24 @@ def home_state(value: Any) -> bool | None:
     return normalized in {"home", "on", "true", "1"}
 
 
-def vehicle_entity_ids(data: Mapping[str, Any]) -> set[str]:
-    """Observe all vehicles, including the vehicle that is not currently selected."""
-    return {
-        str(profile[key])
-        for profile in data.get(VEHICLES, [])
-        for key in (PORT, HOME, CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC)
-        if profile.get(key)
+class VehicleInputs(NamedTuple):
+    connection: set[str]
+    targets: set[str]
+    soc: set[str]
+
+
+def vehicle_inputs(data: Mapping[str, Any]) -> VehicleInputs:
+    """Collect each profile's roles, including vehicles that are not selected."""
+    inputs = VehicleInputs(set(), set(), set())
+    roles = {
+        PORT: inputs.connection, HOME: inputs.connection,
+        CONF_EV_SMART_CHARGING_TARGET_SOC: inputs.targets, CONF_EV_SOC: inputs.soc,
     }
+    for profile in data.get(VEHICLES, []):
+        for key, entities in roles.items():
+            if entity := profile.get(key):
+                entities.add(str(entity))
+    return inputs
 
 
 def identify(hass: Any, data: Mapping[str, Any], selection: str) -> tuple[dict[str, Any] | None, str]:
@@ -113,6 +123,13 @@ def valid_soc(hass: Any, entity_id: Any) -> bool:
     return isfinite(value) and 0 <= value <= 100
 
 
+class _SessionSignature(NamedTuple):
+    ownership: tuple[bool | None, str, str | None, bool]
+    target: str | None
+    ready_by: str | None
+    soc: str | None
+
+
 class VehicleSession:
     """Track selection and invalidate all commands at identity/connection boundaries."""
 
@@ -123,7 +140,8 @@ class VehicleSession:
         self.connected_vehicle_ids = set(saved.get("connected_vehicle_ids", []))
         self.blocked_vehicle_ids = set(saved.get("blocked_vehicle_ids", []))
         self.generation = 0
-        self.signature: tuple[Any, ...] | None = None
+        self.projection_generation = 0
+        self.signature: _SessionSignature | None = None
         self.profile: dict[str, Any] | None = None
         self.reason = "waiting_for_vehicle"
         self.allowed = False
@@ -134,6 +152,7 @@ class VehicleSession:
         self.selection = AUTO
         self.signature = None
         self.generation += 1
+        self.projection_generation = self.generation
 
     def update(self, hass: Any, data: Mapping[str, Any]) -> bool:
         """Recheck before planning and every command; return whether the session changed."""
@@ -155,20 +174,19 @@ class VehicleSession:
             self.reason = "vehicle_soc_or_target_unavailable"
         # Include target and SOC values: an in-flight start must not survive a
         # target reduction or an update proving that the vehicle is already full.
-        signature = (
-            plugged,
-            self.selection,
-            self.profile["id"] if self.profile else None,
-            self.allowed,
-            *(
-                state_value(hass, self.profile.get(key)) if self.profile else None
-                for key in (CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC)
-            ),
+        signature = _SessionSignature(
+            ownership=(plugged, self.selection, self.profile["id"] if self.profile else None, self.allowed),
+            target=state_value(hass, self.profile.get(CONF_EV_SMART_CHARGING_TARGET_SOC)) if self.profile else None,
+            ready_by=self.profile.get(CONF_DEFAULT_READY_BY) if self.profile else None,
+            soc=state_value(hass, self.profile.get(CONF_EV_SOC)) if self.profile else None,
         )
-        signature += (self.profile.get(CONF_DEFAULT_READY_BY) if self.profile else None,)
         changed = signature != self.signature
         if changed:
             self.generation += 1
+            # Only a fresh local projection can reuse a schedule across SOC reports.
+            # The command generation still advances on every change.
+            if self.signature is None or self.signature._replace(soc=signature.soc) != signature:
+                self.projection_generation = self.generation
             self.signature = signature
         return changed
 
