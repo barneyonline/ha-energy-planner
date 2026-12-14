@@ -12,6 +12,28 @@
 
 ### 🐛 Bug fixes
 
+- None
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- None
+
+## 1.9.3 - 2026-12-14
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- Auto can identify a vehicle that missed a brief unplug once charging resumes. Configure the optional **Vehicle charging power sensor** for each car. Recovery requires fresh, timestamped power from one matching car and no conflicting evidence.
+
+### 🐛 Bug fixes
+
 - In AI mode, wait for a current import interval before local tariff preparation and identify locally added climate actions in diagnostics.
 - Protect tighter room limits during estimated-power preparation and recheck unchanged export settings locally when all feed-in windows allow unrestricted export.
 - Fresh meter readings can keep a validated AI schedule active until its original deadline. Mode, Armed and Recovery skip duplicate status reports.
