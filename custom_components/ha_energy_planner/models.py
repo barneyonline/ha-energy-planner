@@ -16,6 +16,23 @@ class AIEvidence:
     meter_until: datetime | None = None
 
 
+class VehicleDetection(StrEnum):
+    """Reason for the current tracked vehicle selection."""
+
+    WAITING = "waiting_for_vehicle"
+    RECONNECT = "waiting_for_vehicle_disconnect"
+    CONFLICT = "conflicting_vehicle_power"
+    MULTIPLE = "multiple_vehicles_connected"
+    UNKNOWN = "vehicle_evidence_unknown"
+    CHARGER_UNKNOWN = "charger_connection_unknown"
+    MANUAL = "manual"
+    SELECTED = "selected_manually"
+    REMOVED = "vehicle_removed"
+    UNPLUGGED = "unplugged"
+    AUTO = "detected_automatically"
+    INPUTS_MISSING = "vehicle_soc_or_target_unavailable"
+
+
 class OccupancyState(StrEnum):
     """Known occupancy states."""
 
@@ -153,6 +170,7 @@ class DecisionContext:
     current_hvac_power_kw: float | None = None
     current_outdoor_temperature_c: float | None = None
     ev_policy_allowed: bool = True
+    ev_detection_reason: VehicleDetection | None = None
     ev_vehicle_id: str | None = None
     ev_session_generation: int | None = None
     ev_connected: bool | None = None

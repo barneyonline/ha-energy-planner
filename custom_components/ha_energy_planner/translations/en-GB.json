@@ -327,6 +327,7 @@
         "description": "Choose the car’s own connection, home presence, SOC and target SOC sensors. Home presence must report home (or on for a home binary sensor). The target is read only; no manual target or fallback is used. Set ready-by in Home Assistant’s local timezone. Charging power must not exceed the shared charger’s limit. Configure every tracked car before enabling Auto control.",
         "data": {
           "name": "Vehicle name",
+          "vehicle_charging_power_entity": "Vehicle charging power sensor",
           "port_entity": "Charging port connection sensor",
           "home_entity": "Home presence entity",
           "ev_soc_entity": "Vehicle SOC sensor",
@@ -335,6 +336,7 @@
           "ev_charge_rate_kw": "Vehicle planning power limit (kW)"
         },
         "data_description": {
+          "vehicle_charging_power_entity": "Optional. Choose the car’s own W or kW sensor with a timestamp or sampled_at_utc attribute. Fresh power can confirm identity after reconnection. Do not use charger power.",
           "ev_charge_rate_kw": "Leave blank to use Charger power from Energy Planner settings. Enter a lower limit if this vehicle charges more slowly.",
           "default_ready_by": "Ready-by time for this vehicle only."
         },
@@ -356,6 +358,7 @@
         "description": "Choose the car’s own connection, home presence, SOC and target SOC sensors. Home presence must report home (or on for a home binary sensor). The target is read only; no manual target or fallback is used. Set ready-by in Home Assistant’s local timezone. Charging power must not exceed the shared charger’s limit. Configure every tracked car before enabling Auto control.",
         "data": {
           "name": "Vehicle name",
+          "vehicle_charging_power_entity": "Vehicle charging power sensor",
           "port_entity": "Charging port connection sensor",
           "home_entity": "Home presence entity",
           "ev_soc_entity": "Vehicle SOC sensor",
@@ -364,6 +367,7 @@
           "ev_charge_rate_kw": "Vehicle planning power limit (kW)"
         },
         "data_description": {
+          "vehicle_charging_power_entity": "Optional. Choose the car’s own W or kW sensor with a timestamp or sampled_at_utc attribute. Fresh power can confirm identity after reconnection. Do not use charger power.",
           "ev_charge_rate_kw": "Leave blank to use Charger power from Energy Planner settings. Enter a lower limit if this vehicle charges more slowly.",
           "default_ready_by": "Ready-by time for this vehicle only."
         },
@@ -589,7 +593,8 @@
       "invalid_ev_policy": "Enter valid EV limits; departure priority requires an emergency ceiling above the normal ceiling and a positive extra-spending budget.",
       "vehicle_name_in_use": "Choose a unique vehicle name other than Auto or Manual.",
       "entity_not_found": "Choose an existing entity of the supported type.",
-      "vehicle_entity_in_use": "This SOC or port sensor already belongs to another vehicle.",
+      "invalid_vehicle_power": "Select a vehicle charging power sensor in W or kW.",
+      "vehicle_entity_in_use": "Choose a distinct vehicle sensor that is not shared with the charger or another vehicle.",
       "invalid_vehicle_settings": "Enter a valid ready-by time and positive charging characteristics.",
       "vehicle_requires_charger_connection": "First configure the shared charger Plugged In sensor in Configure.",
       "invalid_load_recovery_age": "Recovery sample age must be between 1 and 30 minutes.",

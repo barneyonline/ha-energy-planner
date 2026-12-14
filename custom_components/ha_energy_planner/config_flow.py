@@ -168,7 +168,7 @@ from .ev_policy import (
 )
 from .subentry_migration import async_migrate_subentries_to_entry_data, consolidated_entry_data
 from .type_defs import EnergyPlannerConfigEntry
-from .vehicles import AUTO, HOME, MANUAL, PORT, VEHICLES
+from .vehicles import AUTO, HOME, MANUAL, PORT, VEHICLE_POWER, VEHICLE_POWER_UNITS, VEHICLES, uses_charger_feedback
 from .zone_control import independent_control_enabled, read_topology
 
 SUBENTRY_ENERGY = "energy"
@@ -1388,7 +1388,15 @@ class OptionsFlow(config_entries.OptionsFlow):
                 )
                 if state is None or entity_id.split(".", 1)[0] not in allowed:
                     errors[key] = "entity_not_found"
-            for key in (CONF_EV_SOC, PORT):
+            if power := user_input.get(VEHICLE_POWER):
+                charger = combined_entry_data(entry)
+                if uses_charger_feedback(power, charger):
+                    errors[VEHICLE_POWER] = "vehicle_entity_in_use"
+                elif not power.startswith("sensor.") or _entity_unit(self.hass, power) not in VEHICLE_POWER_UNITS:
+                    errors[VEHICLE_POWER] = "invalid_vehicle_power"
+            for key in (CONF_EV_SOC, PORT, VEHICLE_POWER):
+                if not user_input.get(key):
+                    continue
                 if any(
                     p != current and p.get(key) == user_input.get(key)
                     for p in profiles
@@ -1431,6 +1439,7 @@ class OptionsFlow(config_entries.OptionsFlow):
         if shared:
             fields = {
                 vol.Required("name"): TextSelector(),
+                vol.Optional(VEHICLE_POWER): _entity_selector(entity_filter=_sensor_filter(VEHICLE_POWER_UNITS)),
                 vol.Required(PORT): _entity_selector(["sensor", "binary_sensor"]),
                 vol.Required(HOME): _entity_selector(["sensor", "binary_sensor", "device_tracker", "person"]),
                 **fields,
@@ -1938,6 +1947,9 @@ def _validate_subentry_config(
             if not user_input.get(key):
                 errors.setdefault(key, "ev_planning_sensor_required")
     if subentry_type == SUBENTRY_EV and VEHICLES in combined_entry_data(entry):
+        for profile in combined_entry_data(entry)[VEHICLES]:
+            if (power := profile.get(VEHICLE_POWER)) and uses_charger_feedback(power, user_input):
+                errors["base"] = "vehicle_entity_in_use"
         for required_key in (CONF_EV_CONNECTED, CONF_EV_CHARGING):
             if not user_input.get(required_key):
                 errors.setdefault(required_key, "ev_planning_sensor_required")

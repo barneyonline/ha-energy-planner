@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import Any, NamedTuple
 
 from .const import (
     CONF_DEFAULT_READY_BY,
     CONF_EV_CHARGE_RATE_KW,
+    CONF_EV_CHARGING,
     CONF_EV_CONNECTED,
     CONF_EV_SMART_CHARGING_READY_BY,
     CONF_EV_SMART_CHARGING_TARGET_SOC,
@@ -16,9 +18,13 @@ from .const import (
     CONF_EV_SOC_PER_KWH,
 )
 from .ev_policy import finite
+from .models import VehicleDetection
+from .safety import is_restored_state
 
 VEHICLE = "vehicle"
 VEHICLES = "ev_vehicles"
+VEHICLE_POWER_UNITS = ("W", "kW")
+VEHICLE_POWER = "vehicle_charging_power_entity"
 PORT = "port_entity"
 HOME = "home_entity"
 AUTO = "Auto"
@@ -52,7 +58,12 @@ def connection(value: Any) -> bool | None:
 
 def state_value(hass: Any, entity_id: Any) -> str:
     """Read a mapped state without treating absence as a negative result."""
-    return str(getattr(hass.states.get(entity_id), "state", "unknown")) if entity_id else "unknown"
+    return _live_value(hass.states.get(entity_id)) if entity_id else "unknown"
+
+
+def _live_value(state: Any) -> str:
+    """A restored reading cannot prove either connection or disconnection."""
+    return "unknown" if is_restored_state(state) else str(getattr(state, "state", "unknown"))
 
 
 def home_state(value: Any) -> bool | None:
@@ -64,6 +75,7 @@ def home_state(value: Any) -> bool | None:
 
 
 class VehicleInputs(NamedTuple):
+    power: set[str]
     connection: set[str]
     targets: set[str]
     soc: set[str]
@@ -71,9 +83,9 @@ class VehicleInputs(NamedTuple):
 
 def vehicle_inputs(data: Mapping[str, Any]) -> VehicleInputs:
     """Collect each profile's roles, including vehicles that are not selected."""
-    inputs = VehicleInputs(set(), set(), set())
+    inputs = VehicleInputs(set(), set(), set(), set())
     roles = {
-        PORT: inputs.connection, HOME: inputs.connection,
+        VEHICLE_POWER: inputs.power, PORT: inputs.connection, HOME: inputs.connection,
         CONF_EV_SMART_CHARGING_TARGET_SOC: inputs.targets, CONF_EV_SOC: inputs.soc,
     }
     for profile in data.get(VEHICLES, []):
@@ -83,17 +95,19 @@ def vehicle_inputs(data: Mapping[str, Any]) -> VehicleInputs:
     return inputs
 
 
-def identify(hass: Any, data: Mapping[str, Any], selection: str) -> tuple[dict[str, Any] | None, str]:
+def identify(
+    hass: Any, data: Mapping[str, Any], selection: str,
+) -> tuple[dict[str, Any] | None, VehicleDetection]:
     """Require unique home connection evidence; manual identity never starts power."""
     profiles = data.get(VEHICLES, [])
     if selection == MANUAL:
-        return None, "manual"
+        return None, VehicleDetection.MANUAL
     plugged = connection(state_value(hass, data.get(CONF_EV_CONNECTED)))
     if plugged is not True:
-        return None, "unplugged" if plugged is False else "charger_connection_unknown"
+        return None, VehicleDetection.UNPLUGGED if plugged is False else VehicleDetection.CHARGER_UNKNOWN
     if selection != AUTO:
         profile = next((p for p in profiles if p["id"] == selection), None)
-        return profile, "selected_manually" if profile else "vehicle_removed"
+        return profile, VehicleDetection.SELECTED if profile else VehicleDetection.REMOVED
     candidates = []
     uncertain = False
     for profile in profiles:
@@ -106,12 +120,47 @@ def identify(hass: Any, data: Mapping[str, Any], selection: str) -> tuple[dict[s
         else:
             uncertain = True
     if len(candidates) > 1:
-        return None, "multiple_vehicles_connected"
+        return None, VehicleDetection.MULTIPLE
     if uncertain:
-        return None, "vehicle_evidence_unknown"
+        return None, VehicleDetection.UNKNOWN
     if not candidates:
-        return None, "waiting_for_vehicle"
-    return candidates[0], "detected_automatically"
+        return None, VehicleDetection.WAITING
+    return candidates[0], VehicleDetection.AUTO
+
+
+def uses_charger_feedback(entity: str, data: Mapping[str, Any]) -> bool:
+    """Keep vehicle evidence independent of the shared charger."""
+    return entity in (data.get("ev_power_entity"), data.get(CONF_EV_CHARGING))
+
+
+def _vehicle_power_sample(power: Any, connected_at: datetime, now: datetime) -> datetime | None:
+    """Even delayed samples can contradict identity if taken in this cable session."""
+    from .ev_runtime import timestamp
+
+    if power is None or is_restored_state(power):
+        return None
+    sample = timestamp(power.attributes.get("sampled_at_utc", power.attributes.get("timestamp")))
+    if (sample is None or not connected_at < sample <= power.last_updated <= now
+            or power.attributes.get("unit_of_measurement") not in VEHICLE_POWER_UNITS
+            or (finite(power.state) or 0) <= 0):
+        return None
+    return sample
+
+
+def _charger_confirms(hass: Any, data: Mapping[str, Any], profile: dict[str, Any]) -> bool:
+    """Require active feedback from the current connection before recovering."""
+    from .ev import ev_charging_state_proves_active
+    from .ev_telemetry import current_sample_reported_at
+
+    charging = hass.states.get(data[CONF_EV_CHARGING]) if data.get(CONF_EV_CHARGING) else None
+    plug = hass.states.get(data[CONF_EV_CONNECTED])
+    if charging is None or not ev_charging_state_proves_active(charging.state) or any(
+        is_restored_state(state)
+        for state in (plug, charging, hass.states.get(profile[PORT]), hass.states.get(profile[HOME]))
+    ):
+        return False
+    report = current_sample_reported_at(charging, datetime.now(UTC))
+    return report is not None and report >= plug.last_changed
 
 
 def valid_soc(hass: Any, entity_id: Any) -> bool:
@@ -121,6 +170,11 @@ def valid_soc(hass: Any, entity_id: Any) -> bool:
     except ValueError:
         return False
     return isfinite(value) and 0 <= value <= 100
+
+
+class _PowerConfirmation(NamedTuple):
+    vehicle_id: str
+    charger_on_since: datetime
 
 
 class _SessionSignature(NamedTuple):
@@ -134,44 +188,78 @@ class VehicleSession:
     """Track selection and invalidate all commands at identity/connection boundaries."""
 
     def __init__(self, saved: Mapping[str, Any] | None = None) -> None:
+        from .ev_runtime import timestamp
+
         saved = saved or {}
         self.selection = str(saved.get("selection", AUTO))
         self.was_plugged = saved.get("was_plugged") is True
         self.connected_vehicle_ids = set(saved.get("connected_vehicle_ids", []))
         self.blocked_vehicle_ids = set(saved.get("blocked_vehicle_ids", []))
+        self.power_claims = set(saved.get("power_claims", []))
+        self.reconnected_at = timestamp(saved.get("reconnected_at"))
+        self.power_confirmation: _PowerConfirmation | None = None
         self.generation = 0
         self.projection_generation = 0
         self.signature: _SessionSignature | None = None
         self.profile: dict[str, Any] | None = None
-        self.reason = "waiting_for_vehicle"
+        self.reason = VehicleDetection.WAITING
         self.allowed = False
 
     def note_unplug(self) -> None:
         """Do not reuse a vehicle's old connected signal for the next cable session."""
+        self.power_claims.clear()
+        self.power_confirmation = None
+        self.reconnected_at = None
         self.blocked_vehicle_ids.update(self.connected_vehicle_ids)
         self.selection = AUTO
         self.signature = None
         self.generation += 1
         self.projection_generation = self.generation
 
+    def note_vehicle_report(self, data: Mapping[str, Any], entity: str, state: Any) -> None:
+        """Retain transient evidence even if a later report already replaced the HA state."""
+        if (self.blocked_vehicle_ids and entity == data.get(CONF_EV_CONNECTED)
+                and connection(_live_value(state)) is True):
+            # A queued first reconnect may predate the latest availability change.
+            self._remember_reconnection(state.last_changed)
+        for car in data[VEHICLES]:
+            if car.get(PORT) == entity:
+                self._note_port(car["id"], connection(_live_value(state)))
+            if self.reconnected_at is not None and car.get(VEHICLE_POWER) == entity:
+                if _vehicle_power_sample(state, self.reconnected_at, datetime.now(UTC)) is not None:
+                    # Queued samples can veto identity. Only current states can authorise it.
+                    self.power_claims.add(car["id"])
+
+    def _remember_reconnection(self, reported: datetime) -> datetime:
+        """Keep the first on report since the last confirmed unplug for conflict checks."""
+        self.reconnected_at = min(self.reconnected_at or reported, reported)
+        return self.reconnected_at
+
+    def _note_port(self, vehicle_id: str, connected: bool | None) -> None:
+        """Unknown port feedback cannot establish a disconnect."""
+        if connected is True:
+            self.connected_vehicle_ids.add(vehicle_id)
+        elif connected is False:
+            self.connected_vehicle_ids.discard(vehicle_id)
+            self.blocked_vehicle_ids.discard(vehicle_id)
+
     def update(self, hass: Any, data: Mapping[str, Any]) -> bool:
         """Recheck before planning and every command; return whether the session changed."""
         plugged = connection(state_value(hass, data.get(CONF_EV_CONNECTED)))
         if plugged is False and self.was_plugged:
             self.note_unplug()
-        ports = {p["id"]: connection(state_value(hass, p.get(PORT))) for p in data.get(VEHICLES, [])}
-        self.blocked_vehicle_ids.difference_update(key for key, value in ports.items() if value is False)
-        self.connected_vehicle_ids = {key for key, value in ports.items() if value is True}
+        for car in data.get(VEHICLES, []):
+            self._note_port(car["id"], connection(state_value(hass, car.get(PORT))))
         if plugged is not None:
             self.was_plugged = plugged
         self.profile, self.reason = identify(hass, data, self.selection)
-        if self.selection == AUTO and self.profile and self.profile["id"] in self.blocked_vehicle_ids:
-            self.profile, self.reason = None, "waiting_for_vehicle_disconnect"
+        if self.blocked_vehicle_ids and (plugged or self.reconnected_at is not None):
+            self._check_reconnection(hass, data)
         self.allowed = self.profile is not None and all(
             valid_soc(hass, self.profile.get(key)) for key in (CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC)
         )
         if self.profile is not None and not self.allowed:
-            self.reason = "vehicle_soc_or_target_unavailable"
+            self.reason = VehicleDetection.INPUTS_MISSING
         # Include target and SOC values: an in-flight start must not survive a
         # target reduction or an update proving that the vehicle is already full.
         signature = _SessionSignature(
@@ -190,19 +278,52 @@ class VehicleSession:
             self.signature = signature
         return changed
 
+    def _check_reconnection(self, hass: Any, data: Mapping[str, Any]) -> None:
+        """Remember contradictory reports even while selection is manual or ambiguous."""
+        now = datetime.now(UTC)
+        # Availability changes reset HA last_changed. They do not start a new
+        # cable session for vetoes, but confirmation must follow the latest on.
+        plug = hass.states.get(data[CONF_EV_CONNECTED])
+        connected_at = self.reconnected_at or self._remember_reconnection(plug.last_changed)
+        samples = {
+            car["id"]: sample for car in data[VEHICLES] if (entity := car.get(VEHICLE_POWER))
+            and (sample := _vehicle_power_sample(hass.states.get(entity), connected_at, now)) is not None
+        }
+        self.power_claims.update(samples)
+        if self.selection != AUTO or not self.profile or self.profile["id"] not in self.blocked_vehicle_ids:
+            return
+        candidate = self.profile["id"]
+        power_entity = self.profile.get(VEHICLE_POWER)
+        if self.power_claims - {candidate}:
+            self.profile, self.reason = None, VehicleDetection.CONFLICT
+            return
+        if power_entity and not uses_charger_feedback(power_entity, data):
+            confirmation = _PowerConfirmation(candidate, plug.last_changed)
+            if self.power_confirmation == confirmation:
+                return
+            if (candidate in samples and samples[candidate] > plug.last_changed
+                    and now - samples[candidate] <= timedelta(minutes=5)
+                    and _charger_confirms(hass, data, self.profile)):
+                self.power_confirmation = confirmation
+                return
+        self.profile, self.reason = None, VehicleDetection.RECONNECT
+
     def snapshot(self) -> dict[str, Any]:
-        """Persist selection only, without location or raw vehicle telemetry."""
+        """Persist session identities without location or raw vehicle telemetry."""
         return {
             "selection": self.selection,
             "was_plugged": self.was_plugged,
             "connected_vehicle_ids": sorted(self.connected_vehicle_ids),
             "blocked_vehicle_ids": sorted(self.blocked_vehicle_ids),
+            "power_claims": sorted(self.power_claims),
+            "reconnected_at": self.reconnected_at.isoformat() if self.reconnected_at else None,
         }
 
     def resolve(self, data: dict[str, Any]) -> dict[str, Any]:
         """Adapt a selected profile to the existing single-charger planner contract."""
         resolved = dict(data)
         resolved["_ev_configuration"] = data
+        resolved["ev_detection_reason"] = self.reason
         resolved["ev_policy_allowed"] = self.allowed
         resolved["ev_vehicle_id"] = self.profile["id"] if self.profile else None
         resolved["ev_session_generation"] = self.generation
@@ -257,7 +378,6 @@ class VehicleCalibration:
         from datetime import datetime
         from types import SimpleNamespace
 
-        from .const import CONF_EV_CHARGING
         from .ev import build_ev_charge_calibration, ev_charge_calibration_matches, ev_charging_state
 
         profile = session.profile

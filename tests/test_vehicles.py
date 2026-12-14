@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -38,6 +39,7 @@ from custom_components.ha_energy_planner.vehicles import (
     MANUAL,
     PORT,
     VEHICLE,
+    VEHICLE_POWER,
     VEHICLES,
     VehicleCalibration,
     VehicleSession,
@@ -443,11 +445,20 @@ def test_vehicle_flow_add_edit_and_validation(monkeypatch: Any) -> None:
         assert (await flow.async_step_edit_vehicle())["reason"] == "no_vehicles"
         assert (await flow.async_step_add_vehicle())["step_id"] == "add_vehicle"
         user_input = {k: v for k, v in profile("A").items() if k != "id"}
+        user_input[VEHICLE_POWER] = "sensor.car_power"
+        assert (await flow.async_step_add_vehicle(user_input))["errors"][VEHICLE_POWER] == "invalid_vehicle_power"
+        entry.data["ev_power_entity"] = "sensor.car_power"
+        assert (await flow.async_step_add_vehicle(user_input))["errors"][VEHICLE_POWER] == "vehicle_entity_in_use"
+        entry.data.pop("ev_power_entity")
+        _install_state_overrides(hass, {
+            "sensor.car_power": State("sensor.car_power", "0", {"unit_of_measurement": "W"}),
+        })
         result = await flow.async_step_add_vehicle(user_input)
         assert result["data"] == entry.options
         assert entry.data["ev_vehicle_mode"]
         existing = entry.data[VEHICLES][0]
         errors = (await flow.async_step_add_vehicle(user_input))["errors"]
+        assert errors[VEHICLE_POWER] == "vehicle_entity_in_use"
         assert errors["name"] == "vehicle_name_in_use" and errors[PORT] == "vehicle_entity_in_use"
         assert (await flow.async_step_edit_vehicle())["step_id"] == "edit_vehicle"
         assert (await flow.async_step_edit_vehicle({"vehicle_id": existing["id"]}))["step_id"] == "vehicle"
@@ -1229,5 +1240,336 @@ def test_delayed_unplug_reconciliation_preserves_new_session_refusal(monkeypatch
         monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: first+timedelta(seconds=3))
         await coordinator._async_reconcile_vehicle_ownership()
         assert coordinator.store.data["ev_telemetry"]["vehicle_suspended"]
+
+    asyncio.run(run())
+
+
+def _capture_listener_tasks(coordinator: Any) -> list[asyncio.Task[Any]]:
+    tasks: list[asyncio.Task[Any]] = []
+    coordinator._async_create_listener_task = lambda coro: tasks.append(asyncio.create_task(coro))
+    return tasks
+
+
+def _install_state_overrides(hass: Any, states: dict[str, State]) -> None:
+    """Allow precise report times while preserving the other fake states."""
+    original = hass.states.get
+    hass.states.get = lambda key: states.get(key) or original(key)
+
+
+class _ReconnectedCar(NamedTuple):
+    hass: Any
+    data: dict[str, Any]
+    states: dict[str, State]
+    coordinator: EnergyPlannerCoordinator
+
+    def recover(self, sample: datetime) -> Callable[[], bool]:
+        """Confirm A from live power and capture a guard for the recovered session."""
+        self.states["sensor.a_power"] = _car_power("sensor.a_power", sample)
+        guard = self.coordinator._ev_command_guard()
+        assert guard()
+        return guard
+
+
+def _reconnected_car() -> _ReconnectedCar:
+    hass, data = setup()
+    data[VEHICLES][0][VEHICLE_POWER] = "sensor.a_power"
+    data[VEHICLES][1][VEHICLE_POWER] = "sensor.b_power"
+    coordinator = make_coordinator(hass, data)
+    coordinator._update_vehicle_session()
+    hass.states.values["binary_sensor.plug"] = "off"
+    coordinator._update_vehicle_session()
+    now = datetime.now(UTC)
+    states = {"binary_sensor.plug": State("binary_sensor.plug", "on", last_changed=now - timedelta(minutes=8))}
+    _install_state_overrides(hass, states)
+    hass.states.values.update({"binary_sensor.plug": "on", "binary_sensor.charging": "on", "sensor.a_soc": "68.5"})
+    coordinator._update_vehicle_session()
+    assert coordinator.entry_data["ev_detection_reason"] == "waiting_for_vehicle_disconnect"
+    return _ReconnectedCar(hass, data, states, coordinator)
+
+
+def _car_power(entity: str, sample: datetime | None, watts: str = "1710", restored: bool = False) -> State:
+    return State(entity, watts, {
+        "timestamp": sample.isoformat() if sample else None, "unit_of_measurement": "W", "restored": restored,
+    })
+
+
+@pytest.mark.parametrize(("age", "watts", "restored"), [
+    (360, "1710", False), (None, "1710", False), (-60, "1710", False), (480, "1710", False),
+    (12, "1710", True), (12, "0", False), (12, "unknown", False),
+])
+def test_invalid_car_sample_cannot_recover(age: int | None, watts: str, restored: bool) -> None:
+    car = _reconnected_car()
+    states, coordinator = car.states, car.coordinator
+    now = datetime.now(UTC)
+    sample = now - timedelta(seconds=age) if age is not None else None
+    states["sensor.a_power"] = _car_power("sensor.a_power", sample, watts, restored)
+    coordinator._update_vehicle_session()
+    assert not coordinator.vehicle_session.allowed
+
+
+@pytest.mark.parametrize(("updates", "reason"), [
+    ({"binary_sensor.charging": "off"}, "waiting_for_vehicle_disconnect"),
+    ({"sensor.b_port": "CONNECTED"}, "multiple_vehicles_connected"),
+    ({"sensor.b_port": "unknown"}, "vehicle_evidence_unknown"),
+    ({"device_tracker.a": "not_home"}, "waiting_for_vehicle"),
+    ({"sensor.a_target": "unknown"}, "vehicle_soc_or_target_unavailable"),
+])
+def test_recovery_requires_other_evidence(updates: dict[str, str], reason: str) -> None:
+    hass, _, states, coordinator = _reconnected_car()
+    hass.states.values.update(updates)
+    states["sensor.a_power"] = _car_power("sensor.a_power", datetime.now(UTC))
+    coordinator._update_vehicle_session()
+    assert not coordinator.vehicle_session.allowed and coordinator.vehicle_session.reason == reason
+
+
+@pytest.mark.parametrize("updates", [
+    {"ev_power_entity": "sensor.a_power"}, {CONF_EV_CHARGING: None},
+])
+def test_recovery_requires_independent_charging(updates: dict[str, Any]) -> None:
+    car = _reconnected_car()
+    states, coordinator = car.states, car.coordinator
+    car.data.update(updates)
+    states["sensor.a_power"] = _car_power("sensor.a_power", datetime.now(UTC))
+    coordinator._update_vehicle_session()
+    assert not coordinator.vehicle_session.allowed
+
+
+@pytest.mark.parametrize("age", [500, 3600])
+def test_charging_report_must_belong_to_current_session(age: int) -> None:
+    car = _reconnected_car()
+    states, coordinator = car.states, car.coordinator
+    now = datetime.now(UTC)
+    old = now - timedelta(seconds=age)
+    states["binary_sensor.charging"] = State("binary_sensor.charging", "on", {"sampled_at_utc": old.isoformat()})
+    states["sensor.a_power"] = _car_power("sensor.a_power", now)
+    coordinator._update_vehicle_session()
+    assert not coordinator.vehicle_session.allowed
+
+
+def test_delayed_conflict_invalidates_recovered_guard_and_allows_real_swap() -> None:
+    car = _reconnected_car()
+    car.recover(datetime.now(UTC))
+    hass, data, states, coordinator = car
+    coordinator.vehicle_session = VehicleSession(coordinator.vehicle_session.snapshot())
+    assert coordinator.entry_data["ev_vehicle_id"] == "A"
+    guard = coordinator._ev_command_guard()
+    states["sensor.b_power"] = _car_power("sensor.b_power", datetime.now(UTC))
+    assert not guard() and not coordinator.vehicle_session.allowed
+    assert coordinator.vehicle_session.reason == "conflicting_vehicle_power"
+    hass.states.values.update({"sensor.a_port": "DISCONNECTED", "sensor.b_port": "CONNECTED"})
+    coordinator._update_vehicle_session()
+    assert coordinator.vehicle_session.resolve(data)["ev_vehicle_id"] == "B"
+
+
+def test_conflict_cannot_expire_into_authorisation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_components.ha_energy_planner import vehicles
+
+    hass, data, states, coordinator = _reconnected_car()
+    now = datetime.now(UTC)
+    clock = Mock()
+    clock.now.return_value = now + timedelta(seconds=1)
+    monkeypatch.setattr(vehicles, "datetime", clock)
+    states["sensor.a_power"] = _car_power("sensor.a_power", now - timedelta(seconds=290))
+    states["sensor.b_power"] = _car_power("sensor.b_power", now - timedelta(seconds=298))
+    coordinator._update_vehicle_session()
+    assert coordinator.vehicle_session.reason == "conflicting_vehicle_power"
+    restarted = VehicleSession(coordinator.vehicle_session.snapshot())
+    clock.now.return_value += timedelta(seconds=2)
+    restarted.update(hass, data)
+    assert not restarted.allowed and restarted.reason == "conflicting_vehicle_power"
+    restarted.selection = "A"
+    restarted.update(hass, data)
+    assert restarted.allowed
+    restarted.note_unplug()
+    assert not restarted.power_claims and restarted.power_confirmation is None
+
+
+def test_vehicle_power_cannot_be_reused_by_charger() -> None:
+    from custom_components.ha_energy_planner.config_flow import SUBENTRY_EV, _validate_subentry_config
+
+    car = _reconnected_car()
+    result = _validate_subentry_config(car.hass, car.coordinator.entry, {
+        CONF_EV_CONNECTED: car.data[CONF_EV_CONNECTED], CONF_EV_CHARGING: car.data[CONF_EV_CHARGING],
+        "ev_power_entity": "sensor.a_power",
+    }, subentry_type=SUBENTRY_EV)
+    assert result["base"] == "vehicle_entity_in_use"
+
+
+def test_vehicle_power_timestamp_change_replans_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        from custom_components.ha_energy_planner.coordinator import _state_listener_targets
+
+        hass, data = setup()
+        power = "sensor.a_power"
+        data[VEHICLES][0][VEHICLE_POWER] = power
+        assert power in _state_listener_targets(data, {})[0]
+        coordinator = make_coordinator(hass, data)
+        guard = coordinator._ev_command_guard()
+        hass.states.values["binary_sensor.plug"] = "off"
+        coordinator._update_vehicle_session()
+        hass.states.values["binary_sensor.plug"] = "on"
+        hass.states.values["binary_sensor.charging"] = "on"
+        coordinator._update_vehicle_session()
+        await coordinator.store.async_save_vehicle_session(coordinator.vehicle_session.snapshot())
+        listener = _vehicle_state_listener(coordinator, monkeypatch)
+        now = datetime.now(UTC)
+        attrs = {"sampled_at_utc": now.isoformat(), "unit_of_measurement": "kW"}
+        states = {
+            "binary_sensor.plug": State("binary_sensor.plug", "on", last_changed=now - timedelta(seconds=68)),
+            power: State(power, "1.71", attrs),
+        }
+        _install_state_overrides(hass, states)
+        tasks = _capture_listener_tasks(coordinator)
+        event = SimpleNamespace(data={
+            "entity_id": power, "old_state": State(power, "1.71"), "new_state": states[power],
+        })
+        listener(event)
+        await asyncio.gather(*tasks)
+        assert coordinator.vehicle_session.allowed and not guard()
+        assert coordinator.store.data["ev_vehicle_session"]["power_claims"] == ["A"]
+        listener(event)
+        coordinator._schedule_debounced_refresh.assert_called_once_with("state_change")
+
+    asyncio.run(run())
+
+
+def test_brief_reconnection_with_delayed_vehicle_report() -> None:
+    import json
+    from pathlib import Path
+
+    fixture = json.loads((Path(__file__).parent / "fixtures/vehicles/brief_reconnection.json").read_text())
+    hass, data = setup()
+    power = "sensor.a_power"
+    data[VEHICLES] = [profile("A", **{VEHICLE_POWER: power})]
+    session = VehicleSession()
+    session.update(hass, data)
+    assert session.allowed
+    unplugged = datetime.now(UTC) - timedelta(seconds=fixture["power_received_seconds"])
+    hass.states.values["binary_sensor.plug"] = "off"
+    session.update(hass, data)
+    plug = "binary_sensor.plug"
+    states = {plug: State(plug, "on", last_changed=unplugged + timedelta(seconds=fixture["reconnected_seconds"]))}
+    _install_state_overrides(hass, states)
+    hass.states.values.update({"binary_sensor.charging": "on", "sensor.a_soc": fixture["soc"]})
+    session.update(hass, data)
+    assert not session.allowed
+    reading = fixture["vehicle_power"]
+    states[power] = State(power, reading["state"], {
+        "timestamp": (unplugged + timedelta(seconds=fixture["power_report_seconds"])).isoformat(),
+        "unit_of_measurement": reading["unit_of_measurement"],
+    })
+    session.update(hass, data)
+    assert session.allowed and session.reason == "detected_automatically"
+
+
+def test_port_outage_across_unplug_still_requires_identity() -> None:
+    hass, data = setup()
+    session = VehicleSession()
+    session.update(hass, data)
+    hass.states.values["sensor.a_port"] = "unavailable"
+    session.update(hass, data)
+    session = VehicleSession(session.snapshot())
+    hass.states.values["binary_sensor.plug"] = "off"
+    session.update(hass, data)
+    hass.states.values.update({"binary_sensor.plug": "on", "sensor.a_port": "CONNECTED"})
+    session.update(hass, data)
+    assert not session.allowed and session.reason == "waiting_for_vehicle_disconnect"
+
+
+@pytest.mark.parametrize("delay", [0, 360])
+def test_queued_power_conflict_survives_newer_zero_and_restart(monkeypatch: pytest.MonkeyPatch, delay: int) -> None:
+    async def run() -> None:
+        car = _reconnected_car()
+        guard = car.recover(datetime.now(UTC))
+        hass, data, states, coordinator = car
+        await coordinator.store.async_save_vehicle_session(coordinator.vehicle_session.snapshot())
+        listener = _vehicle_state_listener(coordinator, monkeypatch)
+        tasks = _capture_listener_tasks(coordinator)
+        power = "sensor.b_power"
+        positive = _car_power(power, datetime.now(UTC) - timedelta(seconds=delay))
+        states[power] = _car_power(power, datetime.now(UTC), "0")
+        for report in (positive, states[power]):
+            listener(SimpleNamespace(data={"entity_id": power, "old_state": None, "new_state": report}))
+        await asyncio.gather(*tasks)
+        assert not guard()
+        restarted = VehicleSession(coordinator.store.data["ev_vehicle_session"])
+        restarted.update(hass, data)
+        assert not restarted.allowed and restarted.reason == "conflicting_vehicle_power"
+
+    asyncio.run(run())
+
+
+def test_restored_disconnect_does_not_release_previous_vehicle() -> None:
+    car = _reconnected_car()
+    car.recover(datetime.now(UTC))
+    hass, data, states, coordinator = car
+    session = VehicleSession(coordinator.vehicle_session.snapshot())
+    del states["sensor.a_power"]
+    port = "sensor.a_port"
+    states[port] = State(port, "DISCONNECTED", {"restored": True})
+    session.note_vehicle_report(data, port, states[port])
+    session.update(hass, data)
+    assert session.reason == "vehicle_evidence_unknown"
+    del states[port]
+    session.update(hass, data)
+    assert not session.allowed and session.reason == "waiting_for_vehicle_disconnect"
+
+
+@pytest.mark.parametrize("during_outage", [True, False])
+def test_outage_does_not_hide_conflict(during_outage: bool) -> None:
+    car = _reconnected_car()
+    now = datetime.now(UTC)
+    guard = car.recover(now - timedelta(seconds=8))
+    data, states, coordinator = car.data, car.states, car.coordinator
+    plug = "binary_sensor.plug"
+    states[plug] = State(plug, "unavailable", last_changed=now - timedelta(seconds=5))
+    coordinator._update_vehicle_session()
+    other = "sensor.b_power"
+    report = _car_power(other, now - timedelta(seconds=7))
+    if during_outage:
+        coordinator.vehicle_session.note_vehicle_report(data, other, report)
+        states[other] = _car_power(other, now, "0")
+    else:
+        states[other] = report
+    states[plug] = State(plug, "on", last_changed=now - timedelta(seconds=2))
+    states["sensor.a_power"] = _car_power("sensor.a_power", now)
+    assert not guard()
+    assert not coordinator.vehicle_session.allowed
+    assert coordinator.vehicle_session.reason == "conflicting_vehicle_power"
+
+
+def test_queued_first_reconnect_preserves_conflict_before_availability_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        car = _reconnected_car()
+        guard = car.recover(datetime.now(UTC))
+        coordinator = car.coordinator
+        listener = _vehicle_state_listener(coordinator, monkeypatch)
+        tasks = _capture_listener_tasks(coordinator)
+        now = datetime.now(UTC)
+        plug = "binary_sensor.plug"
+        other = "sensor.b_power"
+        # HA already shows the final states when the listener receives the batch.
+        previous = car.states[plug]
+        car.states[plug] = State(plug, "on", last_changed=now - timedelta(seconds=2))
+        car.states["sensor.a_power"] = _car_power("sensor.a_power", now)
+        car.states[other] = _car_power(other, now, "0")
+        for report in (
+            State(plug, "off", last_changed=now - timedelta(seconds=20)),
+            State(plug, "on", last_changed=now - timedelta(seconds=15)),
+            _car_power(other, now - timedelta(seconds=10)),
+            State(plug, "unavailable", last_changed=now - timedelta(seconds=5)),
+            car.states[plug],
+            car.states[other],
+        ):
+            listener(SimpleNamespace(data={
+                "entity_id": report.entity_id, "old_state": previous if report.entity_id == plug else None,
+                "new_state": report,
+            }))
+            if report.entity_id == plug:
+                previous = report
+        await asyncio.gather(*tasks)
+        assert not guard()
+        assert coordinator.vehicle_session.reason == "conflicting_vehicle_power"
+        assert not coordinator.vehicle_session.allowed
 
     asyncio.run(run())

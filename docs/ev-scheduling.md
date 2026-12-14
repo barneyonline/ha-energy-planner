@@ -253,6 +253,41 @@ vehicle-session guard as start/stop commands. Measured calibration identity
 includes the resolved vehicle. A confirmed unplug resets session spending and
 discards incomplete measured intervals; uncertain handoff preserves spending.
 
+## Vehicle reconnection
+
+When the charger reports an unplug, Auto stops trusting the previous car’s
+connected port reading. The block survives restarts. A port disconnect followed
+by reconnection allows normal detection again.
+
+For a car that misses brief disconnects, edit its tracked vehicle profile and
+set **Vehicle charging power sensor** to that car’s own measured charging
+power in W or kW. Leave it blank if only shared charger power is available.
+The sensor needs a timezone-aware source timestamp in `sampled_at_utc` or
+`timestamp`. Home Assistant receipt time and changes in battery percentage
+alone cannot establish identity.
+
+Auto can recover while the charger reports active charging if exactly one
+vehicle matches the home and port checks and that car reports positive power
+sampled after reconnection within the last five minutes. The SOC and target
+checks still apply. A new sample can confirm the car even if watts are unchanged.
+Charger feedback must be at least as recent as the connection. Recovery never
+resumes a command from the old session.
+
+Restored values cannot prove a disconnect. After restart, Auto rechecks power
+before reusing a power-based confirmation. A delayed report from this connection
+can veto recovery even when too old to confirm identity. A charger availability
+outage preserves the original connection time for conflict checks. Confirmation
+requires fresh evidence after availability returns.
+
+If another vehicle reports charging power in the same session, Auto withholds
+recovery and revokes any identity established from power. The conflict survives
+a restart and sample expiry. Confirm the vehicle manually or wait for a port
+disconnect and reconnect. A charger unplug clears the previous power evidence.
+
+If charging hasn't started or evidence is missing, confirm the connected car
+using **EV vehicle**. Manual selection lasts until unplug or a selection change.
+Choosing Auto again requires independent evidence.
+
 ## Bounded operation during household-consumption outages
 
 Known outages use the quality-approved load forecast for the configured grace

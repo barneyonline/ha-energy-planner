@@ -788,6 +788,7 @@ class InputManager:
             current_hvac_temperature_c=hvac_temperature,
             current_hvac_power_kw=hvac_power,
             current_outdoor_temperature_c=outdoor_temperature,
+            ev_detection_reason=self.entry_data.get("ev_detection_reason"),
             ev_policy_allowed=self.entry_data.get("ev_policy_allowed", True),
             ev_vehicle_id=self.entry_data.get("ev_vehicle_id"),
             ev_session_generation=self.entry_data.get("ev_session_generation"),
