@@ -7,6 +7,7 @@ from typing import Any
 
 from .const import (
     CONF_AI_ADVISOR_SERVICE,
+    CONF_AI_PLANNING_MIN_INTERVAL,
     CONF_BYPASS_SAFETY_GATES,
     CONF_EV_CHARGER,
     CONF_EV_CHARGER_START,
@@ -43,9 +44,16 @@ def remove_retired_config_keys(data: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in data.items() if key not in _RETIRED_CONFIG_KEYS}
 
 
-def merged_entry_options(options: Mapping[str, Any]) -> dict[str, Any]:
-    """Apply current defaults without retaining the retired safety override."""
+def entry_options_for_storage(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop the retired AI minimum but preserve the pending safety migration marker."""
     merged = {**DEFAULT_OPTIONS, **options}
+    merged.pop(CONF_AI_PLANNING_MIN_INTERVAL, None)
+    return merged
+
+
+def merged_entry_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Never expose the retired safety override to runtime code."""
+    merged = entry_options_for_storage(options)
     merged.pop(CONF_BYPASS_SAFETY_GATES, None)
     return merged
 

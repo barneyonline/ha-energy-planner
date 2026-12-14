@@ -2337,8 +2337,12 @@ def test_default_outage_covers_six_hours_with_added_capacity_margin_and_expires(
     assert manager.load_forecast_details["uncertainty_margin_kw"] == 1.0
     assert manager.load_forecast_details["fallback_remaining_seconds"] == 342 * 60
     assert min(manager._conservative_forecast_series["baseline_load_forecast_kw"]) >= 2.0
-    _, issue = manager._built_in_load_series(now+timedelta(minutes=341), 1, 15)
-    assert issue == "household_load_model_fallback_active"
+    for micros in (490, 510):
+        observed = now + timedelta(minutes=341, microseconds=micros)
+        _, issue = manager._built_in_load_series(observed, 1, 15)
+        assert issue == "household_load_model_fallback_active"
+        evidence = manager.ai_evidence(SimpleNamespace(created_at=observed), {"charge_ev": "vehicle"})
+        assert evidence.fixed_until == now + timedelta(minutes=342)
     _, issue = manager._built_in_load_series(now+timedelta(minutes=342), 1, 15)
     assert issue == "household_load_entity_unavailable"
     assert manager.load_forecast_details["fallback_reason"] == "grace_expired"
@@ -2364,7 +2368,7 @@ def test_restored_reading_requires_live_report_even_when_load_is_unchanged() -> 
     assert manager._built_in_load_series(now, 1, 15)[1] is None
     assert manager._freshness_issues(now) == []
     assert manager.sampled_household_power_kw() == 1.2
-    assert manager.ai_evidence_deadline(SimpleNamespace(created_at=now), {"charge_ev": "vehicle"}) == (
+    assert manager.ai_evidence(SimpleNamespace(created_at=now), {"charge_ev": "vehicle"}).meter_until == (
         now + timedelta(minutes=15)
     )
 
@@ -2376,7 +2380,9 @@ def test_meter_sample_bounds_ai_authority_despite_newer_ha_reports() -> None:
     hass = FakeHass({"sensor.house": state, "sensor.pv": FakeState("1", last_updated=now - timedelta(days=1))})
     manager = _RawInputManager(hass, {CONF_HOUSEHOLD_LOAD: "sensor.house", CONF_PV_FORECAST: "sensor.pv"},
                                {**DEFAULT_OPTIONS, "load_recovery_max_age_minutes": 10})
-    assert manager.ai_evidence_deadline(SimpleNamespace(created_at=now), {"charge_ev": "vehicle"}) == (
+    # An optional stale PV source contributes no fixed deadline.
+    assert manager.ai_evidence(SimpleNamespace(created_at=now), {"charge_ev": "vehicle"}).fixed_until is None
+    assert manager.ai_evidence(SimpleNamespace(created_at=now), {"charge_ev": "vehicle"}).meter_until == (
         now + timedelta(minutes=1)
     )
 
@@ -3302,3 +3308,27 @@ def test_ev_at_capture_requires_synchronised_measurements() -> None:
     assert manager.sampled_ev_power_with_load(now) == 0
     hass.states.values["sensor.ev"].last_updated -= timedelta(seconds=1)
     assert manager.sampled_ev_power_with_load(now) is None
+
+
+def test_ai_meter_report_advances_between_context_and_validation(monkeypatch):
+    captured = datetime(2026, 10, 17, 4, tzinfo=UTC)
+    observed = captured + timedelta(seconds=2)
+    monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: observed)
+    meter = SimpleNamespace(
+        state="1200", attributes={"unit_of_measurement": "W"}, last_reported=captured,
+    )
+    manager = _RawInputManager(FakeHass({"sensor.house": meter}), {CONF_HOUSEHOLD_LOAD: "sensor.house"},
+                               DEFAULT_OPTIONS)
+    context = SimpleNamespace(created_at=captured)
+    assert manager.sampled_household_power_kw() == 1.2
+
+    def meter_until():
+        return manager.ai_evidence(context, {"charge_ev": "vehicle"}).meter_until
+
+    # Same-watts reports in HA advance the cached State in place.
+    meter.last_reported = observed
+    assert meter_until() == observed + timedelta(minutes=15)
+    meter.last_reported = observed + timedelta(seconds=1)
+    assert meter_until() == captured
+    meter.attributes["sampled_at_utc"] = observed.isoformat()
+    assert meter_until() == captured

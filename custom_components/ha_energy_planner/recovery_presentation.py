@@ -119,6 +119,7 @@ def recovery_details(coordinator: EnergyPlannerCoordinator, now: datetime) -> di
         "stale_entities": sorted(stale),
         "invalid_entities": sorted(invalid),
         "ai_schedule": ("ready" if ai_ready else "waiting") if ai else "not_required",
+        "last_ai_wait": getattr(coordinator, "last_ai_wait", None) if ai else None,
         "force_active": bool(forced),
         "forced_areas": forced,
         "bypassed_protections": {

@@ -1089,31 +1089,44 @@ def test_ai_decision_settings_require_a_selected_ai_task_and_preserve_it_on_reop
     assert reopened[CONF_AI_PLANNING_PROVIDER] == provider
 
 
-def test_default_ai_minimum_can_be_changed_in_advanced_settings() -> None:
-    flow = OptionsFlow(SimpleNamespace(data={}, options={}))
-    flow.hass = SimpleNamespace(config_entries=FakeConfigEntries())
-    schema = flow._settings_schema(advanced=True)
+@pytest.mark.parametrize("minutes", [1, 15, 240])
+def test_ai_timer_in_decision_source_settings(minutes) -> None:
+    flow = OptionsFlow(SimpleNamespace(data={}, options={CONF_AI_PLANNING_MIN_INTERVAL: 1}))
+    flow.hass = SimpleNamespace(states=FakeStates({"ai_task.planner"}), config_entries=FakeConfigEntries())
+    schema = flow._settings_schema()
     section = next(value for marker, value in schema.schema.items() if marker.schema == INPUT_STEP_AI)
-    assert CONF_AI_PLANNING_MIN_INTERVAL in {field.schema for field in section.schema.schema}
-    result = asyncio.run(flow.async_step_advanced({INPUT_STEP_AI: {CONF_AI_PLANNING_MIN_INTERVAL: 1}}))
+    fields = {field.schema: field for field in section.schema.schema}
+    assert fields[CONF_AI_PLANNING_REFRESH_INTERVAL].default() == 15
+    serialized = vol.to_field_list(schema, custom_serializer=config_flow_module.cv.custom_serializer)
+    add_visible_conditions_to_serialized_schema(schema, serialized)
+    group = next(row for row in serialized if row["name"] == INPUT_STEP_AI)
+    interval = next(row for row in group["schema"] if row["name"] == CONF_AI_PLANNING_REFRESH_INTERVAL)
+    assert interval["visible"] == {"field": CONF_DECISION_SOURCE, "value": "ai"}
+    assert CONF_AI_PLANNING_MIN_INTERVAL not in fields
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_AI: {
+        CONF_DECISION_SOURCE: "ai", CONF_AI_PLANNING_PROVIDER: "ai_task.planner",
+        CONF_AI_PLANNING_REFRESH_INTERVAL: minutes,
+    }}))
     assert result["type"] == "create_entry"
-    assert result["data"][CONF_AI_PLANNING_MIN_INTERVAL] == 1
+    assert result["data"][CONF_AI_PLANNING_REFRESH_INTERVAL] == minutes
+    assert CONF_AI_PLANNING_MIN_INTERVAL not in result["data"]
 
 
 @pytest.mark.parametrize("choices,reason", [
     ({CONF_DECISION_SOURCE: "unknown"}, "invalid_decision_source"),
-    ({CONF_AI_PLANNING_MIN_INTERVAL: 20, CONF_AI_PLANNING_REFRESH_INTERVAL: 10}, "invalid_ai_planning_cadence"),
+    ({CONF_AI_PLANNING_REFRESH_INTERVAL: 0}, "invalid_ai_planning_cadence"),
+    ({CONF_AI_PLANNING_REFRESH_INTERVAL: 241}, "invalid_ai_planning_cadence"),
     ({CONF_AI_PLANNING_REFRESH_INTERVAL: 11.5}, "invalid_ai_planning_cadence"),
 ])
 def test_ai_decision_options_reject_unsupported_source_and_invalid_cadence(choices, reason) -> None:
     flow = OptionsFlow(SimpleNamespace(data={}, options={}))
     flow.hass = SimpleNamespace(config_entries=FakeConfigEntries())
     if CONF_DECISION_SOURCE not in choices:
-        saved = {CONF_AI_PLANNING_MIN_INTERVAL: 8, CONF_AI_PLANNING_REFRESH_INTERVAL: 20}
+        choices = {**choices, CONF_DECISION_SOURCE: "ai"}
+        saved = {CONF_DECISION_SOURCE: "ai", CONF_AI_PLANNING_REFRESH_INTERVAL: 20}
         flow._options.update(saved)
         flow._config_entry.options.update(saved)
-    handler = flow.async_step_settings if CONF_DECISION_SOURCE in choices else flow.async_step_advanced
-    result = asyncio.run(handler({INPUT_STEP_AI: choices}))
+    result = asyncio.run(flow.async_step_settings({INPUT_STEP_AI: choices}))
     assert result["type"] == "form"
     assert result["errors"] == {"base": reason}
 

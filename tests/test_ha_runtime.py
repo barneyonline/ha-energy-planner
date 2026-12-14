@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import json
 import logging
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -292,29 +293,42 @@ def test_cancelled_setup_cleans_real_runtime_resources(tmp_path: Path, monkeypat
     asyncio.run(run())
 
 
-def test_first_unchanged_live_meter_report_wakes_recovery(tmp_path: Path) -> None:
+@asynccontextmanager
+async def _meter_listener(tmp_path: Path):
     from unittest.mock import Mock
 
+    hass = HomeAssistant(str(tmp_path))
+    meter = "sensor.house"
+    entry = ConfigEntry(
+        domain=DOMAIN, title="Meter recovery", data={"household_load_entity": meter, "ev_soc_entity": "sensor.soc"},
+        options={"load_recovery_max_age_minutes": 1}, source="user", unique_id=None, version=5, minor_version=1,
+        discovery_keys=MappingProxyType({}), subentries_data=[],
+    )
+    store = PlannerStore(hass, entry.entry_id)
+    owner = EnergyPlannerCoordinator(hass, entry, store)
+    owner._load_forecast_training_attempted = True
+    owner._schedule_debounced_refresh = Mock()
+    attrs = {"unit_of_measurement": "kW"}
+    hass.states.async_set(meter, "1", attrs)
+    owner.async_start_listeners()
+    try:
+        yield hass, meter, attrs, owner
+    finally:
+        await owner.async_shutdown()
+        await hass.async_stop(force=True)
+
+
+def test_first_unchanged_live_meter_report_wakes_recovery(tmp_path: Path) -> None:
     async def run() -> None:
-        hass = HomeAssistant(str(tmp_path))
-        meter = "sensor.house"
-        entry = ConfigEntry(
-            domain=DOMAIN, title="Meter recovery", data={"household_load_entity": meter, "ev_soc_entity": "sensor.soc"},
-            options={}, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
-        )
-        store = PlannerStore(hass, entry.entry_id)
-        owner = EnergyPlannerCoordinator(hass, entry, store)
-        owner._load_forecast_training_attempted = True
-        owner._schedule_debounced_refresh = Mock()
-        attrs = {"unit_of_measurement": "kW"}
-        hass.states.async_set(meter, "1", attrs)
-        owner.async_start_listeners()
-        try:
+        async with _meter_listener(tmp_path) as (hass, meter, attrs, owner):
             hass.states.async_set(meter, "1", attrs)
             owner._schedule_debounced_refresh.assert_not_called()
-            store.data["load_source_outage"] = {"entity_id": meter, "started_at": dt_util.utcnow().isoformat()}
+            old = {**attrs, "sampled_at_utc": (dt_util.utcnow() - timedelta(minutes=2)).isoformat()}
+            owner.store.data["load_source_outage"] = {"entity_id": meter, "started_at": dt_util.utcnow().isoformat()}
             owner._startup_auto_recovery_authorized = True
+            hass.states.async_set(meter, "1", old)
+            await hass.async_block_till_done()
+            assert not owner._startup_recovery_wakeup.is_set()
             hass.states.async_set(meter, "1", attrs)
             await hass.async_block_till_done()
             assert owner._startup_recovery_wakeup.is_set()
@@ -322,8 +336,70 @@ def test_first_unchanged_live_meter_report_wakes_recovery(tmp_path: Path) -> Non
             hass.states.async_set(meter, "2", attrs)
             await hass.async_block_till_done()
             assert owner._schedule_debounced_refresh.call_args.args == ("meter_recovered",)
-        finally:
-            await owner.async_shutdown()
-            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_meter_reports_respect_ai_renewal_window(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from custom_components.ha_energy_planner.ai_runtime import Decision
+    from custom_components.ha_energy_planner.ai_schedule import Schedule
+
+    async def run() -> None:
+        async with _meter_listener(tmp_path) as (hass, meter, attrs, owner):
+            now = dt_util.utcnow()
+            schedule = Schedule((), "no_opportunity")
+            end = now + timedelta(minutes=15)
+            runtime = owner.ai_planning
+            runtime.provider = "ai_task.test"
+            runtime._projection_identity = "stable"
+            runtime._health = InputHealth.HEALTHY
+            hass.services.async_register("ai_task", "generate_data", Mock())
+            hass.states.async_set(runtime.provider, "ready")
+            for seconds in (0, 45):
+                runtime.decision = runtime.published = Decision(
+                    1, schedule, end, now + timedelta(seconds=seconds), timedelta(seconds=30),
+                )
+                hass.states.async_set(meter, "1", attrs)
+                await hass.async_block_till_done()
+                owner._schedule_debounced_refresh.assert_not_called()
+            hass.states.async_set(runtime.provider, "unavailable")
+            runtime.decision = runtime.published = Decision(
+                1, schedule, end, now + timedelta(seconds=25), timedelta(seconds=30),
+            )
+            hass.states.async_set(meter, "1", attrs)
+            await hass.async_block_till_done()
+            owner._schedule_debounced_refresh.assert_not_called()
+            hass.states.async_set(runtime.provider, "ready")
+            runtime._health = InputHealth.DEGRADED
+            for _ in range(2):
+                hass.states.async_set(meter, "1", attrs)
+                await hass.async_block_till_done()
+            owner._schedule_debounced_refresh.assert_not_called()
+            assert runtime.wake_at(now) == runtime.published.expires
+            runtime._health = InputHealth.HEALTHY
+            # The reply is being projected. Its meter clock can prompt another
+            # check, but the unpublished revision cannot authorize a command.
+            runtime.published = None
+            hass.states.async_set(meter, "1", attrs)
+            await hass.async_block_till_done()
+            assert owner._schedule_debounced_refresh.call_args.args == ("meter_renewal",)
+            assert not owner._schedule_debounced_refresh.call_args.kwargs["invalidate"]
+            assert not runtime.valid(1, now, published_only=True)
+            runtime.published = runtime.decision
+            owner._schedule_debounced_refresh.reset_mock()
+            owner._tearing_down = True
+            hass.states.async_set(meter, "1", attrs)
+            await hass.async_block_till_done()
+            owner._tearing_down = False
+            owner._schedule_debounced_refresh.assert_not_called()
+            old = {**attrs, "sampled_at_utc": (now - timedelta(minutes=2)).isoformat()}
+            hass.states.async_set(meter, "1", old)
+            await hass.async_block_till_done()
+            owner._schedule_debounced_refresh.reset_mock()
+            hass.states.async_set(meter, "1", old)
+            await hass.async_block_till_done()
+            owner._schedule_debounced_refresh.assert_not_called()
 
     asyncio.run(run())
