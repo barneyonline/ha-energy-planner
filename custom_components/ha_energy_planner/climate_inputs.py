@@ -17,6 +17,7 @@ from .const import (
     CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
     CONF_DAIKIN_POWER,
+    CONF_DECISION_SOURCE,
     CONF_FORECAST_FRESHNESS_MINUTES,
     CONF_HVAC_ARRIVAL,
     CONF_HVAC_COP_TABLE,
@@ -34,7 +35,7 @@ from .const import (
     DETERMINISTIC_HVAC_TIMING_OPTIONS,
     STATE_UNKNOWN_VALUES,
 )
-from .forecasts import tariff_source_intervals
+from .forecasts import live_import_interval, tariff_source_intervals
 from .planner_values import finite_float
 
 if TYPE_CHECKING:
@@ -357,6 +358,7 @@ def read_climate_inputs(
     ):
         outdoor_humidity = None
     tariff = state(data.get(CONF_AMBER_IMPORT_PRICE))
+    tariff_attrs = tariff.attributes if tariff else {}
     unit = str(tariff.attributes.get("unit_of_measurement", "")) if tariff else ""
     currency = unit.split("/")[0].strip() if "/" in unit else None
     if currency is not None and currency.lower() in {"c", "¢", "cent", "cents"}:
@@ -367,6 +369,8 @@ def read_climate_inputs(
         "head_entity": data.get(CONF_DAIKIN_CLIMATE),
         "head_reported_at": reported.isoformat() if reported else None,
         **power_provenance(hass, data),
+        "import_interval": live_import_interval(tariff_attrs, getattr(tariff, "state", None)),
+        "ai_mode": options.get(CONF_DECISION_SOURCE) == "ai",
         "tariff_intervals": tariff_intervals if tariff_intervals is not None else tariff_source_intervals(
             tariff, int(options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)), slot_starts=[now, end],
         ),

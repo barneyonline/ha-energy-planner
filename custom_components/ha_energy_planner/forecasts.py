@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from .models import ForecastPoint
 from .planner_values import as_utc as _as_aware_utc
+from .planner_values import finite_float
 from .planner_values import parse_datetime as _parse_datetime_or_none
 
 _FORECAST_CONTAINER_KEYS = (
@@ -923,6 +924,36 @@ def _keyed_forecast_items(attributes: dict[str, Any], value_keys: tuple[str, ...
 
 def _has_declared_tariff_bounds(item: dict[str, Any]) -> bool:
     return "per_kwh" in item and ("duration" in item or "end_time" in item)
+
+
+def live_import_interval(attributes: Mapping[str, Any], price: Any) -> dict[str, Any]:
+    """Keep only absolute live bounds. A partial or invalid declaration fails closed."""
+    bounds: dict[str, Any] = {}
+    for name in ("start_time", "end_time"):
+        alias = "startTime" if name == "start_time" else "endTime"
+        values = {_absolute_tariff_time(attributes[key]) for key in (name, alias) if key in attributes}
+        if values:
+            value = values.pop()
+            bounds[name] = value.isoformat() if value is not None and not values else None
+    if bounds and (amount := finite_float(price)) is not None:
+        bounds["price"] = normalize_scalar_value(
+            amount, value_kind="price", unit=str(attributes.get("unit_of_measurement", "")),
+        )
+    return bounds
+
+
+def import_interval_status(
+    bounds: Mapping[str, Any], now: datetime, projected: float | None,
+) -> tuple[bool, datetime | None]:
+    """Return current validity and the exclusive end of a well-formed live period."""
+    start = _absolute_tariff_time(bounds.get("start_time"))
+    end = _absolute_tariff_time(bounds.get("end_time"))
+    if start is None or end is None or start >= end:
+        return not bounds, None
+    value = bounds.get("price")
+    valid = (start <= now < end and value is not None and projected is not None
+             and abs(Decimal(str(value)) - Decimal(str(projected))) <= Decimal("0.00005"))
+    return valid, end
 
 
 def _absolute_tariff_time(value: Any) -> datetime | None:

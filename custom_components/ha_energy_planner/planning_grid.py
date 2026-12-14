@@ -28,6 +28,16 @@ def planning_starts(
     return sorted(starts)
 
 
+def slots_from(
+    slots: list[DecisionSlot], at: datetime, interval_minutes: float,
+) -> list[DecisionSlot]:
+    """Keep the covering slot and its successors, or no evidence across a gap."""
+    for index, slot in enumerate(slots):
+        if slot.valid_at <= at < slot_end(slot, interval_minutes):
+            return slots if index == 0 else slots[index:]
+    return []
+
+
 def slot_end(slot: DecisionSlot, interval_minutes: float) -> datetime:
     """Honor explicit split/tail boundaries; compatibility slots remain uniform."""
     return getattr(slot, "end_at", None) or slot.valid_at + timedelta(minutes=interval_minutes)

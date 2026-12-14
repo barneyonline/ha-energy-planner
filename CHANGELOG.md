@@ -12,6 +12,8 @@
 
 ### 🐛 Bug fixes
 
+- In AI mode, wait for a current import interval before local tariff preparation and identify locally added climate actions in diagnostics.
+- Protect tighter room limits during estimated-power preparation and recheck unchanged export settings locally when all feed-in windows allow unrestricted export.
 - Fresh meter readings can keep a validated AI schedule active until its original deadline. Mode, Armed and Recovery skip duplicate status reports.
 
 ### 🔧 Improvements

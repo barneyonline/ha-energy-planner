@@ -8,13 +8,14 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .ai_climate import climate_available_from, maximum_preparation, preparation_context, recovery_boundary
-from .ai_ownership import control_signature, ev_load_evidence_usable, minimum_window
+from .ai_ownership import control_signature, ev_load_evidence_usable, local_tariff_window, minimum_window
 from .ai_schedule import (
-    RATIONALES,
+    AUDIT_RATIONALES,
     Intent,
     Schedule,
     ScheduleError,
     ev_power_kw,
+    joint_rationale_code,
     schedule_intervals,
     uncapped_intervals,
 )
@@ -474,6 +475,26 @@ class _ProjectionAuthority:
     active_windows: dict[str, dict[str, Any]]
 
 
+def _describe_schedule(
+    plan: EnergyPlan, schedule: Schedule | None, authority: _ProjectionAuthority, *,
+    local: bool, provider_targets: set[str], battery_evidence: bool,
+) -> None:
+    """Show provider priorities alongside local preparation without implying execution."""
+    code = schedule.display_code(provider_targets, battery_evidence=battery_evidence) if schedule else None
+    reserved = (authority.active_ends.get("climate", plan.created_at) > plan.created_at
+                and local_tariff_window(authority.active_windows.get("climate", {})))
+    if local or reserved:
+        source = "local_tariff" if local else "local_tariff_reserved"
+        code = joint_rationale_code(source, code) if provider_targets and code else source
+    message = AUDIT_RATIONALES[code] if code is not None else None
+    plan.decision_audit.update({
+        "source": "ai", "ai_status": authority.status, "ai_revision": authority.revision,
+        "ai_rationale_code": code, "ai_rationale": message,
+    })
+    if schedule is not None and message:
+        plan.summary = message
+
+
 def project(
     planner: DryRunPlanner, original: DecisionContext, schedule: Schedule | None, *,
     status: str, revision: int | None = None, ownership: OwnershipState | None = None,
@@ -533,7 +554,6 @@ def project(
             next_step="Check the reported constraint before the next planning window.",
         )
         return plan, context
-    combined.summary = "Local tariff preconditioning with estimated HVAC power and an accepted AI schedule."
     combined.device_plans["climate"]["preconditioning"].update(
         power_source_type="estimated", planning_source="local_tariff",
         thermal_timing=candidate.climate_legacy_decision.get("thermal_timing", {}),
@@ -553,6 +573,7 @@ def _project(
     minutes = int(options[CONF_PLANNING_INTERVAL_MINUTES])
     targets = permitted_targets(context, options)
     actions: list[PlanAction] = []
+    provider_targets: set[str] = set()
     validation_contexts: dict[tuple[ActionAsset, datetime], DecisionContext] = {}
     owned_ends = authority.active_ends
     if context.export_limit:
@@ -617,6 +638,7 @@ def _project(
             owned_end = owned_ends.get(intent.target)
             if (owned_end is not None and not authority.new_response
                     and intent.end == owned_end and owned_end > context.created_at):
+                provider_targets.add(intent.target)
                 previous_end[intent.target] = owned_end
                 if intent.operation == "export_limit":
                     _project_export_blocks(context, intent)
@@ -643,6 +665,7 @@ def _project(
             prior_end = previous_end.get(intent.target) or (owned_end if intent not in continuing else None)
             if prior_end is not None and intent.start - prior_end < dwell:
                 raise ScheduleError("ai_action_dwell")
+            provider_targets.add(intent.target)
             previous_end[intent.target] = intent.end
             if intent.operation == "export_limit":
                 action = _export_action(context, intent, end, minutes, options)
@@ -717,7 +740,6 @@ def _project(
         if violations := validator.validate_plan(context, plan):
             raise ScheduleError(violations[0])
     if schedule is not None:
-        plan.summary = RATIONALES[schedule.rationale]
         if options.get(CONF_CLIMATE_CONTROL_ENABLED):
             plan.device_plans.setdefault("climate", {})["ai_comfort"] = comfort or {
                 "proposed": None, "normal_operation": None,
@@ -734,8 +756,8 @@ def _project(
         plan.summary = "Waiting for a valid AI schedule."
         if ActionAsset.ENPHASE_EXPORT_LIMIT in plan.control_area_health:
             plan.control_area_health[ActionAsset.ENPHASE_EXPORT_LIMIT]["ready"] = False
-    plan.decision_audit.update({
-        "source": "ai", "ai_status": authority.status, "ai_revision": authority.revision,
-        "ai_rationale": RATIONALES[schedule.rationale] if schedule is not None else None,
-    })
+    _describe_schedule(
+        plan, schedule, authority, local=local is not None, provider_targets=provider_targets,
+        battery_evidence=context.current_battery_soc_percent is not None,
+    )
     return plan, context

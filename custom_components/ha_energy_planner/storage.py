@@ -14,7 +14,7 @@ from homeassistant.core import HomeAssistant
 from .action_limits import budget_history, reanchor_export_attempts, recent_attempts
 from .calendar_history import confirm_calendar_action, normalize_calendar_history, update_calendar_history
 from .climate_inputs import climate_storage_value, instant
-from .const import AI_END, STORE_KEY, STORE_VERSION
+from .const import AI_END, AI_ESTIMATED_PRECONDITIONING, STORE_KEY, STORE_VERSION
 from .durable_storage import DurableStore as Store
 from .models import ActionOutcome, EnergyPlan, Override, to_jsonable
 from .preconditioning import outcome_capability_issues, record_acquisition, record_outcome, record_plan
@@ -135,9 +135,13 @@ class PlannerStore:
             # Store only local codes and translated contract choices. Never copy a response.
             from .ai_schedule import MAX_ACTIONS, RATIONALES
 
+            rationale = audit.get("ai_rationale_code")
+            if "ai_rationale_code" not in audit:
+                # Legacy plans stored the provider display text alone.
+                rationale = next((k for k, v in RATIONALES.items() if v == audit.get("ai_rationale")), None)
             summary = {
                 "status": audit.get("ai_status"),
-                "rationale": next((k for k, v in RATIONALES.items() if v == audit.get("ai_rationale")), None),
+                "rationale": rationale,
                 "health": str(plan.health), "mode": str(plan.mode),
                 "change": audit.get("ai_change"),
                 "actions": [{"kind": str(action.kind), "start": action.execute_not_before.isoformat(),
@@ -670,7 +674,7 @@ def ai_decision_history(rows: list[Any]) -> list[dict[str, Any]]:
 
 
 def _ai_decision_row(at: Any, plan_id: Any, summary: dict[str, Any]) -> dict[str, Any]:
-    from .ai_schedule import MAX_ACTIONS, RATIONALES
+    from .ai_schedule import AUDIT_RATIONALES, MAX_ACTIONS
 
     def code(value: Any) -> str | None:
         return (value if isinstance(value, str) and len(value) <= 96
@@ -688,7 +692,7 @@ def _ai_decision_row(at: Any, plan_id: Any, summary: dict[str, Any]) -> dict[str
             "status": code(summary.get("status")) or "unknown",
             "health": code(summary.get("health")), "mode": code(summary.get("mode")),
             "change": code(summary.get("change")),
-            "rationale": rationale if rationale in RATIONALES else None,
+            "rationale": rationale if rationale in AUDIT_RATIONALES else None,
             "actions": [
                 {"kind": code(action.get("kind")), "start": stamp(action.get("start")),
                  "end": stamp(action.get("end"))}
@@ -927,6 +931,12 @@ def _audit_entry(outcome: ActionOutcome | dict[str, Any]) -> dict[str, Any]:
         audit["ev_start_dispatched_at"] = entry["ev_start_dispatched_at"]
     if entry.get("decision_source") == "ai":
         audit["decision_source"] = "ai"
+        # Keep local attribution even after the desired-state map is compacted.
+        desired = entry.get("desired_state")
+        if entry.get("planning_source") == "local_tariff" or (
+            isinstance(desired, dict) and desired.get(AI_ESTIMATED_PRECONDITIONING) is True
+        ):
+            audit["planning_source"] = "local_tariff"
     if issues := outcome_capability_issues(entry):
         audit["capability_issues"] = issues
     if isinstance(entry.get("desired_state"), dict):
@@ -950,6 +960,7 @@ def _same_audit_outcome(previous: object, current: object) -> bool:
         "asset",
         "kind",
         "decision_source",
+        "planning_source",
         "desired_state",
         "result",
         "reason",

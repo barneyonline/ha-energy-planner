@@ -10,7 +10,7 @@ Energy Planner sends the selected provider the relevant tariff, solar, load, and
 
 Set **AI update interval (minutes)** under **Settings → Decision source → AI**. The default is 15 minutes and the allowed range is 1–240 whole minutes. Existing refresh intervals carry over. The old minimum request interval no longer applies. Planner requests the first schedule when eligible, then measures each interval from the start of the previous request. Only one request runs at a time. Planner skips scheduled requests blocked by provider unavailability, missing inputs or gateway reconciliation. Restoring eligibility or shortening the interval skips elapsed slots and waits for the next scheduled time. Sensor changes, device feedback and **Replan** run local checks without advancing the AI timer. **Explain** remains separate.
 
-When zero export is already confirmed, all available export windows are negative, no controls are owned and export is the sole eligible target, unrelated sensor updates can trigger a fresh local check of the hold. A changed tariff window or setting requires a new schedule.
+When export is the sole eligible provider target, unrelated sensor updates can trigger a fresh local check of a confirmed hold. This requires zero export throughout negative windows or an uncapped gateway throughout nonnegative windows. Only local tariff preparation may be running, with separate checks on its original deadline and settings. A changed tariff window or setting requires a new schedule.
 
 Planner offers heating and cooling to the AI provider separately when the corresponding climate model is ready and has no blockers. Climate learning can continue while the provider schedules other eligible devices. Every proposed climate window still requires a valid temperature trajectory.
 
@@ -138,6 +138,38 @@ controller still reports the previous one, Planner can read the controller
 again after 0.25, 0.5 and 1 second, within the 30-second read timeout.
 It sends no duplicate temperature command. An unexpected target or a
 persistent mismatch blocks the room opening.
+
+### Reading local climate decisions
+
+An accepted AI schedule can contain no provider actions while local tariff
+rules add preconditioning. Look for `local_tariff` in the decision rationale
+and the execution record's `planning_source`. For joint schedules the rationale code also includes the provider priority. Planner rejects provider replies
+that combine actions with `no_opportunity`. Powercalc fixed loads remain
+estimates. A physical meter and validated thermal history are needed for
+measured-power climate optimisation.
+
+When the import sensor supplies interval timestamps, local preparation waits
+for an interval covering the current time. The start permission expires at
+the interval end. AI climate starts recheck the live bounds before each takeover write. A boundary during takeover blocks further writes and allows rollback. During an existing local run, a late update can be covered for at most one planning interval. The next forecast period must begin at the expired boundary, cover the current time and agree with the current priced slot. Otherwise Planner hands back control with `import_interval_pending`. The original end and all safety checks still apply. A `local_tariff_reserved` rationale identifies a reserved window during refresh, without implying physical operation.
+
+In AI mode, when estimated-power preparation targets a temperature outside a room's
+comfort band, that room must have more headroom than the smaller of
+1°C and the band width before it starts. For example, a room with a 21–22°C
+band must rise above 22°C to join a 19°C cooling request. An active room pauses within 0.3°C of its limit. A verified
+independent zone can remain off only if the remaining airflow is approved.
+Without independent control, the whole system waits or hands back control.
+A change to an owned zone combination requires a fresh decision. The adapter can refuse a head target that would alter a closed room’s saved temperature.
+
+A deadline for another device does not end climate control using an old
+snapshot. The next fresh planning pass checks continuing windows. If a
+provider cites vehicle readiness or comfort without proposing any action
+for that device, Planner describes the remaining proposals and reservations.
+Elapsed windows no longer supply a priority.
+
+For a sensor with live interval bounds, the normalized import price must
+match the current projected slot within 0.00005 currency units per kWh
+to allow four-decimal rounding. Planner forces a fresh check at expiry and
+at the earlier of the next price period's end and the one-interval cutoff.
 
 ### Control status updates
 

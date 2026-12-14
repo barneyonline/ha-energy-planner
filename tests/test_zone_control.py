@@ -106,6 +106,22 @@ def device(c):
     return hass
 
 
+@pytest.mark.parametrize("missing", ["low", "high"])
+def test_shared_room_requires_live_inherited_comfort_limits(missing):
+    from custom_components.ha_energy_planner.zone_control import shared_room_rejection
+
+    config = data()
+    config.pop("hvac_zone_control")
+    mapped = "low" if missing == "high" else "high"
+    config["hvac_zone_mappings"] = {BED: {"temperature": "sensor.bed", mapped: f"input_number.{mapped}"}}
+    hass = device(room_context(bed=22.1))
+    hass.states.values["input_number.high"] = FakeState("22")
+    desired = {"hvac_mode": "cool", "target_temperature": 19}
+    assert shared_room_rejection(hass, config, DEFAULT_OPTIONS, desired, NOW) is None
+    hass.states.values[f"input_number.{missing}"] = FakeState("unavailable")
+    assert shared_room_rejection(hass, config, DEFAULT_OPTIONS, desired, NOW) == "zone_temperature_unavailable"
+
+
 @pytest.mark.parametrize(("mode", "main", "bed", "expected"), [
     ("cool", 23.73, 20.96, {MAIN: "on", BED: "off"}),
     ("cool", 20.96, 23.73, {MAIN: "off", BED: "on"}),

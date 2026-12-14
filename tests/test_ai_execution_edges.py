@@ -26,7 +26,9 @@ from custom_components.ha_energy_planner.ai_ownership import (
 from custom_components.ha_energy_planner.const import (
     AI_CONTINUATION,
     AI_END,
+    AI_ESTIMATED_PRECONDITIONING,
     AI_WINDOW,
+    CONF_AMBER_IMPORT_PRICE,
     CONF_DRY_RUN,
     CONF_EV_CHARGER,
     CONF_EV_CHARGING,
@@ -36,7 +38,13 @@ from custom_components.ha_energy_planner.const import (
     CONF_PV_OBSERVED,
 )
 from custom_components.ha_energy_planner.executor import Executor
-from custom_components.ha_energy_planner.models import ActionAsset, ActionKind, OutcomeResult
+from custom_components.ha_energy_planner.models import (
+    ActionAsset,
+    ActionKind,
+    DecisionContext,
+    EnergyPlan,
+    OutcomeResult,
+)
 from custom_components.ha_energy_planner.preflight import production_evidence_fingerprint
 from custom_components.ha_energy_planner.storage import PlannerStore
 
@@ -284,26 +292,48 @@ def test_ai_ev_continuation_without_a_cap_requires_a_current_load_projection(tmp
     asyncio.run(run())
 
 
-def test_ai_hvac_acquisition_refuses_commands_when_live_load_evidence_disappears(tmp_path) -> None:
+def _hvac_with_load_forecast() -> tuple[EnergyPlan, DecisionContext]:
+    """Reuse the EV fixture's priced grid with HVAC as the only proposed load."""
+    plan, _ = _command("hvac")
+    _, context = _command("ev")
+    assert context is not None
+    context.occupied_temperature_low_c = 21
+    context.occupied_temperature_high_c = 24
+    context.slots[0] = replace(context.slots[0], projected_ev_load_kw=0, projected_hvac_load_kw=2)
+    return plan, context
+
+
+def test_ai_hvac_acquisition_requires_current_tariff_and_live_load_evidence(tmp_path) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         executor.entry_data[CONF_HOUSEHOLD_LOAD] = "sensor.household"
+        executor.entry_data[CONF_AMBER_IMPORT_PRICE] = "sensor.price"
         _arm(store, executor)
-        plan, _ = _command("hvac")
+        plan, context = _hvac_with_load_forecast()
         action = plan.actions[0]
         now = plan.created_at
         end = now + timedelta(minutes=35)
         action.desired_state.update({AI_END: end.isoformat(), AI_WINDOW: now.isoformat()})
-        _, context = _command("ev")
-        assert context is not None
-        context.occupied_temperature_low_c = 21
-        context.occupied_temperature_high_c = 24
-        context.slots[0] = replace(context.slots[0], projected_ev_load_kw=0, projected_hvac_load_kw=2)
         context.ev_evidence["ai_load_at_capture_kw"] = 4
         try:
+            hass.states.async_set("sensor.price", "0.07", {
+                "start_time": (now - timedelta(minutes=30)).isoformat(), "end_time": now.isoformat(),
+            })
+            await executor.async_evaluate(plan, context, plan_is_current=lambda: True)
+            assert store.data["execution_audit"][-1]["reason"] == "import_interval_pending"
+            assert not calls
+            hass.states.async_set("sensor.price", "0.38", {
+                "start_time": now.isoformat(), "end_time": end.isoformat(),
+            })
+            await executor.async_evaluate(plan, context, plan_is_current=lambda: True)
+            assert store.data["execution_audit"][-1]["reason"] == "import_interval_pending"
+            assert not calls
+            hass.states.async_set("sensor.price", "10", {
+                "start_time": now.isoformat(), "end_time": end.isoformat(), "unit_of_measurement": "c/kWh",
+            })
             for state, attrs in [
                 ("unavailable", {}), ("4", {"unit_of_measurement": "V"}),
                 ("4", {"unit_of_measurement": "kW", "sampled_at_utc": (now - timedelta(days=1)).isoformat()}),
@@ -433,6 +463,60 @@ def test_force_active_keeps_unconfirmed_profile_after_early_baseline_report(tmp_
             assert active_ends(store.data["ownership"]) == {"battery": end}
             assert store.data["ownership"]["enphase_profile"] == "Original profile"
             assert not calls
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["import_interval_pending", "shared_room_margin", "zone_temperature_unavailable"])
+def test_ai_acquisition_changes_after_automation_pause(tmp_path, monkeypatch, reason) -> None:
+    from custom_components.ha_energy_planner import zone_control
+
+    async def run() -> None:
+        hass = HomeAssistant(str(tmp_path))
+        try:
+            calls = _devices(hass)
+            store = PlannerStore(hass, "tariff")
+            executor = _executor(hass, store)
+            executor.entry_data[CONF_AMBER_IMPORT_PRICE] = "sensor.price"
+            _arm(store, executor)
+            plan, context = _hvac_with_load_forecast()
+            now = dt_util.utcnow()
+            expiry = now + timedelta(seconds=1)
+            hass.states.async_set("sensor.price", "0.1", {
+                "start_time": (expiry - timedelta(minutes=30)).isoformat(), "end_time": expiry.isoformat(),
+            })
+            action = plan.actions[0]
+            action.desired_state.update({
+                AI_END: (now + timedelta(minutes=35)).isoformat(), AI_WINDOW: now.isoformat(),
+                "suppress_automations": True,
+            })
+            context.current_hvac_temperature_c = 22
+            expires = reason == "import_interval_pending"
+            monkeypatch.setattr(dt_util, "utcnow", lambda: expiry if expires and calls else now)
+            if not expires:
+                action.desired_state.update({AI_ESTIMATED_PRECONDITIONING: True, "projected_hvac_load_kw": 2,
+                                             "hvac_mode": "cool", "target_temperature": 19})
+                executor.entry_data["hvac_zone_mappings"] = {"switch.bed": {"temperature": "sensor.bed"}}
+                _arm(store, executor)
+
+                def read_rooms(*args):
+                    value = 21.9 if reason == "shared_room_margin" else None
+                    return replace(context, climate_inputs={"zones": {"switch.bed": {
+                        "temperature_entity": "sensor.bed", "temperature": value if calls else 22.1,
+                        "low": 21, "high": 22,
+                    }}})
+
+                monkeypatch.setattr(zone_control, "_live_context", read_rooms)
+            await executor.async_evaluate(plan, context, plan_is_current=lambda: True)
+            assert store.data["execution_audit"][-1]["reason"] == reason
+            assert [(domain, service) for domain, service, _ in calls] == [
+                ("automation", "turn_off"), ("automation", "turn_on"),
+            ]
+            assert hass.states.get("climate.home").attributes["temperature"] == 20
+            await async_finish_ends(executor, expiry, context)
+            assert not active_ends(store.data["ownership"])
         finally:
             await hass.async_stop(force=True)
 
