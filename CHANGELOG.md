@@ -14,10 +14,12 @@
 
 - In AI mode, wait for a current import interval before local tariff preparation and identify locally added climate actions in diagnostics.
 - Protect tighter room limits during estimated-power preparation and recheck unchanged export settings locally when all feed-in windows allow unrestricted export.
+- Fresh meter readings can keep a validated AI schedule active until its original deadline. Mode, Armed and Recovery skip duplicate status reports.
 
 ### 🔧 Improvements
 
-- None
+- Set the AI update interval in Decision source from 1 to 240 minutes (default 15). Sensor changes and Replan still check safety locally. They no longer trigger early AI requests. A rejected or expired schedule must wait for the next scheduled request.
+- The Recovery sensor retains the latest AI schedule wait and its timing after automatic control resumes.
 
 ### 🔄 Other changes
 

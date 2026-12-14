@@ -9,8 +9,6 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import EntityPlatformState
 
 from custom_components.ha_energy_planner import binary_sensor as binary_sensor_module
 from custom_components.ha_energy_planner.binary_sensor import (
@@ -103,32 +101,29 @@ def test_binary_sensor_setup_and_entity_state(monkeypatch: object) -> None:
     assert entity.extra_state_attributes["mode"] == "review"
 
 
-def test_armed_state_write_shares_fresh_readiness_with_attributes(tmp_path, monkeypatch) -> None:
+def test_armed_state_write_shares_fresh_readiness_with_attributes(
+    status_hass, monkeypatch, attach_status_entity,
+) -> None:
     async def run() -> None:
-        hass = HomeAssistant(str(tmp_path))
-        reads = []
+        async with status_hass() as hass:
+            reads = []
 
-        def armed_attrs(_coordinator):
-            armed = len(reads) % 2 == 0
-            reads.append(armed)
-            return {"armed": armed}
+            def armed_attrs(_coordinator):
+                armed = len(reads) % 2 == 0
+                reads.append(armed)
+                return {"armed": armed}
 
-        monkeypatch.setattr(binary_sensor_module, "_armed_attrs", armed_attrs)
-        coordinator = SimpleNamespace(
-            entry=SimpleNamespace(entry_id="entry-1"), last_update_success=True,
-            store=SimpleNamespace(data={}),
-        )
+            monkeypatch.setattr(binary_sensor_module, "_armed_attrs", armed_attrs)
+            coordinator = SimpleNamespace(
+                entry=SimpleNamespace(entry_id="entry-1"), last_update_success=True,
+                store=SimpleNamespace(data={}),
+            )
 
-        def make_entity(description):
-            entity = PlannerBinarySensor(coordinator, replace(description, translation_key=None))
-            entity.hass = hass
-            entity.platform = SimpleNamespace(platform_name="ha_energy_planner", domain="binary_sensor")
-            entity._platform_state = EntityPlatformState.ADDED
-            entity.entity_id = f"binary_sensor.{description.key}"
-            return entity
+            def make_entity(description):
+                entity = PlannerBinarySensor(coordinator, replace(description, translation_key=None))
+                return attach_status_entity(hass, entity, "binary_sensor")
 
-        entity = make_entity(BINARY_SENSORS[0])
-        try:
+            entity = make_entity(BINARY_SENSORS[0])
             for expected in (True, False):
                 entity.async_write_ha_state()
                 state = hass.states.get(entity.entity_id)
@@ -141,8 +136,6 @@ def test_armed_state_write_shares_fresh_readiness_with_attributes(tmp_path, monk
             assert reads == [True, False]
             assert entity.is_on is True
             assert entity.extra_state_attributes["armed"] is False
-        finally:
-            await hass.async_stop(force=True)
 
     asyncio.run(run())
 
@@ -642,3 +635,124 @@ def test_armed_sensor_fails_closed_when_reviewed_evidence_is_stale() -> None:
     assert attrs["automatic_control"] is False
     assert attrs["mode"] == "review"
     assert attrs["reason"] == "production_evidence_contract_changed"
+
+
+@pytest.mark.parametrize("key", ["mode", "recovery", "armed", "climate_control_active", "current_state"])
+def test_control_status_reports_only_meaningful_changes(status_hass, key, attach_status_entity):
+    from custom_components.ha_energy_planner.sensor import SENSORS, PlannerSensor
+
+    async def run():
+        async with status_hass() as hass:
+            coordinator = SimpleNamespace(entry=SimpleNamespace(entry_id="entry-1"), last_update_success=True)
+            binary = key in {"armed", "climate_control_active"}
+            domain = "binary_sensor" if binary else "sensor"
+            descriptions = BINARY_SENSORS if binary else SENSORS
+            description = next(item for item in descriptions if item.key == key)
+            attrs = {"armed": True, "reason": "ready"}
+            attrs["summary"] = "active" if key == "recovery" else "unrelated"
+            value = "active"
+            entity_type = PlannerBinarySensor if binary else (description.sensor_type or PlannerSensor)
+            entity = entity_type(coordinator, replace(
+                description, translation_key=None, attrs_fn=lambda _: attrs,
+                value_fn=lambda _: attrs["armed"] if binary else value,
+            ))
+            attach_status_entity(hass, entity, domain)
+
+            def report():
+                entity._handle_coordinator_update()
+                return hass.states.get(entity.entity_id)
+
+            entity.async_write_ha_state()
+            first = hass.states.get(entity.entity_id)
+            assert first.state == ("on" if binary else "active")
+            reported = first.last_reported
+            assert report().last_reported == reported
+            attrs["reason"] = "waiting"
+            assert report().attributes["reason"] == "waiting"
+            attrs["armed"] = False
+            value = "recovery"
+            attrs["summary"] = value
+            assert report().state == ("off" if binary else "recovery")
+            coordinator.last_update_success = False
+            unavailable = report()
+            assert unavailable.state == "unavailable"
+            reported = unavailable.last_reported
+            assert report().last_reported == reported
+            coordinator.last_update_success = True
+            assert report().state == ("off" if binary else "recovery")
+
+    asyncio.run(run())
+
+
+def test_status_keeps_nested_publication_and_retries_failed_write(status_hass, attach_status_entity, monkeypatch):
+    from custom_components.ha_energy_planner.entity import EnergyPlannerEntity
+    from custom_components.ha_energy_planner.sensor import SENSORS, PlannerSensor
+
+    async def run():
+        async with status_hass() as hass:
+            coordinator = SimpleNamespace(entry=SimpleNamespace(entry_id="entry-1"), last_update_success=True)
+            description = next(item for item in SENSORS if item.key == "mode")
+            value = "active"
+            entity = PlannerSensor(coordinator, replace(
+                description, translation_key=None, attrs_fn=lambda _: {}, value_fn=lambda _: value,
+            ))
+            attach_status_entity(hass, entity, "sensor")
+            publish = EnergyPlannerEntity._async_write_ha_state
+            writes = []
+
+            def write(instance):
+                nonlocal value
+                writes.append(value)
+                if len(writes) == 3:
+                    raise RuntimeError("publication failed")
+                publish(instance)
+                if len(writes) == 1:
+                    value = "recovery"
+                    instance._handle_coordinator_update()
+
+            monkeypatch.setattr(EnergyPlannerEntity, "_async_write_ha_state", write)
+            entity._handle_coordinator_update()
+            assert hass.states.get(entity.entity_id).state == "recovery"
+            value = "active"
+            with pytest.raises(RuntimeError, match="publication failed"):
+                entity._handle_coordinator_update()
+            entity._handle_coordinator_update()
+            assert hass.states.get(entity.entity_id).state == "active"
+            assert writes == ["active", "recovery", "active", "active"]
+
+    asyncio.run(run())
+
+
+def test_switch_and_vehicle_selector_report_control_changes(status_hass, attach_status_entity):
+    from custom_components.ha_energy_planner.select import VehicleSelect
+    from custom_components.ha_energy_planner.switch import SWITCHES, PlannerSwitch
+    from custom_components.ha_energy_planner.vehicles import AUTO, VEHICLES
+
+    async def run():
+        async with status_hass() as hass:
+            profiles = [{"id": "a", "name": "A"}]
+            coordinator = SimpleNamespace(
+                entry=SimpleNamespace(entry_id="entry", data={VEHICLES: profiles}), last_update_success=True,
+                active_control=False, vehicle_session=SimpleNamespace(
+                    selection=AUTO, profile=None, allowed=False, reason="unknown",
+                ),
+            )
+            description = next(item for item in SWITCHES if item.active_control)
+            switch = PlannerSwitch(coordinator, replace(description, translation_key=None))
+            selector = VehicleSelect(coordinator, "ev_vehicle")
+            selector._attr_translation_key = None
+            attach_status_entity(hass, switch, "switch")
+            attach_status_entity(hass, selector, "select", "ev_vehicle")
+            for entity in (switch, selector):
+                entity.async_write_ha_state()
+                reported = hass.states.get(entity.entity_id).last_reported
+                entity._handle_coordinator_update()
+                assert hass.states.get(entity.entity_id).last_reported == reported
+            coordinator.active_control = True
+            switch._handle_coordinator_update()
+            assert hass.states.get(switch.entity_id).state == "on"
+            profiles.append({"id": "b", "name": "B"})
+            selector._handle_coordinator_update()
+            assert "B" in hass.states.get(selector.entity_id).attributes["options"]
+
+    asyncio.run(run())

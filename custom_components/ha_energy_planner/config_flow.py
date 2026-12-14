@@ -36,8 +36,9 @@ if TYPE_CHECKING:
 from .adapter_helpers import available_state
 from .climate_inputs import validate_climate_config
 from .const import (
+    AI_INTERVAL_MAX_MINUTES,
+    AI_INTERVAL_MIN_MINUTES,
     CONF_AI_ADVISOR_SERVICE,
-    CONF_AI_PLANNING_MIN_INTERVAL,
     CONF_AI_PLANNING_PROVIDER,
     CONF_AI_PLANNING_PROVIDER_INHERITED,
     CONF_AI_PLANNING_REFRESH_INTERVAL,
@@ -155,7 +156,7 @@ from .const import (
     INTEGRATION_NAME,
 )
 from .enphase_profiles import enphase_profile_roles_valid, native_profile_options
-from .entry_data import DEDICATED_EV_MAPPING_KEYS, combined_entry_data
+from .entry_data import DEDICATED_EV_MAPPING_KEYS, combined_entry_data, entry_options_for_storage
 from .ev_policy import (
     EV_DEFAULTS,
     EV_PHASE_COUNTS,
@@ -433,7 +434,6 @@ _SETTINGS_SECTION_OPTION_FIELDS = {
         CONF_AI_TIMEOUT_SECONDS,
         CONF_DECISION_SOURCE,
         CONF_AI_PLANNING_PROVIDER,
-        CONF_AI_PLANNING_MIN_INTERVAL,
         CONF_AI_PLANNING_REFRESH_INTERVAL,
         CONF_COMMAND_RATE_LIMIT_SECONDS,
         CONF_MAX_DAILY_EV_ACTIONS,
@@ -484,7 +484,6 @@ _LEGACY_TUNING_FIELDS = frozenset({
     CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
     CONF_ENPHASE_MIN_SAVINGS,
     CONF_AI_TIMEOUT_SECONDS,
-    CONF_AI_PLANNING_REFRESH_INTERVAL,
     CONF_EV_CONFIRMATION_TIMEOUT_SECONDS,
     CONF_EV_CONFIRMATION_RETRIES,
     "ev_readiness_buffer_minutes",
@@ -494,7 +493,6 @@ _LEGACY_TUNING_FIELDS = frozenset({
 })
 
 _ADVANCED_FIELDS = _LEGACY_TUNING_FIELDS | frozenset({
-    CONF_AI_PLANNING_MIN_INTERVAL,
     CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
     CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
     CONF_PRIORITY_WEIGHTS,
@@ -532,6 +530,7 @@ _DEPARTURE_PRIORITY: list[FieldCondition] = [
 ]
 _FORM_ONLY_OPTIONS = frozenset({PRECONDITION_TIMING, ZONE_CONTROL_MODE})
 _OPTION_VISIBILITY: dict[str, FieldCondition | list[FieldCondition]] = {
+    CONF_AI_PLANNING_REFRESH_INTERVAL: {"field": CONF_DECISION_SOURCE, "value": "ai"},
     CONF_AI_PLANNING_PROVIDER: {"field": CONF_DECISION_SOURCE, "value": "ai"},
     "ev_price_policy": _PRICE_CAP,
     "ev_emergency_price": _DEPARTURE_PRIORITY,
@@ -698,8 +697,11 @@ def _option_selector(field: str) -> Any:
         CONF_DECISION_SOURCE: SelectSelector(SelectSelectorConfig(
             options=["deterministic", "ai"], translation_key="decision_source",
         )),
-        CONF_AI_PLANNING_MIN_INTERVAL: NumberSelector(NumberSelectorConfig(min=1, max=60, step=1)),
-        CONF_AI_PLANNING_REFRESH_INTERVAL: NumberSelector(NumberSelectorConfig(min=1, max=120, step=1)),
+        CONF_AI_PLANNING_REFRESH_INTERVAL: NumberSelector(
+            NumberSelectorConfig(
+                min=AI_INTERVAL_MIN_MINUTES, max=AI_INTERVAL_MAX_MINUTES, step=1, mode=NumberSelectorMode.BOX,
+            )
+        ),
         CONF_PRICE_FRESHNESS_MINUTES: NumberSelector(
             NumberSelectorConfig(min=1, max=240, step=1, mode=NumberSelectorMode.BOX)
         ),
@@ -1130,7 +1132,7 @@ class OptionsFlow(config_entries.OptionsFlow):
             stored_options = dict(self._config_entry.options)
             if confirm_amp_limit and (self._data != stored_data or self._options != stored_options):
                 return self.async_abort(reason="planner_settings_changed")
-            updated_options = {**DEFAULT_OPTIONS, **stored_options}
+            updated_options = entry_options_for_storage(stored_options)
             updated_options[CONF_PRIORITY_WEIGHTS] = ",".join(_priority_values_from_options(updated_options))
             for step_id, input_types in _SETTINGS_SECTION_INPUT_TYPES.items():
                 if step_id not in user_input or step_id not in allowed_fields:
@@ -1806,10 +1808,10 @@ def _validate_options(user_input: dict[str, Any]) -> dict[str, str]:
     errors: dict[str, str] = {}
     if user_input.get(CONF_DECISION_SOURCE, "deterministic") not in {"deterministic", "ai"}:
         errors[CONF_DECISION_SOURCE] = "invalid_decision_source"
-    minimum = finite(user_input.get(CONF_AI_PLANNING_MIN_INTERVAL, 5))
-    refresh = finite(user_input.get(CONF_AI_PLANNING_REFRESH_INTERVAL, 15))
-    if (minimum is None or refresh is None or not minimum.is_integer() or not refresh.is_integer()
-            or not 1 <= minimum <= 60 or not minimum <= refresh <= 120):
+    refresh = finite(user_input.get(
+        CONF_AI_PLANNING_REFRESH_INTERVAL, DEFAULT_OPTIONS[CONF_AI_PLANNING_REFRESH_INTERVAL],
+    ))
+    if refresh is None or not refresh.is_integer() or not AI_INTERVAL_MIN_MINUTES <= refresh <= AI_INTERVAL_MAX_MINUTES:
         errors[CONF_AI_PLANNING_REFRESH_INTERVAL] = "invalid_ai_planning_cadence"
     if user_input.get(CONF_HVAC_PRECONDITIONING_MODE, "automatic") not in {
         "automatic", "cooling_only", "heating_only",

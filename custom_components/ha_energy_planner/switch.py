@@ -15,7 +15,7 @@ from .const import (
     CONF_EV_CONTROL_ENABLED,
 )
 from .coordinator import EnergyPlannerCoordinator
-from .entity import EnergyPlannerEntity
+from .entity import PlannerStatusEntity
 from .type_defs import EnergyPlannerConfigEntry
 
 # Coordinator locks serialize commands; allow stop controls to dispatch immediately.
@@ -74,7 +74,7 @@ async def async_setup_entry(
     async_add_entities(PlannerSwitch(coordinator, description) for description in SWITCHES)
 
 
-class PlannerSwitch(EnergyPlannerEntity, SwitchEntity):
+class PlannerSwitch(PlannerStatusEntity, SwitchEntity):
     """Planner option switch."""
 
     entity_description: PlannerSwitchDescription

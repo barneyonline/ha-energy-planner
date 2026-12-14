@@ -13,7 +13,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
 )
 from homeassistant.const import MATCH_ALL, EntityCategory, UnitOfPower, UnitOfTemperature, UnitOfTime
-from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
@@ -45,7 +45,7 @@ from .coordinator import (
 )
 from .diagnostics import climate_diagnostics
 from .discovery import CapabilityDiscovery
-from .entity import EnergyPlannerEntity, recorder_safe_attributes
+from .entity import PlannerStatusEntity, recorder_safe_attributes
 from .entry_data import combined_entry_data
 from .hvac_control import has_hvac_ownership
 from .load_forecast import MIN_UPPER_COVERAGE
@@ -125,7 +125,7 @@ async def async_setup_entry(
         async_add_entities([ActiveVehicleSensor(coordinator, "active_ev_vehicle")])
 
 
-class PlannerSensor(EnergyPlannerEntity, SensorEntity):
+class PlannerSensor(PlannerStatusEntity, SensorEntity):
     """Planner sensor."""
 
     entity_description: PlannerSensorDescription
@@ -139,43 +139,127 @@ class PlannerSensor(EnergyPlannerEntity, SensorEntity):
         super().__init__(coordinator, description.key)
         self.entity_description = description
 
+    _status_for_write: tuple[Any, dict[str, Any]] | None = None
+
+    def _status_value(self, attributes: dict[str, Any]) -> Any:
+        return self.entity_description.value_fn(self.coordinator)
+
+    @callback
+    def _async_write_ha_state(self) -> None:
+        """Use one control snapshot for comparison and publication."""
+        previous = self._status_for_write
+        description = self.entity_description
+        if self.available:
+            attrs = description.attrs_fn(self.coordinator)
+            value = self._status_value(attrs)
+            self._status_for_write = value, recorder_safe_attributes(attrs)
+        try:
+            super()._async_write_ha_state()
+        finally:
+            self._status_for_write = previous
+
     @property
     def native_value(self) -> Any:
         """Return native value."""
+        if self._status_for_write is not None:
+            return self._status_for_write[0]
         return self.entity_description.value_fn(self.coordinator)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return state attributes."""
+        if self._status_for_write is not None:
+            return self._status_for_write[1]
         return recorder_safe_attributes(self.entity_description.attrs_fn(self.coordinator))
 
 
+_PLAN_IDENTITY = ("plan_id", "plan_created_at")
 _PLAN_SNAPSHOT_METADATA = frozenset({
-    "attributes_truncated", "available_attribute_keys", "plan_id", "plan_created_at",
+    "attributes_truncated", "available_attribute_keys", *_PLAN_IDENTITY,
 })
 
 
-class RecoverySensor(PlannerSensor):
+_RECOVERY_CLOCKS = ("evaluated_at", "sampled_at", "sample_age_seconds", "elapsed_seconds")
+
+
+class _SummarySensor(PlannerSensor):
+    """Publish the summary from the same snapshot as the evidence."""
+
+    @staticmethod
+    def _status_value(attributes: dict[str, Any]) -> str:
+        return str(attributes["summary"])
+
+    @classmethod
+    def description(
+        cls, key: str, attrs_fn: Callable[[EnergyPlannerCoordinator], dict[str, Any]],
+    ) -> PlannerSensorDescription:
+        """Share the same summary source for direct reads and entity writes."""
+        return PlannerSensorDescription(
+            sensor_type=cls, key=key, translation_key=key,
+            value_fn=lambda coordinator: cls._status_value(attrs_fn(coordinator)), attrs_fn=attrs_fn,
+        )
+
+
+class RecoverySensor(_SummarySensor):
     """Record recovery progress and reasons without repeated sample telemetry."""
+
+    _status_clocks = _RECOVERY_CLOCKS
 
     _unrecorded_attributes = frozenset({
         "attributes_truncated",
         "available_attribute_keys",
-        "evaluated_at",
         "source_state",
-        "sampled_at",
-        "sample_age_seconds",
-        "elapsed_seconds",
+        *_RECOVERY_CLOCKS,
     })
 
 
-class EVChargingStatusSensor(PlannerSensor):
+class EVChargingStatusSensor(_SummarySensor):
     """Record charging and recovery transitions without the fallback countdown."""
 
-    _unrecorded_attributes = frozenset({"fallback_remaining_seconds"})
+    _status_clocks = ("fallback_remaining_seconds",)
+    _unrecorded_attributes = frozenset(_status_clocks)
 
 
-class CurrentStateSensor(PlannerSensor):
+_LOAD_CLOCKS = ("model_age_hours", "live_source_outage_seconds", "fallback_remaining_seconds")
+
+
+_IGNORED_SNAPSHOT_FIELDS = {
+    "planning_status": ("last_completed_at", "plan_age_seconds"),
+    "load_forecast": _LOAD_CLOCKS,
+    "weather_forecast": ("cache_age_seconds", "grace_remaining_seconds"),
+    "data_quality": ("plan_id",),
+    "pending_request": ("elapsed_seconds",),
+    "preconditioning": ("evaluated_at",),
+}
+
+
+class _PlanSnapshotSensor(PlannerSensor):
+    """Keep the last published plan identity when only refresh metadata changes."""
+
+    def _status_attributes(self) -> dict[str, Any]:
+        attributes = super()._status_attributes()
+        plan_id = attributes.get("plan_id")
+        plan_id_prefix = f"{plan_id}-" if plan_id else ""
+        created_at = attributes.get("plan_created_at")
+
+        def normalize(value: Any, section: str) -> Any:
+            if isinstance(value, list):
+                return [normalize(row, section) for row in value]
+            if isinstance(value, dict):
+                skipped = _IGNORED_SNAPSHOT_FIELDS.get(section, ())
+                # For ongoing actions, the first forecast slot starts at the
+                # refresh clock. Keep independently timed future slots.
+                if section == "load_forecast" and created_at and value.get("valid_at") == created_at:
+                    skipped = (*skipped, "valid_at")
+                return {key: normalize(item, key) for key, item in value.items() if key not in skipped}
+            if section == "action_id" and isinstance(value, str):
+                return value.removeprefix(plan_id_prefix)
+            return value
+
+        return {key: normalize(value, key) for key, value in attributes.items() if key not in _PLAN_IDENTITY}
+
+
+class CurrentStateSensor(_PlanSnapshotSensor):
     """Record control summaries with mode and health."""
 
     _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
@@ -188,7 +272,7 @@ class CurrentStateSensor(PlannerSensor):
     })
 
 
-class NextActionsSensor(PlannerSensor):
+class NextActionsSensor(_PlanSnapshotSensor):
     """Record planned summaries with mode, health and action count."""
 
     _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
@@ -212,7 +296,7 @@ class NextActionsSensor(PlannerSensor):
     })
 
 
-class DecisionSummarySensor(PlannerSensor):
+class DecisionSummarySensor(_PlanSnapshotSensor):
     """Record decision counts while keeping evidence available live."""
 
     _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
@@ -230,7 +314,7 @@ class DecisionSummarySensor(PlannerSensor):
     })
 
 
-class PlanHealthSensor(PlannerSensor):
+class PlanHealthSensor(_PlanSnapshotSensor):
     """Record health and issue history with bounded issue details."""
 
     _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
@@ -246,12 +330,9 @@ class PlanHealthSensor(PlannerSensor):
 class CurrentLoadForecastSensor(PlannerSensor):
     """Record forecast values and model status without refresh clocks."""
 
+    _status_clocks = (*_PLAN_IDENTITY, "valid_at", *_LOAD_CLOCKS)
     _unrecorded_attributes = _PLAN_SNAPSHOT_METADATA | frozenset({
-        "valid_at",
-        "model_age_hours",
-        "recent_correction_factor",
-        "live_source_outage_seconds",
-        "fallback_remaining_seconds",
+        *_status_clocks, "recent_correction_factor",
     })
 
 
@@ -263,18 +344,8 @@ class PlanningDurationSensor(PlannerSensor):
 
 # Home Assistant reads Recorder exclusions from each entity class.
 SENSORS: tuple[PlannerSensorDescription, ...] = (
-    PlannerSensorDescription(
-        sensor_type=RecoverySensor,
-        key="recovery", translation_key="recovery",
-        value_fn=lambda coordinator: recovery_details(coordinator, dt_util.utcnow())["summary"],
-        attrs_fn=lambda coordinator: recovery_details(coordinator, dt_util.utcnow()),
-    ),
-    PlannerSensorDescription(
-        sensor_type=EVChargingStatusSensor,
-        key="ev_charging_status", translation_key="ev_charging_status",
-        value_fn=lambda coordinator: _ev_charging_status(coordinator)["summary"],
-        attrs_fn=lambda coordinator: _ev_charging_status(coordinator),
-    ),
+    RecoverySensor.description("recovery", lambda coordinator: recovery_details(coordinator, dt_util.utcnow())),
+    EVChargingStatusSensor.description("ev_charging_status", lambda coordinator: _ev_charging_status(coordinator)),
     PlannerSensorDescription(
         key="mode",
         translation_key="mode",
@@ -1228,7 +1299,7 @@ def _device_plan_for_asset(plan: EnergyPlan, asset: ActionAsset) -> dict[str, An
     return device_plan if isinstance(device_plan, dict) else {}
 
 
-class ActiveVehicleSensor(EnergyPlannerEntity, SensorEntity):
+class ActiveVehicleSensor(PlannerStatusEntity, SensorEntity):
     """Expose resolved identity separately from the Auto/manual selector."""
 
     _attr_translation_key = "active_ev_vehicle"

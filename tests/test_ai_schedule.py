@@ -51,7 +51,6 @@ from custom_components.ha_energy_planner.const import (
     AI_CONTINUATION,
     AI_END,
     AI_WINDOW,
-    CONF_AI_PLANNING_MIN_INTERVAL,
     CONF_AI_PLANNING_PROVIDER,
     CONF_AI_PLANNING_REFRESH_INTERVAL,
     CONF_AI_TIMEOUT_SECONDS,
@@ -93,6 +92,7 @@ from custom_components.ha_energy_planner.inputs import InputManager, _TariffInpu
 from custom_components.ha_energy_planner.models import (
     ActionAsset,
     ActionKind,
+    AIEvidence,
     DecisionContext,
     DecisionSlot,
     InputHealth,
@@ -1363,7 +1363,7 @@ def test_fast_startup_result_is_ready_until_its_evidence_expires(monkeypatch) ->
         runtime = ai_runtime.AIPlanningRuntime(None, asyncio.create_task, lambda: None)
         end = _NOW + timedelta(hours=1)
         evidence_end = _NOW + timedelta(minutes=2)
-        runtime.consider("ready", _context(), _OPTIONS, _TARGETS, end, _NOW, evidence_until=evidence_end)
+        runtime.consider("ready", _context(), _OPTIONS, _TARGETS, end, _NOW, evidence=AIEvidence(evidence_end))
         await runtime._task
         assert runtime.decision.expires == evidence_end
         assert await runtime.async_wait_for_response()
@@ -1375,7 +1375,7 @@ def test_fast_startup_result_is_ready_until_its_evidence_expires(monkeypatch) ->
 
 def test_ai_evidence_deadline_combines_tariffs_forecasts_and_recovery_by_area() -> None:
     def state(age: int):
-        return SimpleNamespace(state="1", last_updated=_NOW - timedelta(minutes=age))
+        return SimpleNamespace(state="1", attributes={"unit": "W"}, last_updated=_NOW - timedelta(minutes=age))
 
     sensors = {"sensor.import": state(11), "sensor.export": state(10),
                "sensor.pv": state(112), "sensor.load": state(103)}
@@ -1389,14 +1389,15 @@ def test_ai_evidence_deadline_combines_tariffs_forecasts_and_recovery_by_area() 
         "sensor.export": (sensors["sensor.export"], _TariffInput({"issued_at": issued_at})),
     }
     context = _context()
-    assert manager.ai_evidence_deadline(context, {}) is None
-    assert manager.ai_evidence_deadline(context, {"export_limit": "export"}) == _NOW + timedelta(minutes=6)
-    assert manager.ai_evidence_deadline(context, {"charge_ev": "vehicle"}) == _NOW + timedelta(minutes=8)
+    assert manager.ai_evidence(context, {}).fixed_until is None
+    assert manager.ai_evidence(context, {"export_limit": "export"}).fixed_until == _NOW + timedelta(minutes=6)
+    assert manager.ai_evidence(context, {"charge_ev": "vehicle"}).fixed_until == _NOW + timedelta(minutes=8)
 
-    manager.load_forecast_details = {"fallback_applied": True, "fallback_remaining_seconds": 240}
-    assert manager.ai_evidence_deadline(context, {"charge_ev": "vehicle"}) == _NOW + timedelta(minutes=4)
+    manager.load_forecast_details = {"fallback_applied": True}
+    manager._fallback_until = _NOW + timedelta(minutes=4)
+    assert manager.ai_evidence(context, {"charge_ev": "vehicle"}).fixed_until == _NOW + timedelta(minutes=4)
     context.weather_evidence["grace_expires_at"] = (_NOW + timedelta(minutes=3)).isoformat()
-    assert manager.ai_evidence_deadline(context, {"heat": "climate"}) == _NOW + timedelta(minutes=3)
+    assert manager.ai_evidence(context, {"heat": "climate"}).fixed_until == _NOW + timedelta(minutes=3)
 
 
 @pytest.mark.parametrize("label", ["self_consumption", "full_backup", "vendor_control"])
@@ -1428,15 +1429,15 @@ def test_incomplete_export_sample_cannot_extend_ai_authority(export_sample) -> N
     if export_sample in {"empty", "unusable"}:
         state = SimpleNamespace(last_updated=_NOW) if export_sample == "unusable" else None
         manager._tariff_inputs[entity] = (state, _TariffInput({"issued_at": "bad date"}))
-    assert manager.ai_evidence_deadline(_context(), {"export_limit": "export"}) is None
+    assert manager.ai_evidence(_context(), {"export_limit": "export"}).fixed_until is None
     regular_deadline = _NOW + timedelta(minutes=_OPTIONS[CONF_PRICE_FRESHNESS_MINUTES])
-    assert manager.ai_evidence_deadline(_context(), {"charge_ev": "vehicle"}) == (
+    assert manager.ai_evidence(_context(), {"charge_ev": "vehicle"}).fixed_until == (
         regular_deadline if export_sample == "unusable" else None
     )
 
 
 @pytest.mark.parametrize("weather_grace", [None, "bogus", "2026-12-11T00:01:00"])
-def test_missing_or_invalid_optional_deadlines_are_ignored(weather_grace) -> None:
+def test_missing_fallback_deadline_fails_closed(weather_grace) -> None:
     load = SimpleNamespace(state="1250", attributes={"unit": "W"}, last_updated=_NOW - timedelta(days=1))
     manager = InputManager(SimpleNamespace(states={"sensor.load": load}), {
         CONF_HOUSEHOLD_LOAD: "sensor.load",
@@ -1444,7 +1445,7 @@ def test_missing_or_invalid_optional_deadlines_are_ignored(weather_grace) -> Non
     manager.load_forecast_details = {"fallback_applied": True}
     context = _context()
     context.weather_evidence["grace_expires_at"] = weather_grace
-    assert manager.ai_evidence_deadline(context, {"heat": "climate"}) is None
+    assert manager.ai_evidence(context, {"heat": "climate"}).fixed_until == context.created_at
     assert manager.sampled_household_power_kw() == 1.25
     load.state = "unavailable"
     assert manager.sampled_household_power_kw() is None
@@ -1464,7 +1465,7 @@ def test_ai_runtime_does_not_leave_waiters_when_provider_task_cannot_start(monke
         runtime.consider("steady", _context(), _OPTIONS, _TARGETS, _NOW + timedelta(hours=1), _NOW)
         assert not runtime.pending
         assert not await runtime.async_wait_for_response()
-        assert runtime.wake_at(_NOW) is None
+        assert runtime.wake_at(_NOW) == _NOW + timedelta(minutes=15)
         runtime.accepted(1)
         assert runtime.published is None
         runtime.refresh.assert_not_called()
@@ -1492,6 +1493,19 @@ def _provider_runtime(monkeypatch, provider, now=lambda: _NOW):
     monkeypatch.setattr(ai_runtime.dt_util, "utcnow", now)
     monkeypatch.setattr(ai_runtime, "async_request_schedule", provider)
     return ai_runtime.AIPlanningRuntime(None, asyncio.create_task, Mock())
+
+
+def _timed_provider_runtime(
+    monkeypatch, elapsed_seconds: Callable[[], int], *, replies=None,
+) -> tuple[ai_runtime.AIPlanningRuntime, Callable[[], datetime], AsyncMock]:
+    """Advance the request timer and authority clock together."""
+    provider = AsyncMock(return_value=_decode(_reply()), side_effect=replies)
+    monkeypatch.setattr(ai_runtime, "monotonic", elapsed_seconds)
+
+    def now():
+        return _NOW + timedelta(seconds=elapsed_seconds())
+
+    return _provider_runtime(monkeypatch, provider, now), now, provider
 
 
 async def _publish_initial_response(runtime: ai_runtime.AIPlanningRuntime) -> ai_runtime.Decision:
@@ -1527,7 +1541,7 @@ async def _start_market_revalidation(monkeypatch, replacement) -> _MarketRevalid
 
     consider("initial")
     original = await _publish_initial_response(runtime)
-    candidate = consider("changed", advance_monotonic_minutes=_OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL])
+    candidate = consider("changed", advance_monotonic_minutes=_OPTIONS[CONF_AI_PLANNING_REFRESH_INTERVAL])
     assert candidate.expires == original.expires
     assert runtime.pending
     return _MarketRevalidation(runtime, candidate, consider)
@@ -1607,8 +1621,8 @@ def test_revalidation_survives_only_temporary_outages(monkeypatch, commit_first,
         assert not check.runtime.valid(check.candidate.revision, check.candidate.expires)
         assert check.runtime.status == failure
         if transient:
-            minimum = _OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL]
-            assert check.consider("another reading", advance_monotonic_minutes=minimum) is not None
+            elapsed = 5
+            assert check.consider("another reading", advance_monotonic_minutes=elapsed) is not None
             assert not check.runtime.pending
 
     asyncio.run(run())
@@ -1621,14 +1635,14 @@ def test_revalidation_rejection_preserves_outage_backoff(monkeypatch, timeout_fi
         if timeout_first:
             assert await check.runtime.async_wait_for_response()
         check.runtime.reject_projection(
-            check.candidate, "ai_ev_price_limit", retry_after_minutes=_OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL],
+            check.candidate, "ai_ev_price_limit", clear_provider_backoff=True,
         )
         assert not await check.runtime.async_wait_for_response()
         assert not check.runtime.valid(check.candidate.revision, _NOW)
-        minimum = _OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL]
-        assert check.consider("changed", advance_monotonic_minutes=minimum) is None
+        elapsed = 5
+        assert check.consider("changed", advance_monotonic_minutes=elapsed) is None
         assert not check.runtime.pending
-        remaining = _OPTIONS[CONF_AI_PLANNING_REFRESH_INTERVAL] - _OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL]
+        remaining = _OPTIONS[CONF_AI_PLANNING_REFRESH_INTERVAL] - elapsed
         assert check.runtime.wake_at(_NOW) == _NOW + timedelta(minutes=remaining)
 
     asyncio.run(run())
@@ -1637,14 +1651,13 @@ def test_revalidation_rejection_preserves_outage_backoff(monkeypatch, timeout_fi
 def test_superseded_retry_reply_cannot_mark_an_old_schedule_as_new(monkeypatch) -> None:
     async def run():
         elapsed = 0
-        monkeypatch.setattr(ai_runtime, "monotonic", lambda: elapsed)
-        options = {**_OPTIONS, CONF_AI_PLANNING_MIN_INTERVAL: 1, CONF_AI_PLANNING_REFRESH_INTERVAL: 5,
+        options = {**_OPTIONS, CONF_AI_PLANNING_REFRESH_INTERVAL: 1,
                    CONF_AI_TIMEOUT_SECONDS: 120}
-        provider = AsyncMock(side_effect=[_decode(_reply(_action())), ScheduleError("ai_timeout"), _decode(_reply())])
-        runtime = _provider_runtime(monkeypatch, provider, lambda: _NOW + timedelta(seconds=elapsed))
+        replies = [_decode(_reply(_action())), ScheduleError("ai_timeout"), _decode(_reply())]
+        runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed, replies=replies)
 
         def consider(identity):
-            return _consider_market(runtime, identity, options=options, now=_NOW + timedelta(seconds=elapsed))
+            return _consider_market(runtime, identity, options=options, now=utcnow())
 
         consider("initial")
         original = await _publish_initial_response(runtime)
@@ -1653,16 +1666,16 @@ def test_superseded_retry_reply_cannot_mark_an_old_schedule_as_new(monkeypatch) 
         runtime.accepted(candidate.revision)
         assert await runtime.async_wait_for_response()
         assert runtime.status == "ai_timeout"
-        elapsed = 360
+        elapsed = 140
         consider("changed")
         assert await runtime.async_wait_for_response()
         assert runtime.status == "ai_response_ready"
-        elapsed = 361
+        elapsed = 141
         checked = consider("new reading")
         assert checked.schedule is original.schedule
         assert runtime.status != "ai_response_ready"
         runtime.accepted(checked.revision)
-        elapsed = 420
+        elapsed = 180
         assert consider("new reading") is None
         assert not runtime.pending
         assert provider.await_count == 3
@@ -1680,7 +1693,7 @@ def test_changed_market_requires_new_commit_within_original_lease(monkeypatch, e
 
         def consider(identity, deadline):
             return runtime.consider(identity, context, _OPTIONS, _TARGETS, end, _NOW,
-                                    projection_identity="same", evidence_until=deadline)
+                                    projection_identity="same", evidence=AIEvidence(deadline))
 
         consider("initial", end)
         original = await _publish_initial_response(runtime)
@@ -1728,7 +1741,7 @@ def test_export_cooldown_end_keeps_only_existing_authority_until_refresh(monkeyp
         assert runtime.consider("same", context, _OPTIONS, expanded, end, _NOW) is accepted
         assert runtime.published is accepted
         provider.assert_awaited_once()
-        clock = 60 * _OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL]
+        clock = 60 * _OPTIONS[CONF_AI_PLANNING_REFRESH_INTERVAL]
         assert runtime.consider("same", context, _OPTIONS, expanded, end, _NOW) is accepted
         assert await runtime.async_wait_for_response()
         assert provider.await_count == 2
@@ -2008,7 +2021,7 @@ def test_pending_response_is_discarded_when_material_inputs_change(monkeypatch) 
         assert not await runtime.async_wait_for_response()
         assert runtime.decision is None and not runtime.pending
         assert runtime.identity == "new" and len(runtime_tasks) == len(notices) == 1
-        assert runtime.wake_at(_NOW) == _NOW + timedelta(minutes=5)
+        assert runtime.wake_at(_NOW) == _NOW + timedelta(minutes=15)
         runtime.stop()
         assert runtime.consider("new", _context(), _OPTIONS, _TARGETS, end, _NOW) is None
 
@@ -2043,9 +2056,9 @@ def test_superseded_provider_failure_does_not_back_off_a_new_request(monkeypatch
         release.set()
         assert not await runtime.async_wait_for_response()
         assert runtime.status == "ai_waiting"
-        assert runtime.wake_at(now()) == _NOW + timedelta(minutes=5)
+        assert runtime.wake_at(now()) == _NOW + timedelta(minutes=15)
 
-        elapsed[0] = 300
+        elapsed[0] = 900
         runtime.consider("new", _context(), _OPTIONS, _TARGETS, end, now())
         assert await runtime.async_wait_for_response()
         assert requests == 2
@@ -2053,50 +2066,39 @@ def test_superseded_provider_failure_does_not_back_off_a_new_request(monkeypatch
     asyncio.run(run())
 
 
-def test_expired_provider_evidence_cannot_be_published_and_retries_after_backoff(monkeypatch) -> None:
+def test_expired_evidence_blocks_publication_without_provider_backoff(monkeypatch) -> None:
     async def run() -> None:
-        elapsed = [0]
-        response = asyncio.Event()
-        request_started = asyncio.Event()
-
-        async def request(*_):
-            request_started.set()
-            await response.wait()
-            return _decode(_reply())
-
-        def now():
-            return _NOW + timedelta(seconds=elapsed[0])
-
-        monkeypatch.setattr(ai_runtime, "monotonic", lambda: elapsed[0])
-        monkeypatch.setattr(ai_runtime.dt_util, "utcnow", now)
-        monkeypatch.setattr(ai_runtime, "async_request_schedule", request)
-        runtime = ai_runtime.AIPlanningRuntime(None, asyncio.create_task, lambda: None)
+        elapsed = 0
+        runtime, now, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
         end = _NOW + timedelta(hours=1)
-        evidence_until = _NOW + timedelta(seconds=5)
-        runtime.consider("steady", _context(), _OPTIONS, _TARGETS, end, now(), evidence_until=evidence_until)
-        await request_started.wait()
-        elapsed[0] = 5
-        response.set()
-        assert not await runtime.async_wait_for_response()
-        assert runtime.status == "ai_evidence_expired"
-        assert runtime.published is None
 
-        elapsed[0] = 300
-        runtime.request_replan()
-        assert runtime.consider("steady", _context(), _OPTIONS, _TARGETS, end, now()) is None
-        assert not runtime.pending
-        assert runtime.wake_at(now()) == _NOW + timedelta(minutes=15)
+        def consider(deadline):
+            return runtime.consider("steady", _context(), _OPTIONS, _TARGETS, end, now(), evidence=AIEvidence(deadline))
 
-        evidence_until = _NOW + timedelta(minutes=16)
-        elapsed[0] = 900
-        runtime.consider("steady", _context(), _OPTIONS, _TARGETS, end, now(), evidence_until=evidence_until)
+        for start in (0, 900):
+            elapsed = start
+            deadline = now() + timedelta(seconds=5)
+            next_request = now() + timedelta(minutes=15)
+            consider(deadline)
+            elapsed += 5
+            assert not await runtime.async_wait_for_response()
+            assert runtime.status == "ai_evidence_expired"
+            assert runtime.published is None
+            assert consider(next_request) is None
+            assert not runtime.pending
+            assert runtime.wake_at(now()) == next_request
+
+        elapsed = 1800
+        evidence_until = _NOW + timedelta(minutes=31)
+        consider(evidence_until)
         assert await runtime.async_wait_for_response()
         decision = runtime.decision
         assert decision is not None
         runtime.accepted(decision.revision)
         assert runtime.wake_at(now()) == evidence_until
 
-        elapsed[0] = 960
+        assert provider.await_count == 3
+        elapsed = 1860
         assert runtime.consider("steady", _context(), _OPTIONS, _TARGETS, end, now()) is None
         assert runtime.status == "ai_expired"
         assert not runtime.valid(decision.revision, now(), published_only=True)
@@ -2106,8 +2108,8 @@ def test_expired_provider_evidence_cannot_be_published_and_retries_after_backoff
 
 def test_in_flight_export_reconciliation_defers_a_new_request(monkeypatch) -> None:
     async def run() -> None:
-        provider = AsyncMock(return_value=_decode(_reply()))
-        runtime = _provider_runtime(monkeypatch, provider)
+        elapsed = 0
+        runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
         end = _NOW + timedelta(hours=1)
 
         assert runtime.consider(
@@ -2115,6 +2117,8 @@ def test_in_flight_export_reconciliation_defers_a_new_request(monkeypatch) -> No
         ) is None
         provider.assert_not_awaited()
         assert not runtime.pending
+        # The request is due, but reconciliation must complete before another wakeup.
+        assert runtime.wake_at(_NOW, catch_up=True) is None
 
         targets = {**_TARGETS, "export_limit": "export"}
         assert runtime.consider("settled", _context(), _OPTIONS, targets, end, _NOW) is None
@@ -2122,36 +2126,94 @@ def test_in_flight_export_reconciliation_defers_a_new_request(monkeypatch) -> No
         provider.assert_awaited_once()
         assert provider.await_args.args[4] == targets
 
+        runtime.accepted(runtime.decision.revision)
+        for tick, allowed in ((900, False), (930, True), (1799, True)):
+            elapsed = tick
+            now = utcnow()
+            runtime.consider("settled", _context(), _OPTIONS, targets, end, now, request_allowed=allowed)
+            assert not runtime.pending
+            provider.assert_awaited_once()
+        assert runtime.wake_at(now) == _NOW + timedelta(minutes=30)
+        elapsed = 1800
+        runtime.consider("settled", _context(), _OPTIONS, targets, end, _NOW + timedelta(minutes=30))
+        assert await runtime.async_wait_for_response()
+        assert provider.await_count == 2
+
     asyncio.run(run())
 
 
-def test_locally_rejected_proposal_retries_at_the_minimum_interval(monkeypatch) -> None:
+@pytest.mark.parametrize("minutes", [1, 15, 240])
+def test_input_reset_cannot_advance_the_next_ai_request(monkeypatch, minutes) -> None:
+    async def run():
+        elapsed = 0
+        runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
+        options = {**_OPTIONS, CONF_AI_PLANNING_REFRESH_INTERVAL: minutes}
+        end = _NOW + timedelta(hours=8)
+
+        def consider(identity):
+            return runtime.consider(identity, _context(), options, _TARGETS, end, utcnow())
+
+        consider("initial")
+        first = await _publish_initial_response(runtime)
+        runtime.reset("ai_inputs_changed", preserve_request_cadence=True)
+        elapsed = minutes * 60 - 1
+        assert consider("different") is None
+        assert not runtime.valid(first.revision, _NOW, published_only=True)
+        assert not runtime.pending
+        assert runtime.wake_at(utcnow()) == _NOW + timedelta(minutes=minutes)
+        provider.assert_awaited_once()
+        elapsed += 1
+        assert consider("different") is None
+        assert await runtime.async_wait_for_response()
+        assert provider.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_late_reply_skips_the_occupied_timer_slot(monkeypatch) -> None:
+    async def run():
+        elapsed = 0
+        runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
+        options = {**_OPTIONS, CONF_AI_PLANNING_REFRESH_INTERVAL: 1, CONF_AI_TIMEOUT_SECONDS: 120}
+
+        def consider():
+            return runtime.consider("same", _context(), options, _TARGETS, _NOW + timedelta(hours=1), utcnow())
+
+        consider()
+        elapsed = 75
+        assert await runtime.async_wait_for_response()
+        runtime.accepted(consider().revision)
+        assert not runtime.pending
+        assert runtime.wake_at(utcnow()) == _NOW + timedelta(seconds=120)
+        elapsed = 120
+        consider()
+        assert await runtime.async_wait_for_response()
+        assert provider.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_locally_rejected_proposal_retries_on_the_timer(monkeypatch) -> None:
     async def run() -> None:
         elapsed = 0
-        provider = AsyncMock(return_value=_decode(_reply()))
-
-        def now():
-            return _NOW + timedelta(seconds=elapsed)
-
-        monkeypatch.setattr(ai_runtime, "monotonic", lambda: elapsed)
-        runtime = _provider_runtime(monkeypatch, provider, now)
+        runtime, now, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
         end = _NOW + timedelta(hours=1)
         runtime.consider("same", _context(), _OPTIONS, _TARGETS, end, now())
         assert await runtime.async_wait_for_response()
         rejected = runtime.decision
         assert rejected is not None
         elapsed = 4
-        runtime.reject("ai_action_dwell", retry_after_minutes=_OPTIONS[CONF_AI_PLANNING_MIN_INTERVAL])
+        runtime.reject("ai_action_dwell", clear_provider_backoff=True)
         assert runtime.status == "ai_action_dwell"
         assert not runtime.valid(rejected.revision, now())
-        assert runtime.wake_at(now()) == _NOW + timedelta(minutes=5)
+        assert runtime.wake_at(now()) == _NOW + timedelta(minutes=15)
 
-        elapsed = 299
+        elapsed = 899
         assert runtime.consider("same", _context(), _OPTIONS, _TARGETS, end, now()) is None
         assert not runtime.pending
         provider.assert_awaited_once()
 
-        elapsed = 300
+        elapsed = 900
         assert runtime.consider("same", _context(), _OPTIONS, _TARGETS, end, now()) is None
         assert await runtime.async_wait_for_response()
         assert provider.await_count == 2
@@ -2196,7 +2258,7 @@ def test_provider_retry_never_shortens_the_configured_refresh_interval(monkeypat
     asyncio.run(run())
 
 
-def test_manual_replan_respects_minimum_call_interval_and_pending_shutdown(monkeypatch) -> None:
+def test_timed_refresh_respects_interval_and_pending_shutdown(monkeypatch) -> None:
     async def run() -> None:
         elapsed = [0]
         notices = []
@@ -2223,11 +2285,10 @@ def test_manual_replan_respects_minimum_call_interval_and_pending_shutdown(monke
         await tasks[0]
         first = runtime.decision
         assert first is not None
-        runtime.request_replan()
-        elapsed[0] = 299
+        elapsed[0] = 899
         assert runtime.consider("same", _context(), _OPTIONS, _TARGETS, expires, _NOW) is first
         assert len(tasks) == 1
-        elapsed[0] = 300
+        elapsed[0] = 900
         assert runtime.consider("same", _context(), _OPTIONS, _TARGETS, expires, _NOW) is first
         await asyncio.sleep(0)
         runtime.stop()
@@ -3039,3 +3100,294 @@ def test_elapsed_battery_priority_does_not_explain_export() -> None:
     schedule = Schedule((battery, export), "battery_reserve")
     assert schedule.display_code({"battery", "export"}, battery_evidence=True) == "battery_reserve"
     assert schedule.display_code({"export"}, battery_evidence=True) == "export_action"
+
+
+@pytest.mark.parametrize("outcome", ["superseded", "accepted", "rejected", "resumed", "provider_change"])
+def test_request_deadlines_after_two_provider_timeouts(monkeypatch, outcome) -> None:
+    async def run():
+        elapsed = 0
+        replies = [ScheduleError("ai_timeout"), ScheduleError("ai_timeout"), _decode(_reply())]
+        runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed, replies=replies)
+        end = _NOW + timedelta(hours=2)
+
+        options = _OPTIONS
+
+        def consider(*, allowed=True):
+            return runtime.consider(
+                options[CONF_AI_PLANNING_PROVIDER], _context(), options, _TARGETS, end, utcnow(),
+                request_allowed=allowed,
+            )
+
+        for elapsed in (0, 900):
+            consider()
+            assert not await runtime.async_wait_for_response()
+            assert provider.await_count == 1 + elapsed // 900
+        elapsed = 1800
+        consider()
+        assert not runtime.pending
+        assert runtime.wake_at(utcnow()) == _NOW + timedelta(minutes=45)
+        if outcome == "provider_change":
+            elapsed = 2100
+            options = {**_OPTIONS, CONF_AI_PLANNING_PROVIDER: "ai_task.other"}
+            consider()
+            assert not runtime.pending
+            assert runtime.wake_at(utcnow()) == _NOW + timedelta(minutes=45)
+        elapsed = 2700
+        consider()
+        assert await runtime.async_wait_for_response()
+        if outcome == "superseded":
+            assert runtime.consider("changed", _context(), _OPTIONS, _TARGETS, end, utcnow()) is None
+            assert runtime.wake_at(utcnow()) == _NOW + timedelta(minutes=75)
+        elif outcome == "resumed":
+            elapsed = 3599
+            consider(allowed=False)
+            elapsed = 3601
+            runtime.accepted(consider().revision)
+            assert runtime.wake_at(utcnow()) == runtime.published.expires
+            elapsed = 3900
+            assert runtime.wake_at(utcnow(), catch_up=True) == _NOW + timedelta(minutes=75)
+        else:
+            candidate = consider()
+            assert candidate is not None
+            if outcome in ("accepted", "provider_change"):
+                runtime.accepted(candidate.revision)
+            else:
+                runtime.reject_projection(candidate, "ai_action_dwell", clear_provider_backoff=True)
+            assert runtime.wake_at(utcnow()) == _NOW + timedelta(hours=1)
+        assert provider.await_count == 3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reading", ["same", "changed", "stale", "missing", "late"])
+def test_meter_renewal_requires_fresh_evidence_before_expiry(monkeypatch, reading) -> None:
+    async def run():
+        elapsed = 0
+        runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
+        sample = SimpleNamespace(state="1200", attributes={"unit": "W"}, last_updated=_NOW - timedelta(seconds=30))
+        manager = InputManager(SimpleNamespace(states={"sensor.load": sample}),
+                               {CONF_HOUSEHOLD_LOAD: "sensor.load"}, _OPTIONS)
+
+        def consider():
+            now = utcnow()
+            context = replace(_context(), created_at=now)
+            return runtime.consider(
+                sample.state, context, _OPTIONS, _TARGETS, _NOW + timedelta(hours=1), now,
+                projection_identity="stable", evidence=manager.ai_evidence(context, _TARGETS),
+            )
+
+        consider()
+        original = await _publish_initial_response(runtime)
+        assert original.expires == _NOW + timedelta(seconds=870)
+        elapsed = 870 if reading == "late" else 840
+        if reading != "stale":
+            sample.last_updated = utcnow()
+        if reading == "changed":
+            sample.state = "1300"
+        if reading == "missing":
+            sample.state = "unavailable"
+        checked = consider()
+        if reading in ("same", "changed"):
+            assert runtime.published is None
+            assert not runtime.valid(original.revision, utcnow())
+            assert checked.expires == original.schedule_until
+            assert checked.meter_check_at == original.schedule_until
+            assert not runtime.valid(checked.revision, utcnow(), published_only=True)
+            runtime.accepted(checked.revision)
+            assert runtime.valid(checked.revision, original.expires, published_only=True)
+            assert not runtime.valid(checked.revision, original.schedule_until, published_only=True)
+            assert runtime.wake_at(utcnow()) == _NOW + timedelta(minutes=15)
+        else:
+            elapsed = 870
+            assert consider() is None
+            assert not runtime.valid(original.revision, utcnow(), published_only=True)
+        provider.assert_awaited_once()
+        elapsed = 900
+        consider()
+        await runtime.async_wait_for_response()
+        assert provider.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_shortening_interval_skips_elapsed_slots(monkeypatch) -> None:
+    async def run():
+        elapsed = 0
+        runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
+        end = _NOW + timedelta(hours=1)
+        runtime.consider("initial", _context(), _OPTIONS, _TARGETS, end, utcnow())
+        await _publish_initial_response(runtime)
+        options = {**_OPTIONS, CONF_AI_PLANNING_REFRESH_INTERVAL: 2}
+        elapsed = 301
+        runtime.consider("shorter", _context(), options, _TARGETS, end, utcnow())
+        assert not runtime.pending
+        assert runtime.wake_at(utcnow()) == _NOW + timedelta(minutes=6)
+        elapsed = 360
+        runtime.consider("shorter", _context(), options, _TARGETS, end, utcnow())
+        assert await runtime.async_wait_for_response()
+        assert provider.await_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_earlier_meter_deadline_fences_unchanged_watts_during_renewal(monkeypatch, offline):
+    async def run():
+        elapsed = 0
+        runtime, now, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
+        end = _NOW + timedelta(hours=1)
+        options = {**_OPTIONS, CONF_AI_PLANNING_REFRESH_INTERVAL: 1}
+
+        def consider(evidence):
+            return runtime.consider("same", _context(), options, _TARGETS, end, now(),
+                                    projection_identity="stable", evidence=evidence)
+
+        consider(AIEvidence(meter_until=end))
+        original = await _publish_initial_response(runtime)
+        elapsed = 60
+        expired = AIEvidence(meter_until=now())
+        if offline:
+            assert runtime.offline_decision(
+                "same", runtime.provider, _TARGETS, InputHealth.HEALTHY, now(), expired,
+            ) is None
+            provider.assert_awaited_once()
+        else:
+            assert consider(AIEvidence(meter_until=end)) is original
+            assert runtime.pending
+            assert consider(expired) is None
+            assert not await runtime.async_wait_for_response()
+            assert not runtime.valid(original.revision, now(), published_only=True)
+            assert provider.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_meter_renewal_retains_a_shorter_fixed_limit(monkeypatch):
+    async def run():
+        elapsed = 0
+        runtime, now, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
+        end = _NOW + timedelta(hours=1)
+        meter = _NOW + timedelta(minutes=5)
+        fixed = _NOW + timedelta(minutes=10)
+
+        def consider(limit, sample):
+            return runtime.consider("same", _context(), _OPTIONS, _TARGETS, end, now(),
+                                    projection_identity="stable", evidence=AIEvidence(limit, sample))
+
+        consider(end, meter)
+        original = await _publish_initial_response(runtime)
+        assert original.schedule_until > fixed
+        elapsed = 60
+        shortened = consider(fixed, meter)
+        assert shortened.expires == meter
+        assert shortened.schedule_until == fixed
+        runtime.accepted(shortened.revision)
+        for early_refresh in (120, 180, 239):
+            elapsed = early_refresh
+            assert consider(end, end) is shortened
+            assert runtime.published is shortened
+        elapsed = 240
+        renewed = consider(end, end)
+        assert renewed.expires == fixed
+        provider.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("initial_age", [0, 30])
+def test_one_minute_meter_refresh_uses_same_watts_report(monkeypatch, initial_age):
+    async def run():
+        elapsed = 0
+        runtime, now, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
+        options = {**_OPTIONS, "load_recovery_max_age_minutes": 1}
+
+        def consider(sample_at):
+            return runtime.consider(
+                "same", _context(), options, _TARGETS, _NOW + timedelta(hours=1), now(),
+                projection_identity="stable", evidence=AIEvidence(meter_until=_NOW + timedelta(seconds=sample_at + 60)),
+            )
+
+        consider(-initial_age)
+        elapsed = 20
+        assert await runtime.async_wait_for_response()
+        if not initial_age:
+            runtime.accepted(runtime.decision.revision)
+            assert runtime.wake_at(now()) == _NOW + timedelta(seconds=30)
+            elapsed = 30
+        checked = consider(15)
+        assert checked.expires == _NOW + timedelta(seconds=75)
+        runtime.accepted(checked.revision)
+        assert runtime.wake_at(now()) == _NOW + timedelta(seconds=45)
+        assert runtime.valid(checked.revision, _NOW + timedelta(seconds=65), published_only=True)
+        provider.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("pending_meter", [80, None])
+def test_meter_refresh_during_provider_call_preserves_independent_revisions(monkeypatch, pending_meter):
+    async def run():
+        elapsed = 0
+        runtime, now, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
+        options = {**_OPTIONS, CONF_AI_PLANNING_REFRESH_INTERVAL: 1, CONF_AI_TIMEOUT_SECONDS: 120}
+        end = _NOW + timedelta(hours=1)
+
+        def consider(seconds):
+            return runtime.consider(
+                "same", _context(), options, _TARGETS, end, now(), projection_identity="stable",
+                evidence=AIEvidence(meter_until=_NOW + timedelta(seconds=seconds) if seconds else None),
+            )
+
+        consider(80)
+        original = await _publish_initial_response(runtime)
+        elapsed = 60
+        assert consider(pending_meter) is original
+        assert runtime.pending
+        elapsed = 70
+        renewed = consider(130)
+        assert not runtime.valid(original.revision, now())
+        assert renewed.expires == _NOW + timedelta(seconds=130)
+        assert renewed.schedule_until == original.schedule_until
+        elapsed = 85
+        assert await runtime.async_wait_for_response()
+        reply = runtime.decision
+        assert reply.revision != renewed.revision
+        assert reply.expires == renewed.expires
+        runtime.accepted(renewed.revision)
+        assert runtime.published is renewed
+        assert not runtime.valid(reply.revision, now(), published_only=True)
+        runtime.accepted(reply.revision)
+        assert runtime.published is reply
+        assert provider.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_same_watts_renew_a_superseded_draft_before_commit(monkeypatch):
+    async def run():
+        elapsed = 0
+        runtime, now, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
+        end = _NOW + timedelta(hours=1)
+
+        def consider(identity, meter):
+            return runtime.consider(
+                identity, _context(), _OPTIONS, _TARGETS, end, now(),
+                projection_identity="stable", evidence=AIEvidence(meter_until=_NOW + timedelta(seconds=meter)),
+            )
+
+        consider("initial", 120)
+        original = await _publish_initial_response(runtime)
+        elapsed = 30
+        draft = consider("changed", 150)
+        elapsed = 95
+        retry = consider("changed", 210)
+        assert retry.expires == _NOW + timedelta(seconds=210)
+        assert retry.schedule_until == original.schedule_until
+        assert retry.revision != draft.revision
+        runtime.accepted(draft.revision)
+        assert runtime.published is None
+        runtime.accepted(retry.revision)
+        assert runtime.published is retry
+        provider.assert_awaited_once()
+
+    asyncio.run(run())

@@ -109,6 +109,7 @@ from custom_components.ha_energy_planner.hvac_cycle import HvacModeFeedback, rec
 from custom_components.ha_energy_planner.models import (
     ActionAsset,
     ActionKind,
+    AIEvidence,
     DecisionContext,
     DecisionSlot,
     EnergyPlan,
@@ -5793,6 +5794,7 @@ def test_update_data_locked_records_dry_run_comparison(
             thermal_sample=lambda built_context: {},
             forecast_training_slots=[],
             forecast_calibration={},
+            ai_evidence=lambda *_: AIEvidence(),
             sampled_household_power_kw=capture_load,
             sampled_ev_power_with_load=(lambda _: 0.5) if capture_load else None,
             ai_power_snapshot=lambda at: {"solar": 2.5, "grid": -1.5} if capture_load else {},
@@ -5913,7 +5915,9 @@ def test_update_data_locked_records_dry_run_comparison(
         "planner_enabled": True, "dry_run": True, "decision_source": "ai",
         "ai_planning_provider": "ai_task.test", "enphase_control_enabled": True,
     })
-    response = SimpleNamespace(revision=3, schedule=Schedule((), "no_opportunity"), expires=now + timedelta(hours=1))
+    from custom_components.ha_energy_planner.ai_runtime import Decision
+
+    response = Decision(3, Schedule((), "no_opportunity"), now + timedelta(hours=1))
     runtime = coordinator_module.AIPlanningRuntime(None, Mock(), Mock())
     runtime.pending = True
     runtime.provider = "ai_task.test"
@@ -5974,7 +5978,7 @@ def test_update_data_locked_records_dry_run_comparison(
     available = False
     assert projected_as_new[-1] is True
     runtime.published = response
-    runtime.decision = SimpleNamespace(revision=4, schedule=response.schedule, expires=response.expires)
+    runtime.decision = Decision(4, response.schedule, response.expires)
     runtime.valid = lambda revision, *_args, **_kwargs: revision in {3, 4}
     runtime.identity = "same"
     runtime._targets = dict(targets)
@@ -6000,7 +6004,7 @@ def test_update_data_locked_records_dry_run_comparison(
         assert rejected.decision_audit["ai_status"] == reason
         assert rejected.decision_audit["ai_revision"] is None
         runtime.reject.assert_called_with(
-            reason, retry_after_minutes=5 if isinstance(problem, ScheduleError) else None,
+            reason, clear_provider_backoff=isinstance(problem, ScheduleError),
         )
 
     superseded = True
@@ -15152,7 +15156,7 @@ def test_ai_owned_end_timer_closes_control_without_refresh(
         timers[-1][1](deadline)
         await asyncio.gather(*owner._listener_tasks)
         owner._schedule_debounced_refresh.assert_called_once_with(
-            "interval_boundary", debounce_seconds=0, invalidate=False,
+            "interval_boundary", mode=coordinator_module._RefreshMode.IMMEDIATE, invalidate=False,
         )
         assert close.await_args.kwargs == {"due_only": True}
         closed_context = close.await_args.args[2]

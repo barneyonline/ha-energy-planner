@@ -19,7 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_PLANNER_ENABLED
 from .coordinator import STARTUP_AUTO_RECOVERY_REQUIRED_RUNS, EnergyPlannerCoordinator
-from .entity import EnergyPlannerEntity, recorder_safe_attributes
+from .entity import PlannerStatusEntity, recorder_safe_attributes
 from .hvac_control import has_hvac_ownership
 from .models import InputHealth
 from .preflight import _current_plan_report, evaluate_preflight
@@ -204,7 +204,7 @@ def _current_plan_block_reason(
     return None
 
 
-class PlannerBinarySensor(EnergyPlannerEntity, BinarySensorEntity):
+class PlannerBinarySensor(PlannerStatusEntity, BinarySensorEntity):
     """Planner binary sensor."""
 
     entity_description: PlannerBinarySensorDescription
@@ -223,16 +223,12 @@ class PlannerBinarySensor(EnergyPlannerEntity, BinarySensorEntity):
         """Publish HVAC ownership without waiting for a long planner refresh to finish."""
         await super().async_added_to_hass()
         if self.entity_description.key == "climate_control_active":
-            self.async_on_remove(self.coordinator.store.async_add_ownership_listener(self._ownership_changed))
+            self.async_on_remove(self.coordinator.store.async_add_ownership_listener(self._handle_coordinator_update))
 
     @callback
     def async_entity_id_changed(self, old_entity_id: str) -> None:
         """Opt in to in-place renames because our subscriptions follow the entity instance."""
         super().async_entity_id_changed(old_entity_id)
-
-    @callback
-    def _ownership_changed(self) -> None:
-        self.async_write_ha_state()
 
     @callback
     def _async_write_ha_state(self) -> None:
