@@ -1,0 +1,8 @@
+{
+  "description": "Synthetic single-car reports relative to charger disconnect. The vehicle port stays connected.",
+  "reconnected_seconds": 63,
+  "power_report_seconds": 131,
+  "power_received_seconds": 137,
+  "vehicle_power": {"state": "1710", "unit_of_measurement": "W"},
+  "soc": "68.5"
+}

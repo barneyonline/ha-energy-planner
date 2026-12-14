@@ -55,6 +55,7 @@ from .models import (
     OccupancyState,
     PlanAction,
     PlannerMode,
+    VehicleDetection,
 )
 from .planner_battery import _arbitrage_value, _enphase_profile_for_arbitrage, _marginal_budget_summary
 from .planner_confidence import (
@@ -1084,6 +1085,21 @@ def _rejected_ev_decision(context: DecisionContext, options: Mapping[str, Any]) 
         reason = confidence_reason
     elif context.ev_connected is False:
         reason = "Skipped EV charging because the EV is not connected."
+    elif context.ev_detection_reason == VehicleDetection.RECONNECT:
+        reason = (
+            "Vehicle identification pending after charger reconnection. "
+            "Waiting for fresh vehicle charging power or a port disconnect and reconnect. "
+            "Select the connected vehicle to confirm its identity."
+        )
+    elif context.ev_detection_reason == VehicleDetection.CONFLICT:
+        reason = "Vehicle identification pending. Conflicting charging power reports. Select the connected vehicle."
+    elif context.ev_detection_reason in {
+        VehicleDetection.WAITING, VehicleDetection.MULTIPLE,
+        VehicleDetection.UNKNOWN, VehicleDetection.CHARGER_UNKNOWN,
+    }:
+        reason = "Vehicle identification pending. Check the charger connection, vehicle port and home presence."
+    elif context.ev_detection_reason == VehicleDetection.MANUAL:
+        reason = "Skipped EV charging because manual mode disables tracked charging."
     elif context.current_ev_soc_percent is None:
         reason = "Skipped EV charging because the current EV state of charge is not available."
     else:

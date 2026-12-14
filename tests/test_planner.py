@@ -36,6 +36,7 @@ from custom_components.ha_energy_planner.models import (
     Override,
     PlanAction,
     PlannerMode,
+    VehicleDetection,
 )
 from custom_components.ha_energy_planner.planner import (
     DryRunPlanner,
@@ -4368,3 +4369,18 @@ def test_recovered_power_provenance_retains_fallback_restoration(ended):
     assert release.desired_state["release_reason"] == (
         "hvac_expensive_period_ended" if ended else "hvac_fallback_no_longer_eligible"
     )
+
+
+@pytest.mark.parametrize(("reason", "message"), [
+    (VehicleDetection.RECONNECT, "Vehicle identification pending after charger reconnection"),
+    (VehicleDetection.MULTIPLE, "Vehicle identification pending"),
+    (VehicleDetection.CONFLICT, "Conflicting charging power reports"),
+    (VehicleDetection.MANUAL, "manual mode"),
+])
+def test_ev_rejection_explains_identity(reason: VehicleDetection, message: str) -> None:
+    context = _context()
+    context.ev_connected = True
+    context.ev_policy_allowed = False
+    context.ev_detection_reason = reason
+    context.current_ev_soc_percent = None
+    assert message in planner_module._rejected_ev_decision(context, DEFAULT_OPTIONS)["reason"]

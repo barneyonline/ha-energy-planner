@@ -1582,6 +1582,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if (
                 VEHICLES in raw_data
                 and event.data.get("entity_id") == raw_data.get(CONF_EV_CONNECTED)
+                and not is_restored_state(event.data.get("new_state"))
                 and connection(getattr(event.data.get("new_state"), "state", None)) is False
                 and (
                     connection(getattr(event.data.get("old_state"), "state", None)) is True
@@ -1598,19 +1599,25 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 self.vehicle_session.note_unplug()
                 self.vehicle_calibration.pending = None
                 self._vehicle_ownership_key = None
-            if VEHICLES in raw_data and connection(getattr(event.data.get("new_state"), "state", None)) is False:
-                self.vehicle_session.blocked_vehicle_ids.difference_update(
-                    p["id"] for p in raw_data[VEHICLES] if p.get("port_entity") == event.data.get("entity_id")
-                )
+            if VEHICLES in raw_data:
+                self.vehicle_session.note_vehicle_report(raw_data, entity_id, event.data.get("new_state"))
             session_changed = self._update_vehicle_session()
-            if VEHICLES in raw_data and (
-                self.vehicle_session.snapshot() != self.store.data.get("ev_vehicle_session")
-            ):
+            session_dirty = (
+                VEHICLES in raw_data and self.vehicle_session.snapshot() != self.store.data.get("ev_vehicle_session")
+            )
+            if session_dirty:
                 # Port-disconnect evidence can change without changing the
                 # resolved vehicle. Persist it before a reload can lose it.
                 self._async_create_listener_task(self._async_save_vehicle_session())
             if session_changed:
                 self.async_update_listeners()
+            # A source timestamp can advance with unchanged watts. Only identity
+            # changes should replan, never routine fluctuations in vehicle power.
+            if (VEHICLES in raw_data and entity_id in vehicle_inputs(raw_data).power
+                    and entity_id not in _decision_input_groups(raw_data).all_ids):
+                if session_changed or session_dirty:
+                    self._schedule_debounced_refresh("state_change")
+                return
             entry_data = owned_control_data(
                 self.entry_data, getattr(getattr(self, "store", None), "data", {}).get(
                     "ownership", {}).get("hvac_control", {}),
@@ -6646,6 +6653,7 @@ def _state_listener_targets(
 
     control_data = owned_control_data(entry_data, hvac_control)
     configured = dict.fromkeys([
+        *sorted(vehicle_inputs(entry_data).power),
         *_decision_input_groups(entry_data).all_ids, *_decision_input_groups(control_data).all_ids,
     ])
     retained_zones = frozenset(hvac_control.get("zone_states", {})).difference(configured)
