@@ -12,6 +12,7 @@ from typing import Any, cast
 from homeassistant.core import HomeAssistant
 
 from .action_limits import budget_history, reanchor_export_attempts, recent_attempts
+from .adapter_helpers import preserve_cancellation
 from .calendar_history import confirm_calendar_action, normalize_calendar_history, update_calendar_history
 from .climate_inputs import climate_storage_value, instant
 from .const import AI_END, AI_ESTIMATED_PRECONDITIONING, STORE_KEY, STORE_VERSION
@@ -64,6 +65,17 @@ _FORECAST_SNAPSHOT_HARD_CAP = 128
 _DRY_RUN_COMPARISON_BUCKET_MINUTES = 30
 _DRY_RUN_COMPARISON_HARD_CAP = 384
 _LOGGER = logging.getLogger(__name__)
+
+
+async def async_save_provisional_ev_setting(store: PlannerStore, key: str, value: dict[str, Any]) -> None:
+    """Roll back a failed reservation before the caller can dispatch any command."""
+    previous = store.data.get(key, {})
+    try:
+        await store.async_save_ev_setting(key, value)
+    except (Exception, asyncio.CancelledError) as error:
+        with preserve_cancellation(error):
+            await store.async_save_ev_setting(key, previous)
+        raise
 
 
 class PlannerStore:
@@ -165,7 +177,8 @@ class PlannerStore:
             loaded = _retained_ev_release_data(loaded)
             ownership = loaded.get("ownership", {})
             reservation = loaded.get("ev_grid_reservation", {})
-            if not isinstance(ownership, dict) or ownership:
+            native_mode = loaded.get("ev_native_mode", {})
+            if not isinstance(ownership, dict) or ownership or not isinstance(native_mode, dict) or native_mode:
                 return False
             if not isinstance(reservation, dict) or (reservation and reservation.get("active") is not False):
                 return False
@@ -416,6 +429,11 @@ class PlannerStore:
         models = dict(self.data.get("ev_vehicle_calibrations", {}))
         models[vehicle_id] = model
         await self._async_set_if_changed("ev_vehicle_calibrations", models)
+
+    async def async_save_ev_setting(self, key: str, value: dict[str, Any]) -> None:
+        """Persist driver intent and charger restoration state before dispatch."""
+        await self._async_set_if_changed(key, value)
+        await self.async_flush()
 
     async def async_save_ev_telemetry(self, record: dict[str, Any]) -> None:
         """Persist versioned performance and unresolved session spending."""
@@ -757,6 +775,9 @@ def _normalize_loaded_data(loaded: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data.get(key), list):
             data[key] = []
     data["ai_decisions"] = ai_decision_history(data["ai_decisions"])
+    from .vehicle_runtime import normalize_vehicle_settings
+
+    normalize_vehicle_settings(data)
     for key in _DICT_FIELDS:
         if not isinstance(data.get(key), dict):
             data[key] = {}

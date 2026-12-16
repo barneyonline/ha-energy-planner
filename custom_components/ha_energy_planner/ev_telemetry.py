@@ -381,11 +381,8 @@ def suspension_identity(entry_data: Mapping[str, Any]) -> list[Any]:
     )]
 
 
-def vehicle_suspension_evidence(previous: Mapping[str, Any], sample: Mapping[str, Any]) -> dict[str, Any]:
-    """Retain vehicle refusal after our stop, without claiming target completion."""
-    identity = sample.get("suspension_identity", sample.get("identity"))
-    prior = previous.get("last_sample", {})
-    prior = prior if isinstance(prior, dict) else {}
+def matching_vehicle_refusal(previous: Mapping[str, Any], identity: Any) -> tuple[dict[str, Any], Any]:
+    """Match a stored refusal to a charger and resolve temporarily withheld vehicle fields."""
     refusal = previous.get("vehicle_refusal", {})
     prior_identity = refusal.get("identity") if isinstance(refusal, dict) else None
     if (isinstance(prior_identity, list) and isinstance(identity, list) and len(identity) == 6
@@ -402,6 +399,15 @@ def vehicle_suspension_evidence(previous: Mapping[str, Any], sample: Mapping[str
     refusal = dict(refusal) if isinstance(refusal, dict) and compatible else {}
     if refusal:
         refusal["identity"] = identity
+    return refusal, identity
+
+
+def vehicle_suspension_evidence(previous: Mapping[str, Any], sample: Mapping[str, Any]) -> dict[str, Any]:
+    """Retain vehicle refusal after our stop, without claiming target completion."""
+    identity = sample.get("suspension_identity", sample.get("identity"))
+    prior = previous.get("last_sample", {})
+    prior = prior if isinstance(prior, dict) else {}
+    refusal, identity = matching_vehicle_refusal(previous, identity)
     before, after = finite(refusal.get("target_soc")), finite(sample.get("target_soc"))
     observed_at = timestamp(sample.get("charging_reported_at")) or timestamp(sample.get("at"))
     recorded_refusal_at = timestamp(refusal.get("at"))

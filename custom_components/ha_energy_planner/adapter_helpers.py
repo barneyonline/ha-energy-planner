@@ -42,6 +42,7 @@ async def async_call_device_service(
     blocking: bool = True,
     context: Context | None = None,
     on_dispatch: Callable[[], None] | None = None,
+    timeout_seconds: float | None = None,
 ) -> None:
     """Bound dispatch; timeout is an uncertain command, not proof of rejection.
 
@@ -56,7 +57,10 @@ async def async_call_device_service(
         entity_ids = [entity_id.strip() for entity_id in entity_ids.split(",")]
     if any(not service_entity_available(hass, entity_id) for entity_id in entity_ids):
         raise DeviceTargetUnavailable("entity_target_unavailable")
-    async with asyncio.timeout(DEVICE_SERVICE_TIMEOUT_SECONDS):
+    timeout = DEVICE_SERVICE_TIMEOUT_SECONDS
+    if timeout_seconds is not None:
+        timeout = min(timeout, timeout_seconds)
+    async with asyncio.timeout(timeout):
         if on_dispatch is not None:
             on_dispatch()
         if context is None:

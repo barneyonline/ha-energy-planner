@@ -15,8 +15,17 @@ EV_CURRENT_EXPORT_PROJECTION = "ev_current_export_projection"
 EV_CONTROL_STILL_ON = "ev_control_still_on"
 EV_VOLTAGE_RANGE = (100, 300)
 EV_PHASE_COUNTS = (1, 3)
+GREEN = "green_charge"
+GREEN_BATTERY_SHARES = {"battery_first": 1.0, "ev_first": 0.0, "shared": 0.5}
+ENPHASE_RESTART = timedelta(seconds=60)
+MANUAL_CURRENT_HOLD = timedelta(hours=1)
+GREEN_HOLD_RANGE = (30, 120)
+GREEN_LIMITS = {"green_hold_minutes": GREEN_HOLD_RANGE, "green_daily_adjustments": (1, 1440)}
 EV_DEFAULTS = {
     "ev_charging_strategy": "legacy",
+    "green_priority": "battery_first",
+    "green_hold_minutes": 30,
+    "green_daily_adjustments": 24,
     "ev_readiness_buffer_minutes": 30,
     "ev_schedule_min_saving": 0.5,
     "ev_schedule_min_saving_percent": 5,

@@ -29,11 +29,18 @@ from .ev import (
     ev_charging_state_proves_active,
     ev_vehicle_suspended,
 )
-from .ev_policy import PowerCapability, finite, native_limit_value_matches, power_capability
+from .ev_policy import ENPHASE_RESTART, PowerCapability, finite, native_limit_value_matches, power_capability
 from .ev_runtime import NativeEVStopObservations, timestamp
 from .ev_telemetry import current_sample_reported_at, measured, stop_signal_reported_at
 from .models import ActionKind, PlanAction
 from .vehicles import connection
+
+
+def vehicle_refusal_snapshot(feedback: str | None) -> dict[str, Any]:
+    """Capture refusal before a compensating stop can replace its feedback."""
+    if ev_vehicle_suspended(feedback):
+        return {"vehicle_refusal_feedback": feedback, "vehicle_refusal_at": dt_util.utcnow().isoformat()}
+    return {}
 
 
 @dataclass(slots=True)
@@ -50,6 +57,7 @@ class EVCommandResult:
     power_limit_written: bool = False
     power_limit_superseded: bool = False
     stopped_at: datetime | None = None
+    limit_confirmed_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +107,7 @@ class EVChargerAdapter:
         self.connected_override = connected_override
         self.command_guard = command_guard or (lambda: True)
         self.start_guard = start_guard
+        self.restart_guard: Callable[[], bool] | None = None
         self.power_limit_context = power_limit_context
         self.stopped_power_limit_baseline = stopped_power_limit_baseline
         self.power_options = dict(power_options or {})
@@ -120,8 +129,10 @@ class EVChargerAdapter:
         if lease_deadline is not None and command_started_at >= lease_deadline:
             return EVCommandResult(False, "ev_allocation_expired", pre_state, self._snapshot())
         limit = action.desired_state.get("power_limit")
+        limit_confirmed_at = None
         limit_applied = False
         limit_sent = False
+        adjusting = False
         if limit and bool(action.desired_state.get("charging_required_now", True)):
             if self.start_guard is not None:
                 connection_rejection = self._start_connection_rejection()
@@ -129,7 +140,16 @@ class EVChargerAdapter:
                     return EVCommandResult(
                         False, connection_rejection or "ev_grid_projection_stale", pre_state, self._snapshot(),
                     )
-            limit_applied, limit_sent = await self._async_set_power_limit(limit, valid_until=lease_deadline)
+            adjusting = bool(action.desired_state.get("enphase_restart")
+                             or action.desired_state.get("observed_amps") and self._charging_feedback_is_active())
+            if (adjusting and action.desired_state.get("green_adjustment") is False
+                    and action.desired_state["observed_amps"] != limit["value"]):
+                # Manual takeover started charging. Replan with restart time
+                # and an adjustment reservation before changing the current.
+                return EVCommandResult(False, "ev_grid_projection_stale", pre_state, self._snapshot())
+            limit_applied, limit_sent = await self._async_set_power_limit(
+                limit, valid_until=lease_deadline, restarting=adjusting,
+            )
             if lease_deadline is not None and dt_util.utcnow() >= lease_deadline:
                 result = await self._async_confirmation_failure(
                     reason="ev_allocation_expired", initial_pre_state=pre_state,
@@ -137,18 +157,23 @@ class EVChargerAdapter:
                     command_entity_id=self._start_entity() or "", force_safe_stop=limit_sent,
                 )
                 if self.start_guard is not None and result.safe_state_confirmed is True:
-                    return await self._async_reconcile_stopped_power_limit(
+                    result = await self._async_reconcile_stopped_power_limit(
                         result, pre_state, limit, limit_confirmed=limit_applied,
                     )
-                return result
+                return replace(result, power_limit_written=limit_sent)
             if not limit_applied:
                 if not limit_sent and self.start_guard is not None:
                     return EVCommandResult(False, "ev_grid_projection_stale", pre_state, self._snapshot())
                 refusal = self._vehicle_refusal_snapshot()
                 stopped = await self._async_stop(require_stop_feedback=self._guarded_metered_cap())
                 return EVCommandResult(False, "ev_power_limit_unconfirmed", pre_state, {**self._snapshot(), **refusal},
-                                       command_sent=True, safe_state_confirmed=_safe_state_confirmed(stopped))
-        if action.kind == ActionKind.EV_START:
+                                       command_sent=True, power_limit_written=limit_sent,
+                                       safe_state_confirmed=_safe_state_confirmed(stopped))
+            # An idle start can take time to report charging after the amps are confirmed.
+            limit_confirmed_at = dt_util.utcnow()
+        if limit_sent and adjusting:
+            result = EVCommandResult(True, "ev_power_limit_confirmed", pre_state, self._snapshot(), command_sent=True)
+        elif action.kind == ActionKind.EV_START:
             result = await self._async_start(action)
         elif action.kind == ActionKind.EV_STOP:
             result = await self._async_stop(
@@ -268,6 +293,7 @@ class EVChargerAdapter:
             power_limit_written=limit_sent,
             power_limit_superseded=result.power_limit_superseded,
             stopped_at=result.stopped_at,
+            limit_confirmed_at=limit_confirmed_at,
         )
 
     async def async_restore(
@@ -979,7 +1005,7 @@ class EVChargerAdapter:
 
     async def _async_write_number(
         self, entity_id: str, value: float, *, valid_until: datetime | None = None,
-        context: Context | None = None,
+        context: Context | None = None, timeout_seconds: float | None = None,
     ) -> bool | None:
         """Return None before dispatch, or whether a sent write was confirmed."""
         if not self.command_guard():
@@ -994,8 +1020,9 @@ class EVChargerAdapter:
         try:
             await async_call_device_service(
                 self.hass, "number", "set_value", {"entity_id": entity_id, "value": value}, context=context,
+                timeout_seconds=timeout_seconds,
             )
-            deadline = asyncio.get_running_loop().time() + self.confirmation_timeout_seconds
+            deadline = asyncio.get_running_loop().time() + (timeout_seconds or self.confirmation_timeout_seconds)
             while True:
                 if not self.command_guard():
                     return False
@@ -1111,6 +1138,27 @@ class EVChargerAdapter:
             return None
         return capability, value
 
+    async def async_failed_handover(self, sent: bool, refusal: dict[str, Any]) -> EVCommandResult:
+        """A dispatched Manual selection can start charging before its receipt arrives."""
+        result = await self._async_confirmation_failure(
+            reason="ev_vehicle_suspended" if refusal else "ev_native_mode_unconfirmed",
+            initial_pre_state={}, command_sent=sent, requested_enabled=True,
+            command_entity_id=self._start_entity() or "", force_safe_stop=sent, stop_feedback_required=True,
+        )
+        result.post_state.update(refusal)
+        return result
+
+    def can_prepare_limit(self, desired: dict[str, Any]) -> bool:
+        """Revalidate the lease and number before a native mode change can start charging."""
+        deadline = timestamp(desired.get("charge_lease_until"))
+        feedback = self._state(self.entry_data.get(CONF_EV_CHARGING))
+        return ((deadline is None or dt_util.utcnow() < deadline)
+                and feedback is not None and ev_charging_state(feedback.state) is not None
+                and feedback.state.strip().lower() not in {
+                    "unavailable", "faulted", "disconnected", "unplugged", "not_plugged_in",
+                }
+                and self._validated_power_limit(desired.get("power_limit", {})) is not None)
+
     def _power_limit_is_confirmed(self, requested: dict[str, Any]) -> bool:
         validated = self._validated_power_limit(requested)
         if validated is None:
@@ -1119,7 +1167,7 @@ class EVChargerAdapter:
         return abs(capability.current - value) < 1e-6
 
     async def _async_set_power_limit(
-        self, requested: dict[str, Any], *, valid_until: datetime | None = None,
+        self, requested: dict[str, Any], *, valid_until: datetime | None = None, restarting: bool = False,
     ) -> tuple[bool, bool]:
         """Return whether the cap was confirmed and whether a write was sent."""
         validated = self._validated_power_limit(requested)
@@ -1128,6 +1176,28 @@ class EVChargerAdapter:
         capability, value = validated
         if abs(capability.current-value) < 1e-6:
             return True, False
+        if restarting:
+            # Enphase performs its own stop, delay and restart. Never send a second start in this window.
+            started = dt_util.utcnow()
+            deadline = min(valid_until or started + ENPHASE_RESTART, started + ENPHASE_RESTART)
+            written = await self._async_write_number(
+                capability.entity_id, value, valid_until=deadline, context=self.power_limit_context,
+                timeout_seconds=(deadline - started).total_seconds(),
+            )
+            if written:
+                while dt_util.utcnow() < deadline and self.command_guard() and not self._start_connection_rejection():
+                    sample = self._state(self.entry_data.get("ev_power_entity"))
+                    at = current_sample_reported_at(sample, dt_util.utcnow())
+                    if (at and at >= started + timedelta(seconds=30) and self._charging_feedback_is_active()
+                            and 0 < (measured(sample, dt_util.utcnow(), "power") or 0)
+                            <= float(requested["physical_power_kw"]) + .01
+                            and self._power_limit_is_confirmed(requested)):
+                        # Enphase has resumed autonomously. Revalidate as for
+                        # a new start, including current target and headroom.
+                        check = self.restart_guard or self.start_guard
+                        return check is None or check(), True
+                    await asyncio.sleep(self.confirmation_poll_seconds)
+            return False, written is not None
         confirmed = await self._async_write_number(
             capability.entity_id, value, valid_until=valid_until, context=self.power_limit_context,
         )
@@ -1356,11 +1426,7 @@ class EVChargerAdapter:
         return available_state(self.hass, entity_id)
 
     def _vehicle_refusal_snapshot(self) -> dict[str, Any]:
-        """Capture refusal before a compensating stop can replace its feedback."""
-        feedback = getattr(self._state(self.entry_data.get(CONF_EV_CHARGING)), "state", None)
-        if ev_vehicle_suspended(feedback):
-            return {"vehicle_refusal_feedback": feedback, "vehicle_refusal_at": dt_util.utcnow().isoformat()}
-        return {}
+        return vehicle_refusal_snapshot(getattr(self._state(self.entry_data.get(CONF_EV_CHARGING)), "state", None))
 
     def _vehicle_suspended(self) -> bool:
         return ev_vehicle_suspended(getattr(self._state(self.entry_data.get(CONF_EV_CHARGING)), "state", None))

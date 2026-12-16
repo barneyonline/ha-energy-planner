@@ -746,7 +746,8 @@ def test_config_flow_fields_have_readable_translation_labels() -> None:
         assert "_" not in labels[key]
 
 
-def test_central_input_sections_have_readable_translation_labels() -> None:
+def test_central_input_sections_have_readable_translation_labels(monkeypatch) -> None:
+    from custom_components.ha_energy_planner import enphase_charger
     strings = _strings()
     flow = OptionsFlow(SimpleNamespace(
         data={
@@ -756,6 +757,14 @@ def test_central_input_sections_have_readable_translation_labels() -> None:
         options={key: DEFAULT_OPTIONS[key] + 1 for key in config_flow_module._LEGACY_TUNING_FIELDS},
     ))
     flow.hass = FakeHass({"number.charger"}, set(), {"number.charger": {"unit_of_measurement": "A"}})
+    for advanced in (False, True):
+        assert not any(
+            field.schema.startswith("green_") for section in flow._settings_schema(advanced=advanced).schema.values()
+            for field in section.schema.schema
+        )
+    monkeypatch.setattr(
+        enphase_charger, "charger_entities", lambda *a, **kw: {"ev_power_limit_entity": "number.charger"},
+    )
     for advanced, step in ((False, "settings"), (True, "advanced")):
         labels = strings["options"]["step"][step]["sections"]
         for marker, schema in flow._settings_schema(advanced=advanced).schema.items():

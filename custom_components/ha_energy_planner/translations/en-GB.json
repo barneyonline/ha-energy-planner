@@ -283,7 +283,8 @@
               "ev_phases": "Charging phases",
               "ev_power_entity": "EV measured charging power",
               "ev_energy_entity": "EV cumulative charging energy",
-              "ev_power_limit_entity": "EV charging current or power limit"
+              "ev_power_limit_entity": "EV charging current or power limit",
+              "green_priority": "Green charge solar priority"
             },
             "data_description": {
               "ev_charging_entity": "Required entity that reports whether the EV is actively charging and identifies completed calibration sessions.",
@@ -305,7 +306,8 @@
               "ev_phases": "Charging phases",
               "ev_power_entity": "EV measured charging power",
               "ev_energy_entity": "EV cumulative charging energy",
-              "ev_power_limit_entity": "EV charging current or power limit"
+              "ev_power_limit_entity": "EV charging current or power limit",
+              "green_priority": "Choose which battery receives surplus solar first. Shared splits it equally and redistributes unused power."
             }
           }
         }
@@ -508,7 +510,9 @@
               "ev_readiness_buffer_minutes": "Readiness buffer (minutes)",
               "ev_schedule_min_saving": "Minimum saving to change schedule",
               "ev_schedule_min_saving_percent": "Minimum relative saving (%)",
-              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)"
+              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)",
+              "green_hold_minutes": "Green charge adjustment interval (minutes)",
+              "green_daily_adjustments": "Green charge adjustments per day"
             },
             "data_description": {
               "ev_confirmation_timeout_seconds": "Seconds to wait for the mapped charging-state entity to confirm each start or stop command. Set to 0 for an immediate check.",
@@ -516,7 +520,9 @@
               "ev_readiness_buffer_minutes": "Readiness buffer (minutes)",
               "ev_schedule_min_saving": "Minimum saving to change schedule",
               "ev_schedule_min_saving_percent": "Minimum relative saving (%)",
-              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)"
+              "ev_min_dwell_minutes": "Minimum charging or pause duration (minutes)",
+              "green_hold_minutes": "Hold the charging current for 30 to 120 minutes between adjustments.",
+              "green_daily_adjustments": "Limit current adjustments over a rolling 24 hours. Stop and start limits apply separately."
             }
           },
           "priorities": {
@@ -660,6 +666,15 @@
     "ai_advice_not_ready": {
       "message": "AI troubleshooting is not ready: {reason}"
     },
+    "ev_mode_unavailable": {
+      "message": "This charging mode is unavailable. Check the Enphase charger mappings and Charging Amps control."
+    },
+    "ev_mode_stop_failed": {
+      "message": "The charging mode was saved, but the charger did not confirm a stop. Check the charger. Reason: {reason}."
+    },
+    "ev_refresh_failed": {
+      "message": "Could not refresh charging evidence. Retry Charge now when the inputs recover."
+    },
     "ev_charge_now_blocked": {
       "message": "Charge now is blocked: {reason}. Capacity and charger safety checks remain active."
     },
@@ -715,6 +730,27 @@
       },
       "recovery": {
         "name": "Recovery"
+      },
+      "vehicle_status": {
+        "name": "Charging status"
+      },
+      "vehicle_current_limit": {
+        "name": "Charging current limit"
+      },
+      "vehicle_solar_surplus": {
+        "name": "Forecast solar surplus"
+      },
+      "vehicle_next_adjustment": {
+        "name": "Next adjustment"
+      },
+      "vehicle_estimated_completion": {
+        "name": "Estimated completion"
+      },
+      "vehicle_departure_soc": {
+        "name": "Expected SOC at departure"
+      },
+      "vehicle_charging_decision": {
+        "name": "Charging decision"
       }
     },
     "binary_sensor": {
@@ -776,6 +812,15 @@
     "select": {
       "ev_vehicle": {
         "name": "EV vehicle"
+      },
+      "vehicle_charging_mode": {
+        "name": "Charging mode",
+        "state": {
+          "automatic": "Automatic",
+          "green_charge": "Green charge",
+          "charge_now": "Charge now",
+          "off": "Off"
+        }
       }
     }
   },
@@ -866,6 +911,13 @@
         "shared": "Shared",
         "synchronised": "Synchronised targets",
         "independent": "Independent"
+      }
+    },
+    "green_priority": {
+      "options": {
+        "battery_first": "Battery first",
+        "ev_first": "EV first",
+        "shared": "Shared"
       }
     }
   }

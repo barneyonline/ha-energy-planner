@@ -121,6 +121,10 @@ async def async_setup_entry(
         (description.sensor_type or PlannerSensor)(coordinator, description)
         for description in SENSORS
     )
+    from .vehicle_entities import METRICS, VehicleMetric, profiles
+
+    if vehicles := profiles(hass, entry):
+        async_add_entities([VehicleMetric(coordinator, car, key) for car in vehicles for key in METRICS])
     if VEHICLES in combined_entry_data(entry):
         async_add_entities([ActiveVehicleSensor(coordinator, "active_ev_vehicle")])
 

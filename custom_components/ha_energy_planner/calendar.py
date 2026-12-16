@@ -514,6 +514,11 @@ def _ev_charging_event(
     rates = sorted(float(rate) for rate in window["charge_rates"])
     rate_text = f"{rates[0]:g} kW" if len(rates) == 1 else f"{rates[0]:g}-{rates[-1]:g} kW"
     description_lines = ["Planned EV charging window."]
+    if mode := action.desired_state.get("vehicle_mode"):
+        from .ev_modes import decision_text
+
+        description_lines.append(f"Charging mode · {mode.replace('_', ' ').capitalize()}")
+        description_lines.append(decision_text(action.desired_state))
     _append_description_section(
         description_lines,
         "Schedule",

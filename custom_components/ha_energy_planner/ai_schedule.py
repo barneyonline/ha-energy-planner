@@ -53,6 +53,7 @@ from .const import (
     CONF_PRIORITY_WEIGHTS,
     CONF_PV_FORECAST,
 )
+from .ev_modes import GREEN_OPERATION, green_capacities, green_window
 from .export_limit_cooldown import interval as export_change_interval
 from .export_limit_policy import adjacent_export_pair, block_time
 from .forecast_calibration import solar_holdout_mape_percent
@@ -97,7 +98,7 @@ AUDIT_RATIONALES = {
        for local, message in LOCAL_RATIONALES.items()
        for provider, explanation in DISPLAY_RATIONALES.items() if provider != "no_opportunity"},
 }
-OPERATIONS = ("charge_ev", "heat", "cool", "battery_profile", "export_limit")
+OPERATIONS = ("charge_ev", GREEN_OPERATION, "heat", "cool", "battery_profile", "export_limit")
 _ACTION_KEYS = {"operation", "target", "start", "end", "temperature_c", "setting"}
 
 
@@ -188,7 +189,7 @@ def decode_schedule(
             if temp is None or not 5 <= temp <= 40 or setting is not None:
                 raise ScheduleError("ai_invalid_temperature")
         elif row.get("temperature_c") is not None or setting not in {
-            "charge_ev": (None,),
+            "charge_ev": (None,), GREEN_OPERATION: (None,),
             "battery_profile": ("arbitrage",),
             "export_limit": ("zero", "disabled"),
         }[operation]:
@@ -472,7 +473,7 @@ def _schedule_request(
             "round_trip_efficiency_percent": _number(options.get(CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT)),
             "min_hold_minutes": _number(options.get(CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES)),
         }
-    if "charge_ev" in targets:
+    if "vehicle" in targets.values():
         ready_by = _next_ready_by(
             context.created_at, context.ev_ready_by or str(options[CONF_DEFAULT_READY_BY]), context.local_timezone,
         )
@@ -488,13 +489,40 @@ def _schedule_request(
             "soc_percent_per_kwh": _number(
                 context.ev_evidence.get("ai_soc_per_kwh", options[CONF_EV_SOC_PER_KWH])
             ),
-            "min_dwell_minutes": _number(options.get("ev_min_dwell_minutes", 15)),
+            "min_dwell_minutes": minimum_window(ActionAsset.EV, options).total_seconds() / 60,
             "readiness_buffer_minutes": _number(options.get("ev_readiness_buffer_minutes", 30)),
             "max_import_price": _number(options[CONF_EV_MAX_IMPORT_PRICE])
             if options[CONF_EV_PRICE_LIMIT_ENABLED] else None,
             "emergency_price": _number(options.get("ev_emergency_price"))
             if options.get("ev_price_policy") == "departure_priority" else None,
         }
+    green_rules = ""
+    if GREEN_OPERATION in targets:
+        capacities = green_capacities(context, options) if series else []
+        held = instant(context.ev_evidence.get("green_hold_until")) or context.created_at
+        owned = instant(data["owned_until"].get("vehicle"))
+        if owned:
+            held = max(held, owned + minimum_window(ActionAsset.EV, options))
+        capacities = [
+            0.0 if max(context.created_at, slot.valid_at) < held else capacity
+            for slot, capacity in zip(context.slots, capacities, strict=True)
+        ]
+        data["slot_fields"].append("green_feasible_kw")
+        for row, capacity in zip(series, capacities, strict=True):
+            row.append(capacity)
+        data["ev"]["green"] = {
+            "priority": options["green_priority"], "current_feasible_kw": next(iter(capacities), 0),
+            "minimum_minutes": green_window(options, restarting=bool(context.ev_charging)).total_seconds() / 60,
+            "hold_until": context.ev_evidence.get("green_hold_until"),
+            "remaining_adjustments": context.ev_evidence["green_remaining"],
+        }
+        green_rules = (
+            "Use green_charge_ev for forecast solar surplus after home loads and battery priority. "
+            "Choose windows with positive green_feasible_kw and at least green.minimum_minutes remaining "
+            "at dispatch. Allow time for the reply. Start neither EV operation before green.hold_until. "
+            "Green charging ignores earliest_start and accepts a departure shortfall. "
+            "Leave amps to local control. Do not use grid top-ups in Green mode. "
+        )
     zone_rules = ""
     climate_offered = bool({"heat", "cool"} & targets.keys())
     if climate_offered or (options.get(CONF_CLIMATE_CONTROL_ENABLED) is True
@@ -558,7 +586,7 @@ def _schedule_request(
         "plus its minimum dwell. Do not repeat its existing action. "
         "Include temperature_c only for heat or cool. Include setting only for battery_profile "
         "(arbitrage) or export_limit (zero or disabled). "
-        f"{zone_rules}{export_rules}"
+        f"{zone_rules}{export_rules}{green_rules}"
         "Reserve no_opportunity for no_action. "
         "Use no_action and an empty actions array if a supported safe schedule cannot be proposed. "
         "Respect site limits and do not assume missing evidence. Return only structured data.\n"

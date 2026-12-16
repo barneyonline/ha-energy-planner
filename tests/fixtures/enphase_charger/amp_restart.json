@@ -1,0 +1,5 @@
+{
+  "number": {"min": 6, "max": 32, "step": 1, "unit_of_measurement": "A"},
+  "restart_seconds": 30,
+  "power": {"state": "3.45", "attributes": {"unit_of_measurement": "kW"}}
+}

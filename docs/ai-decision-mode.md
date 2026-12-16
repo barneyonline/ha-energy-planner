@@ -51,15 +51,25 @@ The passive comfort estimate uses each room’s learned drift from its predicted
 
 The provider can also see the most recent observed preparation within seven days. Continuous five-minute readings during confirmed preparation and a reading at coast or release supply the observed duration, temperature change and target attainment for each anonymous room. This measures the observed part of the run. It cannot prove how much energy the action saved. Duration uses the actual sampling times. Each reading needs a source report in its own observation interval and after any recorded phase transition. Cached readings and older observations without timestamps or a preparation target do not qualify.
 
-The selected AI Task entity must support structured data generation. Each request is limited to 192 KiB of encoded instructions and the configured AI timeout, which defaults to 20 seconds and covers both request preparation and generation. A response can contain up to 32 actions and one supported rationale, or explicitly report no action. Actions use timezone-aware start and end times within the available forecast horizon. Windows for the same device cannot overlap. The provider can request EV charging, heating or cooling with a target in Celsius, the configured battery arbitrage profile, and zero or unrestricted export. Local limits can further restrict each setting.
+The selected AI Task entity must support structured data generation. Each request is limited to 192 KiB of encoded instructions and the configured AI timeout, which defaults to 20 seconds and covers both request preparation and generation. A response can contain up to 32 actions and one supported rationale, or explicitly report no action. Actions use timezone-aware start and end times within the available forecast horizon. Windows for the same device cannot overlap. The provider can request regular or Green EV charging, heating or cooling with a target in Celsius, the configured battery arbitrage profile, and zero or unrestricted export. Local limits can further restrict each setting.
 
 ## When a schedule can operate equipment
 
 The model selects supported EV, climate, Enphase Profile, and Export Limit actions and their windows. Energy Planner independently prices the proposal, projects combined demand, checks its constraints, and rechecks live evidence before dispatch. Supported Enphase Export Limit settings and tariff rules still apply. A proposal with an invalid action or conflict is rejected as a whole.
 
+For a compatible Enphase charger, Automatic allows the provider to choose
+`charge_ev`, `green_charge_ev` or no action. A vehicle set to Green charge
+allows only the solar operation or no action. Charge now and Off remain under
+local control. The provider chooses a time window. Home Assistant computes the
+amp limit and validates the full hold against load, solar, battery priority
+and charger limits. An explicit Green preference can use local scheduling
+when a provider times out, fails or is unavailable and no valid schedule
+remains. A rejected reply or a deliberate no-action response does not trigger
+this fallback. See [EV charging decisions](ev-scheduling.md).
+
 Each window needs enough time for its equipment hold and release. Export Limit also reserves time for gateway confirmation and the configured cooldown. Removing an export cap requires sufficient forecast evidence to verify the unrestricted flow. Whole-site cost is unavailable when an active battery profile's behavior cannot be modeled.
 
-A valid published schedule can issue a due action during a pending refresh or temporary provider outage until its original expiry. A change in provider or relevant inputs, a rejected proposal or expiry suspends new discretionary actions. Even **Force Active** requires a valid AI schedule. A fresh validated AI schedule resumes Automatic when the existing approval and live checks still permit it. After restart, new discretionary actions require a fresh plan and the normal startup gates.
+A valid published schedule can issue a due action during a pending refresh or temporary provider outage until its original expiry. A change in provider or relevant inputs, a rejected proposal or expiry suspends new discretionary actions. Even **Force Active** requires a valid AI schedule for provider-directed actions. The local EV rules above still apply. A fresh validated AI schedule resumes Automatic when the existing approval and live checks still permit it. After restart, new discretionary actions require a fresh plan and the normal startup gates.
 
 A routine state event schedules a fresh check of the decision inputs. The existing schedule can carry forward when the decision evidence is unchanged. Handling a provider reply uses the normal weather cache freshness rules, including when the reply is rejected.
 
@@ -69,7 +79,7 @@ A change in household load, tariff prices, solar estimates, Daikin power, solar 
 
 Thermostat and room targets, EV charge targets, weather and irradiance forecast changes and severe weather conditions still require stricter checks. Even small changes across the battery reserve or EV target trigger a fresh check. For a selected vehicle, a charge update invalidates pending charger commands. A different vehicle, connection session, target or deadline prevents schedule reuse.
 
-If another reading arrives before the check finishes, Planner can recheck the same schedule against the latest inputs. A timeout or temporary error from a provider request lets that check finish. If Home Assistant marks the provider entity unavailable, only an already published schedule with unchanged inputs can continue. The schedule can only control devices once the new revision passes validation and is saved. An invalid reply still revokes authority.
+If another reading arrives before the check finishes, Planner can recheck the same schedule against the latest inputs. A timeout or temporary error from a provider request lets that check finish. If Home Assistant marks the provider entity unavailable, only an already published schedule with unchanged inputs can continue under provider control. Local EV choices follow the rules above. The schedule can only control devices once the new revision passes validation and is saved. An invalid reply still revokes authority.
 
 When two consecutive half-hour feed-in prices are nonnegative, the planner can offer one window to remove an export limit. It checks the forecast for both periods and verifies both tariff blocks again before writing. A changed sign, missing block, forecast gap or unsafe export forecast on a subsequent planning check ends that combined authority. The original release deadline still applies if the provider goes offline.
 

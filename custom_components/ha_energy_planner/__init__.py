@@ -1079,6 +1079,8 @@ def _async_sync_planner_device(hass: HomeAssistant, entry: EnergyPlannerConfigEn
     for entity in list(ent_reg.entities.values()):
         if entity.platform != DOMAIN or getattr(entity, "config_entry_id", None) != entry.entry_id:
             continue
+        if str(getattr(entity, "unique_id", "")).startswith(f"{entry.entry_id}_vehicle_"):
+            continue
         if entity.device_id != device.id or getattr(entity, "config_subentry_id", None) is not None:
             ent_reg.async_update_entity(
                 entity.entity_id,
@@ -1086,9 +1088,11 @@ def _async_sync_planner_device(hass: HomeAssistant, entry: EnergyPlannerConfigEn
                 config_subentry_id=None,
             )
 
+    from .vehicle_entities import profiles
+
     vehicle_identifiers = set()
     vehicle_prefix = f"{entry.entry_id}_vehicle_"
-    for profile in combined_entry_data(entry).get(VEHICLES, []):
+    for profile in combined_entry_data(entry).get(VEHICLES, profiles(hass, entry)):
         identifier = (DOMAIN, f"{vehicle_prefix}{profile['id']}")
         vehicle_identifiers.add(identifier)
         dev_reg.async_get_or_create(
