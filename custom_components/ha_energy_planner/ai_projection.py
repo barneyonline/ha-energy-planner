@@ -47,6 +47,7 @@ from .const import (
 )
 from .constraints import ConstraintValidator
 from .ev import effective_ev_soc_per_kwh
+from .ev_modes import AUTO, GREEN, GREEN_OPERATION, NOW, OFF, green_window, mode_action, vehicle_ready
 from .ev_runtime import allocation_deadline
 from .export_limit_cooldown import interval as export_change_interval
 from .export_limit_policy import adjacent_export_pair, assumed_export_limit_watts, block_time, export_action
@@ -82,8 +83,9 @@ def permitted_targets(context: DecisionContext, options: dict[str, Any]) -> dict
             and context.export_limit.get("ready") is True):
         targets["export_limit"] = "export"
     if (context.input_health not in {InputHealth.HEALTHY, InputHealth.DEGRADED}
-            or context.current_battery_soc_percent is None
-            or context.current_battery_soc_percent < float(options[CONF_BATTERY_MIN_SOC_PERCENT])):
+            or (context.current_battery_soc_percent is None and context.ev_evidence.get("has_battery", True))
+            or (context.current_battery_soc_percent is not None
+                and context.current_battery_soc_percent < float(options[CONF_BATTERY_MIN_SOC_PERCENT]))):
         return targets
     available = context.ev_evidence.get("ai_supported_areas", ("ev", "hvac", "enphase"))
     if (
@@ -96,7 +98,14 @@ def permitted_targets(context: DecisionContext, options: dict[str, Any]) -> dict
         and not context.ev_evidence.get("vehicle_suspended")
         and not any(override.kind == "manual_ev_charging" for override in context.active_overrides)
     ):
-        targets["charge_ev"] = "vehicle"
+        mode = context.ev_evidence.get("vehicle_mode", AUTO)
+        if mode == AUTO:
+            targets["charge_ev"] = "vehicle"
+        if (mode in {AUTO, GREEN} and context.ev_evidence.get("green_supported")
+                and context.ev_evidence.get("power_capability") is not None):
+            targets[GREEN_OPERATION] = "vehicle"
+    if context.current_battery_soc_percent is None:
+        return targets
     if (
         options.get(CONF_CLIMATE_CONTROL_ENABLED) is True and options.get(CONF_HVAC_POLICY) != "observe"
         and (context.occupancy_state == OccupancyState.OCCUPIED or (
@@ -505,7 +514,19 @@ def project(
     authority = _ProjectionAuthority(
         status, revision, ownership, active_ends or {}, new_response, active_windows or {},
     )
-    plan, context = _project(planner, original, schedule, authority)
+    try:
+        plan, context = _project(planner, original, schedule, authority)
+    except ScheduleError as error:
+        if schedule is not None:
+            raise
+        # A local fallback can also fail validation. Never retry a rejected local
+        # command or leave an older successful plan on display.
+        context = deepcopy(original)
+        plan = planner.render_plan(context, [])
+        plan.status = "unavailable"
+        plan.summary = "Waiting for safe EV control."
+        plan.decision_audit.update(source="ai", ai_status=str(error))
+        return plan, context
     if (schedule is None or "climate" in authority.active_ends
             or any(intent.target == "climate" for intent in schedule.actions)
             or not planner.hvac_policy.permits_estimated_preparation(original)
@@ -591,6 +612,13 @@ def _project(
         _split_slots(context, schedule, minutes, owned_ends)
     battery_end = owned_ends.get("battery")
     saved_profile = ownership.enphase_profile if ownership is not None else None
+    selected = context.ev_evidence.get("vehicle_mode", AUTO)
+    local_ev = selected in {NOW, OFF} or selected == GREEN and schedule is None and authority.status in {
+        "ai_provider_unavailable", "ai_provider_failed", "ai_timeout",
+    }
+    can_plan = (options.get(CONF_PLANNER_ENABLED) and options.get(CONF_EV_CONTROL_ENABLED)
+                and vehicle_ready(context, selected) and "vehicle" not in owned_ends)
+    held_until = instant(context.ev_evidence.get("green_hold_until"))
     if ev_load:
         for slot in context.slots:
             if ev_end is None or slot.valid_at < ev_end:
@@ -603,6 +631,13 @@ def _project(
     )
     if schedule is not None:
         current_soc = float(context.current_ev_soc_percent or 0)
+        # Green can continue after departure. Use the full energy for later
+        # windows, but only energy delivered before ready-by for readiness.
+        departure_soc = current_soc
+        ready_by = _next_ready_by(
+            context.created_at, context.ev_ready_by or str(options[CONF_DEFAULT_READY_BY]), context.local_timezone,
+        )
+        completion = None
         if ev_end is not None and context.ev_charging is True:
             renewed_at = min(
                 (intent.start for intent in schedule.actions if intent.target == "vehicle"
@@ -613,9 +648,25 @@ def _project(
             hours = max((renewed_at - context.created_at).total_seconds(), 0) / 3600
             rate = float(context.ev_evidence.get("ai_soc_per_kwh", options[CONF_EV_SOC_PER_KWH]))
             target = float(context.ev_target_soc_percent or 100)
-            current_soc += min(max(target - current_soc, 0), hours * reserved_ev * rate)
+            # Keep the full peak for grid safety. A retained Green window can
+            # deliver only what both its original intent and live amps allow.
+            delivery_kw = reserved_ev
+            saved = authority.active_windows.get("vehicle", {}).get("intent")
+            if isinstance(saved, dict) and saved.get("vehicle_mode") == GREEN:
+                requested = finite(saved.get("projected_load_kw_now")) or 0.0
+                cap = context.ev_evidence.get("power_capability")
+                live_kw = cap.power(cap.current * cap.kw_per_unit) if cap and cap.unit == "A" else 0.0
+                delivery_kw = max(0.0, min(reserved_ev, requested, live_kw))
+            soc_per_hour = delivery_kw * rate
+            if 0 < target - current_soc <= hours * soc_per_hour:
+                duration = (target - current_soc) / soc_per_hour
+                completion = (context.created_at + timedelta(hours=duration)).isoformat()
+            before_departure = min(hours, (ready_by - context.created_at).total_seconds() / 3600)
+            departure_soc += min(max(target - current_soc, 0), before_departure * soc_per_hour)
+            current_soc += min(max(target - current_soc, 0), hours * soc_per_hour)
         emergency_spend = float(context.ev_evidence.get("emergency_spend", 0))
         battery_windows: list[_Window] = []
+        vehicle_windows: list[_Window] = []
         climate_windows: list[_Window] = []
         continuing: dict[Intent, dict[str, Any]] = {}
         previous_end: dict[str, datetime] = {}
@@ -634,7 +685,9 @@ def _project(
         assets = {"export": ActionAsset.ENPHASE_EXPORT_LIMIT, "vehicle": ActionAsset.EV,
                   "climate": ActionAsset.DAIKIN, "battery": ActionAsset.ENPHASE}
         for intent in sorted(schedule.actions, key=lambda item: (order[item.target], item.start)):
-            end = min(intent.end, intent.start + timedelta(minutes=minutes))
+            dispatch_start = (max(intent.start, context.created_at)
+                              if intent.operation == GREEN_OPERATION else intent.start)
+            end = min(intent.end, dispatch_start + timedelta(minutes=minutes))
             owned_end = owned_ends.get(intent.target)
             if (owned_end is not None and not authority.new_response
                     and intent.end == owned_end and owned_end > context.created_at):
@@ -650,6 +703,7 @@ def _project(
             if owned_end is not None and intent.start < owned_end:
                 record = authority.active_windows.get(intent.target)
                 if (record is None or not record.get("intent") or intent.end < owned_end
+                        or intent.operation == GREEN_OPERATION
                         or owned_end <= context.created_at):
                     raise ScheduleError("ai_control_window_reserved")
                 if intent.target == "climate":
@@ -671,12 +725,17 @@ def _project(
                 action = _export_action(context, intent, end, minutes, options)
             else:
                 intervals = schedule_intervals(context, intent, minutes)
+                if intent.operation == GREEN_OPERATION:
+                    dwell = green_window(
+                        options, restarting=bool(context.ev_charging and intent.start <= context.created_at),
+                    )
                 if intent.end - max(intent.start, context.created_at) < dwell:
                     raise ScheduleError("ai_ev_dwell" if intent.target == "vehicle" else "ai_action_dwell")
-                if intent.operation == "charge_ev":
-                    action, current_soc, emergency_spend = _ev_action(
-                        context, planner, intent, end, intervals, current_soc, emergency_spend,
-                    )
+                if intent.target == "vehicle":
+                    if held_until and max(intent.start, context.created_at) < held_until:
+                        raise ScheduleError("ai_control_window_reserved")
+                    vehicle_windows.append((intent, end, intervals))
+                    continue
                 elif intent.operation in {"heat", "cool"}:
                     climate_windows.append((intent, end, intervals))
                     continue
@@ -706,18 +765,57 @@ def _project(
             for slot, _, _ in schedule_intervals(context, window, minutes):
                 slot.projected_hvac_load_kw = max(slot.projected_hvac_load_kw, desired["projected_hvac_load_kw"])
             actions.append(local)
+        for intent, end, intervals in vehicle_windows:
+            if intent.operation == "charge_ev":
+                initial_soc = current_soc
+                action, current_soc, emergency_spend = _ev_action(
+                    context, planner, intent, end, intervals, current_soc, emergency_spend,
+                )
+                departure_soc = current_soc
+                desired = action.desired_state
+                if not desired["infeasible"]:
+                    duration = (current_soc - initial_soc) / (desired["projected_load_kw_now"] * desired["soc_per_kwh"])
+                    completion = (intervals[0][1] + timedelta(hours=duration)).isoformat()
+                actions.append(_bind_action(context, action, intent, continuing))
+                continue
+            if current_soc >= float(context.ev_target_soc_percent or 0):
+                raise ScheduleError("ai_ev_target_reached_or_invalid")
+            green = mode_action(context, options, GREEN, start=intent.start, end=intent.end, initial_soc=current_soc)
+            desired = green.desired_state
+            if (not desired["charging_required_now"]
+                    or desired["allocation_run_end"] != (
+                        desired["optimization"]["estimated_completion"] or intent.end.isoformat()
+                    )):
+                raise ScheduleError("ai_ev_power_unavailable")
+            if intent.start < ready_by:
+                departure_soc = desired["max_attainable_soc_percent"]
+            completion = desired["optimization"]["estimated_completion"]
+            current_soc = (desired["target_soc_percent"] if completion else
+                           current_soc + sum(row["added_soc_percent"] for row in desired["allocated_slots"]))
+            desired["ai_vehicle_session"] = context.ev_session_generation
+            actions.append(_bind_action(context, green, intent, continuing))
+        if can_plan and local_ev:
+            immediate = mode_action(context, options, selected)
+            actions.append(immediate)
+            if selected == NOW:
+                departure_soc = immediate.desired_state["max_attainable_soc_percent"]
+                completion = immediate.desired_state["optimization"]["estimated_completion"]
         actions.extend(_bind_action(context, action, row[0], continuing) for action, row in zip(
             _battery_projection(context, planner, battery_windows, owned_end=battery_end, saved_profile=saved_profile,
                                 continuing=set(continuing)),
             battery_windows, strict=True,
         ))
         for action in actions:
-            if action.asset == ActionAsset.EV:
+            if action.asset == ActionAsset.EV and action.desired_state.get("vehicle_mode") != OFF:
                 target = action.desired_state["target_soc_percent"]
-                action.desired_state.update(infeasible=current_soc < target, max_attainable_soc_percent=current_soc)
+                action.desired_state.update(infeasible=departure_soc < target, max_attainable_soc_percent=departure_soc)
     else:
         if retained_climate:
             _project_existing_climate(context, planner, retained_climate)
+        if can_plan and local_ev:
+            immediate = mode_action(context, options, selected)
+            if not immediate.desired_state.get("preserve_current"):
+                actions.append(immediate)
         _battery_projection(
             context, planner, [], owned_end=battery_end, saved_profile=saved_profile, continuing=set(),
         )
@@ -736,7 +834,11 @@ def _project(
         at_start = validation_contexts.get((action.asset, action.execute_not_before), context)
         if violations := validator.validate_action(at_start, plan, action, now=when, ownership=validating_ownership):
             raise ScheduleError(violations[0])
-    if actions and any(action.asset != ActionAsset.ENPHASE_EXPORT_LIMIT for action in actions):
+    # A local Off command only removes load. Existing battery or site-limit
+    # violations cannot be remedied by dropping this stop. Keep all joint
+    # checks when the plan also contains a provider command.
+    stop_only = len(actions) == 1 and actions[0].desired_state.get("vehicle_mode") == OFF
+    if not stop_only and any(action.asset != ActionAsset.ENPHASE_EXPORT_LIMIT for action in actions):
         if violations := validator.validate_plan(context, plan):
             raise ScheduleError(violations[0])
     if schedule is not None:
@@ -747,10 +849,15 @@ def _project(
         if (options.get(CONF_EV_CONTROL_ENABLED) and context.current_ev_soc_percent is not None
                 and context.ev_target_soc_percent is not None):
             plan.device_plans.setdefault("ev", {})["ai_readiness"] = {
-                "projected_soc_percent": round(current_soc, 3),
+                "projected_soc_percent": round(departure_soc, 3),
+                "estimated_completion": completion,
+                "owned_until": ev_end.isoformat() if ev_end else None,
                 "target_soc_percent": context.ev_target_soc_percent,
-                "shortfall_percent": round(max(float(context.ev_target_soc_percent or 0) - current_soc, 0), 3),
+                "shortfall_percent": round(max(float(context.ev_target_soc_percent or 0) - departure_soc, 0), 3),
             }
+    elif local_ev and actions:
+        plan.decision_audit["local_ev_only"] = True
+        plan.summary = "Local EV control · " + selected.replace("_", " ")
     else:
         plan.status = "unavailable"
         plan.summary = "Waiting for a valid AI schedule."

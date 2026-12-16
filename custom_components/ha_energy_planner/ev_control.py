@@ -42,6 +42,8 @@ def reserve_ev_grid_capacity(
     context: DecisionContext | None,
     now: datetime,
     options: Mapping[str, Any],
+    *,
+    handover_kw: float = 0.0,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Atomically reserve projected load and preserve the previous record on rejection."""
     previous = reservations.get(entry_id)
@@ -49,7 +51,7 @@ def reserve_ev_grid_capacity(
         return None, previous
     if context is None or not context.slots:
         return "ev_grid_projection_unavailable", previous
-    load_kw = ev_requested_load_kw(action, options)
+    load_kw = max(handover_kw, ev_requested_load_kw(action, options))
     if isinstance(previous, dict):
         # A model/options update cannot prove that an already-running charger
         # has reduced its physical draw. Only a confirmed stop releases the
@@ -57,7 +59,10 @@ def reserve_ev_grid_capacity(
         # larger of the observed reservation and newly requested load.
         load_kw = max(load_kw, _positive_float(previous.get("load_kw")))
     configured_limit_kw = max(float(options.get(CONF_GRID_IMPORT_LIMIT_KW, 0.0)), 0.0)
-    if reason := ev_grid_headroom_reason(reservations, entry_id, context, load_kw, configured_limit_kw):
+    if reason := ev_grid_headroom_reason(
+        reservations, entry_id, context, load_kw, configured_limit_kw,
+        green_other_kw=action.desired_state.get("green_other_kw"),
+    ):
         return reason, previous
     reservation = EVGridReservation(load_kw, configured_limit_kw, now)
     reservations[entry_id] = reservation.to_record()
@@ -73,10 +78,12 @@ def ev_requested_load_kw(action: ControlAction, options: Mapping[str, Any]) -> f
 
 def ev_grid_headroom_reason(
     reservations: Mapping[str, dict[str, Any]], entry_id: str, context: DecisionContext,
-    load_kw: float, configured_limit_kw: float,
+    load_kw: float, configured_limit_kw: float, *, green_other_kw: float | None = None,
 ) -> str | None:
     """Check fresh shared capacity without modifying an existing reservation."""
     other_load_kw, household_limit_kw = other_ev_capacity(reservations, entry_id, configured_limit_kw)
+    if green_other_kw is not None and other_load_kw > green_other_kw + 1e-6:
+        return "green_solar_already_reserved"
     slot = context.slots[0]
     projected_import_kw, _projected_export_kw = _projected_grid_flows_kw(slot)
     if projected_import_kw is None:

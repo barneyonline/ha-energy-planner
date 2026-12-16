@@ -5,6 +5,87 @@ SOC target and next local ready-by time. It extends requested input coverage thr
 ready-by, up to 48 hours. Missing forecast values remain missing; they are never
 filled with an invented future tariff or solar prediction.
 
+## Charging mode on the vehicle device
+
+For an Enphase EV charger, open **Configure → Planner settings → EV**. Check the
+suggested charger switch, plug, charging feedback, power and **Charging Amps**
+number. Suggestions use the Enphase device and config entry, so renamed entities
+work. If multiple chargers are available, choose the switch first. Confirm the
+current limits, voltage and one or three charging phases. Green charge and Charge now require
+matching controls, a current limit in amperes and the Enphase mode select and
+mode sensor. The default charge level number controls a different setting.
+
+Open an individual **Vehicle** device and set **Charging mode**. Each preference
+survives restarts, unplugging and vehicle swaps until you change it, including
+**Charge now**. A shared charger acts only on the identified vehicle. Changing
+another vehicle's preference leaves the current session alone.
+
+| Mode | Behaviour |
+| --- | --- |
+| Automatic | Uses the existing strategy or the accepted AI schedule. This is the default. |
+| Green charge | Charges towards the target using forecast surplus solar. A shortfall at departure is acceptable. |
+| Charge now | Requests the maximum configured rate up to the target, bypassing economic scheduling. Selecting it while connected is an explicit request even in Review. The separate timed Charge now service remains available. |
+| Off | Stops charging and prevents scheduled starts, including preconditioning. |
+
+Automatic operation still requires armed EV control. Device availability,
+connection, manual stops, target and site capacity checks still apply. Vehicle
+sensors show charging status, current limit, forecast surplus, next adjustment,
+estimated completion, expected departure SOC and a diagnostic decision reason.
+A missing estimate means the available schedule cannot establish it.
+
+In Review, selecting **Charge now** starts one explicit session. Selecting it
+again retries a blocked request. Changing the mode ends an active request.
+The safety timer allows at least an hour and extends to the estimated time
+to target at the charger's minimum supported current. Target feedback and
+earlier safety deadlines still stop the session. Future plug-ins require
+armed control or a new explicit request.
+
+### Green charge
+
+The planner takes the lowest available power across the complete next hold,
+including partial forecast intervals. It subtracts household demand, planned
+climate loads and other EV reservations, checks current measurements and rounds
+down to a supported whole amp. For example, 3.5 kW at 230 V on one phase allows
+15 A. If the minimum cannot be sustained, the planner waits for a complete
+window. Green charge ignores the economic earliest start time and can
+finish a hold after the ready-by time. Missing forecasts prevent starts and increases. Cheap or negative
+prices never add a grid top-up. The hard price ceiling remains in force.
+
+**Green charge solar priority** applies across vehicles on this entry.
+**Battery first** reserves the home battery's charging capacity by default.
+**EV first** gives the vehicle first use. **Shared** divides available power
+equally and lets the EV use spare battery capacity. Without a configured
+battery all surplus is available. An unavailable mapped battery blocks Green charge.
+
+In **Advanced settings**, set the hold to 30–120 minutes (default 30) and the
+rolling 24-hour adjustment allowance (default 24). The hold starts when the
+charger confirms the amps, even if charging feedback arrives later. It survives
+restarts and brief gaps in charging feedback. A passing cloud may cause temporary imports.
+After the hold, increases require at least 2 A. A necessary reduction can be
+smaller. Charging pauses if a reduction is needed and the allowance is used up.
+Changing the current externally protects that setting for an hour. Safety stops
+and explicit mode changes take precedence.
+
+For Green charge and Charge now, the planner saves the native Enphase mode
+and verifies Manual before changing the current. Switching to Manual can start
+charging at the old setting. The planner first checks that the site can support
+the higher of the old and requested currents.
+Enphase briefly suspends charging when the current changes. Planner allows up
+to 60 seconds for the charger to resume and report fresh power. A running
+current change needs that extra minute before the full hold can begin.
+Local schedules also allow a minute for Manual mode handover. On release it
+restores the previous native mode only while it still owns Manual for that
+vehicle. A shared charger discards the old session without issuing commands
+when the vehicle changes. An unconfirmed current write counts against the
+adjustment allowance. If the native mode changes externally or a mode write
+times out, check the charger and explicitly change the vehicle preference
+to resume management. The same applies if the native mode cannot be verified
+at unplug or a vehicle swap. Within one session, missing feedback blocks
+restoration until the charger can be verified again. When the receipt sensor is configured, an empty
+update history is acceptable before takeover. Any existing mode receipt must
+agree with the charger. After a mode write, the planner requires a matching
+confirmed receipt before it proceeds.
+
 ## Scheduling and readiness
 
 Charging remains continuous when the existing continuous setting is enabled.

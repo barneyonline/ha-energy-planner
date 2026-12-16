@@ -10,7 +10,7 @@ from typing import Any
 from .action_limits import action_budget, counted_attempt
 from .const import AI_END
 from .ev import ev_charging_state_proves_active
-from .ev_policy import finite, normal_price_ceiling
+from .ev_policy import GREEN, finite, normal_price_ceiling
 from .vehicles import connection
 
 MAX_EV_CAP_HISTORY = 8
@@ -255,7 +255,8 @@ def allocation_deadline(
         return None, 0.0, "ev_execution_price_unavailable"
     if price <= ceiling:
         return deadline, 0.0, None
-    if options.get("ev_price_policy") != "departure_priority":
+    if (action.desired_state.get("vehicle_mode") == GREEN
+            or options.get("ev_price_policy") != "departure_priority"):
         return None, 0.0, "ev_execution_price_ceiling"
     emergency = finite(options.get("ev_emergency_price"))
     budget = max((finite(options.get("ev_emergency_budget")) or 0) - (finite(record.get("emergency_spend")) or 0), 0)

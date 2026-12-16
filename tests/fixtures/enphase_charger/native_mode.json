@@ -1,0 +1,22 @@
+{
+  "select.mode": {
+    "state": "Smart",
+    "attributes": {"options": ["Manual", "Scheduled", "Green", "Smart"]}
+  },
+  "sensor.charge_mode": {
+    "state": "SMART_CHARGING",
+    "attributes": {"requested_mode": null, "preferred_mode": "SMART_CHARGING"}
+  },
+  "sensor.update_status": {
+    "state": "idle",
+    "attributes": {
+      "updates": {
+        "charge_mode": {"status": "confirmed", "confirmed": {"mode": "SMART_CHARGING"}}
+      }
+    }
+  },
+  "number.amps": {
+    "state": "15",
+    "attributes": {"min": 6, "max": 32, "step": 1, "unit_of_measurement": "A"}
+  }
+}

@@ -35,6 +35,7 @@ from .const import (
     HVAC_DRY_ZONE_TARGETS_ABSENT,
 )
 from .ev import EVStartAuthorization, allocate_least_cost_charging, effective_ev_soc_per_kwh
+from .ev_modes import AUTO, GREEN, OFF, mode_action, vehicle_ready
 from .ev_optimization import charging_run_deadlines, optimise_ev
 from .ev_policy import EV_CONTROL_STILL_ON, EV_CURRENT_EXPORT_PROJECTION, normal_price_ceiling, strategy
 from .export_limit_policy import (
@@ -370,6 +371,9 @@ class DryRunPlanner:
         hvac_capability_blocked = _hvac_rollback_capability_unavailable(context)
 
         def eligible(action: PlanAction) -> bool:
+            if action.asset == ActionAsset.EV and action.desired_state.get("vehicle_mode") == OFF:
+                # A missing charge estimate reduces EV confidence but cannot justify continuing to charge.
+                return True
             return action.kind == ActionKind.RELEASE_HVAC or (
                 not (action.asset == ActionAsset.DAIKIN and hvac_capability_blocked)
                 and (_is_hvac_away_off_action(action)
@@ -388,8 +392,11 @@ class DryRunPlanner:
             # The EV search sees legacy projections before final action
             # filtering. Never reserve power for a disallowed command.
             apply_hvac_projection(baseline_hvac_loads)
-        if (
-            context.ev_policy_allowed
+        selected = context.ev_evidence.get("vehicle_mode", AUTO)
+        if selected not in {AUTO, GREEN} and vehicle_ready(context, selected):
+            actions.append(mode_action(context, self.options, selected))
+        elif (
+            selected == AUTO and context.ev_policy_allowed
             and context.ev_connected is not False
             and context.current_ev_soc_percent is not None
             and context.ev_target_soc_percent is not None
@@ -729,6 +736,11 @@ class DryRunPlanner:
 
         if not any(reserves_hvac_power(action) for action in actions):
             discard_hvac_projection()
+        # Reserve final climate demand before allocating any surplus to a Green vehicle.
+        if selected == GREEN and vehicle_ready(context):
+            green = mode_action(context, self.options, GREEN)
+            if eligible(green) and not green.desired_state.get("preserve_current"):
+                actions.append(green)
         enphase_action = self._enphase_action(context, execute_not_before, execute_not_after)
         if enphase_action is not None and context.climate_decision.get("commands_selected"):
             original_profile = context.current_enphase_profile

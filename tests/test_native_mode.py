@@ -1,0 +1,212 @@
+"""Enphase mode changes must match the vehicle, charger and settled feedback."""
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from homeassistant.core import HomeAssistant
+from test_ai_schedule import _OPTIONS
+from test_ev_modes import DATA, MAPPING, NOW, context, mode_action, store
+
+from custom_components.ha_energy_planner import enphase_charger as native
+from custom_components.ha_energy_planner.executor import Executor
+
+
+@pytest.fixture
+def charger():
+    raw = json.loads((Path(__file__).parent / "fixtures/enphase_charger/native_mode.json").read_text())
+    states = {key: SimpleNamespace(entity_id=key, **value) for key, value in raw.items()}
+    states[DATA["ev_connected_entity"]] = SimpleNamespace(state="on", attributes={})
+    states["sensor.soc"] = SimpleNamespace(state="79", attributes={})
+    states["sensor.target"] = SimpleNamespace(state="80", attributes={})
+    hass = SimpleNamespace(states=SimpleNamespace(get=states.get), services=SimpleNamespace(async_call=AsyncMock()))
+    return hass, states, store()
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        "option",
+        "unavailable",
+        "pending",
+        "missing_manual",
+        "requested",
+        "malformed",
+        "restored",
+        "wrong_receipt",
+    ],
+)
+def test_inconsistent_native_baseline_never_dispatches(charger, conflict):
+    hass, states, saved = charger
+    select = states["select.mode"]
+    status = states["sensor.update_status"]
+    if conflict == "option":
+        select.state = "Green"
+    elif conflict == "unavailable":
+        status.state = "unavailable"
+    elif conflict == "pending":
+        status.attributes["updates"]["charge_mode"]["status"] = "pending"
+    elif conflict == "missing_manual":
+        select.attributes["options"].remove("Manual")
+    elif conflict == "requested":
+        states["sensor.charge_mode"].attributes["requested_mode"] = "GREEN_CHARGING"
+    elif conflict == "malformed":
+        status.attributes["updates"] = []
+    elif conflict == "restored":
+        status.attributes["restored"] = True
+    else:
+        status.attributes["updates"]["charge_mode"]["confirmed"]["mode"] = "GREEN_CHARGING"
+    assert not asyncio.run(native.native_mode(hass, saved, MAPPING, acquire=True, guard=lambda: True))
+    hass.services.async_call.assert_not_awaited()
+    assert not saved.data
+
+
+@pytest.mark.parametrize("change", ["session", "select", "receipt", "mapping", "unplug", "target", "soc"])
+def test_native_dispatch_rechecks_after_saving(charger, monkeypatch, change):
+    hass, states, saved = charger
+    mapping = MAPPING.copy()
+    monkeypatch.setattr(native, "charger_entities", lambda *args: mapping.copy())
+    executor = SimpleNamespace(
+        hass=hass,
+        store=saved,
+        entry_data=dict(DATA, ev_soc_entity="sensor.soc", ev_smart_charging_target_soc_entity="sensor.target"),
+    )
+    adapter = SimpleNamespace(command_guard=Mock(return_value=True), async_execute=AsyncMock(),
+                              can_prepare_limit=lambda _: True)
+    action = mode_action(context(NOW), _OPTIONS, NOW)
+
+    async def intervene():
+        if change == "session":
+            adapter.command_guard.return_value = False
+        elif change == "unplug":
+            states[DATA["ev_connected_entity"]].state = "off"
+        elif change == "target":
+            states["sensor.target"].state = "79"
+        elif change == "soc":
+            states["sensor.soc"].state = "80%"
+        elif change == "select":
+            states["select.mode"] = SimpleNamespace(state="Green", attributes=states["select.mode"].attributes)
+        elif change == "receipt":
+            states["sensor.update_status"].attributes["updates"]["charge_mode"]["status"] = "pending"
+        else:
+            mapping["mode_select"] = "select.replacement"
+
+    saved.async_flush.side_effect = intervene
+    result = asyncio.run(Executor._async_dispatch_ev(executor, adapter, action, lambda: True, context(NOW)))
+    assert not result.command_sent and not result.applied
+    assert not saved.data["ev_native_mode"]
+    hass.services.async_call.assert_not_awaited()
+    adapter.async_execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("driver_changed", [False, True])
+def test_existing_manual_tracks_driver_changes_without_rewriting_mode(charger, driver_changed):
+    hass, states, saved = charger
+    states["sensor.update_status"].attributes["updates"] = {}
+    states["sensor.charge_mode"].state = native.MANUAL
+    states["select.mode"].state = "Manual"
+
+    def request(acquire):
+        return asyncio.run(native.native_mode(hass, saved, MAPPING, acquire=acquire, guard=lambda: True))
+
+    assert request(True)
+    assert saved.data["ev_native_mode"]["confirmed"] is True
+    if driver_changed:
+        states["sensor.charge_mode"].state = "SMART_CHARGING"
+        states["select.mode"].state = "Smart"
+        assert not request(True)
+        assert saved.data["ev_native_superseded"]["mode"] == "SMART_CHARGING"
+    assert request(False)
+    assert not saved.data["ev_native_mode"]
+    hass.services.async_call.assert_not_awaited()
+
+
+def test_native_labels_use_enphase_translations(monkeypatch):
+    hass = Mock(spec=HomeAssistant)
+    hass.config = SimpleNamespace(language="de")
+    monkeypatch.setattr(
+        native,
+        "async_get_cached_translations",
+        lambda hass, language, category, domain: {
+            f"component.{domain}.{category}.sensor.shared_labels.state.green_charging": "Grün",
+        },
+    )
+    assert native._mode_label(hass, "GREEN_CHARGING") == "Grün"
+    assert native._mode_label(hass, "SCHEDULED_CHARGING") == "Scheduled"
+
+
+def test_never_suggest_one_of_multiple_chargers(monkeypatch):
+    devices = {
+        f"switch.charger_{key}": SimpleNamespace(
+            platform="enphase_ev",
+            unique_id=f"enphase_ev_{key}_charging_switch",
+            device_id=key,
+            disabled_by=None,
+        )
+        for key in ("first", "second")
+    }
+    monkeypatch.setattr(native.er, "async_get", lambda hass: SimpleNamespace(entities=devices))
+    assert native.charger_entities(Mock(spec=HomeAssistant), {}, suggest=True) == {}
+
+
+def test_another_charger_claims_surplus_while_saving_manual(charger, monkeypatch):
+    from test_ev_dispatch import dispatch_setup
+
+    hass, _, saved = charger
+    executor, _, _, _ = dispatch_setup([0.1, 0.8, 0.8, 0.8])
+    executor.hass = hass
+    executor.options.update(ev_limit_min=6, ev_limit_max=32, ev_voltage=230)
+    hass.data = {}
+    executor.store = saved
+    executor.entry_data = DATA
+    monkeypatch.setattr(native, "charger_entities", lambda *args: MAPPING)
+    ctx = context()
+    from homeassistant.util import dt as dt_util
+
+    monkeypatch.setattr(dt_util, "utcnow", lambda: ctx.created_at)
+    action = mode_action(ctx, _OPTIONS, "green_charge")
+    assert executor._reserve_ev_grid_capacity(action, ctx, ctx.created_at)[0] is None
+
+    def allowed():
+        return executor._ev_start_headroom_available(action, ctx)
+
+    def intervene():
+        executor._ev_grid_reservations()["other"] = {"load_kw": 0.5, "limit_kw": 50}
+
+    assert allowed()
+    saved.async_flush.side_effect = intervene
+    adapter = SimpleNamespace(command_guard=lambda: True, async_execute=AsyncMock(), can_prepare_limit=lambda _: True)
+    result = asyncio.run(executor._async_dispatch_ev(adapter, action, allowed, ctx))
+    assert not result.command_sent and not result.applied
+    hass.services.async_call.assert_not_awaited()
+    adapter.async_execute.assert_not_awaited()
+    assert not allowed()
+    action.desired_state["green_other_kw"] = 0.5
+    assert allowed()
+
+
+@pytest.mark.parametrize("interruption", [TimeoutError, asyncio.CancelledError])
+def test_restore_interrupted_after_dispatch_cannot_reacquire(charger, interruption):
+    hass, states, saved = charger
+    baseline = {"mode": "SMART_CHARGING", "key": "dedicated", "entities": MAPPING, "option": "Smart", "confirmed": True}
+    saved.data["ev_native_mode"] = baseline
+    states["sensor.charge_mode"].state = native.MANUAL
+    states["select.mode"].state = "Manual"
+    states["sensor.update_status"].attributes["updates"]["charge_mode"]["confirmed"]["mode"] = native.MANUAL
+    hass.services.async_call.side_effect = interruption
+
+    def request(acquire):
+        return asyncio.run(native.native_mode(hass, saved, MAPPING, acquire=acquire, guard=lambda: True))
+
+    if interruption is asyncio.CancelledError:
+        with pytest.raises(asyncio.CancelledError):
+            request(False)
+    else:
+        assert not request(False)
+    assert saved.data["ev_native_mode"] == {**baseline, "confirmed": False}
+    assert not request(True)
+    assert saved.data["ev_native_superseded"]
+    hass.services.async_call.assert_awaited_once()

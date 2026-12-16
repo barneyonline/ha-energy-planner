@@ -93,6 +93,13 @@ from .const import (
 from .constraints import ConstraintValidator, _action_window_contains, _projected_grid_flows_kw
 from .discovery import CapabilityDiscovery
 from .enphase_adapter import PROFILE_SUPERSEDED, EnphaseCommandResult, EnphaseProfileAdapter
+from .enphase_charger import (
+    acquire_manual,
+    async_forget_native_mode,
+    charger_entities,
+    manual_handover_required,
+    native_mode,
+)
 from .enphase_control import (
     EnphaseControlTransaction,
     ProfileRestoreAttempt,
@@ -114,7 +121,7 @@ from .ev import (
     ev_charging_state_proves_active,
     ev_charging_state_proves_safe,
 )
-from .ev_adapter import EVChargerAdapter, EVCommandResult
+from .ev_adapter import EVChargerAdapter, EVCommandResult, vehicle_refusal_snapshot
 from .ev_control import (
     _positive_float,
     ev_grid_headroom_reason,
@@ -122,6 +129,7 @@ from .ev_control import (
     other_ev_capacity,
     reserve_ev_grid_capacity,
 )
+from .ev_modes import DEDICATED, GREEN, NOW
 from .ev_policy import EV_CONTROL_STILL_ON, finite, power_capability, power_limit_options
 from .ev_resilience import load_sample_timestamp, stale_load_source_since
 from .ev_runtime import (
@@ -143,6 +151,7 @@ from .ev_runtime import (
 )
 from .ev_telemetry import (
     current_sample_reported_at,
+    matching_vehicle_refusal,
     measured,
     reported_at,
     sample_ev,
@@ -187,11 +196,13 @@ from .safety import (
     DRY_RUN_READY_CYCLES_REQUIRED,
     control_pause_reason,
     ev_stop_failure_paused,
+    is_restored_state,
     parse_production_state,
     strict_bool,
     update_control_pause,
 )
 from .storage import PlannerStore
+from .vehicle_runtime import below_target, clear_green_hold, record_adjustment_attempt, record_current
 from .vehicles import connection, state_value
 from .zone_control import live_rejection as live_zone_control_rejection
 from .zone_control import shared_room_rejection, superseded_entities
@@ -272,6 +283,15 @@ class _NativeEVRelease:
     result_index: int
     reason_index: int
     restore_active_baseline: bool
+
+
+@dataclass(slots=True)
+class _EVDispatch:
+    """Distinguish failed preparation from an interrupted actuator call."""
+
+    previous_expected_start: datetime | None = None
+    may_have_dispatched: bool = False
+    new_manual_baseline: bool = False
 
 
 @dataclass(slots=True)
@@ -472,6 +492,7 @@ class Executor:
         self.operator_arm_confirmed: Callable[[], bool] = lambda: True
         self.ev_start_feedback_expected_until: datetime | None = None
         self.ev_start_limit_feedback: tuple[str, float] | None = None
+        self._green_failures = 0
         self.ev_allocation_deadline_callback: Any = None
         self.ev_grid_reservation_persisted: Callable[[], None] | None = None
         self.ev_grid_draw_observed: Callable[[], None] | None = None
@@ -511,8 +532,121 @@ class Executor:
             superseded_entities(self._owned_hvac_entry_data(), entity_ids))
         return True
 
+    async def _async_dispatch_ev(
+        self, adapter: EVChargerAdapter, action: PlanAction, guard: Callable[[], bool],
+        context: DecisionContext | None, dispatch: _EVDispatch | None = None,
+    ) -> EVCommandResult:
+        """Acquire Manual under the same reservation and session guard as the amp write."""
+        attempt = dispatch or _EVDispatch()
+        desired = action.desired_state
+        if not _ev_action_wants_power(action) or desired.get("vehicle_mode") not in {GREEN, NOW}:
+            attempt.may_have_dispatched = True
+            return await adapter.async_execute(action)
+
+        def dispatched() -> None:
+            attempt.may_have_dispatched = True
+
+        def vehicle_allows_charge() -> bool:
+            return (adapter.command_guard()
+                    and connection(state_value(self.hass, self.entry_data.get(CONF_EV_CONNECTED))) is True
+                    and (bool(desired.get("keep_charger_on")) or below_target(self.hass, self.entry_data, context)))
+
+        refusal: dict[str, Any] = {}
+
+        charging_id = self.entry_data.get(CONF_EV_CHARGING)
+
+        def refused() -> bool:
+            if not refusal and not desired.get("keep_charger_on"):
+                refusal.update(vehicle_refusal_snapshot(state_value(self.hass, charging_id)))
+            return bool(refusal)
+
+        @callback
+        def observe_refusal(event: Any) -> None:
+            # Keep a refusal that changes to EVSE withholding while the
+            # mode service or its separate receipt is still pending.
+            state = event.data.get("new_state")
+            if not refusal and state is not None and not is_restored_state(state):
+                refusal.update(vehicle_refusal_snapshot(state.state))
+
+        already_owned = bool(self.store.data.get("ev_native_mode"))
+        with ExitStack() as listeners:
+            if isinstance(self.hass, HomeAssistant) and charging_id and not desired.get("keep_charger_on"):
+                listeners.callback(async_track_state_change_event(self.hass, [charging_id], observe_refusal))
+            manual_active = await acquire_manual(
+                self.hass, self.store, self.entry_data, desired,
+                lambda: vehicle_allows_charge() and not refused() and guard() and adapter.can_prepare_limit(desired),
+                dispatched,
+            )
+        sent = attempt.may_have_dispatched
+        if not manual_active:
+            if adapter.command_guard() and refused():
+                return await adapter.async_refused_handover(sent, refusal)
+            return EVCommandResult(False, "ev_native_mode_unconfirmed", {}, {}, command_sent=sent)
+        attempt.new_manual_baseline = not already_owned and not sent
+
+        def restart_safe() -> bool:
+            # The expected off/on events can supersede a plan generation.
+            # A resumed session still needs its lease, live target and reservation.
+            return (manual_active() and vehicle_allows_charge()
+                    and _pause_rejection_reason(self.store.data.get("control_pause"), action, dt_util.utcnow()) is None
+                    and self._ev_start_headroom_available(action, context))
+
+        def start_safe() -> bool:
+            return vehicle_allows_charge() and guard() and manual_active()
+
+        adapter.start_guard = start_safe
+        adapter.restart_guard = restart_safe
+        prior_changes = None
+        if desired.get("green_adjustment"):
+            # A cancellation during the charger's restart leaves the write uncertain.
+            prior_changes = await record_adjustment_attempt(
+                self.store, dt_util.utcnow(), self.options["green_daily_adjustments"],
+            )
+            if prior_changes is None:
+                return EVCommandResult(False, "green_adjustment_limit", {}, {}, command_sent=sent)
+        if prior_changes is not None and (
+            finite(state_value(self.hass, desired["power_limit"]["entity_id"])) != desired["observed_amps"]
+        ):
+            # A driver can change the current while the reservation is being saved.
+            result = EVCommandResult(False, "ev_grid_projection_stale", {}, {})
+        else:
+            attempt.may_have_dispatched = True
+            result = await adapter.async_execute(action)
+            # A definitive unsent refusal still permits full rollback if
+            # refunding the adjustment fails or is cancelled.
+            attempt.may_have_dispatched = sent or result.command_sent or result.power_limit_written
+        if prior_changes is not None and not result.power_limit_written:
+            runtime = self.store.data["ev_green_runtime"]
+            await self.store.async_save_ev_setting("ev_green_runtime", {**runtime, "changes": prior_changes})
+        return replace(result, command_sent=True) if sent else result
+
+    async def _async_release_native_mode(
+        self, command_guard: Callable[[], bool], stopped: EVCommandResult | None = None,
+    ) -> EVCommandResult:
+        """Release only this vehicle's verified Manual takeover after a safe stop."""
+        result = replace(stopped) if stopped else EVCommandResult(True, "already_in_desired_state", {}, {})
+
+        def dispatched() -> None:
+            result.command_sent = True
+            if result.reason == "already_in_desired_state":
+                result.reason = "ev_native_mode_restored"
+
+        try:
+            restored = await native_mode(
+                self.hass, self.store, charger_entities(self.hass, self.entry_data), acquire=False,
+                key=self.entry_data.get("ev_vehicle_id") or DEDICATED,
+                guard=lambda: command_guard() and self.ev_restore_guard(), on_dispatch=dispatched,
+            )
+        except Exception:
+            _LOGGER.warning("Could not confirm Enphase charger mode restoration")
+            restored = False
+        if not restored:
+            return replace(result, applied=False, reason="ev_native_mode_unconfirmed")
+        return result
+
     async def async_release_ev_policy(
         self, *, unplugged: bool = False, unplugged_at: datetime | None = None,
+        retained_vehicle: str | None = None,
     ) -> None:
         """Forget charger command ownership while preserving external load accounting."""
         # Capture the boundary before any I/O: a newer refusal can arrive while
@@ -523,6 +657,12 @@ class Executor:
             reported_at(connected_state)
             if connection(getattr(connected_state, "state", None)) is False else None
         ) or dt_util.utcnow()
+        # No commands to the outgoing vehicle after an identity or plug boundary.
+        saved = self.store.data.get("ev_native_mode")
+        if saved and (not retained_vehicle or saved.get("key") != retained_vehicle):
+            await async_forget_native_mode(self.hass, self.store, saved)
+        if not retained_vehicle or self.store.data.get("ev_green_runtime", {}).get("key") != retained_vehicle:
+            await clear_green_hold(self.store)
         previous_topology = self._owned_ev_control_topology()
         previous_ownership = self.store.data.get("ownership", {})
         ownership = {k: v for k, v in previous_ownership.items() if not k.startswith("ev_")}
@@ -633,11 +773,14 @@ class Executor:
         return bool(evidence["vehicle_suspended"])
 
     async def _async_remember_ev_refusal(
-        self, context: DecisionContext | None, feedback: str | None = None, observed_at: str | None = None,
+        self, context: DecisionContext | None, result: EVCommandResult | None = None,
     ) -> None:
         """Persist refusal seen during confirmation even after compensation changes feedback."""
         from .ev import ev_vehicle_suspended
 
+        post = result.post_state if result else {}
+        feedback = post.get("vehicle_refusal_feedback")
+        observed_at = post.get("vehicle_refusal_at") if result and result.command_sent else None
         telemetry = self.store.data.get("ev_telemetry", {})
         entity = self.entry_data.get(CONF_EV_CHARGING)
         current = getattr(self.hass.states.get(entity), "state", None) if self.hass and entity else None
@@ -650,7 +793,11 @@ class Executor:
         }
         # A no-command preflight observation retains the original event and
         # unplug proof. Refusal from an actual confirmation is a fresh event.
-        evidence = vehicle_suspension_evidence({} if observed_at else telemetry, sample)
+        if not observed_at and telemetry.get("vehicle_suspended"):
+            prior, _ = matching_vehicle_refusal(telemetry, sample["suspension_identity"])
+            if prior:
+                return
+        evidence = vehicle_suspension_evidence({}, sample)
         evidence["vehicle_refusal"]["source"] = "adapter_vehicle_refusal"
         await self.store.async_save_ev_telemetry({
             **telemetry, "version": telemetry.get("version", 1), **evidence,
@@ -764,6 +911,12 @@ class Executor:
                 )
                 return result
         ev_entry_data = self._ev_entry_data_for_action(action)
+        selected_now = bool(enabled and charge_now_until and context
+                            and context.ev_evidence.get("vehicle_mode") == NOW)
+        if selected_now and not ev_entry_data.get("ev_power_limit_entity"):
+            result = EVCommandResult(False, "ev_power_control_unavailable", {}, {})
+            await self._async_record_manual_ev_outcome(action, result, now, plan_id=plan_id, rejected=True)
+            return result
         if enabled and ev_entry_data.get("ev_power_limit_entity"):
             capability = power_capability(self.hass.states.get(ev_entry_data["ev_power_limit_entity"]), self.options)
             power = capability.power(float(self.options.get(CONF_EV_CHARGE_RATE_KW, 0))) if capability else 0
@@ -776,6 +929,12 @@ class Executor:
                 "unit": capability.unit, "physical_power_kw": power,
             }
             action.desired_state["projected_load_kw_now"] = power
+            if selected_now:
+                assert context is not None
+                action.desired_state.update(
+                    vehicle_mode=NOW, vehicle_key=context.ev_vehicle_id or DEDICATED, observed_amps=capability.current,
+                    enphase_restart=bool(context.ev_charging),
+                )
         if enabled and context is not None:
             from .ev_resilience import cap_manual_fallback
 
@@ -841,6 +1000,7 @@ class Executor:
         ev_entry_data = self._ev_entry_data_for_action(action)
         provisional_ownership = False
         previous_ownership = self.store.data.get("ownership", {})
+        dispatch = _EVDispatch(self.ev_start_feedback_expected_until)
 
         def start_authorized() -> bool:
             if limit_manual_start and (manual_lease is None or dt_util.utcnow() >= manual_lease):
@@ -864,8 +1024,9 @@ class Executor:
                 await self.async_persist_ev_grid_reservation()
                 provisional_ownership = await self._async_save_provisional_ev_ownership(action, ev_entry_data)
                 await self._async_flush_provisional_state()
-            except (Exception, asyncio.CancelledError):
-                await self._async_rollback_ev_start(previous_reservation, previous_ownership)
+            except (Exception, asyncio.CancelledError) as error:
+                with preserve_cancellation(error):
+                    await self._async_rollback_ev_start(previous_reservation, previous_ownership)
                 raise
             dispatch_at = dt_util.utcnow() if charge_now_guard is not None else now
             if not start_authorized():
@@ -924,11 +1085,18 @@ class Executor:
                 if metered_cap_start:
                     self._observe_native_ev_adapter(observations, manual_adapter, ev_entry_data)
                 try:
-                    result = await manual_adapter.async_execute(manual_plan_action)
+                    result = await self._async_dispatch_ev(
+                        manual_adapter, manual_plan_action, start_authorized, context, dispatch,
+                    )
                     if metered_cap_start:
                         result, guarded_cap_stop = await self._async_settle_guarded_cap_stop(manual_adapter, result)
-                except (Exception, asyncio.CancelledError):
-                    if charge_now_guard is not None and manual_lease is not None:
+                except (Exception, asyncio.CancelledError) as error:
+                    if not dispatch.may_have_dispatched:
+                        with preserve_cancellation(error):
+                            await self._async_rollback_ev_start(
+                                previous_reservation, previous_ownership, dispatch=dispatch,
+                            )
+                    elif charge_now_guard is not None and manual_lease is not None:
                         # Interrupted dispatch or persistence can leave an unconfirmed start.
                         self.ev_allocation_deadline_callback(
                             min(manual_lease, charge_now_prior_deadline or manual_lease),
@@ -955,16 +1123,20 @@ class Executor:
         if charge_now_guard is not None and not result.applied and (
             not result.command_sent or result.rollback_succeeded is True
         ):
-            self._reconcile_ev_start_feedback_expectation(result)
+            if result.command_sent:
+                self.ev_start_feedback_expected_until = None
             if not guarded_cap_stop:
                 await self._async_rollback_ev_start(
                     previous_reservation, previous_ownership, stopped=result.safe_state_confirmed is True,
-                    command_sent=result.command_sent,
+                    command_sent=result.command_sent, dispatch=dispatch,
                 )
             if result.command_sent:
                 await self._async_record_command_attempt(action, now)
+            waiting = _ev_expected_refusal(result)
+            if waiting or result.post_state.get("vehicle_refusal_feedback"):
+                await self._async_remember_ev_refusal(context, result)
             await self._async_record_manual_ev_outcome(
-                action, result, now, plan_id=plan_id, rejected=True, ev_entry_data=ev_entry_data,
+                action, result, now, plan_id=plan_id, rejected=not waiting, ev_entry_data=ev_entry_data,
             )
             return result
         if enabled:
@@ -984,6 +1156,10 @@ class Executor:
                 result,
                 require_safe=owned_manual_stop,
             )
+        if not enabled and result.applied and _ev_result_proves_safe(result):
+            await clear_green_hold(self.store)
+            if self.store.data.get("ev_native_mode"):
+                result = await self._async_release_native_mode(command_guard, result)
         if not guarded_cap_stop:
             if not native_stop:
                 self._reconcile_ev_grid_reservation(action, result, previous_reservation)
@@ -993,8 +1169,7 @@ class Executor:
         if result.command_sent:
             await self._async_record_command_attempt(action, now)
         if result.reason == "ev_vehicle_suspended" or result.post_state.get("vehicle_refusal_feedback"):
-            await self._async_remember_ev_refusal(
-                context, result.post_state.get("vehicle_refusal_feedback"), result.post_state.get("vehicle_refusal_at"))
+            await self._async_remember_ev_refusal(context, result)
             if result.reason == "ev_vehicle_suspended" and _ev_result_proves_safe(result):
                 await self._async_end_ev_exposure(safe_stop_confirmed=True)
         elif enabled and result.applied:
@@ -1514,6 +1689,7 @@ class Executor:
                 return None
             ev_provisional_ownership = False
             ev_preparation_rejection = None
+            dispatch = _EVDispatch()
             if wants_power:
                 # The device call below is a crash boundary. Persist possible
                 # load first so a restart cannot forget an accepted EV start.
@@ -1528,14 +1704,16 @@ class Executor:
                         telemetry["lease_until"] = lease_deadline.isoformat() if lease_deadline else None
                         await self.store.async_save_ev_telemetry(telemetry)
                     await self._async_flush_provisional_state()
-                except (Exception, asyncio.CancelledError):
-                    await self._async_rollback_ev_start(
-                        previous_reservation, previous_ownership, previous_spending=previous_spending,
-                    )
+                except (Exception, asyncio.CancelledError) as error:
+                    with preserve_cancellation(error):
+                        await self._async_rollback_ev_start(
+                            previous_reservation, previous_ownership, previous_spending=previous_spending,
+                        )
+                        await async_discard_unsent_end(self, action, now)
                     raise
                 if start_guard is not None and not start_guard():
                     ev_preparation_rejection = ev_start_rejection or "ev_grid_projection_stale"
-                previous_expected_start = self.ev_start_feedback_expected_until
+                dispatch.previous_expected_start = self.ev_start_feedback_expected_until
                 if ev_preparation_rejection is None:
                     if start_guard is None and callable(self.ev_allocation_deadline_callback):
                         self.ev_allocation_deadline_callback(lease_deadline)
@@ -1597,15 +1775,24 @@ class Executor:
                     if native_stop or metered_cap_start:
                         self._observe_native_ev_adapter(observations, ev_adapter, ev_entry_data)
                     try:
-                        ev_result = await ev_adapter.async_execute(action)
+                        ev_result = await self._async_dispatch_ev(
+                            ev_adapter, action, start_authorized, context, dispatch,
+                        )
                         if native_stop and _ev_result_proves_safe(ev_result):
                             ev_result, _ = await self._async_settle_native_stop(ev_adapter, ev_result, saved_ev)
                         elif metered_cap_start:
                             ev_result, guarded_rollback = await self._async_settle_guarded_cap_stop(
                                 ev_adapter, ev_result,
                             )
-                    except (Exception, asyncio.CancelledError):
-                        if start_guard is not None:
+                    except (Exception, asyncio.CancelledError) as error:
+                        if wants_power and not dispatch.may_have_dispatched:
+                            with preserve_cancellation(error):
+                                await self._async_rollback_ev_start(
+                                    previous_reservation, previous_ownership, previous_spending=previous_spending,
+                                    dispatch=dispatch,
+                                )
+                                await async_discard_unsent_end(self, action, now)
+                        elif start_guard is not None:
                             # Dispatch may already have happened when execution is interrupted.
                             retain_bounded_recovery()
                         if start_dispatched_at is not None:
@@ -1625,10 +1812,13 @@ class Executor:
             if start_guard is not None and not ev_result.applied and not guarded_rollback:
                 stopped = ev_result.safe_state_confirmed is True
                 if not ev_result.command_sent or ev_result.rollback_succeeded is True:
-                    self.ev_start_feedback_expected_until = None if stopped else previous_expected_start
+                    if stopped:
+                        self.ev_start_feedback_expected_until = None
+                    elif ev_result.command_sent:
+                        self.ev_start_feedback_expected_until = dispatch.previous_expected_start
                     await self._async_rollback_ev_start(
                         previous_reservation, previous_ownership, stopped=stopped, command_sent=ev_result.command_sent,
-                        previous_spending=None if stopped else previous_spending,
+                        previous_spending=None if stopped else previous_spending, dispatch=dispatch,
                     )
                     guarded_rollback = True
                     if not ev_result.command_sent:
@@ -1638,6 +1828,9 @@ class Executor:
                 if not ev_result.command_sent and (
                     ev_start_rejection is not None or ev_result.reason in {
                         "ev_grid_projection_stale", "ev_allocation_expired",
+                    } or action.desired_state.get("vehicle_mode") in {GREEN, NOW} and ev_result.reason in {
+                        "ev_native_mode_unconfirmed", "green_adjustment_limit",
+                        "ev_not_connected", "ev_connected_state_unavailable",
                     }
                 ):
                     await self.store.async_add_outcome(self._action_outcome(
@@ -1661,9 +1854,7 @@ class Executor:
                 self._retain_ev_grid_reservation_when_unloaded()
             vehicle_declined = _ev_expected_refusal(ev_result)
             if ev_result.reason == "ev_vehicle_suspended" or ev_result.post_state.get("vehicle_refusal_feedback"):
-                await self._async_remember_ev_refusal(
-                    context, ev_result.post_state.get("vehicle_refusal_feedback"),
-                    ev_result.post_state.get("vehicle_refusal_at"))
+                await self._async_remember_ev_refusal(context, ev_result)
                 if ev_result.reason == "ev_vehicle_suspended" and _ev_result_proves_safe(ev_result):
                     await self._async_end_ev_exposure(safe_stop_confirmed=True)
             no_change = ev_result.reason == "already_in_desired_state" or vehicle_declined
@@ -1691,6 +1882,18 @@ class Executor:
                 )
             )
             action_applied = safe_stop_confirmed if planner_owned_stop and not native_stop else ev_result.applied
+            if action_applied and (
+                action.desired_state.get("vehicle_mode") or self.store.data.get("ev_green_runtime")
+            ):
+                await record_current(
+                    self.store, action.desired_state, ev_result.limit_confirmed_at or dt_util.utcnow(), self.options,
+                )
+            if action_applied and safe_stop_confirmed and self.store.data.get("ev_native_mode"):
+                ev_result = await self._async_release_native_mode(command_guard, ev_result)
+                action_applied = ev_result.reason != "ev_native_mode_unconfirmed"
+                no_change = ev_result.reason == "already_in_desired_state"
+            if not vehicle_declined and action.desired_state.get("vehicle_mode") in {GREEN, NOW}:
+                await self._async_green_feedback(action, action_applied, ev_result.reason)
             if action_applied and _ev_action_wants_power(action):
                 await self._async_dismiss_plan_fallback_notification(
                     self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID)
@@ -1698,14 +1901,15 @@ class Executor:
             if action_applied and (owned_safety_stop or
                     action.desired_state.get("charging_reason") == "ev_load_fallback_capacity_pause"
             ) and action.desired_state.get("charging_reason") not in {
-                "ev_charge_now_target_reached", "ev_vehicle_suspended",
+                "ev_charge_now_target_reached", "ev_target_reached", "ev_vehicle_suspended",
             }:
                 await self._async_notify_ev_interrupted(str(action.desired_state.get("charging_reason")))
             result_reason = (
                 "ev_stop_not_confirmed"
                 if planner_owned_stop and ev_result.applied and not safe_stop_confirmed
                 else "ev_safe_stop_compensated"
-                if planner_owned_stop and not native_stop and safe_stop_confirmed and not ev_result.applied
+                if (ev_result.reason != "ev_native_mode_unconfirmed" and planner_owned_stop and not native_stop
+                    and safe_stop_confirmed and not ev_result.applied)
                 else ev_result.reason
             )
             if ev_result.command_sent:
@@ -2222,9 +2426,13 @@ class Executor:
             if override.kind == "manual_ev_charging" and override.reason in {"manual_start", "charge_now"}
             and (now < override.expires_at if override.expires_at is not None else override.reason == "manual_start")
         }
-        charge_now = "charge_now" in manual_starts
-        charge_now_target_reached = bool(
-            charge_now and context is not None and context.current_ev_soc_percent is not None
+        charge_now = "charge_now" in manual_starts or bool(
+            context and context.ev_evidence.get("vehicle_mode") == NOW
+        )
+        green_owned = bool(self.store.data.get("ev_green_runtime", {}).get("key"))
+        target_reached = bool(
+            (charge_now or green_owned and not self.options.get("ev_keep_charger_on"))
+            and context is not None and context.current_ev_soc_percent is not None
             and context.ev_target_soc_percent is not None
             and context.current_ev_soc_percent >= context.ev_target_soc_percent
         )
@@ -2268,7 +2476,7 @@ class Executor:
         )
         if not (
             disconnected
-            or charge_now_target_reached
+            or target_reached
             or unhealthy_inputs
             or recovered_reservation
             or ev_control_disabled
@@ -2279,8 +2487,8 @@ class Executor:
             return None
         if disconnected:
             charging_reason = "ev_disconnected_safety_stop"
-        elif charge_now_target_reached:
-            charging_reason = "ev_charge_now_target_reached"
+        elif target_reached:
+            charging_reason = "ev_charge_now_target_reached" if charge_now else "ev_target_reached"
         elif unhealthy_inputs:
             charging_reason = "ev_input_health_safety_stop"
         elif recovered_reservation:
@@ -3048,6 +3256,16 @@ class Executor:
                 key: value for key, value in remaining_ownership.items() if ownership.get(key, _MISSING) != value
             })
             remaining_ownership = live_ownership
+        restore_command_sent = None
+        if restore_ev and "ev" not in failed_assets:
+            await clear_green_hold(self.store)
+            if self.store.data.get("ev_native_mode"):
+                release = await self._async_release_native_mode(command_guard)
+                restore_command_sent = release.command_sent or any(r.command_sent for r in results)
+                if not release.applied:
+                    restore_failed = True
+                    failed_assets.add("ev")
+                    reasons.append(release.reason)
         if profile_attempt.outcome is None:
             await self.store.async_save_ownership(remaining_ownership)
         else:
@@ -3079,6 +3297,7 @@ class Executor:
             post_state=post_state,
             plan_id="manual",
             service_target="restore_safe_state",
+            command_sent=restore_command_sent,
         )
         await self.store.async_add_outcome(outcome)
         notification_scope = None if assets is None else next(iter(assets))
@@ -3412,7 +3631,7 @@ class Executor:
             and action.desired_state.get("phase") in {"preconditioning", "pre_peak_coast", "peak_coast"}
             and dict(self.store.data.get("ownership", {})).get("hvac_control")
         )
-        if not safety_ev_stop and not hvac_continuation:
+        if not safety_ev_stop and not hvac_continuation and not action.desired_state.get("green_adjustment"):
             cap_reason = _daily_action_cap_reason(
                 action.asset,
                 self.options,
@@ -3491,7 +3710,7 @@ class Executor:
         post_state = dict(recent.get("post_state", {}))
         if action.asset == ActionAsset.EV and _ev_action_wants_power(action):
             power_id = self.entry_data.get("ev_power_limit_entity")
-            expected_power = post_state.get("ev_power_limit_entity")
+            expected_power = action.desired_state.get("observed_amps", post_state.get("ev_power_limit_entity"))
             actual_power = self.hass.states.get(power_id) if power_id else None
             if (expected_power is not None and actual_power is not None
                     and finite(actual_power.state) != finite(expected_power)):
@@ -3554,6 +3773,23 @@ class Executor:
             if observed in stopped_states:
                 return "external_ev_charging_conflict"
         return None
+
+    async def _async_green_feedback(self, action: ControlAction, applied: bool, reason: str) -> None:
+        """Use the existing EV interruption alert for actionable control failures only."""
+        invalid = action.desired_state.get("charging_reason") == "green_control_unavailable"
+        self._green_failures = 0 if applied else self._green_failures + 1
+        if (not self.options.get(CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED, True)
+                or not invalid and self._green_failures < 2):
+            return
+        message = (
+            "Check the Enphase charger bindings, Charging Amps limits, measured power and native charging mode."
+            if invalid else "Check the Enphase mode and charging feedback. "
+            + f"Repeated attempts failed with {reason.replace('_', ' ')}."
+        )
+        await self._async_create_plan_fallback_notification(
+            title=self._notification_title("EV charging needs attention"), message=message,
+            notification_id=self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
+        )
 
     async def _async_notify_ev_interrupted(self, reason: str) -> None:
         if not self.options.get(CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED, True):
@@ -3768,6 +4004,7 @@ class Executor:
     async def _async_notify_ev_infeasible(self, action: ControlAction) -> None:
         """Create a persistent notification for infeasible EV ready-by plans."""
         if (action.asset != ActionAsset.EV or not action.desired_state.get("infeasible")
+                or action.desired_state.get("vehicle_mode")
                 or not self.options.get(CONF_EV_CONTROL_ENABLED, True)
                 or not strict_bool(self.options.get(CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED), default=True)
                 or self._in_notification_grace_period()):
@@ -3911,6 +4148,13 @@ class Executor:
             return False
         return True
 
+    def _ev_handover_kw(self, action: ControlAction) -> float:
+        """Cover the live cap until Manual has been confirmed and the new limit can be applied."""
+        if (action.desired_state.get("vehicle_mode") in {GREEN, NOW} and _ev_action_wants_power(action)
+                and manual_handover_required(self.hass, self.entry_data)):
+            return self._live_ev_grid_limit_kw() or float("inf")
+        return 0.0
+
     def _reserve_ev_grid_capacity(
         self,
         action: ControlAction,
@@ -3927,7 +4171,9 @@ class Executor:
         if _ev_action_wants_power(action) and reservations.get(self.entry_id, {}).get("pending_power_limit"):
             self.sync_ev_grid_reservation()
         previous_feedback = reservations.get(self.entry_id, {})
-        result = reserve_ev_grid_capacity(reservations, self.entry_id, action, context, now, self.options)
+        result = reserve_ev_grid_capacity(
+            reservations, self.entry_id, action, context, now, self.options, handover_kw=self._ev_handover_kw(action),
+        )
         if result[0] is None and _ev_action_wants_power(action):
             # Planning can replace executor inputs during an acquisition.
             # Read feedback and any restored cap on the original charger.
@@ -3954,10 +4200,12 @@ class Executor:
 
     def _ev_start_headroom_available(self, action: ControlAction, context: DecisionContext | None) -> bool:
         """Require a current reservation covering the requested load and shared headroom."""
-        if AI_END in action.desired_state and context is not None:
+        if context is not None and (AI_END in action.desired_state or action.desired_state.get("vehicle_mode") in {
+            GREEN, NOW,
+        }):
             now = dt_util.utcnow()
             context = self._dispatch_context_at(context, now)
-            if context is None or not context.slots or (slot := self._ai_live_load_slot(context)) is None:
+            if context is None or not context.slots or (slot := self.live_load_slot(context)) is None:
                 return False
             context = replace(context, slots=[slot])
         reservations = self._ev_grid_reservations()
@@ -3969,9 +4217,11 @@ class Executor:
         reserved_load = _positive_float(reservation.get("load_kw"))
         # Confirmation of an earlier, lower cap can reduce the provisional
         # reservation while this start waits for persistence or readback.
-        return reserved_load >= ev_requested_load_kw(action, self.options) and ev_grid_headroom_reason(
+        needed = max(ev_requested_load_kw(action, self.options), self._ev_handover_kw(action))
+        return reserved_load >= needed and ev_grid_headroom_reason(
             reservations, self.entry_id, context, reserved_load,
             _positive_float(self.options.get(CONF_GRID_IMPORT_LIMIT_KW)),
+            green_other_kw=action.desired_state.get("green_other_kw"),
         ) is None
 
     def ai_grid_capacity(self) -> tuple[float, float, float]:
@@ -4078,7 +4328,7 @@ class Executor:
     def _ai_hvac_grid_available(self, context: DecisionContext | None, now: datetime) -> bool:
         """Recheck shared charger commitments immediately before HVAC acquisition."""
         context = self._dispatch_context_at(context, now)
-        if context is None or not context.slots or (slot := self._ai_live_load_slot(context)) is None:
+        if context is None or not context.slots or (slot := self.live_load_slot(context)) is None:
             return False
         own, other, limit = self.ai_grid_capacity()
         reserved = replace(slot, projected_ev_load_kw=max(own, slot.projected_ev_load_kw))
@@ -4098,7 +4348,7 @@ class Executor:
         slots = slots_from(context.slots, at, minutes)
         return context if slots is context.slots else replace(context, slots=slots)
 
-    def _ai_live_load_slot(self, context: DecisionContext) -> DecisionSlot | None:
+    def live_load_slot(self, context: DecisionContext) -> DecisionSlot | None:
         """Retain forecast margins and add any increase in measured household draw."""
         slot = context.slots[0]
         entity = self.entry_data.get(CONF_HOUSEHOLD_LOAD)
@@ -4118,13 +4368,17 @@ class Executor:
         hvac = (0.0 if context.climate_inputs.get("power_source_type") == "estimated"
                 else self._ai_already_metered_power(self.entry_data.get(CONF_DAIKIN_POWER), gross_at, now))
         ev = self._ai_already_metered_power(self.entry_data.get("ev_power_entity"), gross_at, now)
+        # Contradictory meters cannot establish that either planned load
+        # is already included in the measured household consumption.
+        if ev + hvac > current:
+            ev = hvac = 0.0
         metered_ev = min(ev, slot.projected_ev_load_kw)
         live_base = current - min(hvac, slot.projected_hvac_load_kw) - metered_ev
         # The projected EV load already covers this part of a rise in gross draw.
         # Missing or asynchronous evidence at either end earns no deduction.
         prior_ev = finite(context.ev_evidence.get("ai_ev_at_capture_kw"))
         ev_rise = (max(metered_ev - prior_ev, 0)
-                   if prior_ev is not None and 0 <= prior_ev <= captured and ev + hvac <= current else 0)
+                   if prior_ev is not None and 0 <= prior_ev <= captured else 0)
         upper = max(slot.baseline_load_forecast_upper_kw or 0, slot.baseline_load_forecast_kw)
         pv_lower = slot.pv_forecast_lower_kw
         if pv_entity := self.entry_data.get(CONF_PV_OBSERVED):
@@ -5271,9 +5525,11 @@ class Executor:
     async def _async_rollback_ev_start(
         self, previous_reservation: dict[str, Any] | None, previous_ownership: dict[str, Any], *,
         stopped: bool = False, command_sent: bool = False,
-        previous_spending: dict[str, Any] | None = None,
+        previous_spending: dict[str, Any] | None = None, dispatch: _EVDispatch | None = None,
     ) -> None:
         """Revert the provisional claim, or clear it after a confirmed stop."""
+        if dispatch is not None and not command_sent and not stopped:
+            self.ev_start_feedback_expected_until = dispatch.previous_expected_start
         if stopped:
             self._release_ev_grid_reservation()
         elif previous_reservation is not None:
@@ -5303,6 +5559,8 @@ class Executor:
                     else:
                         telemetry.pop(key, None)
                 await self.store.async_save_ev_telemetry(telemetry)
+            if dispatch is not None and dispatch.new_manual_baseline and not command_sent:
+                await self.store.async_save_ev_setting("ev_native_mode", {})
         await self._async_flush_provisional_state()
 
     async def _async_persist_provisional_hvac_main_state(

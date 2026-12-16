@@ -20,6 +20,10 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Expose manual identity selection only for configured vehicle profiles."""
+    from .vehicle_entities import VehicleModeSelect, profiles
+
+    if vehicles := profiles(hass, entry):
+        async_add_entities([VehicleModeSelect(entry.runtime_data, car, "charging_mode") for car in vehicles])
     if VEHICLES in combined_entry_data(entry):
         async_add_entities([VehicleSelect(entry.runtime_data, "ev_vehicle")])
 

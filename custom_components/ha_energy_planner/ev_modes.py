@@ -1,0 +1,334 @@
+"""Per-vehicle charging intent and conservative solar allocations."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timedelta
+from math import sqrt
+from typing import Any
+
+from .ev import slot_pv_and_baseline_kw
+from .ev_policy import (
+    ENPHASE_RESTART,
+    GREEN_BATTERY_SHARES,
+    GREEN_HOLD_RANGE,
+    PowerCapability,
+    ev_dwell,
+    normal_price_ceiling,
+)
+from .ev_policy import GREEN as GREEN
+from .ev_runtime import timestamp
+from .models import ActionAsset, ActionKind, DecisionContext, PlanAction
+from .planner_ev import _next_ready_by
+from .planning_grid import slot_end
+
+AUTO = "automatic"
+NOW = "charge_now"
+OFF = "off"
+VEHICLE_MODES = (AUTO, GREEN, NOW, OFF)
+DEDICATED = "dedicated"
+GREEN_OPERATION = "green_charge_ev"
+
+
+def decision_text(desired: dict[str, Any]) -> str:
+    """Explain the binding constraint in language suitable for a vehicle device."""
+    reason = str(desired.get("charging_reason", "waiting"))
+    return {
+        "green_control_unavailable": "Check Enphase charger mappings and manual mode",
+        "green_battery_unavailable": "Waiting for battery charge level",
+        "green_forecast_unavailable": "Waiting for a complete forecast within the price ceiling",
+        "green_waiting_for_solar": "Surplus solar is below the minimum charging current",
+        "green_surplus": "Charging from forecast surplus solar",
+        "green_manual_hold": "Respecting the manually selected current for one hour",
+        "green_holding": "Holding the confirmed current to avoid another restart",
+        "green_small_increase": "Less than 2 A of additional solar current available",
+        "green_adjustment_limit": "Daily current adjustment limit reached",
+        "ev_mode_off": "Charging is switched off for this vehicle",
+        "ev_mode_charge_now": "Charging at the configured maximum until the target is reached",
+    }.get(reason, reason.replace("_", " ").capitalize())
+
+
+def hold_duration(options: Mapping[str, Any]) -> timedelta:
+    low, high = GREEN_HOLD_RANGE
+    return timedelta(minutes=max(low, min(high, int(options.get("green_hold_minutes", low)))))
+
+
+def vehicle_ready(context: DecisionContext, mode: str = AUTO) -> bool:
+    """An authorised stop needs a confirmed connection but no charge estimate."""
+    charge_known = context.current_ev_soc_percent is not None and context.ev_target_soc_percent is not None
+    return context.ev_policy_allowed and context.ev_connected is True and (mode == OFF or charge_known)
+
+
+def _usable_current(cap: PowerCapability | None) -> bool:
+    return bool(cap and cap.unit == "A" and float(cap.step).is_integer() and float(cap.origin).is_integer())
+
+
+def _price_blocked(price: float | None, options: Mapping[str, Any]) -> bool:
+    return bool(options.get("ev_price_limit_enabled") and (price is None or price > normal_price_ceiling(options)))
+
+
+def _battery_unavailable(context: DecisionContext) -> bool:
+    soc = context.current_battery_soc_percent
+    return bool(context.ev_evidence["has_battery"] and (soc is None or not 0 <= soc <= 100))
+
+
+def _surplus(
+    context: DecisionContext, options: Mapping[str, Any], end: datetime,
+) -> list[tuple[datetime, datetime, float | None]]:
+    """Allocate the battery's share chronologically, carrying unused capacity forward."""
+    evidence = context.ev_evidence
+    priority = options.get("green_priority", "battery_first")
+    share = GREEN_BATTERY_SHARES[priority]
+    cap: PowerCapability | None = evidence.get("power_capability")
+    capacity = float(options["battery_usable_capacity_kwh"]) if evidence["has_battery"] else 0.0
+    soc = context.current_battery_soc_percent
+    remaining = capacity * (1 - (soc or 0) / 100)
+    efficiency = sqrt(float(options["battery_round_trip_efficiency_percent"]) / 100)
+    other = evidence["green_other_kw"]
+    rows: list[tuple[datetime, datetime, float | None]] = []
+    for slot in context.slots:
+        start = max(context.created_at, slot.valid_at)
+        stop = min(end, slot_end(slot, options["planning_interval_minutes"]))
+        if stop <= start:
+            continue
+        pv, load = slot_pv_and_baseline_kw(slot)
+        if pv is None or load is None or slot.import_price is None or _price_blocked(slot.import_price, options):
+            rows.append((start, stop, None))
+            continue
+        available = pv - load
+        if start == context.created_at and evidence.get("live_surplus_kw") is not None:
+            available = min(available, evidence["live_surplus_kw"])
+        # Neither source proves that planned loads have started drawing.
+        available -= slot.projected_hvac_load_kw + other
+        hours = (stop - start).total_seconds() / 3600
+        if available < 0:
+            remaining = min(capacity, remaining - available * hours / efficiency)
+        available = max(0.0, available)
+        # A battery can fill partway through a slot. Reserve its initial power
+        # for the whole slot rather than spreading the remaining kWh evenly.
+        reserved_kw = min(available * share, options["battery_max_charge_kw"]) if remaining > 0 else 0.0
+        surplus_kw = available - reserved_kw
+        # Return any unused EV share, including power below its minimum, to the battery.
+        ev_kw = cap.power(min(options["ev_charge_rate_kw"], surplus_kw)) if cap else 0.0
+        charge_kw = min(options["battery_max_charge_kw"], max(0.0, available - ev_kw))
+        remaining = max(0.0, remaining - charge_kw * hours * efficiency)
+        rows.append((start, stop, surplus_kw))
+    return rows
+
+
+def _minimum(
+    rows: list[tuple[datetime, datetime, float | None]], start: datetime, until: datetime,
+) -> float | None:
+    """Prove elapsed coverage across partial, irregular and tariff-split slots."""
+    cursor = start
+    minimum = float("inf")
+    for begins, ends, value in rows:
+        if ends <= cursor:
+            continue
+        if begins > cursor or value is None:
+            break
+        minimum = min(minimum, value)
+        cursor = ends
+        if cursor >= until:
+            return minimum
+    return None
+
+
+def green_window(options: Mapping[str, Any], *, restarting: bool) -> timedelta:
+    """Minimum Green window to advertise, validate and acquire."""
+    return max(hold_duration(options) + (ENPHASE_RESTART if restarting else timedelta(0)), ev_dwell(options))
+
+
+def green_capacities(context: DecisionContext, options: Mapping[str, Any]) -> list[float]:
+    """Share feasible whole-step power for each potential start without exposing entity IDs."""
+    duration = green_window(options, restarting=bool(context.ev_charging))
+    minutes = int(options["planning_interval_minutes"])
+    rows = _surplus(context, options, slot_end(context.slots[-1], minutes))
+    capacities = []
+    for slot in context.slots:
+        start = max(context.created_at, slot.valid_at)
+        value = _minimum(rows, start, start + duration)
+        capacities.append(round(_green_rate(context, options, start, value, None, 1)[0], 4))
+    return capacities
+
+
+def _green_rate(
+    context: DecisionContext, options: Mapping[str, Any], start: datetime,
+    available: float | None, previous: float | None, remaining: int,
+) -> tuple[float, str]:
+    evidence = context.ev_evidence
+    cap: PowerCapability | None = evidence.get("power_capability")
+    if cap is None or not _usable_current(cap):
+        return 0.0, "green_control_unavailable"
+    if _battery_unavailable(context):
+        return 0.0, "green_battery_unavailable"
+    if previous and abs(cap.power(min(previous, options["ev_charge_rate_kw"])) - previous) > 1e-6:
+        return 0.0, "green_control_unavailable"
+    if previous is not None and start < (timestamp(evidence.get("green_hold_until")) or start):
+        return previous, "green_manual_hold" if evidence.get("external_hold") else "green_holding"
+    if available is None or evidence.get("load_fallback", {}).get("fallback_applied"):
+        return 0.0, "green_forecast_unavailable"
+    rate = cap.power(min(options["ev_charge_rate_kw"], available))
+    if not rate:
+        return 0.0, "green_waiting_for_solar"
+    if previous and previous != rate:
+        if remaining <= 0:
+            return (previous if previous < rate else 0.0), "green_adjustment_limit"
+        if previous < rate < previous + 2 * cap.kw_per_unit - 1e-8:
+            return previous, "green_small_increase"
+    return rate, "green_surplus"
+
+
+def mode_action(
+    context: DecisionContext, options: Mapping[str, Any], mode: str, *,
+    start: datetime | None = None, end: datetime | None = None, initial_soc: float | None = None,
+) -> PlanAction:
+    """Build an EV action with the same allocations, limits and leases as an ordinary schedule."""
+    now = context.created_at
+    begins = max(now, start or now)
+    ready = _next_ready_by(now, context.ev_ready_by or options["default_ready_by"], context.local_timezone)
+    duration = hold_duration(options)
+    # Allow up to one minute to take Manual and another for Enphase to
+    # confirm a running current change. The confirmed hold is additional.
+    startup = ENPHASE_RESTART * (2 if context.ev_charging else 1)
+    horizon = end or (ready + duration + startup if mode == GREEN else max(ready, begins + duration))
+    evidence = context.ev_evidence
+    cap: PowerCapability | None = evidence.get("power_capability")
+    soc = float(context.current_ev_soc_percent or 0) if initial_soc is None else initial_soc
+    target = float(context.ev_target_soc_percent or 0)
+    soc_per_kwh = float(evidence.get("ai_soc_per_kwh", options["ev_soc_per_kwh"]))
+    max_kw = float(options["ev_charge_rate_kw"])
+    manual = next((o for o in context.active_overrides if o.kind == "manual_ev_charging"), None)
+    if mode not in (GREEN, NOW):
+        mode = OFF
+    timed = manual if manual and manual.reason == "charge_now" and mode != OFF else None
+    if timed:
+        mode = NOW
+    allow = mode != OFF and vehicle_ready(context)
+    keep = bool(allow and soc >= target and mode == GREEN and options.get("ev_keep_charger_on"))
+    reason = "ev_mode_off" if mode == OFF else "ev_target_reached"
+    slots = context.slots
+    minutes = int(options["planning_interval_minutes"])
+    held = timestamp(evidence.get("green_hold_until"))
+    preserve = False
+    if manual and manual.reason == "manual_stop":
+        allow, keep, reason = False, False, "ev_manual_stop_override"
+    elif allow and (not evidence.get("green_supported") or not _usable_current(cap)):
+        allow, keep, reason = False, False, "green_control_unavailable"
+    elif allow and mode == GREEN and _battery_unavailable(context):
+        allow, keep, reason = False, False, "green_battery_unavailable"
+    elif allow and mode == GREEN and (not slots or _price_blocked(slots[0].import_price, options)) and begins == now:
+        allow, keep, reason = False, False, "green_forecast_unavailable"
+    elif allow and mode == GREEN and held and begins < held and not context.ev_charging and soc < target:
+        # A temporary loss of charging feedback does not end a confirmed hold.
+        allow, preserve = False, True
+        reason = "green_manual_hold" if evidence.get("external_hold") else "green_holding"
+    elif evidence.get("vehicle_suspended") and not keep:
+        allow, reason = False, "ev_vehicle_suspended"
+    elif keep:
+        reason = "ev_keep_charger_on_for_preconditioning"
+    rows = _surplus(context, options, horizon) if mode == GREEN and allow and not keep else []
+    prior_kw = cap.current * cap.kw_per_unit if cap and context.ev_charging and begins == now else None
+    remaining = int(evidence.get("green_remaining", 24))
+    selected_kw = 0.0
+    until = begins
+    allocations: list[dict[str, Any]] = []
+    finish = None
+    surplus = None
+    current_kw = 0.0
+    departure_soc = soc
+    for slot in slots:
+        at = max(begins, slot.valid_at)
+        stop = min(horizon, slot_end(slot, minutes))
+        while at < stop and allow and soc < target:
+            if at >= until:
+                if mode == GREEN:
+                    if end is None and at >= ready:
+                        break
+                    # A provider window authorises one fixed current. Locally
+                    # scheduled holds can change even inside a forecast slot.
+                    window = duration + startup if at == begins or not prior_kw else duration
+                    until = held if held and at < held and prior_kw else end or at + window
+                    value = _minimum(rows, at, until)
+                    selected_kw, why = _green_rate(context, options, at, value, prior_kw, remaining)
+                    if at == begins:
+                        surplus, reason = value, why
+                    elif end:
+                        selected_kw = current_kw if selected_kw >= current_kw else 0.0
+                    if prior_kw and selected_kw and selected_kw != prior_kw:
+                        remaining -= 1
+                    prior_kw = selected_kw or None
+                else:
+                    assert cap is not None
+                    selected_kw = cap.power(max_kw)
+                    until, reason = horizon, "ev_mode_charge_now"
+            if not selected_kw or mode == GREEN and _price_blocked(slot.import_price, options):
+                until = at
+                break
+            if at == begins:
+                current_kw = selected_kw
+            slot.projected_ev_load_kw = max(slot.projected_ev_load_kw, selected_kw)
+            boundary = min(until, stop)
+            hours = min((boundary - at).total_seconds() / 3600, (target - soc) / (selected_kw * soc_per_kwh))
+            added = hours * selected_kw * soc_per_kwh
+            departure_soc += min(hours, max(0, (ready - at).total_seconds() / 3600)) * selected_kw * soc_per_kwh
+            soc += added
+            if soc >= target - 1e-9:
+                soc = target
+                boundary = at + timedelta(hours=hours)
+                finish = boundary.isoformat()
+            allocations.append({
+                "valid_at": at.isoformat(), "interval_start": at.isoformat(), "interval_end": boundary.isoformat(),
+                "charge_kw": selected_kw, "physical_power_kw": selected_kw, "energy_kwh": selected_kw * hours,
+                "added_soc_percent": added, "import_price": slot.import_price, "allocation_source": mode,
+            })
+            at = boundary
+    if keep:
+        assert cap is not None
+        current_kw = cap.power(min(cap.current * cap.kw_per_unit, max_kw))
+        slots[0].projected_ev_load_kw = max(slots[0].projected_ev_load_kw, max_kw)
+    desired: dict[str, Any] = {
+        "vehicle_mode": mode, "vehicle_key": context.ev_vehicle_id or DEDICATED,
+        "charging_required_now": current_kw > 0, "charging_reason": reason, "charging_observed": context.ev_charging,
+        "projected_load_kw_now": max_kw if keep else current_kw, "target_soc_percent": context.ev_target_soc_percent,
+        "ready_by_utc": ready.isoformat(), "preserve_current": preserve,
+        "ready_by": context.ev_ready_by, "keep_charger_on": keep, "allocated_slots": allocations,
+        "max_attainable_soc_percent": round(departure_soc, 3) if context.current_ev_soc_percent is not None else None,
+        "infeasible": mode != OFF and departure_soc + 1e-6 < target,
+        "soc_per_kwh": soc_per_kwh, "optimization": {"strategy": mode, "estimated_completion": finish,
+            "green_priority": options.get("green_priority", "battery_first"),
+            "hold_until": evidence.get("green_hold_until"), "remaining_adjustments": evidence.get("green_remaining")},
+        "forecast_surplus_kw": surplus, "price_limit": normal_price_ceiling(options)
+        if mode == GREEN and options.get("ev_price_limit_enabled") else None,
+    }
+    if current_kw and cap:
+        desired["observed_amps"] = cap.current
+        desired["enphase_restart"] = bool(
+            begins == now and context.ev_charging and cap.setpoint(current_kw) != cap.current
+        )
+        desired["power_limit"] = {"entity_id": cap.entity_id, "unit": cap.unit,
+                                  "value": cap.setpoint(current_kw), "physical_power_kw": current_kw}
+    if keep:
+        desired["allocation_run_end"] = slot_end(slots[0], minutes).isoformat()
+    elif current_kw:
+        if mode == NOW:
+            deadline = timed.expires_at if timed and timed.expires_at else begins + timedelta(hours=1)
+            desired["charge_now_until"] = deadline.isoformat()
+        else:
+            desired["green_other_kw"] = evidence["green_other_kw"]
+            desired["green_adjustment"] = desired["enphase_restart"]
+            run_end = begins
+            for allocation in allocations:
+                if allocation["interval_start"] != run_end.isoformat() or allocation["charge_kw"] < current_kw:
+                    break
+                run_end = datetime.fromisoformat(allocation["interval_end"])
+            # A hold restricts adjustments. It only ends the lease if the forecast
+            # cannot support the same current beyond it, or the driver intervened.
+            if held and begins < held and (surplus is None or evidence.get("external_hold")):
+                run_end = min(run_end, held)
+            desired["allocation_run_end"] = run_end.isoformat()
+    return PlanAction(
+        f"{context.plan_id}-ev-{mode}-{begins.isoformat()}", context.plan_id, begins,
+        min(horizon, begins + timedelta(minutes=minutes)), ActionAsset.EV, ActionKind.EV_SCHEDULE,
+        desired, ["charger_connected", "grid_import_limit"], [reason], None, context.forecast_confidence,
+    )

@@ -647,6 +647,11 @@ class InputManager:
             for index in training_indices
         ]
         battery_soc, battery_issue = self._numeric_state(CONF_BATTERY_SOC)
+        if not self.entry_data.get(CONF_BATTERY_SOC) and not self.options.get("enphase_control_enabled"):
+            from .enphase_charger import charger_entities
+
+            if charger_entities(self.hass, self.entry_data):
+                battery_issue = None
         ev_soc, ev_issue = self._optional_numeric_state(CONF_EV_SOC)
         if self.entry_data.get(CONF_EV_CONNECTED):
             ev_connected, ev_connected_issue = self._optional_bool_state(CONF_EV_CONNECTED)

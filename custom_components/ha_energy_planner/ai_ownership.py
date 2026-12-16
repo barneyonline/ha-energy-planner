@@ -24,7 +24,8 @@ from .const import (
     CONF_PLANNING_INTERVAL_MINUTES,
     DEFAULT_OPTIONS,
 )
-from .ev_policy import ev_dwell
+from .ev_modes import GREEN, green_window, hold_duration
+from .ev_policy import ENPHASE_RESTART, ev_dwell
 from .export_limit_cooldown import MIN_CHANGE_SECONDS
 from .export_limit_cooldown import interval as export_change_interval
 from .export_limit_policy import READBACK_MAX_AGE, allows_uncapped_export, tariff_window
@@ -90,6 +91,8 @@ def control_signature(action: PlanAction) -> dict[str, Any]:
         ActionAsset.ENPHASE: ("profile",),
     }
     signature = {key: desired.get(key) for key in fields[action.asset]}
+    if action.asset == ActionAsset.EV and desired.get("vehicle_mode") == GREEN:
+        signature["vehicle_mode"] = GREEN
     if action.asset == ActionAsset.DAIKIN and isinstance(zones := desired.get("zone_intent"), dict):
         signature["zones"] = {key: zones.get(key) for key in ("pairs", "power", "targets")}
     return signature
@@ -135,9 +138,20 @@ def configured_window(asset: ActionAsset, options: dict[str, Any]) -> timedelta:
 
 def acquisition_rejection(action: PlanAction, now: datetime, options: dict[str, Any]) -> str | None:
     """Preserve device dwell when the declared fixed end approaches."""
-    if AI_END in action.desired_state and (
-        (end := instant(action.desired_state[AI_END])) is None or end - now < minimum_window(action.asset, options)
-    ):
+    desired = action.desired_state
+    if AI_END not in desired:
+        changing = bool(desired.get("green_adjustment"))
+        if (desired.get("vehicle_mode") == GREEN and not desired.get("keep_charger_on")
+                and (changing or not desired.get("charging_observed"))
+                and (end := instant(desired.get("allocation_run_end"))) is not None
+                and end != instant(desired.get("optimization", {}).get("estimated_completion"))
+                and end - now < hold_duration(options) + (ENPHASE_RESTART if changing else timedelta(0))):
+            return "ev_allocation_expired"
+        return None
+    duration = minimum_window(action.asset, options)
+    if desired.get("vehicle_mode") == GREEN:
+        duration = green_window(options, restarting=bool(desired.get("green_adjustment")))
+    if (end := instant(desired[AI_END])) is None or end - now < duration:
         return "ai_action_dwell"
     return None
 
@@ -196,6 +210,7 @@ async def async_continue_end(
     prior = instant(action.desired_state.get(AI_CONTINUATION))
     end = instant(action.desired_state.get(AI_END))
     if (not isinstance(record, dict) or prior is None or end is None or end < prior
+            or action.desired_state.get("vehicle_mode") == GREEN
             or record.get("end") != prior.isoformat() or record.get("intent") != control_signature(action)
             or not _owned(original, action.asset)):
         return False
@@ -252,6 +267,20 @@ async def async_schedule_inherited_release(executor: Executor, now: datetime) ->
         ownership[_ENDS] = {**records, **inherited}
         await executor.store.async_save_ownership(ownership)
         await executor.store.async_flush()
+
+
+async def async_release_vehicle_window(executor: Executor, now: datetime) -> None:
+    """Expire only the vehicle agreement when an operator changes its mode."""
+    ownership = dict(executor.store.data.get("ownership", {}))
+    records = _records(ownership)
+    record = records.get(ActionAsset.EV)
+    if not isinstance(record, dict):
+        return
+    due = {**record, "end": now.isoformat()}
+    ownership[_ENDS] = {**records, str(ActionAsset.EV): due}
+    await executor.store.async_save_ownership(ownership)
+    await executor.store.async_flush()
+    await _async_finish_end(executor, now, None, ActionAsset.EV, due)
 
 
 class _PriceSuccessor(NamedTuple):

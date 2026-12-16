@@ -147,7 +147,11 @@ def test_verified_unplug_replug_resets_wait_after_repeated_refusal_feedback():
     # A refresh of the same contradictory feedback must retain unplug proof.
     disconnected["at"] = (NOW+timedelta(minutes=6)).isoformat()
     record.update(vehicle_suspension_evidence(record, disconnected))
-    record["last_sample"] = disconnected
+    # An unavailable plug reading cannot erase the last verified disconnect.
+    missing = {**disconnected, "connected": None, "connected_reported_at": None}
+    record.update(vehicle_suspension_evidence(record, missing))
+    assert record["vehicle_refusal"]["disconnected_at"] == disconnected["connected_reported_at"]
+    record["last_sample"] = missing
     replugged = {**disconnected, "at": (NOW+timedelta(minutes=7)).isoformat(),
                  "connected": True, "vehicle_suspended": False, "charging_feedback": "SUSPENDED_EVSE",
                  "connected_reported_at": (NOW+timedelta(minutes=7)).isoformat()}

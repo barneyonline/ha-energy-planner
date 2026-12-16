@@ -195,6 +195,17 @@ def plain_action(action: PlanAction) -> dict[str, Any]:
 
 def ev_decision_explanation(desired: dict[str, Any]) -> str:
     """Render factual readiness evidence without relying on an AI explanation."""
+    if desired.get("vehicle_mode"):
+        from .ev_modes import decision_text
+
+        limit = desired.get("power_limit", {})
+        surplus = desired.get("forecast_surplus_kw")
+        text = f" {decision_text(desired)}."
+        if surplus is not None:
+            text += f" Forecast surplus {surplus:.2f} kW."
+        if limit:
+            text += f" Current limit {limit['value']:g} {limit['unit']}."
+        return text
     evidence = desired.get("optimization")
     if not isinstance(evidence, dict):
         return ""
@@ -300,6 +311,8 @@ def action_sentence(action: PlanAction) -> str:
     if action.kind == ActionKind.RELEASE_HVAC:
         return "Release climate control to the configured automations."
     if action.kind == ActionKind.EV_SCHEDULE:
+        if vehicle_mode := desired.get("vehicle_mode"):
+            return f"{plain_key(vehicle_mode)} ·{ev_decision_explanation(desired)}"
         target = desired.get("target_soc_percent")
         ready_by = desired.get("ready_by")
         target_text = f" to {target}%" if target is not None else ""

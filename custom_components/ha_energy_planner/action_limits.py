@@ -10,6 +10,7 @@ def counted_attempt(row: Any) -> bool:
     """Count applied/uncertain attempts, excluding no-ops and climate releases."""
     return (
         isinstance(row, dict)
+        and not (isinstance(row.get("desired_state"), dict) and row["desired_state"].get("green_adjustment"))
         and row.get("asset") in {"ev", "daikin", "enphase", "enphase_export_limit"}
         and (
             (row.get("command_sent") is not False

@@ -161,6 +161,8 @@ from .ev_policy import (
     EV_DEFAULTS,
     EV_PHASE_COUNTS,
     EV_VOLTAGE_RANGE,
+    GREEN_BATTERY_SHARES,
+    GREEN_LIMITS,
     charger_electrical_parameters,
     finite,
     power_capability,
@@ -493,6 +495,7 @@ _LEGACY_TUNING_FIELDS = frozenset({
 })
 
 _ADVANCED_FIELDS = _LEGACY_TUNING_FIELDS | frozenset({
+    "green_hold_minutes", "green_daily_adjustments",
     CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
     CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
     CONF_PRIORITY_WEIGHTS,
@@ -588,9 +591,13 @@ def _option_selector(field: str) -> Any:
     """Return the selector for a policy option."""
     if field in EV_DEFAULTS:
         choices = {
+            "green_priority": list(GREEN_BATTERY_SHARES),
             "ev_charging_strategy": ["continuous", "split", "adaptive"],
             "ev_price_policy": ["hard_ceiling", "departure_priority"],
         }
+        if field == "green_priority":
+            return SelectSelector(SelectSelectorConfig(options=choices[field], translation_key=field,
+                                                       mode=SelectSelectorMode.DROPDOWN))
         if field in choices:
             return SelectSelector(SelectSelectorConfig(options=choices[field], mode=SelectSelectorMode.DROPDOWN))
         limits = {"ev_limit_min": (0, 1_000_000, 0.01), "ev_limit_max": (0, 1_000_000, 0.01),
@@ -598,6 +605,7 @@ def _option_selector(field: str) -> Any:
                   "ev_phases": (*EV_PHASE_COUNTS, EV_PHASE_COUNTS[1] - EV_PHASE_COUNTS[0]),
                   "ev_readiness_buffer_minutes": (0, 240, 5), "ev_min_dwell_minutes": (0, 120, 1),
                   "ev_schedule_min_saving_percent": (0, 100, 1)}
+        limits.update({key: (*bounds, 1) for key, bounds in GREEN_LIMITS.items()})
         low, high, step = limits.get(field, (0, 1000, 0.01))
         return NumberSelector(NumberSelectorConfig(min=low, max=high, step=step, mode=NumberSelectorMode.BOX))
     selectors: dict[str, Any] = {
@@ -1467,6 +1475,7 @@ class OptionsFlow(config_entries.OptionsFlow):
         for step_id, input_types in _SETTINGS_SECTION_INPUT_TYPES.items():
             nested_fields = {}
             current = {}
+            form_options = self._options
             for input_type in input_types:
                 for marker, selector in _optional_settings_fields(PLANNER_SUBENTRY_SCHEMAS[input_type]).items():
                     field = marker.schema
@@ -1483,6 +1492,22 @@ class OptionsFlow(config_entries.OptionsFlow):
                         current[field] = self._data.get(field) or self._data[CONF_EV_SMART_CHARGING]
                     elif field in self._data:
                         current[field] = self._data[field]
+            if step_id == INPUT_STEP_EV:
+                from .enphase_charger import charger_entities
+
+                discovered = charger_entities(getattr(self, "hass", None), self._data, suggest=True)
+            if step_id == INPUT_STEP_EV and not advanced:
+                for field, entity in discovered.items():
+                    if field.startswith("ev_"):
+                        current.setdefault(field, entity)
+                limit = discovered.get("ev_power_limit_entity")
+                if (limit and limit == current.get("ev_power_limit_entity")
+                        and (number := self.hass.states.get(limit)) is not None
+                        and number.attributes.get("unit_of_measurement") == "A"
+                        and not self._options.get("ev_limit_max")):
+                    attrs = number.attributes
+                    form_options = {**self._options, "ev_limit_min": self._options.get("ev_limit_min")
+                                    or attrs.get("min", 0), "ev_limit_max": attrs.get("max", 0)}
             if step_id == INPUT_STEP_ENERGY and not advanced:
                 nested_fields[vol.Optional(PV_FORECAST_SOURCES)] = _entity_selector(
                     entity_filter=_sensor_filter(_FORECAST_SENSOR_UNITS), multiple=True,
@@ -1509,11 +1534,13 @@ class OptionsFlow(config_entries.OptionsFlow):
                         selector = SelectSelector(SelectSelectorConfig(options=offered))
                         nested_fields.update({vol.Optional(role): selector for role in roles})
                         current.update({role: value for role, value in roles.items() if value})
+            if step_id == INPUT_STEP_EV and not discovered:
+                option_fields = tuple(field for field in option_fields if not field.startswith("green_"))
             if step_id == INPUT_STEP_EV and _entity_unit(
                 getattr(self, "hass", None), self._data.get("ev_power_limit_entity"),
             ) != "A":
                 option_fields = tuple(field for field in option_fields if field not in _EV_AMP_FIELDS)
-            nested_fields.update(_options_section_schema(self._options, self._data, option_fields))
+            nested_fields.update(_options_section_schema(form_options, self._data, option_fields))
             nested = vol.Schema({
                 marker: value for marker, value in nested_fields.items()
                 if marker.schema not in {CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC,
@@ -1858,6 +1885,12 @@ def _validate_options(user_input: dict[str, Any]) -> dict[str, str]:
             value = finite(user_input[key])
             if value is None or value < 0:
                 errors[key] = "invalid_ev_policy"
+    if user_input.get("green_priority", "battery_first") not in GREEN_BATTERY_SHARES:
+        errors["green_priority"] = "invalid_ev_policy"
+    for field, (low, high) in GREEN_LIMITS.items():
+        numeric = finite(user_input.get(field, low))
+        if numeric is None or not numeric.is_integer() or not low <= numeric <= high:
+            errors[field] = "invalid_ev_policy"
     if user_input.get("ev_charging_strategy", "legacy") not in {"legacy", "continuous", "split", "adaptive"}:
         errors["ev_charging_strategy"] = "invalid_ev_policy"
     if user_input.get("ev_price_policy", "hard_ceiling") not in {"hard_ceiling", "departure_priority"}:

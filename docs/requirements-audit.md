@@ -616,9 +616,20 @@ use throughout; the Docker and pull-request gates enforce that result.
   `amber_declared_cadence_end_out_of_range.json` exercises the same alias
   selection for native rows with explicit ends.
 - The Energy Planner service contains a flat device list: one planner device with
-  all planner entities, plus one device per tracked vehicle. Vehicle devices
-  represent saved profiles; telemetry entities remain owned by their source
-  integrations. Setup migrates vehicle subentries into entry data with stable
+  shared controls and one device per tracked vehicle. For Enphase EV chargers,
+  dedicated and shared vehicle devices expose persistent charging modes and
+  seven decision sensors. Source integrations retain their telemetry entities.
+  `vehicle_entities.py`, `ev_modes.py`, `enphase_charger.py`, `ai_projection.py`
+  and `ev_adapter.py` implement selection, forecast allocation, native mode
+  ownership, AI windows and restart confirmation. See [EV scheduling](ev-scheduling.md),
+  `tests/test_ev_modes.py`, `tests/test_vehicle_status.py`, `tests/test_native_mode.py`
+  and the restart and native-mode fixtures in `tests/fixtures/enphase_charger/`.
+  `tests/test_ai_green_windows.py` covers AI ownership and expiry.
+  `tests/test_ev_mode_safety.py` verifies Off and manual current changes.
+  `tests/test_enphase_dispatch.py` checks the native mode, current target and
+  shared reservations again after the Enphase current change.
+  `tests/test_vehicle_runtime.py` checks damaged preferences and recovery.
+  Setup migrates vehicle subentries into entry data with stable
   profile IDs and removes stale vehicle devices after profile removal. Repeated
   migration and setup retain device IDs and user names
   (`tests/test_device_registry_runtime.py`, `tests/test_vehicles.py`).
@@ -2088,7 +2099,10 @@ Climate and AI projection tests compare complete trajectories and projected load
   command confirmation, electrical limits, manual holds and plan safety still apply.
   Each area returns to normal checks once ready. Turning Automatic control off,
   reloading, restarting or changing control settings clears the override.
-- AI decision mode always requires a current AI schedule. A provider outage
+- Provider-directed actions require a current AI schedule. Charge now and
+  Off are local requests. An explicit Green charge preference permits local
+  scheduling only during provider failure, timeout or unavailability after
+  any still-valid schedule expires. Invalid replies grant no authority. A provider outage
   can use the same published revision until its original expiry, provided
   the input identity and selected provider still match.
 - Evidence includes `startup_recovery.py`, `coordinator.py`, `ev_resilience.py`,
