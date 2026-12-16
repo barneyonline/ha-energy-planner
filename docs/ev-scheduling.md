@@ -73,8 +73,15 @@ the higher of the old and requested currents.
 Enphase briefly suspends charging when the current changes. Planner allows up
 to 60 seconds for the charger to resume and report fresh power. A running
 current change needs that extra minute before the full hold can begin.
-Local schedules also allow a minute for Manual mode handover. On release it
-restores the previous native mode only while it still owns Manual for that
+Green starts must also fit the configured minimum EV dwell time. Local plans,
+including fallback during an AI outage, allow another minute for Manual mode
+handover. Reaching the SOC target can end a session sooner.
+
+If the planner sends the Manual command but cannot confirm it, it attempts
+one immediate stop while the same vehicle session is still under its control.
+If the stop cannot be confirmed, the planner keeps the capacity reservation
+and recovery deadline. On release it restores the previous native mode only
+while it still owns Manual for that
 vehicle. A shared charger discards the old session without issuing commands
 when the vehicle changes. An unconfirmed current write counts against the
 adjustment allowance. If the native mode changes externally or a mode write

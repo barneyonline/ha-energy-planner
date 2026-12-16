@@ -78,6 +78,15 @@ def test_manual_hold_cannot_be_replaced_during_an_enphase_restart():
     assert not _project(ctx, None, status="ai_timeout").actions
 
 
+def test_provider_outage_fallback_waits_for_the_configured_dwell():
+    planner = DryRunPlanner(dict(_OPTIONS, ev_min_dwell_minutes=60, green_hold_minutes=30))
+    ctx = context()
+    ctx.slots = ctx.slots[:7]
+    plan, _ = project(planner, ctx, None, status="ai_timeout")
+    assert plan.next_action.desired_state["vehicle_mode"] == GREEN
+    assert not plan.next_action.desired_state["charging_required_now"]
+
+
 def test_provider_receives_effective_hold_and_anonymous_capacity():
     ctx = context()
     ctx.current_battery_soc_percent = None

@@ -23,6 +23,7 @@ from custom_components.ha_energy_planner.storage import PlannerStore
 
 @pytest.mark.parametrize("change", [
     "mode", "receipt", "lost_record", "target", "capacity", "load", "stable", "started_during_takeover", "refusal",
+    "missing_manual_receipt", "vehicle_swap",
 ])
 def test_charger_rechecks_after_number_service(monkeypatch, change):
     executor, _, _, _ = dispatch_setup([0.1, 0.8, 0.8, 0.8])
@@ -52,7 +53,7 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
     if change == "load":
         data["household_load_entity"] = "sensor.load"
         ctx.ev_evidence["ai_load_at_capture_kw"] = 1
-    if change in {"lost_record", "started_during_takeover", "refusal"}:
+    if change in {"lost_record", "started_during_takeover", "refusal", "missing_manual_receipt", "vehicle_swap"}:
         states["select.mode"] = State("select.mode", "Green", {"options": ["Manual", "Green"]})
         states[MAPPING["mode_sensor"]] = State("sensor.charge_mode", "GREEN_CHARGING")
     calls = []
@@ -67,6 +68,9 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
                     states[DATA[key]] = State(DATA[key], "on")
             states["select.mode"] = State("select.mode", "Manual", {"options": ["Manual", "Green"]})
             states[MAPPING["mode_sensor"]] = State("sensor.charge_mode", native.MANUAL)
+            if change in {"missing_manual_receipt", "vehicle_swap"}:
+                states[DATA["ev_charging_entity"]] = State(DATA["ev_charging_entity"], "on")
+                return
             states[MAPPING["update_status"]] = State(
                 "sensor.update_status",
                 "idle",
@@ -107,11 +111,24 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
         data={}, states=SimpleNamespace(get=states.get), services=SimpleNamespace(async_call=call)
     )
     adapter = EVChargerAdapter(executor.hass, data, power_options=options, confirmation_timeout_seconds=0)
+    adapter.command_guard = lambda: change != "vehicle_swap" or not calls
     adapter._async_stop = AsyncMock(return_value=EVCommandResult(True, "stopped", {}, {}, safe_state_confirmed=True))
     adapter._async_issue_safe_stop = AsyncMock(return_value=(True, True))
     action = mode_action(ctx, options, GREEN)
     assert executor._reserve_ev_grid_capacity(action, ctx, now)[0] is None
     result = asyncio.run(executor._async_dispatch_ev(adapter, action, lambda: True, ctx))
+    if change in {"missing_manual_receipt", "vehicle_swap"}:
+        assert calls == ["select_option"]
+        assert result.command_sent and not result.applied and result.reason == "ev_native_mode_unconfirmed"
+        assert not executor.store.data["ev_native_mode"]["confirmed"]
+        if change == "vehicle_swap":
+            adapter._async_issue_safe_stop.assert_not_awaited()
+            assert result.safe_state_confirmed is None
+        else:
+            adapter._async_issue_safe_stop.assert_awaited_once()
+            assert adapter._async_issue_safe_stop.await_args.kwargs["require_stopped_feedback"]
+            assert result.safe_state_confirmed and result.rollback_succeeded
+        return
     if change == "refusal":
         assert calls == ["select_option"]
         assert result.command_sent and result.safe_state_confirmed and result.reason == "ev_vehicle_suspended"
@@ -214,7 +231,7 @@ def test_unsent_refusal_does_not_reuse_another_vehicles_evidence():
                           (False, "refund"), (False, "sent")]
     for failure in (OSError, asyncio.CancelledError)
 ] + [(False, stage, None) for stage in ("stale", "stale_native", "lease", "metadata", "refusal", "transient")]
-  + [(True, "refusal", None)])
+  + [(True, "refusal", None), (False, "timeout", None), (True, "timeout", None)])
 def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, monkeypatch, review, stage, failure):
     """Reload the real Store after a lost acknowledgement on each side of Manual dispatch."""
     async def run():
@@ -286,7 +303,7 @@ def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, m
             if stage == "lease":
                 monkeypatch.setattr(dt_util, "utcnow", lambda: ctx.created_at + timedelta(seconds=31))
                 return
-            if stage == "transient":
+            if stage in {"transient", "timeout"}:
                 return
             if stage == "refusal":
                 hass.states.async_set(mapping["ev_charging_entity"], "SUSPENDED_EV")
@@ -304,6 +321,9 @@ def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, m
 
         async def confirm_manual(call):
             calls.append((call.domain, call.service, dict(call.data)))
+            if stage == "timeout":
+                hass.states.async_set(mapping["ev_charging_entity"], "on")
+                raise TimeoutError
             if stage == "transient":
                 hass.states.async_set(mapping["ev_charging_entity"], "SUSPENDED_EV")
                 hass.states.async_set(mapping["ev_charging_entity"], "SUSPENDED_EVSE")
@@ -318,15 +338,15 @@ def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, m
                 result = await executor.async_manual_ev_charging(
                     True, ctx, charge_now_until=end, charge_now_guard=lambda: True,
                 )
-                assert result.reason == "ev_vehicle_suspended"
+                assert result.reason == ("ev_native_mode_unconfirmed" if stage == "timeout" else "ev_vehicle_suspended")
             else:
                 await executor.async_evaluate(plan, ctx, plan_is_current=lambda: True)
 
         monkeypatch.setattr(saved, "async_flush", interrupt)
-        safe_stop = AsyncMock(return_value=(True, True))
-        if stage == "transient":
+        safe_stop = AsyncMock(return_value=(True, stage != "timeout"))
+        if stage in {"transient", "timeout"}:
             monkeypatch.setattr(EVChargerAdapter, "_async_issue_safe_stop", safe_stop)
-        if stage in {"sent", "transient"}:
+        if stage in {"sent", "transient", "timeout"}:
             hass.services.async_register("select", "select_option", confirm_manual)
         try:
             if failure is None:
@@ -344,7 +364,11 @@ def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, m
                 assert executor._green_failures == 0
                 assert not reloaded.data["control_pause"]
                 return
-            if stage == "sent":
+            if stage == "timeout":
+                safe_stop.assert_awaited_once()
+                assert [call[:2] for call in calls] == [("select", "select_option")]
+                assert not reloaded.data["ev_native_mode"]["confirmed"]
+            if stage in {"sent", "timeout"}:
                 assert calls and deadlines == [end]
                 assert reloaded.data["ev_native_mode"]
                 assert reloaded.data["ev_grid_reservation"]["active"]

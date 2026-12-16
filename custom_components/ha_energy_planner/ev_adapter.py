@@ -1138,10 +1138,11 @@ class EVChargerAdapter:
             return None
         return capability, value
 
-    async def async_refused_handover(self, sent: bool, refusal: dict[str, Any]) -> EVCommandResult:
-        """A dispatched Manual selection can start the vehicle even without a switch command."""
+    async def async_failed_handover(self, sent: bool, refusal: dict[str, Any]) -> EVCommandResult:
+        """A dispatched Manual selection can start charging before its receipt arrives."""
         result = await self._async_confirmation_failure(
-            reason="ev_vehicle_suspended", initial_pre_state={}, command_sent=sent, requested_enabled=True,
+            reason="ev_vehicle_suspended" if refusal else "ev_native_mode_unconfirmed",
+            initial_pre_state={}, command_sent=sent, requested_enabled=True,
             command_entity_id=self._start_entity() or "", force_safe_stop=sent, stop_feedback_required=True,
         )
         result.post_state.update(refusal)

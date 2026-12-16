@@ -24,8 +24,8 @@ from .const import (
     CONF_PLANNING_INTERVAL_MINUTES,
     DEFAULT_OPTIONS,
 )
-from .ev_modes import GREEN, green_window, hold_duration
-from .ev_policy import ENPHASE_RESTART, ev_dwell
+from .ev_modes import GREEN, green_window
+from .ev_policy import ev_dwell
 from .export_limit_cooldown import MIN_CHANGE_SECONDS
 from .export_limit_cooldown import interval as export_change_interval
 from .export_limit_policy import READBACK_MAX_AGE, allows_uncapped_export, tariff_window
@@ -145,7 +145,7 @@ def acquisition_rejection(action: PlanAction, now: datetime, options: dict[str, 
                 and (changing or not desired.get("charging_observed"))
                 and (end := instant(desired.get("allocation_run_end"))) is not None
                 and end != instant(desired.get("optimization", {}).get("estimated_completion"))
-                and end - now < hold_duration(options) + (ENPHASE_RESTART if changing else timedelta(0))):
+                and end - now < green_window(options, restarting=changing)):
             return "ev_allocation_expired"
         return None
     duration = minimum_window(action.asset, options)

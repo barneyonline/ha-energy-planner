@@ -579,8 +579,8 @@ class Executor:
             )
         sent = attempt.may_have_dispatched
         if not manual_active:
-            if adapter.command_guard() and refused():
-                return await adapter.async_refused_handover(sent, refusal)
+            if adapter.command_guard() and (refused() or sent):
+                return await adapter.async_failed_handover(sent, refusal)
             return EVCommandResult(False, "ev_native_mode_unconfirmed", {}, {}, command_sent=sent)
         attempt.new_manual_baseline = not already_owned and not sent
 

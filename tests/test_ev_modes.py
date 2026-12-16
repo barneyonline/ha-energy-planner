@@ -808,7 +808,7 @@ def test_store_preserves_all_vehicle_choices_and_hold_after_reload():
 def test_uncertain_dispatch_retains_evidence_and_counts_adjustment(monkeypatch):
     from test_ev_dispatch import dispatch_setup
 
-    from custom_components.ha_energy_planner.ev_adapter import EVCommandResult
+    from custom_components.ha_energy_planner.ev_adapter import EVChargerAdapter, EVCommandResult
 
     executor, _, _, _ = dispatch_setup([0.1, 0.8, 0.8, 0.8])
     executor.store = store()
@@ -825,16 +825,15 @@ def test_uncertain_dispatch_retains_evidence_and_counts_adjustment(monkeypatch):
     ctx = context()
     ctx.ev_charging = True
     action = mode_action(ctx, _OPTIONS, GREEN)
-    adapter = NS(
-        command_guard=lambda: True,
-        can_prepare_limit=lambda _: True,
-        async_execute=AsyncMock(
-            return_value=EVCommandResult(
-                False, "ev_power_limit_unconfirmed", {}, {}, command_sent=True, power_limit_written=True
-            )
-        ),
-    )
+    adapter = EVChargerAdapter(executor.hass, DATA)
+    adapter.can_prepare_limit = lambda _: True
+    adapter._async_issue_safe_stop = AsyncMock(return_value=(True, False))
+    adapter.async_execute = AsyncMock(return_value=EVCommandResult(
+        False, "ev_power_limit_unconfirmed", {}, {}, command_sent=True, power_limit_written=True,
+    ))
     result = asyncio.run(executor._async_dispatch_ev(adapter, action, lambda: True, ctx))
+    adapter._async_issue_safe_stop.assert_awaited_once()
+    assert result.reason == "ev_native_mode_unconfirmed" and result.safe_state_confirmed is False
     assert not result.applied and result.command_sent
     assert not executor.store.data["ev_native_mode"]["confirmed"]
     adapter.async_execute.assert_not_awaited()

@@ -188,10 +188,10 @@ def mode_action(
     begins = max(now, start or now)
     ready = _next_ready_by(now, context.ev_ready_by or options["default_ready_by"], context.local_timezone)
     duration = hold_duration(options)
-    # Allow up to one minute to take Manual and another for Enphase to
-    # confirm a running current change. The confirmed hold is additional.
-    startup = ENPHASE_RESTART * (2 if context.ev_charging else 1)
-    horizon = end or (ready + duration + startup if mode == GREEN else max(ready, begins + duration))
+    # Local starts also allow a minute for Manual handover before the
+    # same dwell and current-confirmation window required of AI schedules.
+    start_window = ENPHASE_RESTART + green_window(options, restarting=bool(context.ev_charging))
+    horizon = end or (ready + start_window if mode == GREEN else max(ready, begins + duration))
     evidence = context.ev_evidence
     cap: PowerCapability | None = evidence.get("power_capability")
     soc = float(context.current_ev_soc_percent or 0) if initial_soc is None else initial_soc
@@ -247,7 +247,7 @@ def mode_action(
                         break
                     # A provider window authorises one fixed current. Locally
                     # scheduled holds can change even inside a forecast slot.
-                    window = duration + startup if at == begins or not prior_kw else duration
+                    window = start_window if at == begins or not prior_kw else duration
                     until = held if held and at < held and prior_kw else end or at + window
                     value = _minimum(rows, at, until)
                     selected_kw, why = _green_rate(context, options, at, value, prior_kw, remaining)

@@ -627,7 +627,11 @@ use throughout; the Docker and pull-request gates enforce that result.
   `tests/test_ai_green_windows.py` covers AI ownership and expiry.
   `tests/test_ev_mode_safety.py` verifies Off and manual current changes.
   `tests/test_enphase_dispatch.py` checks the native mode, current target and
-  shared reservations again after the Enphase current change.
+  shared reservations again after the Enphase current change. It also covers
+  immediate stops after unconfirmed Manual commands and retained recovery
+  when a stop fails. `tests/test_ev_mode_planning.py` and
+  `tests/test_ai_green_windows.py` verify minimum EV dwell during local Green
+  planning, dispatch and provider outages.
   `tests/test_vehicle_runtime.py` checks damaged preferences and recovery.
   Setup migrates vehicle subentries into entry data with stable
   profile IDs and removes stale vehicle devices after profile removal. Repeated

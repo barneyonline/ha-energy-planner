@@ -103,6 +103,31 @@ def test_later_green_start_can_finish_its_hold_after_departure():
     assert desired["max_attainable_soc_percent"] == pytest.approx(40 + 0.25 * 4.6 * _OPTIONS["ev_soc_per_kwh"])
 
 
+@pytest.mark.parametrize("running", [False, True])
+def test_local_green_respects_longer_dwell_at_planning_and_dispatch(running):
+    from custom_components.ha_energy_planner.ai_ownership import acquisition_rejection
+
+    options = dict(_OPTIONS, ev_min_dwell_minutes=60, green_hold_minutes=30)
+    ctx = context()
+    ctx.ev_charging = running
+    slots = ctx.slots
+    ctx.slots = slots[:7]
+    assert not mode_action(ctx, options, GREEN).desired_state["charging_required_now"]
+
+    ctx.slots = [*slots, replace(slots[-1], valid_at=_NOW + timedelta(minutes=60))]
+    action = mode_action(ctx, options, GREEN)
+    assert action.desired_state["green_adjustment"] is running
+    assert action.desired_state["allocation_run_end"] == (_NOW + timedelta(minutes=61)).isoformat()
+    assert acquisition_rejection(action, _NOW + timedelta(minutes=1), options) is None
+    assert acquisition_rejection(action, _NOW + timedelta(seconds=61), options) == "ev_allocation_expired"
+
+    ctx.ev_target_soc_percent = 41
+    finishing = mode_action(ctx, options, GREEN)
+    desired = finishing.desired_state
+    assert desired["allocation_run_end"] == desired["optimization"]["estimated_completion"]
+    assert acquisition_rejection(finishing, _NOW, options) is None
+
+
 def test_idle_start_reserves_handover_time_before_the_full_hold():
     from custom_components.ha_energy_planner.ai_ownership import acquisition_rejection
 
