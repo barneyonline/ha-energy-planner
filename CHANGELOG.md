@@ -8,6 +8,28 @@
 
 ### ✨ New features
 
+- None
+
+### 🐛 Bug fixes
+
+- None
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- None
+
+## 1.9.4 - 2026-12-18
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
 - Choose Automatic, Green charge, Charge now or Off for each vehicle on an Enphase EV charger. Green charge sets whole amps from forecast solar surplus, holds the current for at least 30 minutes and supports AI scheduling. See [EV charging decisions](docs/ev-scheduling.md).
 
 ### 🐛 Bug fixes
