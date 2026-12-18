@@ -1329,3 +1329,128 @@ def test_battery_reserve_requires_synchronized_export(monkeypatch, invalid_meter
         assert not desired["charging_required_now"]
     else:
         assert desired["power_limit"]["value"] == 18
+
+
+@pytest.fixture
+def solar_export(monkeypatch):
+    """Replay a full battery, strong export and a pessimistic household load bound."""
+    from custom_components.ha_energy_planner.inputs import InputManager
+
+    data = dict(DATA, grid_net_power_entity="sensor.grid", battery_net_power_entity="sensor.battery",
+                household_load_entity="sensor.home", pv_observed_entity="sensor.pv", battery_soc_entity="sensor.soc")
+    fixture = Path(__file__).parent / "fixtures/enphase_charger/solar_export.json"
+    states = {
+        entity: NS(**row, last_updated=_NOW - timedelta(microseconds=i))
+        for i, (entity, row) in enumerate(json.loads(fixture.read_text()).items())
+    }
+    options = dict(_OPTIONS, green_priority="shared", green_hold_minutes=30, ev_min_dwell_minutes=30)
+    owner = green_coordinator(monkeypatch, options, hass=NS(states=states))
+    ctx = context(power_capability=replace(CAP, kw_per_unit=.24))
+    ctx.current_battery_soc_percent = 100
+    ctx.current_ev_soc_percent, ctx.ev_target_soc_percent = 88, 90
+    for slot in ctx.slots:
+        slot.pv_forecast_kw, slot.baseline_load_forecast_kw = 3.1356, .8052
+        slot.pv_forecast_lower_kw, slot.baseline_load_forecast_upper_kw = 2.3875, 2.0247
+    ctx.slots[6].pv_forecast_kw = 2.3198
+
+    def plan(*, start=None):
+        manager = InputManager(owner.hass, data, options)
+        asyncio.run(vehicle_runtime.capture_vehicle_mode(owner, ctx, manager, data))
+        return mode_action(ctx, options, GREEN, start=start).desired_state
+
+    return NS(ctx=ctx, states=states, options=options, executor=owner.executor, plan=plan)
+
+
+@pytest.mark.parametrize("lower_kw", [2.3875, 2.0], ids=["small_surplus", "negative_bound"])
+def test_verified_export_supports_first_green_hold(solar_export, lower_kw):
+    for slot in solar_export.ctx.slots:
+        slot.pv_forecast_lower_kw = lower_kw
+    desired = solar_export.plan()
+    assert desired["forecast_surplus_kw"] == pytest.approx(1.5146)
+    assert desired["power_limit"]["value"] == 6
+
+
+@pytest.mark.parametrize(("entity", "field", "offset"), [
+    ("pv", "live_status_received_at_utc", -11),
+    ("grid", "live_status_received_at_utc", -301),
+    ("grid", "live_status_received_at_utc", None),
+    ("grid", "live_status_received_at_utc", 1),
+    ("home", "sampled_at_utc", -8),
+])
+def test_export_requires_fresh_synchronized_clocks(solar_export, entity, field, offset):
+    stamp = (_NOW + timedelta(seconds=offset)).isoformat() if offset is not None else "invalid"
+    solar_export.states[f"sensor.{entity}"].attributes[field] = stamp
+    assert not solar_export.plan()["charging_required_now"]
+
+
+@pytest.mark.parametrize(("meter", "watts"), [
+    ("grid", -1100), ("pv", 1700), ("grid", 500), ("battery", 1800), ("battery", -700),
+])
+def test_insufficient_measured_export(solar_export, meter, watts):
+    solar_export.states[f"sensor.{meter}"].state = str(watts)
+    assert not solar_export.plan()["charging_required_now"]
+
+
+@pytest.mark.parametrize(("pv", "home", "battery", "grid", "ev_watts", "expected_amps"), [
+    pytest.param(3000, 1000, -1000, -2000, 0, None, id="conflicting_charge"),
+    pytest.param(3120, 514, 2700, -2615, 0, None, id="battery_export"),
+    pytest.param(1000, 4000, 4000, -1000, 3000, None, id="charging_on_battery"),
+    pytest.param(3120, 514, -1000, -1500, 0, 6, id="net_export"),
+])
+def test_export_accounts_for_battery_flow(solar_export, pv, home, battery, grid, ev_watts, expected_amps):
+    solar_export.options["green_priority"] = "battery_first"
+    for slot in solar_export.ctx.slots:
+        slot.pv_forecast_kw = slot.pv_forecast_lower_kw = 4
+        slot.baseline_load_forecast_kw = slot.baseline_load_forecast_upper_kw = 1
+    states = solar_export.states
+    for name, watts in dict(pv=pv, home=home, battery=battery, grid=grid).items():
+        states[f"sensor.{name}"].state = str(watts)
+    if ev_watts:
+        solar_export.ctx.ev_charging = True
+        states[DATA["ev_power_entity"]] = NS(state=str(ev_watts), attributes={
+            "unit_of_measurement": "W",
+            "sampled_at_utc": states["sensor.home"].attributes["live_status_received_at_utc"],
+        })
+    desired = solar_export.plan()
+    if expected_amps is None:
+        assert not desired["charging_required_now"]
+    else:
+        assert desired["forecast_surplus_kw"] == pytest.approx(1.5)
+        assert desired["power_limit"]["value"] == expected_amps
+
+
+@pytest.mark.parametrize(("index", "changes"), [
+    (6, {"pv_forecast_kw": 1.8, "pv_forecast_lower_kw": 1.8}),
+    (1, {"pv_forecast_kw": None}),
+    (2, {"projected_hvac_load_kw": 1}),
+    (3, {"import_price": .4}),
+])
+def test_export_requires_complete_affordable_hold(solar_export, index, changes):
+    solar_export.options.update(ev_price_limit_enabled=True, ev_max_import_price=.2)
+    slots = solar_export.ctx.slots
+    slots[index] = replace(slots[index], **changes)
+    assert not solar_export.plan()["charging_required_now"]
+
+
+def test_export_respects_zero_limit(solar_export):
+    solar_export.ctx.export_limit = {"feedback_ready": True, "feedback": {"watts": 0}}
+    assert not solar_export.plan()["charging_required_now"]
+
+
+def test_export_reserves_other_vehicle(solar_export):
+    solar_export.executor.ai_grid_capacity = lambda: (0, 1, 10)
+    assert not solar_export.plan()["charging_required_now"]
+
+
+def test_export_requires_full_battery(solar_export):
+    solar_export.ctx.current_battery_soc_percent = 95
+    assert not solar_export.plan()["charging_required_now"]
+
+
+def test_export_does_not_override_sustained_import(solar_export):
+    solar_export.ctx.ev_evidence["green_deficit_kw"] = 1
+    assert not solar_export.plan()["charging_required_now"]
+
+
+def test_export_allowance_expires_inside_later_hold(solar_export):
+    assert not solar_export.plan(start=_NOW + timedelta(minutes=5))["charging_required_now"]

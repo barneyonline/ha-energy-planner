@@ -10341,3 +10341,109 @@ def test_ai_joint_dispatch_does_not_count_synchronised_ev_rise_twice(tmp_path) -
             await hass.async_stop(force=True)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("before", "after", "unplug", "should_start"), [
+    pytest.param({}, None, False, True, id="before"),
+    pytest.param(None, {}, False, True, id="after"),
+    pytest.param({}, {}, False, True, id="both"),
+    pytest.param(None, None, False, True, id="quiet"),
+    pytest.param(None, {"watts": 3500}, False, False, id="draw"),
+    pytest.param(None, {"watts": "unavailable"}, False, False, id="unavailable"),
+    pytest.param(None, {"age_minutes": 11}, False, False, id="stale"),
+    pytest.param(None, {"restored": True}, False, False, id="restored"),
+    pytest.param(None, {"actual_charging": True}, False, False, id="active"),
+    pytest.param(None, {}, True, False, id="unplug"),
+])
+def test_green_idle_start_meter_refresh(tmp_path, monkeypatch, before, after, unplug, should_start):
+    """A fresh idle meter sample while Enphase applies 11 A must not restore 32 A."""
+    from custom_components.ha_energy_planner import enphase_charger as native
+    from custom_components.ha_energy_planner.ev_modes import GREEN
+
+    async def run():
+        hass = HomeAssistant(str(tmp_path))
+        calls = _devices(hass)
+        data = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected",
+                CONF_EV_CHARGING: "binary_sensor.charging", "ev_power_limit_entity": "number.amps",
+                "ev_power_entity": "sensor.ev_power"}
+        mapping = dict(data, mode_select="select.mode", mode_sensor="sensor.mode", update_status="sensor.update")
+        monkeypatch.setattr(native, "charger_entities", lambda *_: mapping)
+        options = dict(DEFAULT_OPTIONS, planner_enabled=True, dry_run=False, ev_control_enabled=True,
+                       ev_charge_rate_kw=7.68, grid_import_limit_kw=10, ev_voltage=240, ev_phases=1,
+                       ev_confirmation_timeout_seconds=0, ev_confirmation_retries=0,
+                       ev_limit_min=6, ev_limit_max=32)
+        attributes = {"min": 6, "max": 32, "step": 1, "unit_of_measurement": "A"}
+        hass.states.async_set("number.amps", 32, attributes)
+        hass.states.async_set("sensor.ev_power", 0, {
+            "unit_of_measurement": "W", "sampled_at_utc": (dt_util.utcnow() - timedelta(seconds=15)).isoformat(),
+        })
+        hass.states.async_set("binary_sensor.charging", "off")
+        hass.states.async_set("sensor.mode", native.MANUAL)
+        hass.states.async_set("select.mode", "Manual", {"options": ["Green", "Manual"]})
+        hass.states.async_set("sensor.update", "idle", {"updates": {}})
+
+        def report_power(*, watts=0, age_minutes=0, restored=False, actual_charging=False):
+            stamp = dt_util.utcnow() - timedelta(minutes=age_minutes)
+            hass.states.async_set("sensor.ev_power", watts, {
+                "unit_of_measurement": "W", "sampled_at_utc": stamp.isoformat(), "restored": restored,
+                "actual_charging": actual_charging,
+            })
+
+        async def set_limit(call):
+            value = call.data["value"]
+            calls.append(value)
+            if value == 11 and before is not None:
+                report_power(**before)
+                await asyncio.sleep(0)
+            hass.states.async_set("number.amps", value, attributes)
+            if value == 11 and after is not None:
+                report_power(**after)
+                if unplug:
+                    hass.states.async_set("binary_sensor.connected", "off")
+            await asyncio.sleep(0)
+
+        async def start(call):
+            calls.append("start")
+            hass.states.async_set("switch.charger", "on", context=call.context)
+            hass.states.async_set("binary_sensor.charging", "on", context=call.context)
+
+        hass.services.async_register("number", "set_value", set_limit)
+        hass.services.async_register("switch", "turn_on", start)
+        entry = ConfigEntry(
+            domain=DOMAIN, title="Green EV", source="user", unique_id=None, version=5, minor_version=1,
+            discovery_keys=MappingProxyType({}), subentries_data=[], data=data, options=options,
+        )
+        loader.async_setup(hass)
+        hass.config_entries = ConfigEntries(hass, {})
+        await hass.config_entries.async_initialize()
+        hass.config_entries._entries[entry.entry_id] = entry
+        store = PlannerStore(hass, entry.entry_id)
+        owner = EnergyPlannerCoordinator(hass, entry, store)
+        entry.runtime_data = owner
+        try:
+            owner.executor.entry_data = owner.entry_data
+            owner.executor.options = owner.planner_options
+            _arm(store, owner.executor)
+            owner.async_start_listeners()
+            plan, ctx = _command("ev")
+            ctx.ev_target_soc_percent = 80
+            ctx.ev_evidence.update(vehicle_mode=GREEN)
+            plan.actions[0].desired_state.update(
+                vehicle_mode=GREEN, vehicle_key="dedicated", observed_amps=32, green_adjustment=False,
+                power_limit={"entity_id": "number.amps", "unit": "A", "value": 11, "physical_power_kw": 11 * .24},
+                projected_load_kw_now=11 * .24, allocation_run_end=(ctx.created_at + timedelta(hours=1)).isoformat(),
+            )
+            async with owner._command_lock:
+                await owner._async_execute_plan_if_current(owner._refresh_generation, plan, ctx, owner.planner_options)
+            if not should_start:
+                assert calls[0] == 11 and "start" not in calls
+                if not unplug:
+                    assert store.data["execution_audit"][-1]["reason"] == "plan_superseded_before_dispatch"
+                return
+            assert calls == [11, "start"], store.data["execution_audit"][-1]["reason"]
+            assert store.data["ownership"]["ev_smart_charging_state"]["ev_power_limit_entity"] == "32"
+        finally:
+            await owner.async_shutdown()
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())

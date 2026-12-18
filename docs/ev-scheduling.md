@@ -63,6 +63,15 @@ share. Planner carries remaining battery capacity into later intervals.
 equally and lets the EV use spare battery capacity. Without a configured
 battery all surplus is available. An unavailable mapped battery blocks Green charge.
 
+When the home battery is full and the site is exporting, Green can use
+expected solar and household demand for the first hold. This requires fresh
+solar, household, grid and battery readings from the same sample. Planner
+uses the smaller of solar left after home and battery demand and grid
+export after excluding battery discharge.
+It still checks the entire window for falling solar, rising demand, other
+reservations and the price ceiling. Later intervals use the conservative
+forecast bounds. A change in conditions can cause temporary grid imports.
+
 With confirmed zero export, solar production can fall to match household
 demand. Green charge sizes the current from forecast solar across the full
 window, ignoring measured solar production. It still reserves household,

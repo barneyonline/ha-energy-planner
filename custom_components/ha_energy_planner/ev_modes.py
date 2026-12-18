@@ -89,17 +89,17 @@ def _local_start_window(context: DecisionContext, options: Mapping[str, Any]) ->
 
 
 def _forecast_intervals(
-    context: DecisionContext, minutes: int, end: datetime, taper_end: datetime | None,
+    context: DecisionContext, minutes: int, end: datetime, initial_end: datetime | None,
 ) -> Iterator[tuple[DecisionSlot, datetime, datetime]]:
-    """End the measured battery allocation exactly at the initial window boundary."""
+    """End measured allocations exactly at the initial window boundary."""
     for slot in context.slots:
         start = max(context.created_at, slot.valid_at)
         stop = min(end, slot_end(slot, minutes))
         if stop <= start:
             continue
-        if taper_end is not None and start < taper_end < stop:
-            yield slot, start, taper_end
-            start = taper_end
+        if initial_end is not None and start < initial_end < stop:
+            yield slot, start, initial_end
+            start = initial_end
         yield slot, start, stop
 
 
@@ -125,16 +125,27 @@ def _surplus(
     live = None if zero_export else evidence.get("live_surplus_kw")
     included = evidence.get("green_included_kw", 0.0) if context.ev_charging else 0.0
     rows: list[tuple[datetime, datetime, float | None]] = []
-    taper_end = None
-    if evidence["has_battery"] and priority == "battery_first" and battery is not None and battery < 0:
-        taper_end = context.created_at + _local_start_window(context, options)
-    for slot, start, stop in _forecast_intervals(context, options["planning_interval_minutes"], end, taper_end):
-        pv, load = slot_pv_and_baseline_kw(slot)
+    taper = evidence["has_battery"] and priority == "battery_first" and battery is not None and battery < 0
+    net_solar_kw = evidence.get("green_net_solar_kw")
+    verified_export = (not zero_export and evidence["has_battery"] and soc == 100
+                       and battery is not None and net_solar_kw is not None)
+    initial_end = context.created_at + _local_start_window(context, options) if verified_export or taper else None
+    for slot, start, stop in _forecast_intervals(context, options["planning_interval_minutes"], end, initial_end):
+        initial = initial_end is not None and start < initial_end
+        use_export = initial and verified_export and remaining == 0
+        # Choose the forecast before projecting battery depletion. A deficit
+        # in the conservative bounds must not preempt verified solar export.
+        pv, load = slot_pv_and_baseline_kw(slot, use_forecast_bounds=not use_export)
         if pv is None or load is None or slot.import_price is None or _price_blocked(slot.import_price, options):
             rows.append((start, stop, None))
             continue
         available = pv - load
-        if start == context.created_at:
+        if use_export:
+            # Export already excludes battery charging. Reserve measured
+            # absorption against the forecast only, even at rounded 100% SOC.
+            assert battery is not None and net_solar_kw is not None
+            available = min(available - max(0.0, -battery), max(0.0, net_solar_kw + included))
+        elif start == context.created_at:
             if zero_export and (gross := evidence.get("ai_load_at_capture_kw")) is not None:
                 available = min(available, pv - gross + included)
             elif live is not None:
@@ -149,7 +160,7 @@ def _surplus(
         # for the whole slot rather than spreading the remaining kWh evenly.
         reserved_kw = min(available * share, options["battery_max_charge_kw"]) if remaining > 0 else 0.0
         tapered_charge = None
-        if taper_end is not None and start < taper_end:
+        if initial and taper and not use_export:
             assert battery is not None
             # Absorption can persist at rounded 100% SOC or exceed the configured rate.
             # Only proven headroom permits lowering the nominal battery reserve.

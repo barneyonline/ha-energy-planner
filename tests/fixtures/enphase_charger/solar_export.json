@@ -1,0 +1,18 @@
+{
+  "sensor.grid": {
+    "state": "-2614.621",
+    "attributes": {"unit_of_measurement": "W", "live_status_received_at_utc": "2026-12-10T23:59:50+00:00"}
+  },
+  "sensor.battery": {
+    "state": "8",
+    "attributes": {"unit_of_measurement": "W", "live_status_received_at_utc": "2026-12-10T23:59:50+00:00"}
+  },
+  "sensor.home": {
+    "state": "513.695",
+    "attributes": {"unit_of_measurement": "W", "live_status_received_at_utc": "2026-12-10T23:59:50+00:00"}
+  },
+  "sensor.pv": {
+    "state": "3120.316",
+    "attributes": {"unit_of_measurement": "W", "live_status_received_at_utc": "2026-12-10T23:59:50+00:00"}
+  }
+}
