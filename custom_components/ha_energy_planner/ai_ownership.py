@@ -435,11 +435,21 @@ async def _async_finish_end(
         override.kind == "manual_ev_charging" and override.reason in {"manual_start", "charge_now"}
         and (override.expires_at is None or now < override.expires_at) for override in context.active_overrides
     )
+    # A provider window allows one fixed current. Release it on a sustained
+    # shortfall after the hold so only a newly approved window can restart it.
+    green_shortfall = (
+        context is not None and asset == ActionAsset.EV and context.ev_charging
+        and (record.get("intent") or {}).get("vehicle_mode") == GREEN
+        and context.ev_evidence.get("green_deficit_kw")
+        and not context.ev_evidence.get("external_hold")
+        and (instant(context.ev_evidence.get("green_hold_until")) or now) <= now
+    )
     price_pending = False
     if context is not None and local_tariff_window(record) and deadline is not None and deadline > now:
         context = _owned_price_context(context, now, executor.options)
         price_pending = context is None
-    if (owned and not manual_ev and not price_pending and deadline is not None and deadline > now
+    if (owned and not manual_ev and not green_shortfall and not price_pending
+            and deadline is not None and deadline > now
             and (reserved_at is None or reserved_at <= now)
             and (context is None or not _unsafe(asset, context, executor.options))
             and (context is None or asset != ActionAsset.ENPHASE_EXPORT_LIMIT

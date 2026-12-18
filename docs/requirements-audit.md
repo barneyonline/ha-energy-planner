@@ -9,6 +9,16 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 ## Covered
 
+- Green charging uses measured battery absorption, grid flow, confirmed zero
+  export and forecast coverage to size starts. Distinct meter samples can
+  trigger a reduction after the minimum 30-minute hold. Delayed Enphase
+  receipts retain connection checks. See `ev_modes.py`, `vehicle_runtime.py`,
+  `ev_adapter.py`, `tests/test_ev_modes.py` and `tests/test_ev_adapter.py`.
+- During recovery, active export control retains a confirmed, owned zero
+  limit when the current tariff still calls for zero. The saved baseline
+  remains available for disarm. See `coordinator.py` and
+  `tests/test_export_limit.py`.
+
 - Shared numeric parsing rejects oversized readings. An overflowing calibration
   factor leaves the original forecast unchanged. A nonfinite factor still uses
   the neutral multiplier and normal rounding. See `tests/test_planner_values.py`

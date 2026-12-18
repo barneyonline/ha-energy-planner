@@ -9087,3 +9087,41 @@ def test_offline_ai_renewal_wakes_at_expiry_without_polling(setup, monkeypatch, 
         assert not setup.calls
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_resumed_control_retains_confirmed_zero_during_negative_block(setup, monkeypatch, pending):
+    from test_coordinator import _coordinator_for_runtime_services
+
+    async def run():
+        setup.mode["value"] = "pending" if pending else "confirm"
+        await setup.control.execute(action(setup), NOW)
+        await setup.control.save({**setup.control.state, "restoring": True})
+        owner = _coordinator_for_runtime_services(entry_data=dict(DATA), options=dict(OPTIONS), hass=setup.hass)
+        owner.store = setup.store
+        monkeypatch.setattr(type(owner), "active_control", property(lambda self: not pending))
+        monkeypatch.setattr(type(owner), "automatic_control_requested", property(lambda self: True))
+        if pending:
+            setup.states[ENTITY] = limit_state(0, readback=advance_clock(setup, 10).timestamp())
+            await owner._async_reconcile_export_limit_locked()
+            assert len(setup.calls) == 1
+        assert runtime.retain_zero_export(setup.hass, DATA, OPTIONS, setup.control.state, setup.clock["now"])
+        assert not runtime.retain_zero_export(setup.hass, DATA, OPTIONS, {}, NOW)
+        owner._startup_auto_recovery_authorized = True
+        owner.executor.async_restore_safe_state = AsyncMock()
+        await owner.async_restore_safe_state("production_evidence_contract_changed", refresh=False)
+        owner.executor.async_restore_safe_state.assert_awaited_once_with(
+            "production_evidence_contract_changed", preserve_export_retry=True,
+        )
+        await owner._async_reconcile_export_limit_locked()
+        assert not setup.control.state.get("restoring")
+        assert setup.control.state["baseline"]["watts"] is None
+        assert len(setup.calls) == 1
+        # When the current block ceases to require zero the release is still owed.
+        await setup.control.save({**setup.control.state, "restoring": True})
+        setup.states["sensor.export_price"] = price_state((0.1, 0.2, 0.2))
+        setup.states["sensor.export_price"].state = "0.1"
+        await owner._async_reconcile_export_limit_locked()
+        assert setup.control.state["restoring"]  # cooldown still applies
+
+    asyncio.run(run())

@@ -22,7 +22,8 @@ from custom_components.ha_energy_planner.storage import PlannerStore
 
 
 @pytest.mark.parametrize("change", [
-    "mode", "receipt", "lost_record", "target", "capacity", "load", "stable", "started_during_takeover", "refusal",
+    "mode", "charge_now_mode_loss", "receipt", "lost_record", "target", "capacity", "load", "stable",
+    "started_during_takeover", "refusal", "pending_amps",
     "missing_manual_receipt", "vehicle_swap",
 ])
 def test_charger_rechecks_after_number_service(monkeypatch, change):
@@ -53,7 +54,10 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
     if change == "load":
         data["household_load_entity"] = "sensor.load"
         ctx.ev_evidence["ai_load_at_capture_kw"] = 1
-    if change in {"lost_record", "started_during_takeover", "refusal", "missing_manual_receipt", "vehicle_swap"}:
+    if change == "pending_amps":
+        states[MAPPING["update_status"]] = State("sensor.update_status", "pending", {"updates": {}})
+    if change in {"lost_record", "started_during_takeover", "refusal", "missing_manual_receipt", "vehicle_swap",
+                  "pending_amps"}:
         states["select.mode"] = State("select.mode", "Green", {"options": ["Manual", "Green"]})
         states[MAPPING["mode_sensor"]] = State("sensor.charge_mode", "GREEN_CHARGING")
     calls = []
@@ -80,7 +84,7 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
             if change == "lost_record":
                 states[MAPPING["update_status"]] = State("sensor.update_status", "idle", {"updates": {}})
             states["number.amps"] = State("number.amps", str(payload["value"]), meta)
-            if change == "mode":
+            if change in {"mode", "charge_now_mode_loss"}:
                 states[MAPPING["mode_sensor"]] = State("sensor.charge_mode", "GREEN_CHARGING")
             if change == "receipt":
                 states.pop(MAPPING["update_status"], None)
@@ -114,9 +118,13 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
     adapter.command_guard = lambda: change != "vehicle_swap" or not calls
     adapter._async_stop = AsyncMock(return_value=EVCommandResult(True, "stopped", {}, {}, safe_state_confirmed=True))
     adapter._async_issue_safe_stop = AsyncMock(return_value=(True, True))
-    action = mode_action(ctx, options, GREEN)
+    action = mode_action(ctx, options, NOW if change == "charge_now_mode_loss" else GREEN)
     assert executor._reserve_ev_grid_capacity(action, ctx, now)[0] is None
     result = asyncio.run(executor._async_dispatch_ev(adapter, action, lambda: True, ctx))
+    if change == "pending_amps":
+        assert not calls and not result.command_sent
+        assert not executor.store.data.get("ev_native_mode")
+        return
     if change in {"missing_manual_receipt", "vehicle_swap"}:
         assert calls == ["select_option"]
         assert result.command_sent and not result.applied and result.reason == "ev_native_mode_unconfirmed"

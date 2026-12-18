@@ -11,8 +11,8 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.translation import async_get_cached_translations
 
 from .adapter_helpers import async_call_device_service
-from .climate_inputs import finite
 from .ev import ev_charger_control_entity
+from .ev_policy import native_limit_value_matches
 from .safety import is_restored_state
 from .storage import async_save_provisional_ev_setting
 
@@ -26,6 +26,11 @@ MANUAL = "MANUAL_CHARGING"
 _MODE_LABELS = {
     MANUAL: "Manual", "SCHEDULED_CHARGING": "Scheduled", "GREEN_CHARGING": "Green", "SMART_CHARGING": "Smart",
 }
+
+
+def update_pending(hass: Any, status_id: str | None) -> bool:
+    """Check the Enphase update status before taking control or retrying."""
+    return bool(status_id and getattr(hass.states.get(status_id), "state", None) == "pending")
 
 
 def supported_mode(mode: Any) -> bool:
@@ -223,9 +228,13 @@ async def acquire_manual(
         return None
 
     def unchanged() -> bool:
+        # Selecting Manual can itself energize the charger. A different pending
+        # update must settle first, including one reported during the Store save.
+        if update_pending(hass, entities.get("update_status")):
+            return False
         state = hass.states.get(limit["entity_id"])
         return (guard() and charger_entities(hass, data) == entities and not is_restored_state(state)
-                and finite(getattr(state, "state", None)) == desired["observed_amps"])
+                and native_limit_value_matches(state, desired["observed_amps"]))
 
     if not await native_mode(hass, store, entities, acquire=True, guard=unchanged,
                              key=desired["vehicle_key"], on_dispatch=on_dispatch):

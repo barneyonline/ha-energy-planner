@@ -80,9 +80,9 @@ _EVIDENCE_OPTION_EXCLUSIONS = {
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
 }
-_AI_SNAPSHOT_ONLY = {CONF_GRID_NET_POWER, CONF_BATTERY_NET_POWER}
+_OPTIONAL_POWER_METERS = {CONF_GRID_NET_POWER, CONF_BATTERY_NET_POWER}
 _EVIDENCE_ENTRY_EXCLUSIONS = {
-    *_AI_SNAPSHOT_ONLY,
+    *_OPTIONAL_POWER_METERS,
     CONF_AI_ADVISOR_SERVICE,
     "ai_task_entity",
     "haeo_config_entry_id",
@@ -923,7 +923,7 @@ def _configured_entities(
 ) -> list[str]:
     entity_ids: set[str] = set()
     for key, value in entry_data.items():
-        if key in _AI_SNAPSHOT_ONLY:
+        if key in _OPTIONAL_POWER_METERS:
             continue
         control_area = _entity_control_area(key)
         if required_areas is not None and control_area is None and not include_shared:

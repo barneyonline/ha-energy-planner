@@ -1791,6 +1791,8 @@ def test_number_control_transaction_reserves_then_confirms_reduction_and_restore
             executor.sync_ev_grid_reservation()
             assert store.data["ev_grid_reservation"]["load_kw"] == 3
             assert executor._rate_limit_reason(plan.actions[0], dt_util.utcnow()) == "device_command_rate_limited"
+            hass.states.async_set("number.limit", 3.0000001, attrs)
+            assert executor._observed_conflict_reason(plan.actions[0], dt_util.utcnow()) is None
             hass.states.async_set("number.limit", 4, attrs)
             assert executor._observed_conflict_reason(
                 plan.actions[0], dt_util.utcnow()) == "external_ev_power_limit_conflict"

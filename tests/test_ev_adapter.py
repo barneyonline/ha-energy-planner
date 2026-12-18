@@ -2462,3 +2462,105 @@ def test_power_limit_service_failure_retains_refusal_seen_before_compensation():
     assert result.post_state.get("vehicle_refusal_feedback") == "SuspendedEV"
     assert result.post_state.get("vehicle_refusal_at")
     assert [call[1] for call in hass.services.calls] == ["set_value", "turn_off"]
+
+
+def test_pending_enphase_start_waits_for_feedback_and_respects_disconnect(monkeypatch):
+    async def run():
+        values = {"binary_sensor.active": "off", "sensor.update": "pending", "binary_sensor.plug": "on"}
+        adapter = EVChargerAdapter(FakeHass(values), {CONF_EV_CONNECTED: "binary_sensor.plug"},
+                                   confirmation_timeout_seconds=0)
+        adapter.start_status_entity = "sensor.update"
+
+        async def receipt(_delay):
+            values["binary_sensor.active"] = "on"
+
+        monkeypatch.setattr(asyncio, "sleep", receipt)
+        assert await adapter._async_confirm_state("binary_sensor.active", True) == "confirmed"
+        values.update({"binary_sensor.active": "off", "sensor.update": "idle"})
+        assert await adapter._async_confirm_state("binary_sensor.active", True) == "timeout"
+        adapter._start_limit = {"entity_id": "number.amps", "value": 7}
+        assert await adapter._async_confirm_state("binary_sensor.active", True) == "unavailable"
+        adapter._start_limit = None
+        values["binary_sensor.plug"] = "off"
+        assert await adapter._async_confirm_state("binary_sensor.active", True) == "unavailable"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("manual", "timeout"), [(False, None), (False, 60), (True, None)])
+def test_pending_enphase_number_waits_for_delayed_receipt(monkeypatch, manual, timeout, pending_enphase_start):
+    from homeassistant.core import Context
+
+    reports, meta = pending_enphase_start
+    rows = iter(reports)
+    values = {"number.amps": FakeState("32", meta), "switch.charger": "off"}
+    adapter = EVChargerAdapter(FakeHass(values), {CONF_EV_CHARGING: "binary_sensor.charging"},
+                               confirmation_timeout_seconds=0)
+    adapter.start_status_entity = "sensor.update"
+    calls = []
+
+    def advance():
+        row = next(rows)
+        values["number.amps"] = FakeState(row["amps"], {**meta, **row["attributes"]})
+        values["sensor.update"] = row["status"]
+        values["binary_sensor.charging"] = row["charging"]
+
+    async def call(domain, service, data, **kwargs):
+        calls.append(service)
+        advance()
+        if manual:
+            values["number.amps"] = FakeState("12", meta)
+
+    async def tick(delay):
+        advance()
+
+    monkeypatch.setattr(asyncio, "sleep", tick)
+    adapter.hass.services.async_call = call
+    confirmed = asyncio.run(adapter._async_write_number("number.amps", 7, context=Context(), timeout_seconds=timeout))
+    if manual:
+        assert confirmed is False
+        return
+    assert confirmed and values["sensor.update"] == "idle"
+    assert asyncio.run(adapter._async_control_with_confirmation("switch.charger", enabled=True)).applied
+    assert calls == ["set_value", "turn_on"]
+
+
+def test_existing_pending_update_defers_new_start():
+    adapter = EVChargerAdapter(FakeHass({"sensor.update": "pending"}), {})
+    adapter.start_status_entity = "sensor.update"
+    result = asyncio.run(adapter.async_execute(_action(ActionKind.EV_START, {"power_limit": {"value": 7}})))
+    assert result.reason == "ev_charger_update_pending"
+    assert not result.applied and not result.command_sent
+    assert not adapter.hass.services.calls
+
+
+@pytest.mark.parametrize(("seconds", "reason"), [(90, "ev_charging_confirmation_timeout"),
+                                                (23, "ev_allocation_expired")])
+def test_pending_start_deadline_is_bounded(monkeypatch, seconds, reason):
+    async def run():
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        elapsed = 0.0
+        hass = FakeHass({"switch.charger": "off", "binary_sensor.charging": "off", "sensor.update": "pending"})
+        adapter = EVChargerAdapter(
+            hass, {CONF_EV_CHARGER: "switch.charger", CONF_EV_CHARGING: "binary_sensor.charging"},
+            confirmation_timeout_seconds=5, confirmation_poll_seconds=2,
+        )
+        adapter.start_status_entity = "sensor.update"
+
+        async def tick(delay):
+            nonlocal elapsed
+            assert delay > 0
+            elapsed += delay
+            assert elapsed <= seconds
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: elapsed)
+        monkeypatch.setattr(asyncio, "sleep", tick)
+        monkeypatch.setattr(ev_adapter_module.dt_util, "utcnow", lambda: start + timedelta(seconds=elapsed))
+        result = await adapter._async_control_with_confirmation(
+            "switch.charger", enabled=True, valid_until=start + timedelta(seconds=23 if seconds == 23 else 120),
+        )
+        assert not result.applied and result.reason == reason
+        assert elapsed == seconds
+        assert [call[1] for call in hass.services.calls] == ["turn_on", "turn_off"]
+
+    asyncio.run(run())

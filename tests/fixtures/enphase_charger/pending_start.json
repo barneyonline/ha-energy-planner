@@ -1,0 +1,7 @@
+[
+  {"status":"pending","amps":"31.9999999","charging":"off","attributes":{"pending":true}},
+  {"status":"pending","amps":"7.0000001","charging":"off","attributes":{"pending":true}},
+  {"status":"idle","amps":"7.0000001","charging":"off","attributes":{"pending":false}},
+  {"status":"pending","amps":"7.0000001","charging":"off","attributes":{"pending":false}},
+  {"status":"idle","amps":"7.0000001","charging":"on","attributes":{"pending":false}}
+]

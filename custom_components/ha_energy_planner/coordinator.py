@@ -32,6 +32,7 @@ from . import advice_runtime, startup_recovery, task_lifecycle
 from .action_limits import budget_history, has_future_export_attempt
 from .adapter_helpers import (
     async_call_device_service,
+    available_state,
     service_entity_available,
     zone_temperature_sync_deferred,
 )
@@ -199,6 +200,7 @@ from .enphase_export_limit import (
     owned_feedback_issue,
     preserve_retry_on_reload,
     probe_installer,
+    retain_zero_export,
 )
 from .enphase_export_limit import evidence as export_limit_evidence
 from .enphase_export_limit import feedback as export_limit_feedback
@@ -208,7 +210,7 @@ from .enphase_profiles import native_profile_options
 from .entry_data import combined_entry_data, merged_entry_options
 from .ev import effective_ev_soc_per_kwh, ev_charger_control_entity, ev_charging_state
 from .ev_adapter import EVChargerAdapter, EVCommandResult
-from .ev_policy import EV_CURRENT_EXPORT_PROJECTION
+from .ev_policy import EV_CURRENT_EXPORT_PROJECTION, native_limit_value_matches
 from .ev_resilience import load_sample_deadline
 from .ev_runtime import EVRestoreFeedback, audit_evidence, ev_cap_may_become_active
 from .ev_telemetry import reported_at, sample_ev, update_ev_telemetry
@@ -674,6 +676,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             entry_id=getattr(entry, "entry_id", None),
             entry_title=getattr(entry, "title", None),
         )
+        self._ev_start_blockers = 0
+        self.executor.ev_start_blocked = lambda: self._ev_start_blockers > 0
         self.executor.ev_command_guard = self._ev_command_guard
         self.executor.ev_restore_guard = self._ev_restore_allowed
         self.executor.hvac_restore_guard = lambda: not self.hvac_handoff_unresolved
@@ -1638,12 +1642,17 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 expected_feedback = getattr(executor, "ev_start_limit_feedback", None)
                 old, new = event.data.get("old_state"), event.data.get("new_state")
                 if event.data.get("entity_id") == limit_entity and expected_feedback is not None:
-                    if (old is not None and new is not None and old.attributes == new.attributes
+                    if (old is not None and new is not None
+                            and all(old.attributes.get(key) == new.attributes.get(key)
+                                    for key in ("min", "max", "step", "unit_of_measurement", "restored"))
+                            and not new.attributes.get("restored")
                             and new.context.user_id is None
                             and new.context.parent_id in (None, expected_feedback[0])
                             and (reported_limit := finite(new.state)) is not None
-                            and abs(reported_limit - expected_feedback[1]) < 1e-6):
-                        # A provider poll can confirm the requested cap without inheriting the service context.
+                            and (native_limit_value_matches(new, expected_feedback[1])
+                                 or native_limit_value_matches(old, reported_limit))):
+                        # A poll can repeat the previous value while a write is pending.
+                        # The adapter still requires the requested amps before starting.
                         return
                     # A charger limit change invalidates the pending start even when
                     # generic replanning thresholds would ignore a small change.
@@ -3049,6 +3058,20 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             was_restoring and bool(ownership.get("baseline"))
             and not getattr(self, "_startup_auto_recovery_validation_active", False)
         )
+        if continue_restoration and ownership.get("pending") and not ownership["pending"].get("restore"):
+            # First settle the original write. Never issue the opposite command in the same pass.
+            continue_restoration = False
+        if (continue_restoration and ownership["baseline"].get("watts") != 0
+                and (can_seed_current_mapping() or (
+                    getattr(self, "_startup_auto_recovery_authorized", False) and self.automatic_control_requested
+                )) and not self._export_operator_arm_requires_preflight()
+                and not control_pause_reason(self.store.data.get("control_pause"), now, asset=EXPORT_ASSET)):
+            # A reload can leave a deferred release behind after automatic control
+            # has resumed. Keep the baseline for a later explicit disarm.
+            if retain_zero_export(self.hass, entry_data, options, ownership, now):
+                ownership.pop("restoring")
+                await export_control.save(ownership)
+                continue_restoration = False
         if continue_restoration:
             # Restoration already checks the pending command before deciding whether to write.
             await export_control.restore(now)
@@ -4154,7 +4177,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     async def async_request_replan(self) -> None:
         """Refresh explicitly even while Core's request cooldown is active."""
-        if self.options.get(CONF_DECISION_SOURCE) == "ai":
+        # A refresh alone does not withdraw an in-flight start. Actual input,
+        # tariff, authority and session changes retain their generation fences.
+        if (self.options.get(CONF_DECISION_SOURCE) == "ai"
+                or getattr(self.executor, "green_start_in_progress", False)):
             self._attribute_forced_refresh("manual_replan")
         else:
             self._mark_forced_refresh("manual_replan")
@@ -4766,6 +4792,18 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._mark_forced_refresh("ready_by_changed")
         await self.async_request_refresh()
 
+    @asynccontextmanager
+    async def _ev_request_lock(self, interrupt: bool) -> AsyncIterator[None]:
+        """Fence automatic starts while a stop or policy change waits for the actuator."""
+        if interrupt:
+            self._ev_start_blockers = getattr(self, "_ev_start_blockers", 0) + 1
+        try:
+            async with self._command_lock:
+                yield
+        finally:
+            if interrupt:
+                self._ev_start_blockers -= 1
+
     async def async_set_vehicle_mode(self, key: str, mode: str) -> None:
         """Persist intent independently of charger selection and discard stale schedules."""
         from .ai_ownership import async_release_vehicle_window, has_end
@@ -4773,7 +4811,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         from .vehicle_runtime import clear_green_hold, selected_mode
 
         session_valid = self._ev_command_guard()
-        async with self._command_lock:
+        interrupt = (self.entry_data.get("ev_vehicle_id", DEDICATED) == key
+                     and selected_mode(self.store.data, key) != mode)
+        async with self._ev_request_lock(interrupt):
             if getattr(self, "_tearing_down", False):
                 raise HomeAssistantError(translation_domain=DOMAIN, translation_key="ev_mode_unavailable")
             data = self.entry_data
@@ -4869,7 +4909,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     async def async_manual_ev_charging(self, enabled: bool) -> EVCommandResult:
         """Apply a manual charger command through Energy Planner's adapter."""
-        async with self._command_lock:
+        async with self._ev_request_lock(not enabled):
             self.executor.options = self.options
             self.executor.entry_data = self.entry_data
             result = await self.executor.async_manual_ev_charging(
@@ -5262,6 +5302,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         """Restore safe state and refresh."""
         async with self._command_lock:
             try:
+                if reason == "production_evidence_contract_changed" and getattr(
+                    self, "_startup_auto_recovery_authorized", False,
+                ):
+                    ownership = self.store.data.get("ownership", {}).get(EXPORT_ASSET, {})
+                    preserve_export_retry |= retain_zero_export(
+                        self.hass, self.entry_data, self.options, ownership, dt_util.utcnow(),
+                    )
                 outcome = await self.executor.async_restore_safe_state(
                     reason, preserve_export_retry=preserve_export_retry,
                 )
@@ -5915,7 +5962,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             and getattr(connected, "last_changed", now) <= changed
             and cap and cap.unit == "A"
             and cap.entity_id == runtime.get("entity") == self.entry_data.get("ev_power_limit_entity")
-            and cap.current == runtime.get("amps") == finite(state_value(self.hass, cap.entity_id))
+            and cap.current == runtime.get("amps")
+            and native_limit_value_matches(available_state(self.hass, cap.entity_id), cap.current)
             and cap.minimum <= cap.current <= cap.maximum
             and slot.import_price is not None
             and (not self.options.get("ev_price_limit_enabled")
