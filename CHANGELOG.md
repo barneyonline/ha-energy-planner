@@ -22,6 +22,28 @@
 
 - None
 
+## 1.9.6 - 2026-12-18
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Green charge now keeps the requested current reserved when the meter still reports 0 W while Enphase confirms startup. This prevents the planner from rolling back the start prematurely.
+
+### 🔧 Improvements
+
+- When the home battery is full, Green charge can use verified solar export to support the forecast during the initial hold. The planner excludes battery discharge from that estimate.
+
+### 🔄 Other changes
+
+- None
+
 ## 1.9.5 - 2026-12-18
 
 ### 🚧 Breaking changes
