@@ -40,6 +40,7 @@ from .export_limit_policy import (
     READBACK_MAX_AGE,
     ExportTariffCache,
     aware_time,
+    block_time,
     confirmed_feedback,
     export_state_unavailable,
     tariff_blocks,
@@ -397,6 +398,22 @@ def evidence(
     """Build price-only readiness without depending on the energy optimizer."""
     entity = str(data[CONF_AMBER_EXPORT_PRICE]) if data.get(CONF_AMBER_EXPORT_PRICE) else None
     return evidence_for_tariff(hass, data, now, current_tariff_blocks(hass, entity, options, now))
+
+
+def retain_zero_export(
+    hass: HomeAssistant, data: dict[str, Any], options: dict[str, Any], ownership: dict[str, Any], now: datetime,
+) -> bool:
+    """Keep only an owned, confirmed zero matching a fresh current tariff."""
+    if (options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is not True
+            or ownership.get("expected", {}).get("watts") != 0 or not ownership.get("baseline")
+            or ownership.get("pause") or ownership.get("pending") or ownership.get("retry")):
+        return False
+    current = evidence(hass, data, options, now)
+    observed = current["feedback"]
+    return bool(current["ready"] and expected_setting_matches(ownership, observed)
+                and not owned_feedback_issue(ownership, observed, current["feedback_issue"])
+                and any(block_time(b["start"]) <= now < block_time(b["end"]) and b["watts"] == 0
+                        for b in current["blocks"]))
 
 
 def evidence_for_tariff(

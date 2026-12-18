@@ -53,14 +53,42 @@ prices never add a grid top-up. The hard price ceiling remains in force.
 
 **Green charge solar priority** applies across vehicles on this entry.
 **Battery first** reserves the home battery's charging capacity by default.
+It reserves at least the measured battery draw during the initial window,
+even at a reported 100% charge.
+When synchronized readings show battery charging and export, Planner uses the
+measured charge rate for the initial window and caps the extra allocation at
+measured export. At zero grid flow, the car can keep using its existing
+share. Planner carries remaining battery capacity into later intervals.
 **EV first** gives the vehicle first use. **Shared** divides available power
 equally and lets the EV use spare battery capacity. Without a configured
 battery all surplus is available. An unavailable mapped battery blocks Green charge.
+
+With confirmed zero export, solar production can fall to match household
+demand. Green charge sizes the current from forecast solar across the full
+window, ignoring measured solar production. It still reserves household,
+climate and battery demand and checks grid limits. Pending or unconfirmed
+limits do not qualify. A pause on gateway writes leaves verified readings
+usable for Green charging. This also works with a mapped gateway when Planner
+export control is off. Forecast errors can cause temporary imports or
+battery discharge during the hold.
+
+For a Green start with an Enphase update status sensor, Planner sends one
+start and allows up to 90 seconds for pending feedback under the normal
+timeout settings. The allocation deadline still applies. Changes to the
+vehicle session, charger limits or manual mode can interrupt the start.
 
 In **Advanced settings**, set the hold to 30–120 minutes (default 30) and the
 rolling 24-hour adjustment allowance (default 24). The hold starts when the
 charger confirms the amps, even if charging feedback arrives later. It survives
 restarts and brief gaps in charging feedback. A passing cloud may cause temporary imports.
+Grid import or battery discharge above 100 W on readings at least a minute
+apart can reduce current or stop charging once the hold has expired. When the grid
+and battery report together, a shortfall can switch between them. A gap longer
+than the planning interval plus one minute restarts this check.
+After a stop, continuing readings of the same shortfall prevent an immediate
+forecast-based restart. If an AI-selected Green window is still active after
+the hold, a sustained shortfall ends that fixed-current window. The provider
+can select a new window once the shortfall clears.
 After the hold, increases require at least 2 A. A necessary reduction can be
 smaller. Charging pauses if a reduction is needed and the allowance is used up.
 Changing the current externally protects that setting for an hour. Safety stops

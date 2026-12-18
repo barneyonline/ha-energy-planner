@@ -188,3 +188,21 @@ def test_mode_change_expires_only_vehicle_and_keeps_failed_release_due():
         assert active_ends(executor.store.data["ownership"]) == {"climate": _at(55)}
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", [AUTO, GREEN])
+def test_owned_green_window_ends_on_shortfall_only_after_hold(mode):
+    async def run():
+        executor = _executor()
+        ctx = context(mode)
+        action = _project(ctx, _schedule((GREEN_OPERATION, 0, 45))).next_action
+        assert await async_reserve_end(executor, action, _NOW)
+        executor.store.data["ownership"]["ev_smart_charging_command_entity_id"] = "switch.charger"
+        ctx.ev_charging = True
+        ctx.ev_evidence.update(green_hold_until=_at(30).isoformat(), green_deficit_kw=1)
+        await async_finish_ends(executor, _at(29), ctx)
+        executor.async_restore_device_control.assert_not_awaited()
+        await async_finish_ends(executor, _at(30), ctx)
+        executor.async_restore_device_control.assert_awaited_once_with(ActionAsset.EV, "ai_control_window_ended")
+
+    asyncio.run(run())

@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from .const import CONF_EV_SMART_CHARGING_TARGET_SOC, CONF_EV_SOC
+from .const import (
+    CONF_BATTERY_NET_POWER,
+    CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
+    CONF_EV_SMART_CHARGING_TARGET_SOC,
+    CONF_EV_SOC,
+    CONF_GRID_NET_POWER,
+    CONF_HOUSEHOLD_LOAD,
+    CONF_PLANNING_INTERVAL_MINUTES,
+)
 from .enphase_charger import charger_entities, compatible, supported_mode
+from .enphase_export_limit import feedback as export_feedback
 from .ev import ev_charging_state
 from .ev_modes import AUTO, DEDICATED, GREEN, OFF, VEHICLE_MODES, decision_text, hold_duration
 from .ev_policy import MANUAL_CURRENT_HOLD, finite
@@ -16,6 +26,9 @@ from .models import DecisionContext
 from .safety import is_restored_state
 from .storage import async_save_provisional_ev_setting
 from .vehicles import state_value
+
+_DEFICIT_THRESHOLD_KW = 0.1
+_DEFICIT_DURATION = timedelta(minutes=1)
 
 
 def below_target(hass: Any, data: Mapping[str, Any], context: DecisionContext | None) -> bool:
@@ -128,14 +141,131 @@ async def capture_vehicle_mode(coordinator: Any, context: Any, manager: Any, dat
                     if (feedback and not is_restored_state(feedback) and ev_charging_state(feedback.state) is False
                             and (paused := timestamp(feedback.last_changed)) is not None and paused <= now):
                         evidence["green_paused_at"] = paused.isoformat()
+    # A driver can enable zero export while Planner has no gateway write authority.
+    if not getattr(context, "export_limit", None) and (entity := data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY)):
+        observed, issue = export_feedback(coordinator.hass, entity, now)
+        evidence["green_export_feedback"] = {
+            "feedback_ready": issue is None,
+            "feedback": {"watts": observed.get("watts"), "pending": observed.get("pending")},
+        }
     power = manager.ai_power_snapshot(now)
+    samples = {
+        entity: MeterSample(manager.sampled_power_at(entity), power.get(reading))
+        for source, reading in ((CONF_GRID_NET_POWER, "grid"), (CONF_BATTERY_NET_POWER, "battery"))
+        if (entity := data.get(source))
+    }
+    # Combining earlier export with later EV draw can count the same power twice.
+    pair = _meter_pair(samples)
+    coherent = pair is not None and pair.synchronized
+    if pair and coherent and power.get("household") is not None:
+        coherent = pair.latest == manager.sampled_power_at(data.get(CONF_HOUSEHOLD_LOAD))
+    evidence.update(green_grid_kw=power.get("grid") if coherent else None, green_battery_kw=power.get("battery"))
+    # Automatic can also own a provider-selected Green charging session.
+    # Release clears the current hold. While idle, the tracker only continues
+    # established readings for this same vehicle and never starts a new run.
+    green_session = mode == GREEN or (mode == AUTO and (runtime.get("key") == key or not context.ev_charging))
+    if green_session and context.ev_connected and not evidence.get("external_hold"):
+        coordinator._green_deficits, deficit = _observe_deficit(
+            getattr(coordinator, "_green_deficits", {}), key, samples,
+            int(coordinator.options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)), bool(context.ev_charging),
+        )
+        if deficit:
+            evidence["green_deficit_kw"] = deficit
+    else:
+        coordinator._green_deficits = {}
     if (gross := power.get("household")) is not None:
         vehicle = manager.sampled_ev_power_with_load(now)
         evidence.update(ai_load_at_capture_kw=gross, ai_ev_at_capture_kw=vehicle)
+        hvac = power.get("hvac") or 0.0
+        included = vehicle if vehicle is not None and 0 <= vehicle <= gross - hvac else 0.0
+        evidence["green_included_kw"] = included
         if power["solar"] is not None:
-            hvac = power.get("hvac") or 0.0
-            included = vehicle if vehicle is not None and 0 <= vehicle <= gross - hvac else 0.0
             evidence["live_surplus_kw"] = max(0.0, power["solar"] - gross + included)
+
+
+@dataclass(frozen=True, slots=True)
+class MeterSample:
+    """A signed power reading and its source clock from the same snapshot."""
+
+    reported_at: datetime | None
+    kw: float | None
+
+    @property
+    def deficit_kw(self) -> float:
+        return self.kw if self.kw is not None and self.kw > _DEFICIT_THRESHOLD_KW else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class _MeterPair:
+    earliest: datetime
+    latest: datetime
+
+    @property
+    def synchronized(self) -> bool:
+        return self.earliest == self.latest
+
+
+def _meter_pair(samples: Mapping[str, MeterSample]) -> _MeterPair | None:
+    """Require two distinct meters with valid signed readings."""
+    times = [sample.reported_at for sample in samples.values()
+             if sample.reported_at is not None and sample.kw is not None]
+    return _MeterPair(min(times), max(times)) if len(times) == 2 else None
+
+
+@dataclass(frozen=True, slots=True)
+class _DeficitRun:
+    vehicle: str
+    first: datetime
+    latest: datetime
+    kw: float
+
+
+def _observe_deficit(
+    previous: dict[frozenset[str], _DeficitRun], key: str, samples: Mapping[str, MeterSample],
+    interval: int, charging: bool,
+) -> tuple[dict[frozenset[str], _DeficitRun], float]:
+    """Track each meter and any simultaneous site shortfall across source changes."""
+    max_gap = timedelta(minutes=interval + 1)  # Allow one minute of reporting jitter.
+    runs: dict[frozenset[str], _DeficitRun] = {}
+    readings = {frozenset({entity}): sample for entity, sample in samples.items()}
+    pair = frozenset(samples)
+    prior_pair = previous.get(pair)
+    timing = _meter_pair(samples)
+    if timing and timing.synchronized:
+        # Either meter can take over the same shortfall between reports.
+        total = sum(sample.deficit_kw for sample in samples.values())
+        readings[pair] = MeterSample(timing.latest, total)
+    elif (timing and prior_pair and prior_pair.vehicle == key and timing.earliest == prior_pair.latest
+          and timing.latest - timing.earliest <= max_gap):
+        # Keep the last complete pair at its original timestamp between updates.
+        readings[pair] = MeterSample(prior_pair.latest, prior_pair.kw)
+    deficit = 0.0
+    for meters, sample in readings.items():
+        at, kw = sample.reported_at, sample.deficit_kw
+        if at is None or not kw:
+            continue
+        prior = previous.get(meters)
+        first = at
+        if prior and prior.vehicle == key and timedelta(0) <= at - prior.latest <= max_gap:
+            first = prior.first
+            if not charging and prior.latest - first < _DEFICIT_DURATION:
+                continue
+        elif not charging:
+            # Idle imports before the first charge do not disprove forecast solar.
+            continue
+        runs[meters] = _DeficitRun(key, first, at, kw)
+        if at - first >= _DEFICIT_DURATION:
+            # Skewed reports can describe the same shortfall. Only the synchronized
+            # pair above can establish a larger total than either meter alone.
+            deficit = max(deficit, kw)
+    if timing and timing.synchronized and runs:
+        # A matched report links the site shortfall to each contributing meter.
+        # Either can continue it through a dropout, including after a stop.
+        first = min(run.first for run in runs.values())
+        for meters, sample in readings.items():
+            if kw := sample.deficit_kw:
+                runs[meters] = _DeficitRun(key, first, timing.latest, kw)
+    return runs, deficit
 
 
 def _recent_changes(runtime: dict[str, Any], now: datetime) -> list[str]:

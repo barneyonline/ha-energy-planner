@@ -2382,8 +2382,13 @@ def test_start_listeners_handles_manual_ev_and_material_changes(monkeypatch: obj
     coordinator.pending_areas = ("hvac",)
     coordinator.executor.ev_start_limit_feedback = ("start", 6)
     confirmation = FakeEvent("number.limit", "4", "6")
-    confirmation.data["new_state"] = SimpleNamespace(state="6", attributes={}, context=confirmation.context)
+    confirmation.data["new_state"] = SimpleNamespace(state="6", attributes={"ts": 1}, context=confirmation.context)
     generation = coordinator._refresh_generation
+    pending = FakeEvent("number.limit", "4", "4")
+    pending.data["new_state"] = SimpleNamespace(
+        state="3.9999999", attributes={"pending": True}, context=pending.context,
+    )
+    callback(pending)
     callback(confirmation)
     assert coordinator._refresh_generation == generation
     coordinator._last_non_manual_refresh_requested_at = coordinator_module.monotonic()
@@ -5647,6 +5652,17 @@ def test_active_load_outage_bypasses_unchanged_fingerprint(
         assert not coordinator._load_recovery_pending
 
 
+def test_green_cap_refresh_preserves_generation_until_a_material_change():
+    coordinator = _coordinator_for_runtime_services()
+    coordinator.executor.green_start_in_progress = True
+    generation = coordinator._refresh_generation
+    asyncio.run(coordinator.async_request_replan())
+    assert coordinator._refresh_generation == generation
+    assert coordinator.refresh_requested == 1
+    coordinator._mark_forced_refresh("tariff_validity_boundary")
+    assert coordinator._refresh_generation == generation + 1
+
+
 def test_explicit_replan_marks_next_refresh_as_forced() -> None:
     coordinator = _coordinator_for_runtime_services()
 
@@ -6348,7 +6364,15 @@ def test_native_ev_settings_persist_and_manual_control_replans() -> None:
     asyncio.run(coordinator.async_set_ready_by("08:10"))
     asyncio.run(coordinator.async_set_ev_low_price_threshold(0.07))
     asyncio.run(coordinator.async_manual_ev_charging(True))
-    asyncio.run(coordinator.async_manual_ev_charging(False))
+    async def queued_stop():
+        async with coordinator._command_lock:
+            stop = asyncio.create_task(coordinator.async_manual_ev_charging(False))
+            await asyncio.sleep(0)
+            assert coordinator._ev_start_blockers == 1
+        await stop
+        assert coordinator._ev_start_blockers == 0
+
+    asyncio.run(queued_stop())
 
     assert coordinator.ready_by == "08:10"
     assert updates[0]["default_ready_by"] == "08:10"

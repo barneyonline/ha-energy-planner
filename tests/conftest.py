@@ -3,7 +3,9 @@
 Match the live host startup order and keep combined runtime-test shutdown clean.
 """
 
+import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -36,3 +38,10 @@ def attach_status_entity():
         return entity
 
     return attach
+
+
+@pytest.fixture
+def pending_enphase_start():
+    """Return the ordered charger reports and matching native number metadata."""
+    rows = json.loads((Path(__file__).parent / "fixtures/enphase_charger/pending_start.json").read_text())
+    return rows, {"min": 6, "max": 32, "step": 1, "unit_of_measurement": "A"}

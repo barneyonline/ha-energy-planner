@@ -22,6 +22,7 @@ from .const import (
     CONF_EV_SMART_CHARGING_READY_BY,
     CONF_EV_SMART_CHARGING_TARGET_SOC,
 )
+from .enphase_charger import update_pending
 from .ev import (
     ev_charger_control_entity,
     ev_charging_state,
@@ -34,6 +35,8 @@ from .ev_runtime import NativeEVStopObservations, timestamp
 from .ev_telemetry import current_sample_reported_at, measured, stop_signal_reported_at
 from .models import ActionKind, PlanAction
 from .vehicles import connection
+
+ENPHASE_PENDING_SECONDS = 90
 
 
 def vehicle_refusal_snapshot(feedback: str | None) -> dict[str, Any]:
@@ -106,6 +109,8 @@ class EVChargerAdapter:
         self.confirmation_poll_seconds = max(float(confirmation_poll_seconds), 0.01)
         self.connected_override = connected_override
         self.command_guard = command_guard or (lambda: True)
+        self.start_status_entity: str | None = None
+        self._start_limit: dict[str, Any] | None = None
         self.start_guard = start_guard
         self.restart_guard: Callable[[], bool] | None = None
         self.power_limit_context = power_limit_context
@@ -134,6 +139,8 @@ class EVChargerAdapter:
         limit_sent = False
         adjusting = False
         if limit and bool(action.desired_state.get("charging_required_now", True)):
+            if update_pending(self.hass, self.start_status_entity):
+                return EVCommandResult(False, "ev_charger_update_pending", pre_state, self._snapshot())
             if self.start_guard is not None:
                 connection_rejection = self._start_connection_rejection()
                 if connection_rejection or not self.start_guard():
@@ -463,7 +470,11 @@ class EVChargerAdapter:
         stop_feedback_required = not enabled and bool(charging_entity) and (
             require_stop_feedback or self.start_guard is not None
         )
-        for _attempt in range(self.confirmation_retries + 1):
+        # A late Enphase receipt can arrive after the normal retry interval.
+        # Wait for the original start instead of issuing another one.
+        tracked_start = enabled and self.start_status_entity is not None
+        self._start_limit = power_limit if tracked_start else None
+        for _attempt in range(1 if tracked_start else self.confirmation_retries + 1):
             if enabled and self.start_guard is not None and (
                 self._start_connection_rejection() or not self.start_guard()
                 or (power_limit and not self._power_limit_is_confirmed(power_limit))
@@ -822,6 +833,15 @@ class EVChargerAdapter:
         state = self._state(self.entry_data.get(CONF_EV_CHARGING))
         return state is not None and ev_charging_state_proves_active(state.state)
 
+    def _start_authority_lost(self) -> bool:
+        return bool(self._start_connection_rejection() or (self.restart_guard and not self.restart_guard()))
+
+    def _pending_deadline(self, started: float, deadline: float) -> float:
+        """Extend only an outstanding Enphase update, once from its original wait start."""
+        if update_pending(self.hass, self.start_status_entity):
+            return max(deadline, started + ENPHASE_PENDING_SECONDS)
+        return deadline
+
     async def _async_confirm_state(
         self, entity_id: str, enabled: bool, *, control_state: bool = False, valid_until: datetime | None = None,
         stop_control: str | None = None, ordered_stop: bool = False,
@@ -831,13 +851,19 @@ class EVChargerAdapter:
             return await self._async_confirm_stop(stop_control, entity_id, extend_for_control=True,
                                                   ordered_stop=ordered_stop)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.confirmation_timeout_seconds
+        started = loop.time()
+        deadline = started + self.confirmation_timeout_seconds
         while True:
             remaining_lease = (valid_until - dt_util.utcnow()).total_seconds() if valid_until is not None else None
             if remaining_lease is not None and remaining_lease <= 0:
                 return "expired"
             state = self._state(entity_id)
             if state is None:
+                return "unavailable"
+            if enabled and self.start_status_entity and (
+                not self.command_guard() or self._start_authority_lost()
+                or (self._start_limit and not self._power_limit_is_confirmed(self._start_limit))
+            ):
                 return "unavailable"
             if enabled and not control_state and ev_vehicle_suspended(state.state):
                 return "vehicle_suspended"
@@ -846,6 +872,8 @@ class EVChargerAdapter:
             )
             if matches is True:
                 return "confirmed"
+            if enabled:
+                deadline = self._pending_deadline(started, deadline)
             if loop.time() >= deadline:
                 return "timeout"
             await asyncio.sleep(min(self.confirmation_poll_seconds, max(deadline - loop.time(), 0.0),
@@ -1017,12 +1045,16 @@ class EVChargerAdapter:
             return None
         if not _number_value_in_bounds(state, value):
             return None
+        original = finite(state.state)
         try:
             await async_call_device_service(
                 self.hass, "number", "set_value", {"entity_id": entity_id, "value": value}, context=context,
                 timeout_seconds=timeout_seconds,
             )
-            deadline = asyncio.get_running_loop().time() + (timeout_seconds or self.confirmation_timeout_seconds)
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            deadline = started + (timeout_seconds or self.confirmation_timeout_seconds)
+            tracked = context is not None and self.start_status_entity is not None
             while True:
                 if not self.command_guard():
                     return False
@@ -1030,7 +1062,14 @@ class EVChargerAdapter:
                 if remaining_lease is not None and remaining_lease <= 0:
                     return False
                 state = self._state(entity_id)
-                if native_limit_value_matches(state, value):
+                confirmed = native_limit_value_matches(state, value)
+                if tracked:
+                    if (self._start_authority_lost()
+                            or not confirmed and (original is None or not native_limit_value_matches(state, original))):
+                        return False
+                    if timeout_seconds is None:
+                        deadline = self._pending_deadline(started, deadline)
+                if confirmed and not (tracked and update_pending(self.hass, self.start_status_entity)):
                     return True
                 if asyncio.get_running_loop().time() >= deadline:
                     return False
@@ -1185,7 +1224,7 @@ class EVChargerAdapter:
                 timeout_seconds=(deadline - started).total_seconds(),
             )
             if written:
-                while dt_util.utcnow() < deadline and self.command_guard() and not self._start_connection_rejection():
+                while dt_util.utcnow() < deadline and self.command_guard() and not self._start_authority_lost():
                     sample = self._state(self.entry_data.get("ev_power_entity"))
                     at = current_sample_reported_at(sample, dt_util.utcnow())
                     if (at and at >= started + timedelta(seconds=30) and self._charging_feedback_is_active()

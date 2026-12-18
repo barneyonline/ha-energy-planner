@@ -479,11 +479,16 @@ class InputManager:
             "hvac": power(CONF_DAIKIN_POWER),
         }
 
+    def sampled_power_at(self, entity_id: str | None) -> datetime | None:
+        """Use the same cached meter state for the timestamp and the power value."""
+        state = self._state(entity_id)
+        return load_sample_timestamp(state) if state is not None else None
+
     def sampled_ev_power_with_load(self, now: datetime) -> float | None:
         """Only compare EV deltas when both meters share a source timestamp."""
-        gross = self._state(self.entry_data.get(CONF_HOUSEHOLD_LOAD))
+        gross_at = self.sampled_power_at(self.entry_data.get(CONF_HOUSEHOLD_LOAD))
         ev = self._state(self.entry_data.get("ev_power_entity"))
-        return synchronized_power(ev, load_sample_timestamp(gross) if gross is not None else None, now)
+        return synchronized_power(ev, gross_at, now)
 
     def sampled_household_power_kw(self) -> float | None:
         """Return the same raw load sample used to build this refresh."""

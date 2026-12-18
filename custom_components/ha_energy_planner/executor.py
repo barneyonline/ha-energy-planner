@@ -130,7 +130,7 @@ from .ev_control import (
     reserve_ev_grid_capacity,
 )
 from .ev_modes import DEDICATED, GREEN, NOW
-from .ev_policy import EV_CONTROL_STILL_ON, finite, power_capability, power_limit_options
+from .ev_policy import EV_CONTROL_STILL_ON, finite, native_limit_value_matches, power_capability, power_limit_options
 from .ev_resilience import load_sample_timestamp, stale_load_source_since
 from .ev_runtime import (
     EV_CAP_FEEDBACK_CLOCK_INVALID,
@@ -481,6 +481,8 @@ class Executor:
                     "phase": phase,
                     "mode_commands": _restored_hvac_mode_commands(recovery.get("mode_commands")),
                 })
+        self.ev_start_blocked: Callable[[], bool] = lambda: False
+        self.green_start_in_progress = False
         self.ev_command_guard: Callable[[], Callable[[], bool]] = lambda: lambda: True
         self.hvac_command_guard: Callable[[], bool] = lambda: True
         self.hvac_restore_guard: Callable[[], bool] = lambda: True
@@ -547,7 +549,7 @@ class Executor:
             attempt.may_have_dispatched = True
 
         def vehicle_allows_charge() -> bool:
-            return (adapter.command_guard()
+            return (not self.ev_start_blocked() and adapter.command_guard()
                     and connection(state_value(self.hass, self.entry_data.get(CONF_EV_CONNECTED))) is True
                     and (bool(desired.get("keep_charger_on")) or below_target(self.hass, self.entry_data, context)))
 
@@ -594,6 +596,10 @@ class Executor:
         def start_safe() -> bool:
             return vehicle_allows_charge() and guard() and manual_active()
 
+        if desired.get("vehicle_mode") == GREEN:
+            adapter.start_status_entity = charger_entities(self.hass, self.entry_data).get("update_status")
+            # A slow cap write can consume the original feedback window.
+            adapter.on_start_dispatch = adapter.on_start_dispatch or self._expect_ev_start_feedback
         adapter.start_guard = start_safe
         adapter.restart_guard = restart_safe
         prior_changes = None
@@ -604,8 +610,9 @@ class Executor:
             )
             if prior_changes is None:
                 return EVCommandResult(False, "green_adjustment_limit", {}, {}, command_sent=sent)
-        if prior_changes is not None and (
-            finite(state_value(self.hass, desired["power_limit"]["entity_id"])) != desired["observed_amps"]
+        assert self.hass is not None
+        if prior_changes is not None and not native_limit_value_matches(
+            available_state(self.hass, desired["power_limit"]["entity_id"]), desired["observed_amps"],
         ):
             # A driver can change the current while the reservation is being saved.
             result = EVCommandResult(False, "ev_grid_projection_stale", {}, {})
@@ -1630,7 +1637,8 @@ class Executor:
 
             def start_authorized() -> bool:
                 nonlocal ev_start_rejection
-                ev_start_rejection = action_dispatch_rejection(action)
+                ev_start_rejection = ("ev_start_superseded" if self.ev_start_blocked()
+                                      else action_dispatch_rejection(action))
                 if ev_start_rejection is None and EV_CONTROL_STILL_ON in action.hard_constraints:
                     charger = ev_charger_control_entity(ev_entry_data)
                     if charger and getattr(hass.states.get(charger), "state", None) == "off":
@@ -1756,6 +1764,7 @@ class Executor:
                     if (value := finite(limit.get("value"))) is not None:
                         limit_context = Context()
                         self.ev_start_limit_feedback = (limit_context.id, value)
+                        self.green_start_in_progress = action.desired_state.get("vehicle_mode") == GREEN
                 metered_cap_start = limit_context is not None and bool(ev_entry_data.get("ev_power_entity"))
                 with ExitStack() as observations:
                     ev_adapter = EVChargerAdapter(
@@ -1807,6 +1816,7 @@ class Executor:
                     finally:
                         if limit_context is not None:
                             self.ev_start_limit_feedback = None
+                            self.green_start_in_progress = False
             if ev_start_rejection is not None and ev_result.reason == "ev_grid_projection_stale":
                 ev_result = replace(ev_result, reason=ev_start_rejection)
             if start_guard is not None and not ev_result.applied and not guarded_rollback:
@@ -1827,7 +1837,7 @@ class Executor:
                     await self._async_end_ev_exposure(safe_stop_confirmed=True)
                 if not ev_result.command_sent and (
                     ev_start_rejection is not None or ev_result.reason in {
-                        "ev_grid_projection_stale", "ev_allocation_expired",
+                        "ev_grid_projection_stale", "ev_allocation_expired", "ev_charger_update_pending",
                     } or action.desired_state.get("vehicle_mode") in {GREEN, NOW} and ev_result.reason in {
                         "ev_native_mode_unconfirmed", "green_adjustment_limit",
                         "ev_not_connected", "ev_connected_state_unavailable",
@@ -3713,7 +3723,7 @@ class Executor:
             expected_power = action.desired_state.get("observed_amps", post_state.get("ev_power_limit_entity"))
             actual_power = self.hass.states.get(power_id) if power_id else None
             if (expected_power is not None and actual_power is not None
-                    and finite(actual_power.state) != finite(expected_power)):
+                    and not native_limit_value_matches(actual_power, finite(expected_power))):
                 return "external_ev_power_limit_conflict"
 
         if action.asset == ActionAsset.ENPHASE:

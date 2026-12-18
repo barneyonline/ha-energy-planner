@@ -64,12 +64,15 @@ def test_inconsistent_native_baseline_never_dispatches(charger, conflict):
     assert not saved.data
 
 
-@pytest.mark.parametrize("change", ["session", "select", "receipt", "mapping", "unplug", "target", "soc"])
+@pytest.mark.parametrize(
+    "change", ["session", "select", "receipt", "pending_amps", "mapping", "unplug", "target", "soc"],
+)
 def test_native_dispatch_rechecks_after_saving(charger, monkeypatch, change):
     hass, states, saved = charger
     mapping = MAPPING.copy()
     monkeypatch.setattr(native, "charger_entities", lambda *args: mapping.copy())
     executor = SimpleNamespace(
+        ev_start_blocked=lambda: False,
         hass=hass,
         store=saved,
         entry_data=dict(DATA, ev_soc_entity="sensor.soc", ev_smart_charging_target_soc_entity="sensor.target"),
@@ -89,6 +92,8 @@ def test_native_dispatch_rechecks_after_saving(charger, monkeypatch, change):
             states["sensor.soc"].state = "80%"
         elif change == "select":
             states["select.mode"] = SimpleNamespace(state="Green", attributes=states["select.mode"].attributes)
+        elif change == "pending_amps":
+            states["sensor.update_status"].state = "pending"
         elif change == "receipt":
             states["sensor.update_status"].attributes["updates"]["charge_mode"]["status"] = "pending"
         else:

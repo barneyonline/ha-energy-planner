@@ -3306,6 +3306,10 @@ def test_ev_at_capture_requires_synchronised_measurements() -> None:
     entry = {"household_load_entity": "sensor.load", "ev_power_entity": "sensor.ev"}
     manager = InputManager(hass, entry, DEFAULT_OPTIONS)
     assert manager.sampled_ev_power_with_load(now) == 0
+    hass.states.values["sensor.load"] = FakeState("2400", {"unit_of_measurement": "W"}, now + timedelta(seconds=1))
+    assert manager.sampled_power_at("sensor.load") == now
+    assert manager.ai_power_snapshot(now)["household"] == 1.2
+    assert manager.sampled_power_at("sensor.missing") is None
     hass.states.values["sensor.ev"].last_updated -= timedelta(seconds=1)
     assert manager.sampled_ev_power_with_load(now) is None
 

@@ -360,3 +360,18 @@ def test_premium_continuation_requires_installed_lease(monkeypatch, gate):
         assert executor.store.data["outcomes"][-1].desired_state["ev_safety_stop"]
         assert executor.hass.states.values[CHARGER] == "off"
         assert deadlines[-1] is None
+
+
+def test_stop_queued_while_saving_automatic_start(monkeypatch):
+    executor, context, plan, _ = dispatch_setup([0.1, 0.8, 0.8, 0.8], target=45)
+    monkeypatch.setattr(dt_util, "utcnow", lambda: context.created_at)
+    flush = executor.store.async_flush
+
+    async def queue_stop():
+        await flush()
+        executor.ev_start_blocked = lambda: True
+
+    monkeypatch.setattr(executor.store, "async_flush", queue_stop)
+    asyncio.run(executor.async_evaluate(plan, context, plan_is_current=lambda: True))
+    assert executor.hass.states.values[CHARGER] == "off"
+    assert executor.store.data["outcomes"][0].reason == "ev_start_superseded"

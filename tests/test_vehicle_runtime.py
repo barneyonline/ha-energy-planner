@@ -129,7 +129,7 @@ def test_adjustment_budget_survives_restart_wait(monkeypatch, outcome):
     saved = store()
     meta = {"min": 6, "max": 32, "step": 1, "unit_of_measurement": "A"}
     states = {
-        CAP.entity_id: State(CAP.entity_id, str(CAP.current), meta),
+        CAP.entity_id: State(CAP.entity_id, str(CAP.current + 1e-7), meta),
         DATA["ev_connected_entity"]: State(DATA["ev_connected_entity"], "on"),
         DATA["ev_charging_entity"]: State(DATA["ev_charging_entity"], "on"),
     }
@@ -157,7 +157,8 @@ def test_adjustment_budget_survives_restart_wait(monkeypatch, outcome):
         states=SimpleNamespace(get=states.get), services=SimpleNamespace(async_call=AsyncMock(side_effect=write))
     )
     executor = SimpleNamespace(
-        hass=hass, entry_data=DATA, options=options, store=saved, _ev_start_headroom_available=lambda *_: True
+        hass=hass, entry_data=DATA, options=options, store=saved, ev_start_blocked=lambda: False,
+        _ev_start_headroom_available=lambda *_: True, _expect_ev_start_feedback=lambda: None,
     )
     adapter = EVChargerAdapter(hass, DATA, power_options=options)
 

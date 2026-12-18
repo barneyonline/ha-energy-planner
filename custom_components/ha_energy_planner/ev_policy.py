@@ -71,10 +71,10 @@ def charger_electrical_parameters(volts: Any, phase_count: Any) -> tuple[float, 
     return voltage, phases
 
 
-def native_limit_value_matches(state: Any, value: float) -> bool:
+def native_limit_value_matches(state: Any, value: float | None) -> bool:
     """Compare a native number readback with its setpoint at write precision."""
     observed = finite(getattr(state, "state", None))
-    return observed is not None and abs(observed - value) < 1e-6
+    return observed is not None and value is not None and abs(observed - value) < 1e-6
 
 
 def power_limit_options(options: Mapping[str, Any]) -> dict[str, float]:
@@ -147,6 +147,9 @@ def power_capability(state: Any, options: Mapping[str, Any]) -> PowerCapability 
             return None
         voltage, phases = electrical
         factor = voltage * phases / 1000
+        # Keep the confirmed setpoint stable through refresh and hold persistence.
+        if native_limit_value_matches(state, round(current)):
+            current = float(round(current))
     if factor is None:
         return None
     return PowerCapability(state.entity_id, unit, minimum, maximum, step, low, factor, current)
