@@ -22,6 +22,30 @@
 
 - None
 
+## 1.9.5 - 2026-12-18
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Green charge can now use forecast solar when a confirmed zero export limit curtails production. It also reserves power for the home battery when it is still charging at a reported 100%.
+- Green charge reduces current or stops after the hold if grid imports or battery discharge persist. A continuing shortfall prevents an immediate restart.
+- Planner keeps a confirmed zero export limit it set during automatic recovery when the tariff still calls for it.
+
+### 🔧 Improvements
+
+- Green charge now waits up to 90 seconds by default for pending Enphase feedback after a single start request.
+
+### 🔄 Other changes
+
+- None
+
 ## 1.9.4 - 2026-12-18
 
 ### 🚧 Breaking changes
