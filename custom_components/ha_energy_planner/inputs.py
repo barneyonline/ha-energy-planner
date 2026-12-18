@@ -62,6 +62,7 @@ from .const import (
 from .enphase_profiles import profile_name as _profile_name
 from .ev import ev_charger_control_entity, ev_charging_state, ev_vehicle_suspended
 from .ev_resilience import load_sample_deadline, load_sample_timestamp, stale_load_source_since
+from .ev_runtime import timestamp
 from .ev_telemetry import measured, synchronized_power
 from .export_limit_policy import (
     ExportTariffSource,
@@ -463,7 +464,7 @@ class InputManager:
             state = self._state(self.entry_data.get(key))
             if not self._valid_state(state):
                 return None
-            reported = load_sample_timestamp(state)
+            reported = self.sampled_power_at(self.entry_data.get(key))
             if reported is None or not timedelta(0) <= now - reported <= timedelta(minutes=5):
                 return None
             value = _finite_float_or_none(state.state)
@@ -482,6 +483,11 @@ class InputManager:
     def sampled_power_at(self, entity_id: str | None) -> datetime | None:
         """Use the same cached meter state for the timestamp and the power value."""
         state = self._state(entity_id)
+        # Enphase publishes one live status snapshot as separate HA states.
+        # Their HA publication times differ even for a single physical sample.
+        if (state is not None and "sampled_at_utc" not in state.attributes
+                and "live_status_received_at_utc" in state.attributes):
+            return timestamp(state.attributes["live_status_received_at_utc"])
         return load_sample_timestamp(state) if state is not None else None
 
     def sampled_ev_power_with_load(self, now: datetime) -> float | None:

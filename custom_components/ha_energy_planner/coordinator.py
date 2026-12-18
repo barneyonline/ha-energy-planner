@@ -213,7 +213,7 @@ from .ev_adapter import EVChargerAdapter, EVCommandResult
 from .ev_policy import EV_CURRENT_EXPORT_PROJECTION, native_limit_value_matches
 from .ev_resilience import load_sample_deadline
 from .ev_runtime import EVRestoreFeedback, audit_evidence, ev_cap_may_become_active
-from .ev_telemetry import reported_at, sample_ev, update_ev_telemetry
+from .ev_telemetry import current_sample_reported_at, measured, reported_at, sample_ev, update_ev_telemetry
 from .executor import _EV_SAFETY_PLAN_ISSUES, PLAN_FALLBACK_STARTUP_NOTIFICATION_GRACE, Executor, _ev_control_topology
 from .export_limit_cooldown import control_key, cooldown_status, normalized_record, same_control
 from .export_limit_cooldown import interval as export_change_interval
@@ -1657,11 +1657,19 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     # A charger limit change invalidates the pending start even when
                     # generic replanning thresholds would ignore a small change.
                     self._mark_replan_requested()
-                if executor.sync_ev_grid_reservation(
-                    power_state=new if entity_id == power_entity else None,
-                    limit_state=new if event.data.get("entity_id") == limit_entity else None,
-                    on_evidence_changed=record_ev_evidence,
-                ):
+                if (entity_id == power_entity and getattr(executor, "green_start_in_progress", False)
+                        and expected_feedback is not None
+                        and _idle_ev_meter_refresh(self.hass, entry_data, old, new, now)):
+                    # A full sync can inflate the provisional reservation to the
+                    # original charger rating and cancel the pending lower cap.
+                    increased = executor.note_ev_grid_power_report(new, on_evidence_changed=record_ev_evidence)
+                else:
+                    increased = executor.sync_ev_grid_reservation(
+                        power_state=new if entity_id == power_entity else None,
+                        limit_state=new if event.data.get("entity_id") == limit_entity else None,
+                        on_evidence_changed=record_ev_evidence,
+                    )
+                if increased:
                     self._schedule_ev_capacity_feedback()
                     return
             charging_entity = entry_data.get(CONF_EV_CHARGING)
@@ -8485,6 +8493,21 @@ def _event_reports_ev_charging_started(
         return False
     old_state = event.data.get("old_state")
     return old_state is None or ev_charging_state(old_state.state) is not True
+
+
+def _idle_ev_meter_refresh(
+    hass: HomeAssistant, entry_data: dict[str, Any], old: State | None, new: State | None, now: datetime,
+) -> bool:
+    """Recognize consecutive fresh zero-power reports while the charger is idle."""
+    return all(
+        sample is not None and not is_restored_state(sample)
+        and sample.attributes.get("actual_charging", False) is False
+        and current_sample_reported_at(sample, now) is not None and measured(sample, now, "power") == 0
+        for sample in (old, new)
+    ) and all(
+        (state := available_state(hass, entity)) is not None and state.state == "off"
+        for entity in (ev_charger_control_entity(entry_data), entry_data.get(CONF_EV_CHARGING))
+    )
 
 
 def _ev_start_feedback_is_expected(

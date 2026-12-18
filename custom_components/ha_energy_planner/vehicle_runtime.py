@@ -15,6 +15,7 @@ from .const import (
     CONF_GRID_NET_POWER,
     CONF_HOUSEHOLD_LOAD,
     CONF_PLANNING_INTERVAL_MINUTES,
+    CONF_PV_OBSERVED,
 )
 from .enphase_charger import charger_entities, compatible, supported_mode
 from .enphase_export_limit import feedback as export_feedback
@@ -148,6 +149,7 @@ async def capture_vehicle_mode(coordinator: Any, context: Any, manager: Any, dat
             "feedback_ready": issue is None,
             "feedback": {"watts": observed.get("watts"), "pending": observed.get("pending")},
         }
+    evidence.pop("green_net_solar_kw", None)
     power = manager.ai_power_snapshot(now)
     samples = {
         entity: MeterSample(manager.sampled_power_at(entity), power.get(reading))
@@ -181,6 +183,16 @@ async def capture_vehicle_mode(coordinator: Any, context: Any, manager: Any, dat
         evidence["green_included_kw"] = included
         if power["solar"] is not None:
             evidence["live_surplus_kw"] = max(0.0, power["solar"] - gross + included)
+            # Count only export backed by solar from the same site snapshot.
+            # Subtract charging from PV headroom and discharge from grid
+            # export. The smaller estimate wins if the meters disagree.
+            if (pair and coherent and power["grid"] < 0
+                    and pair.latest == manager.sampled_power_at(data.get(CONF_PV_OBSERVED))):
+                # Preserve a shortfall until the synchronized EV draw is added back.
+                evidence["green_net_solar_kw"] = min(
+                    power["solar"] - gross - max(0.0, -power["battery"]),
+                    -power["grid"] - max(0.0, power["battery"]),
+                )
 
 
 @dataclass(frozen=True, slots=True)
