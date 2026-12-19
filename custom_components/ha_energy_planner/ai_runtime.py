@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Coroutine
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from time import monotonic
@@ -308,7 +309,7 @@ class AIPlanningRuntime:
             deadline += missed * interval
         self._next_attempt = deadline
 
-    def _reserve_request_if_due(self, interval_seconds: int, allowed: bool) -> bool:
+    def _update_cadence_and_check_due(self, interval_seconds: int, allowed: bool) -> bool:
         """Skip blocked ticks while preserving the cadence across local refreshes."""
         if not allowed:
             self._suspend_requests()
@@ -320,11 +321,7 @@ class AIPlanningRuntime:
             self._skip_slots_through = now
             self._interval_seconds = interval_seconds
         self._update_request_deadline()
-        if self.pending or (self._last_call is not None and now < self._next_attempt):
-            return False
-        self._last_call = now
-        self._next_attempt = now + interval_seconds
-        return True
+        return not self.pending and (self._last_call is None or now >= self._next_attempt)
 
     def consider(
         self, identity: str | None, context: DecisionContext, options: dict[str, Any],
@@ -414,11 +411,14 @@ class AIPlanningRuntime:
             self.decision = self.published if self.published and now < self.published.expires else None
             self.status = "ai_expired"
         interval_seconds = int(options[CONF_AI_PLANNING_REFRESH_INTERVAL]) * 60
-        if self._reserve_request_if_due(interval_seconds, request_allowed):
+        if self._update_cadence_and_check_due(interval_seconds, request_allowed):
+            request_context = deepcopy(context)
+            self._last_call = monotonic()
+            self._next_attempt = self._last_call + interval_seconds
             self.pending = True
             ready = self._response_ready = asyncio.Event()
-            context.ai_last_rejection = self._last_rejection
-            context.ai_previous_windows = [
+            request_context.ai_last_rejection = self._last_rejection
+            request_context.ai_previous_windows = [
                 {"operation": action.operation, "start": action.start.isoformat(), "end": action.end.isoformat(),
                  "temperature_c": action.temperature_c, "setting": action.setting}
                 for action in (self._previous.actions if self._previous else ())
@@ -426,7 +426,7 @@ class AIPlanningRuntime:
             ]
             self._request = _PendingRequest(evidence)
             self._task = self.spawn(self._async_run(
-                self._request, context, options, targets, end, interval_seconds, ready,
+                self._request, request_context, options, targets, end, interval_seconds, ready,
             ))
             if self._task is None:
                 self._request = None

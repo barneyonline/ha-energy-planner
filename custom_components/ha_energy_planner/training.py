@@ -85,7 +85,7 @@ class TrainingRequest:
 
 @dataclass(frozen=True, slots=True)
 class TrainingResult:
-    """Models and bounded importer outcomes from one source configuration."""
+    """Importer outcomes and any new climate model from this training run."""
 
     ev_model: dict[str, Any]
     load_model: dict[str, Any]
@@ -176,9 +176,9 @@ class HistoryTraining:
             self.hass, request.entry_data, request.load_model, now=now, timezone=request.timezone,
             force=not self.load_training_attempted,
         )
-        climate_model = request.climate_state.get("model", {})
+        climate_model: dict[str, Any] = {}
         if (request.climate_state.get("observations")
-                and str(climate_model.get("trained_at", ""))[:10] != now.date().isoformat()):
+                and str(request.climate_state.get("model", {}).get("trained_at", ""))[:10] != now.date().isoformat()):
             climate_model = await self.hass.async_add_executor_job(
                 train_climate, request.climate_state, request.timezone, request.climate_window_minutes, now)
         return TrainingResult(ev, load, ev_changed, load_changed, ev_reason, load_reason, climate_model)

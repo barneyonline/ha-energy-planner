@@ -664,8 +664,10 @@ class PlannerStore:
         return self._saved_generation < self._mutation_generation
 
     async def _async_set_if_changed(self, key: str, value: Any) -> None:
-        jsonable = to_jsonable(value)
-        if self.data.get(key) == jsonable:
+        previous = self.data.get(key)
+        # Equal climate histories already have their Store representation.
+        jsonable = previous if key == "climate_engine" and previous == value else to_jsonable(value)
+        if previous == jsonable:
             if self._is_dirty:
                 await self._async_flush()
             return

@@ -26,6 +26,13 @@ use throughout; the Docker and pull-request gates enforce that result.
   the new setpoint. See `coordinator.py` and
   `tests/test_control_runtime.py::test_green_idle_start_meter_refresh`.
 
+- Daily climate validation reuses preceding days within each held-out day.
+  `tests/test_climate_engine.py` compares indexed heat and cool predictions with
+  full scans. `tests/test_training.py` and `tests/test_storage.py` check that
+  current models skip publication and equal histories still retry dirty writes.
+  `tests/test_ai_schedule.py` checks detached snapshots and retry timing.
+  `tests/test_forecasts.py` checks equal tariff rows and price changes.
+
 - Green charging uses measured battery absorption, grid flow, confirmed zero
   export and forecast coverage to size starts. Distinct meter samples can
   trigger a reduction after the minimum 30-minute hold. Delayed Enphase

@@ -587,6 +587,45 @@ def test_chronological_validation_uses_complete_windows_and_earlier_days():
     assert validate(corrupted, "heat", "UTC", 30).windows <= result.windows
 
 
+@pytest.mark.parametrize("mode", ["heat", "cool"])
+@pytest.mark.parametrize("minutes", [30, 720])
+def test_daily_validation_uses_the_history_index_without_changing_predictions(monkeypatch, mode, minutes):
+    from custom_components.ha_energy_planner import climate_learning as module
+
+    rows = physical_rows(mode=mode, days=10)
+    if minutes == 720:
+        # The last holdout crosses Melbourne's repeated hour and the UTC date boundary.
+        start = datetime(2026, 4, 4, 12, tzinfo=UTC)
+        rows = [
+            {**rows[i % 48], "at": (start - timedelta(days=day) + timedelta(minutes=5 * i)).isoformat()}
+            for day in range(7, -1, -1) for i in range(145)
+        ]
+        rows[10]["provenance"] = "manual"
+        del rows[20]
+        # Keep this long lookup within the synthetic history's temperature support.
+        monkeypatch.setattr(module, "temperature_step", lambda model, sample, hours: 21.0)
+    timezone = "Australia/Melbourne"
+    original_init = module.NormalHistoryIndex.__init__
+    scans = {}
+
+    def capture_history(index, history, zone):
+        scans[index] = history
+        original_init(index, history, zone)
+
+    monkeypatch.setattr(module.NormalHistoryIndex, "__init__", capture_history)
+    with monkeypatch.context() as baseline:
+        baseline.setattr(module.NormalHistoryIndex, "candidates", lambda index, local: scans[index])
+        expected = validate(rows, mode, timezone, minutes)
+
+    scans.clear()
+    assert validate(rows, mode, timezone, minutes) == expected
+    assert expected.windows > 0
+    # Each eligible day has one index containing only preceding days.
+    normal = [item for item in rows if item["provenance"] == "normal"]
+    days = sorted({item["at"][:10] for item in normal})
+    assert list(scans.values()) == [[item for item in normal if item["at"][:10] < day] for day in days[7:]]
+
+
 def test_missing_sensor_units_and_datetime_helpers():
     item = SimpleNamespace(state="10", attributes={"unit_of_measurement": "bad"}, last_updated=NOW)
     arrival = SimpleNamespace(state="unknown", attributes={"timestamp": (NOW + timedelta(hours=1)).timestamp()})
@@ -1378,7 +1417,8 @@ def test_validation_does_not_use_future_mode_and_checks_intermediate_errors(monk
 
     def predict(train, sample, timezone):
         assert sample["mode"] == "heat"
-        assert all(r["at"][:10] < sample["at"][:10] for r in train)
+        local = datetime.fromisoformat(sample["at"]).astimezone(ZoneInfo(timezone))
+        assert all(r["at"][:10] < sample["at"][:10] for r in train.candidates(local))
         return BaselinePrediction(0, 0, 21, 0, 5, "off")
 
     monkeypatch.setattr(module, "neighbours", predict)

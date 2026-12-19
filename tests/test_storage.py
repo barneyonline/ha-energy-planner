@@ -443,6 +443,44 @@ def test_store_skips_unchanged_setter_writes(monkeypatch: object) -> None:
     assert FakeStore.save_count == 0
 
 
+def test_equal_climate_state_skips_conversion_and_still_flushes_dirty_changes(monkeypatch) -> None:
+    class ClimateStore(FakeStore):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.fail = False
+            self.snapshots = []
+
+        async def async_save(self, data):
+            if self.fail:
+                raise OSError("climate write failed")
+            self.snapshots.append(data)
+
+    monkeypatch.setattr(storage_module, "Store", ClimateStore)
+    store = PlannerStore(object())
+    state = {"observations": [{"zones": {"zone": {"temperature": 21}}}]}
+
+    async def run():
+        await store.async_save_climate_engine(state)
+        assert store.data["climate_engine"] is not state
+        state["observations"][0]["zones"]["zone"]["temperature"] = 22
+        assert store._store.snapshots[0]["climate_engine"]["observations"][0]["zones"]["zone"]["temperature"] == 21
+        store._store.fail = True
+        with pytest.raises(OSError, match="climate write failed"):
+            await store.async_save_climate_engine(state)
+        store._store.fail = False
+
+        def unexpected_conversion(_state):
+            pytest.fail("equal climate history was converted again")
+
+        monkeypatch.setattr(storage_module, "to_jsonable", unexpected_conversion)
+        await store.async_save_climate_engine(deepcopy(state))
+        await store.async_save_climate_engine(deepcopy(state))
+
+    asyncio.run(run())
+    assert len(store._store.snapshots) == 2
+    assert store._store.snapshots[-1]["climate_engine"] == state
+
+
 def test_store_retries_unchanged_value_after_transient_save_failure(monkeypatch: object) -> None:
     class FailsOnceStore(FakeStore):
         attempts = 0
@@ -494,7 +532,8 @@ def test_store_delayed_save_keeps_dirty_marker_after_failure(monkeypatch: object
     assert FakeStore.save_count == 1
 
 
-def test_store_flushes_mutation_that_arrives_during_inflight_save(monkeypatch: object) -> None:
+@pytest.fixture
+def blocked_backend(monkeypatch):
     class BarrierStore(FakeStore):
         started: asyncio.Event
         release: asyncio.Event
@@ -510,18 +549,65 @@ def test_store_flushes_mutation_that_arrives_during_inflight_save(monkeypatch: o
 
     monkeypatch.setattr(storage_module, "Store", BarrierStore)
 
+    BarrierStore.started = asyncio.Event()
+    BarrierStore.release = asyncio.Event()
+    BarrierStore.snapshots = []
+    return BarrierStore
+
+
+def test_climate_flush_waits_for_blocked_writes_and_restores_latest_state(blocked_backend, monkeypatch):
+    from types import SimpleNamespace
+
+    from custom_components.ha_energy_planner.task_lifecycle import async_wait_for_refresh_shutdown
+
+    async def load_latest():
+        return deepcopy(blocked_backend.snapshots[-1])
+
+    async def run():
+        store = PlannerStore(object())
+        state = {"observations": [{"temperature": 21}]}
+        first = asyncio.create_task(store.async_save_climate_engine(state))
+        await blocked_backend.started.wait()
+        owner = SimpleNamespace(
+            store=store, hvac_handoff_unresolved=False, _command_lock=asyncio.Lock(), _planner_lock=asyncio.Lock(),
+        )
+
+        async def refresh():
+            async with owner._planner_lock:
+                await store.async_save_climate_engine(deepcopy(state))
+
+        equal = asyncio.create_task(refresh())
+        await asyncio.sleep(0)
+        assert not equal.done()
+        unload = asyncio.create_task(async_wait_for_refresh_shutdown(owner))
+        state["observations"][0]["temperature"] = 22
+        second = asyncio.create_task(store.async_save_climate_engine(state))
+        flush = asyncio.create_task(store.async_flush())
+        await asyncio.sleep(0)
+        assert not flush.done()
+        assert not unload.done()
+        blocked_backend.release.set()
+        await asyncio.gather(first, equal, second, flush, unload)
+        assert len(blocked_backend.snapshots) == 2
+        assert blocked_backend.snapshots[0]["climate_engine"]["observations"][0]["temperature"] == 21
+        restarted = PlannerStore(object())
+        monkeypatch.setattr(restarted._store, "async_load", load_latest)
+        await restarted.async_load()
+        assert restarted.data["climate_engine"] == state
+
+    asyncio.run(run())
+
+
+def test_store_flushes_mutation_that_arrives_during_inflight_save(blocked_backend) -> None:
     async def save_concurrently() -> list[dict[str, Any]]:
-        BarrierStore.started = asyncio.Event()
-        BarrierStore.release = asyncio.Event()
-        BarrierStore.snapshots = []
         store = PlannerStore(object())
         first = asyncio.create_task(store.async_save_ownership({"ev": "owned"}))
-        await BarrierStore.started.wait()
+        await blocked_backend.started.wait()
         second = asyncio.create_task(store.async_save_ev_charge_calibration({"status": "ready"}))
         await asyncio.sleep(0)
-        BarrierStore.release.set()
+        blocked_backend.release.set()
         await asyncio.gather(first, second)
-        return BarrierStore.snapshots
+        return blocked_backend.snapshots
 
     snapshots = asyncio.run(save_concurrently())
 
