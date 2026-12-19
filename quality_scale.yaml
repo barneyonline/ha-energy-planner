@@ -2,6 +2,9 @@
 # in inputs.py, vehicle_runtime.py and ev_modes.py. See docs/ev-scheduling.md.
 # Green startup evidence in tests/test_control_runtime.py covers idle meter reports before and after amp confirmation,
 # real draw, invalid samples and unplugging during dispatch. See coordinator.py and docs/requirements-audit.md.
+# Refresh performance regressions cover indexed climate history, model publication,
+# dirty writes, AI admission and exact tariff comparison in tests/test_climate_engine.py,
+# tests/test_training.py, tests/test_storage.py, tests/test_ai_schedule.py and tests/test_forecasts.py.
 # Meter renewal and duplicate control status reports are covered by
 # tests/test_ai_schedule.py, tests/test_inputs.py and tests/test_binary_sensor.py.
 # tests/test_planner_values.py checks oversized readings. tests/test_forecast_calibration.py

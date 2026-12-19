@@ -217,6 +217,9 @@ def test_climate_training_runs_detached_once_per_day(monkeypatch: Any) -> None:
         source = replace(request(), climate_state={'identity': 'test', 'observations': [{}]})
         result = await manager._train(source)
         assert called and result.climate_model['trained_at']
-        await manager._train(replace(source, climate_state={**source.climate_state, 'model': result.climate_model}))
+        current = await manager._train(
+            replace(source, climate_state={**source.climate_state, 'model': result.climate_model})
+        )
+        assert not current.climate_model
         assert len(called) == 1
     asyncio.run(run())

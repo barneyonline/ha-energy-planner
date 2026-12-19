@@ -220,7 +220,9 @@ def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) 
     return state
 
 
-def neighbours(rows: list[dict[str, Any]], sample: dict[str, Any], timezone: str) -> BaselinePrediction | None:
+def neighbours(
+    rows: list[dict[str, Any]] | NormalHistoryIndex, sample: dict[str, Any], timezone: str,
+) -> BaselinePrediction | None:
     """Match only earlier, normal-operation measurements in comparable conditions."""
     at = instant(sample.get("at"))
     if at is None:
@@ -398,9 +400,10 @@ def validate(rows: list[dict[str, Any]], mode: str, timezone: str, window_minute
         sum(row.get("mode") == mode and row.get("provenance") != "normal" for row in rows), MAX_OBSERVATIONS
     )
     normal = [row for row in rows if row.get("provenance") == "normal" and row.get("power_source_type") == "measured"]
-    days = {str(row["at"])[:10] for row in normal}
+    dates = [str(row["at"])[:10] for row in normal]
+    days = set(dates)
     cutoff: datetime | None = None
-    fit_cache: dict[str, dict[str, Any]] = {}
+    training: tuple[str, NormalHistoryIndex, dict[str, Any]] | None = None
     first_validation = max(len(normal) - 28 * 288, 0)
     for index in range(first_validation, len(normal)):
         start = normal[index]
@@ -408,17 +411,18 @@ def validate(rows: list[dict[str, Any]], mode: str, timezone: str, window_minute
         if at is None or (cutoff and at < cutoff) or start["mode"] != mode:
             continue
         # Train on preceding complete days, with the latest day held out.
-        train = [row for row in normal if str(row["at"])[:10] < str(start["at"])[:10]]
-        if len({str(row["at"])[:10] for row in train if row.get("provenance") == "normal"}) < 7:
-            rejected["insufficient_preceding_history"] += 1
-            continue
-        day = str(start["at"])[:10]
-        if day not in fit_cache:
-            fit_cache[day] = fit_physical(train)
-        model = fit_cache[day]
+        day = dates[index]
+        if training is None or training[0] != day:
+            if sum(earlier < day for earlier in days) < 7:
+                rejected["insufficient_preceding_history"] += 1
+                continue
+            train = [row for date, row in zip(dates, normal, strict=True) if date < day]
+            training = (day, NormalHistoryIndex(train, timezone), fit_physical(train))
+        _, history, model = training
         trajectory = [start]
         end = at + timedelta(minutes=max(window_minutes, 30))
-        for row in normal[index + 1 :]:
+        for next_index in range(index + 1, len(normal)):
+            row = normal[next_index]
             row_at, previous_at = instant(row["at"]), instant(trajectory[-1]["at"])
             if row_at is None or previous_at is None or row_at - previous_at != timedelta(minutes=OBSERVATION_MINUTES):
                 break
@@ -433,7 +437,7 @@ def validate(rows: list[dict[str, Any]], mode: str, timezone: str, window_minute
         window_errors: list[float] = []
         for observed in trajectory[:-1]:
             sample = {**observed, "temperature": temperature, "mode": mode, "occupied": start["occupied"]}
-            predicted = neighbours(train, sample, timezone)
+            predicted = neighbours(history, sample, timezone)
             if predicted is None:
                 rejected["insufficient_neighbours"] += 1
                 break
@@ -746,7 +750,7 @@ def normal_history_for_slot(
 
 
 class NormalHistoryIndex:
-    """Select candidate history by local weekday class and hour for one simulation run."""
+    """Select candidate history by local weekday class and hour."""
 
     def __init__(self, rows: list[dict[str, Any]], timezone: str) -> None:
         zone = ZoneInfo(timezone)

@@ -41,6 +41,24 @@ class FakeState:
     attributes: dict[str, Any] = field(default_factory=dict)
 
 
+def test_equal_scalar_tariff_rows_skip_field_filtering(monkeypatch):
+    row = {"start_time": "2026-12-18T01:00:00Z", "per_kwh": 0.25, "diagnostic": "unchanged"}
+    original = {"forecasts": [row]}
+    latest = deepcopy(original)
+    mappings = forecasts_module.tariff_mapping_items
+    calls = []
+
+    def capture(attributes, *, nested):
+        calls.append(nested)
+        return mappings(attributes, nested=nested)
+
+    monkeypatch.setattr(forecasts_module, "tariff_mapping_items", capture)
+    assert tariff_snapshot_matches(latest, original)
+    assert True not in calls
+    latest["forecasts"][0]["per_kwh"] = 0.5
+    assert not tariff_snapshot_matches(latest, original)
+
+
 def test_tariff_snapshot_detects_changed_offset_and_container_size():
     first = datetime(2026, 4, 5, 2, 30, tzinfo=ZoneInfo("Australia/Melbourne"))
     rows = [first, (0.25,)]

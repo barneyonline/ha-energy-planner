@@ -1489,6 +1489,48 @@ def test_unexpected_provider_failure_retires_authority(monkeypatch) -> None:
     asyncio.run(run())
 
 
+def test_failed_ai_snapshot_does_not_consume_a_request_interval(monkeypatch):
+    async def run():
+        provider = AsyncMock(return_value=_decode(_reply()))
+        runtime = _provider_runtime(monkeypatch, provider)
+        args = ("steady", _context(), _OPTIONS, _TARGETS, _NOW + timedelta(hours=1), _NOW)
+        with monkeypatch.context() as failure:
+            failure.setattr(ai_runtime, "deepcopy", Mock(side_effect=ValueError("snapshot unavailable")))
+            with pytest.raises(ValueError, match="snapshot unavailable"):
+                runtime.consider(*args)
+        runtime.consider(*args)
+        assert await runtime.async_wait_for_response()
+        provider.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_ai_request_snapshot_is_detached_and_only_copied_after_admission(monkeypatch):
+    async def run():
+        provider = AsyncMock(return_value=_decode(_reply()))
+        runtime = _provider_runtime(monkeypatch, provider)
+        monkeypatch.setattr(ai_runtime, "monotonic", lambda: 0)
+        captured = Mock(side_effect=deepcopy)
+        monkeypatch.setattr(ai_runtime, "deepcopy", captured)
+        context = _context()
+        context.climate_engine = {"observations": [{"temperature": 21}]}
+        end = _NOW + timedelta(hours=1)
+
+        runtime.consider("steady", context, _OPTIONS, _TARGETS, end, _NOW)
+        runtime.consider("steady", context, _OPTIONS, _TARGETS, end, _NOW)
+        captured.assert_called_once_with(context)
+        context.climate_engine["observations"][0]["temperature"] = 22
+        assert await runtime.async_wait_for_response()
+        request_context = provider.await_args.args[2]
+        assert request_context.climate_engine["observations"][0]["temperature"] == 21
+
+        runtime.consider("steady", context, _OPTIONS, _TARGETS, end, _NOW)
+        captured.assert_called_once()
+        provider.assert_awaited_once()
+
+    asyncio.run(run())
+
+
 def _provider_runtime(monkeypatch, provider, now=lambda: _NOW):
     monkeypatch.setattr(ai_runtime.dt_util, "utcnow", now)
     monkeypatch.setattr(ai_runtime, "async_request_schedule", provider)
@@ -2704,7 +2746,7 @@ def test_ai_continuity_is_advisory_and_excludes_raw_history(monkeypatch) -> None
     from custom_components.ha_energy_planner.ai_schedule import recent_results
 
     async def run() -> None:
-        runtime, _ = _runtime_with_history(monkeypatch)
+        runtime, request = _runtime_with_history(monkeypatch)
         context = _context()
         record = {"decision_source": "ai", "kind": "ev_start", "attempted_at": _NOW.isoformat(),
                   "result": "applied", "reason": "private", "service_target": "switch.private"}
@@ -2714,7 +2756,8 @@ def test_ai_continuity_is_advisory_and_excludes_raw_history(monkeypatch) -> None
         ], _NOW)
         assert runtime.consider("changed", context, _OPTIONS, _TARGETS, _NOW + timedelta(hours=1), _NOW) is None
         await runtime._task
-        payload = instructions(context, _OPTIONS, _TARGETS)
+        request.assert_awaited_once()
+        payload = instructions(request.await_args.args[2], _OPTIONS, _TARGETS)
         assert "private" not in payload
         history = request_snapshot(payload)["continuity"]
         assert history["last_rejection"] == "ai_ev_price_limit"

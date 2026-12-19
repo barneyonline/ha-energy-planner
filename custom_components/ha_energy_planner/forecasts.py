@@ -317,6 +317,11 @@ def _tariff_mappings_match(
     current: Mapping[str, Any], captured: Mapping[str, Any], compared: set[tuple[int, int]] | None, depth: int,
     match: TariffSnapshotMatch,
 ) -> bool:
+    # Ordinary tariff reports often have independently allocated, identical
+    # rows. Verify ordered scalar equality before filtering aliases and metadata.
+    if (depth > 1 and match is TariffSnapshotMatch.INPUT and type(current) is dict and type(captured) is dict
+            and _ordered_tariff_scalars_match(current, captured)):
+        return True
     for field, captured_field in zip_longest(
         tariff_mapping_items(current, nested=depth > 1), tariff_mapping_items(captured, nested=depth > 1),
     ):
@@ -327,6 +332,20 @@ def _tariff_mappings_match(
         if not (
             _tariff_values_match(key, captured_key, compared, depth, match)
             and _tariff_values_match(value, captured_value, compared, depth, match)
+        ):
+            return False
+    return True
+
+
+def _ordered_tariff_scalars_match(current: dict[str, Any], captured: dict[str, Any]) -> bool:
+    if len(current) != len(captured):
+        return False
+    for (key, value), (captured_key, captured_value) in zip(current.items(), captured.items(), strict=True):
+        if type(key) is not str or type(captured_key) is not str or key != captured_key:
+            return False
+        if value is not captured_value and (
+            type(value) not in (str, bool, int, float) or type(value) is not type(captured_value)
+            or value != captured_value
         ):
             return False
     return True

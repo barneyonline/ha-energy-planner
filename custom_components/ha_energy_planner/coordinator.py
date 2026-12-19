@@ -3889,7 +3889,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     self.ai_planning.reset("ai_provider_unavailable")
             else:
                 decision = self.ai_planning.consider(
-                    ai_input_identity, deepcopy(context), options, targets, horizon, dt_util.utcnow(),
+                    ai_input_identity, context, options, targets, horizon, dt_util.utcnow(),
                     projection_identity=projection_identity,
                     evidence=evidence,
                     request_allowed=not (
