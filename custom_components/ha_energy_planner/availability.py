@@ -12,7 +12,19 @@ _ENTITY_KEYS = frozenset(
     if name.startswith("CONF_") and isinstance(value, str) and value.endswith(("_entity", "_entities"))
 )
 _ISSUE_SUFFIXES = ("unavailable", "not_found", "missing", "stale", "non_numeric", "not_configured")
-_DISCOVERY_KEYS = {
+_ISSUE_KEYS: dict[str, tuple[str, ...]] = {
+    "ev_power_feedback_unavailable": ("ev_power_entity",),
+    "ev_power_control_unavailable": ("ev_power_limit_entity",),
+    "household_load_entity_forecast_stale": (const.CONF_HOUSEHOLD_LOAD,),
+    "household_load_entity_recorder_unavailable": (const.CONF_HOUSEHOLD_LOAD,),
+    "hvac_comfort_bounds_unavailable": (const.CONF_CLIMATE_TARGET_LOW, const.CONF_CLIMATE_TARGET_HIGH),
+    **{
+        f"{key}_missing_current_interval": (key,)
+        for key in (
+            const.CONF_AMBER_IMPORT_PRICE, const.CONF_AMBER_EXPORT_PRICE,
+            const.CONF_PV_FORECAST, const.CONF_HOUSEHOLD_LOAD,
+        )
+    },
     "daikin_climate_unavailable": ("daikin_climate_entity",),
     "climate_automation_unavailable": ("climate_automation_entities",),
     "climate_zone_unavailable": ("climate_zone_entities",),
@@ -41,7 +53,7 @@ def availability_details(
     for issue in sorted(set(issues)):
         if issue.startswith("advisory_") or not any(part in issue for part in _ISSUE_SUFFIXES):
             continue
-        keys = _DISCOVERY_KEYS.get(issue)
+        keys = _ISSUE_KEYS.get(issue)
         if keys is None:
             keys = tuple(key for key in sorted(_ENTITY_KEYS) if issue in {
                 f"{key}_{suffix}" for suffix in _ISSUE_SUFFIXES

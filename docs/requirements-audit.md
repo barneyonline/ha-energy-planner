@@ -9,6 +9,11 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 ## Covered
 
+- Availability warnings identify the mapped EV power sensor or control,
+  household load source for model and Recorder failures, comfort helpers,
+  and the affected forecast source for missing current intervals. Unknown
+  issue text remains redacted. See `tests/test_availability.py`.
+
 - With a full home battery, synchronized solar export can support the
   expected forecast during the initial Green hold. `inputs.py` reads the
   shared Enphase sample clock. `vehicle_runtime.py` excludes discharge and
