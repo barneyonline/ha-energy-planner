@@ -1,0 +1,13 @@
+name: PR assignment request
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-26.04
+    steps:
+      - run: echo "Assignment is handled by the default branch workflow."
