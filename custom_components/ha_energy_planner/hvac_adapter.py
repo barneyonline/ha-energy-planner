@@ -57,6 +57,7 @@ from .daikin_memory import (
 from .discovery import CapabilityDiscovery, synchronized_zone_targets_required
 from .hvac_cycle import HvacModeFeedback, mode_feedback_matches, mode_intent
 from .models import ActionKind, PlanAction
+from .task_lifecycle import core_stopping
 
 _STATE_CONFIRMATION_TIMEOUT_SECONDS = 30.0
 _STATE_RECONCILIATION_TIMEOUT_SECONDS = 180.0
@@ -1928,7 +1929,7 @@ class DaikinHVACAdapter:
             )
         )
         actionable_zones: dict[str, Any] = {}
-        deferred_automations: dict[str, str] = {}
+        retained_automations: dict[str, str] = {}
         if deferred_only:
             # Switch recovery must not wake a head whose shutdown is confirmed.
             # Keep unavailable controls pending, without dispatch or guard work.
@@ -1943,13 +1944,16 @@ class DaikinHVACAdapter:
                 if not entity.startswith("climate.") and self._state(entity) is not None
                 and self._state_value(entity) != target
             }
-            states = {
-                entity: desired for entity, desired in states.items() if self._automation_needs_restore(entity, desired)
-            }
-            deferred_automations = {
-                entity: desired for entity, desired in states.items() if self._state(entity) is None
-            }
-            states = {entity: desired for entity, desired in states.items() if entity not in deferred_automations}
+            # Retain earlier shutdown work even if no dispatch is needed.
+            retained_automations = self._shutdown_schedule_retries(states)
+            actionable_automations = {}
+            for entity, desired in states.items():
+                if self._automation_needs_restore(entity, desired):
+                    if self._state(entity) is None:
+                        retained_automations[entity] = desired
+                    else:
+                        actionable_automations[entity] = desired
+            states = actionable_automations
         if deferred_only and not states and not actionable_zones:
             for entity_id, target in zones.items():
                 self._record_zone_deferred(entity_id, target)
@@ -1958,15 +1962,16 @@ class DaikinHVACAdapter:
                 main_state["zone_recovery_blocker"] = "saved_zone_targets_incompatible_with_off_baseline"
             else:
                 main_state.pop("zone_recovery_blocker", None)
+            recovery_pending = bool(zones or retained_automations)
             return HVACCommandResult(
-                not zones and not deferred_automations,
+                not recovery_pending,
                 "hvac_zone_restore_operator_required" if operator_required else (
-                    "hvac_zone_restore_pending" if zones or deferred_automations else "hvac_control_released"
+                    "hvac_zone_restore_pending" if recovery_pending else "hvac_control_released"
                 ),
                 pre_state,
                 self._snapshot(),
-                deferred_automations,
-                rollback_succeeded=not zones and not deferred_automations,
+                retained_automations,
+                rollback_succeeded=not recovery_pending,
                 saved_zone_states=zones,
                 saved_main_state=main_state if zones else {},
             )
@@ -1995,7 +2000,7 @@ class DaikinHVACAdapter:
                 "climate_scheduler_guard_failed",
                 pre_state,
                 self._snapshot(),
-                {**states, **deferred_automations},
+                {**states, **retained_automations},
                 False,
                 {entity_id: state for entity_id, state in zones.items() if entity_id not in superseded_zones},
                 {} if main_superseded else main_state,
@@ -2024,8 +2029,8 @@ class DaikinHVACAdapter:
             unresolved_main_state = {**unresolved_main_state, "zone_recovery_attempted": True, "recovery_version": 1}
         await self._async_persist_requested_manual_supersessions()
         restored, unresolved_states = await self._async_enable_automation_entities(states)
-        unresolved_states.update(deferred_automations)
-        restored = restored and not deferred_automations
+        unresolved_states.update(retained_automations)
+        restored = restored and not retained_automations
         await self._async_persist_requested_manual_supersessions()
         reason = "no_hvac_automation_state_saved"
         if not main_restored or not restored or not zones_restored:
@@ -2146,7 +2151,14 @@ class DaikinHVACAdapter:
             await self._async_persist_requested_manual_supersessions()
             if not confirmed:
                 unresolved[entity_id] = "on"
+        unresolved.update(self._shutdown_schedule_retries(saved_states or {}))
         return not unresolved, unresolved
+
+    def _shutdown_schedule_retries(self, states: dict[str, str]) -> dict[str, str]:
+        """Core may have saved Off before turn_on was confirmed during shutdown."""
+        if not core_stopping(self.hass):
+            return {}
+        return {entity: desired for entity, desired in states.items() if desired == "on"}
 
     def _automation_needs_restore(self, entity_id: str, desired: str) -> bool:
         # Core disables the automation before awaiting script cancellation. A

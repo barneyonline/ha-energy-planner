@@ -1603,8 +1603,12 @@ def test_operator_disarm_restores_hvac_before_failed_persistence(
             assert store.data["production"]["armed"] is False
             assert updates == [False]
             assert store._is_dirty
-            assert bool(store.data["ownership"].get("climate_automations")) is restore_fails
-            assert store.data["execution_audit"][-1]["result"] == ("failed" if restore_fails else "restored")
+            # Even a successful shutdown call may postdate Core's restore snapshot.
+            pending = restore_fails or failure == "shutdown"
+            assert store.data["ownership"].get("climate_automations", {}) == (
+                {"automation.climate": "on"} if pending else {}
+            )
+            assert store.data["execution_audit"][-1]["result"] == ("failed" if pending else "restored")
             # A failed save must retain the last durable recovery evidence.
             fresh = PlannerStore(hass, "runtime")
             await fresh.async_load()
@@ -1642,6 +1646,42 @@ def test_serialization_failure_preserves_last_durable_ownership(tmp_path) -> Non
             assert not store._is_dirty
         finally:
             await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_shutdown_schedule_retry_survives_store_reload(tmp_path: Path) -> None:
+    async def run() -> None:
+        first = HomeAssistant(str(tmp_path))
+        _devices(first)
+        store = PlannerStore(first, "runtime")
+        executor = _executor(first, store)
+        _arm(store, executor)
+        try:
+            await executor.async_evaluate(*_command("hvac"))
+            assert first.states.get("automation.climate").state == "off"
+            first.state = CoreState.stopping
+            await executor.async_restore_device_control("daikin", "shutdown")
+            assert first.states.get("automation.climate").state == "on"
+        finally:
+            first.state = CoreState.running
+            await first.async_stop(force=True)
+
+        restarted = HomeAssistant(str(tmp_path))
+        calls = _devices(restarted)
+        restarted.states.async_set("automation.climate", "off")
+        fresh = PlannerStore(restarted, "runtime")
+        try:
+            await fresh.async_load()
+            assert fresh.data["ownership"]["climate_automations"] == {"automation.climate": "on"}
+            await _executor(restarted, fresh).async_restore_device_control("daikin", "restart_recovery")
+            assert calls == [("automation", "turn_on", {"entity_id": "automation.climate"})]
+            assert restarted.states.get("automation.climate").state == "on"
+            reloaded = PlannerStore(restarted, "runtime")
+            await reloaded.async_load()
+            assert reloaded.data["ownership"] == {}
+        finally:
+            await restarted.async_stop(force=True)
 
     asyncio.run(run())
 

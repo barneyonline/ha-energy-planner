@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from homeassistant.core import Context
+from homeassistant.core import Context, CoreState
 from homeassistant.helpers import entity_registry
 
 from custom_components.ha_energy_planner import hvac_adapter as hvac_adapter_module
@@ -1985,6 +1985,36 @@ def test_hvac_action_only_calls_services_for_fields_that_differ() -> None:
         ("automation", "turn_off", {"entity_id": "automation.climate", "stop_actions": True}),
         ("climate", "set_hvac_mode", {"entity_id": "climate.daikin", "hvac_mode": "cool"}),
     ]
+
+
+@pytest.mark.parametrize("during_call", [False, True])
+def test_shutdown_schedule_recovery(monkeypatch: pytest.MonkeyPatch, during_call: bool) -> None:
+    """Shutdown can snapshot Off before a successful turn_on reaches the state machine."""
+    schedules = {f"automation.schedule_{i}": "on" for i in range(4)}
+    original_states = {**schedules, "automation.disabled": "off"}
+    before = dict.fromkeys(original_states, "off")
+    hass = FakeHass(dict(before))
+    monkeypatch.setattr(hass, "state", CoreState.running if during_call else CoreState.stopping, raising=False)
+    call = hass.services.async_call
+
+    async def stopping_call(*args: Any, **kwargs: Any) -> None:
+        await call(*args, **kwargs)
+        monkeypatch.setattr(hass, "state", CoreState.stopping)
+
+    monkeypatch.setattr(hass.services, "async_call", stopping_call)
+    data = {CONF_CLIMATE_AUTOMATIONS: list(before)}
+    result = asyncio.run(DaikinHVACAdapter(hass, data).async_restore(original_states))
+    assert result.saved_automation_states == schedules
+    assert result.rollback_succeeded is False
+    assert hass.states.values == original_states
+
+    restarted = FakeHass(dict(before))
+    restarted.states.values["automation.schedule_0"] = "on"
+    released = asyncio.run(DaikinHVACAdapter(restarted, data).async_restore(result.saved_automation_states))
+    assert released.rollback_succeeded is True
+    assert released.saved_automation_states == {}
+    assert restarted.states.values == original_states
+    assert len(restarted.services.calls) == 3
 
 
 def test_hvac_restore_returns_automation_to_saved_state() -> None:
@@ -5572,6 +5602,23 @@ def test_acquisition_interruption_restores_original_main_baseline(monkeypatch, f
     assert audit[0]["stage"] == "acquisition_failed"
     assert audit[0]["failure_category"] == failure.__name__
     assert "private exception" not in repr(audit)
+
+
+def test_repeated_shutdown_restore_keeps_schedule_with_hidden_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+    hass = FakeHass({"climate.daikin": FakeState("off", {"temperature": 19}),
+                     "climate.zone": "off", "automation.schedule": "off"})
+    monkeypatch.setattr(hass, "state", CoreState.stopping, raising=False)
+    adapter = DaikinHVACAdapter(hass, {CONF_DAIKIN_CLIMATE: "climate.daikin"})
+    main = {"hvac_mode": "off", "target_temperature": 19, "zone_recovery_attempted": True}
+    schedules = {"automation.schedule": "on"}
+    result = asyncio.run(adapter.async_restore(schedules, {"climate.zone": {"target_temperature": 20}}, main))
+    assert result.saved_automation_states == schedules
+    retry = asyncio.run(adapter.async_restore(
+        result.saved_automation_states, result.saved_zone_states, result.saved_main_state,
+    ))
+    assert retry.saved_automation_states == schedules
+    assert retry.saved_zone_states == result.saved_zone_states
+    assert hass.services.calls == [("automation", "turn_on", {"entity_id": "automation.schedule"})]
 
 
 @pytest.mark.parametrize(("automation_state", "pending_off"), [("on", False), ("off", False), ("on", True)])
