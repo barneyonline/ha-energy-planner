@@ -6,7 +6,7 @@ import logging
 from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.core import callback
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import EV_RESERVATION_EXTERNAL_BASELINE
@@ -16,6 +16,13 @@ if TYPE_CHECKING:
     from .coordinator import EnergyPlannerCoordinator
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def core_stopping(hass: HomeAssistant) -> bool:
+    """Identify whole-system shutdown, including the final storage write."""
+    return getattr(hass, "state", CoreState.running) in {
+        CoreState.stopping, CoreState.final_write, CoreState.stopped,
+    }
 
 
 async def async_finish_runtime_cleanup(cleanup: asyncio.Task[Any]) -> bool:

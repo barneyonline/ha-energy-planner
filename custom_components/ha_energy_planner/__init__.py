@@ -585,17 +585,12 @@ async def _async_cleanup_failed_setup(
 
 async def async_unload_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEntry) -> bool:
     """Unload a config entry."""
-    from homeassistant.core import CoreState
     from homeassistant.exceptions import HomeAssistantError
 
-    from .task_lifecycle import async_finish_runtime_cleanup
+    from .task_lifecycle import async_finish_runtime_cleanup, core_stopping
 
     coordinator = entry.runtime_data
-    whole_system_shutdown = getattr(hass, "state", CoreState.running) in {
-        CoreState.stopping,
-        CoreState.final_write,
-        CoreState.stopped,
-    }
+    whole_system_shutdown = core_stopping(hass)
     configuration_reload_handoff = bool(
         getattr(coordinator, "_configuration_reload_handoff", False)
     )

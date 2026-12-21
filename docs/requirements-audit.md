@@ -9,6 +9,10 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 ## Covered
 
+- Climate schedule restoration retains previously enabled schedules if Home
+  Assistant stops before or during re-enablement. Recovery checks live state
+  again and leaves schedules that were originally disabled alone.
+
 - Availability warnings identify the mapped EV power sensor or control,
   household load source for model and Recorder failures, comfort helpers,
   and the affected forecast source for missing current intervals. Unknown
