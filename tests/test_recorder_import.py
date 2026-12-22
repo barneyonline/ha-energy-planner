@@ -569,6 +569,18 @@ def test_chunked_forecast_training_matches_monolithic_history(monkeypatch: Any) 
     assert chunked["validation"] == monolithic["validation"]
     assert chunked["history_coverage"] == monolithic["history_coverage"]
     assert chunked["cleaning"] == monolithic["cleaning"]
+    assert chunked["cleaning"]["ev_clean_all_chunks"]
+    assert chunked["cleaning"]["hvac_clean_all_chunks"]
+
+    # Recent charging and HVAC sensors cannot clean older gross load buckets.
+    ev[0] = RecorderState("off", now - timedelta(days=1))
+    hvac[0] = RecorderState("0.2", now - timedelta(days=1))
+    mixed = recorder_import._build_household_load_forecast_model(
+        object(), "sensor.house_load", "binary_sensor.ev_charging", "sensor.hvac_power", now, "UTC", "kW", "kW",
+    )
+    assert mixed["cleaning"]["ev_intervals_excluded"] and mixed["cleaning"]["hvac_power_subtracted"]
+    assert not mixed["cleaning"]["ev_clean_all_chunks"]
+    assert not mixed["cleaning"]["hvac_clean_all_chunks"]
 
 
 def test_household_forecast_builder_rejects_dense_chunk(monkeypatch: Any) -> None:

@@ -5,6 +5,7 @@ These records contain measurements and predictions, never Home Assistant objects
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
@@ -133,6 +134,11 @@ class ClimateTrajectory:
     zone_lower: dict[str, tuple[float, ...]] = field(default_factory=dict)
     zone_upper: dict[str, tuple[float, ...]] = field(default_factory=dict)
     normal_targets: tuple[float | None, ...] = ()
+    upper_powers_kw: tuple[float, ...] = ()
+
+    def power_bounds(self) -> Iterator[tuple[float, float]]:
+        """Pair central demand with the available uncertainty envelope."""
+        return zip(self.powers_kw, self.upper_powers_kw or self.powers_kw, strict=True)
 
 
 @dataclass(frozen=True, slots=True)

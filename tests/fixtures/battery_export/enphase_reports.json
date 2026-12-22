@@ -1,0 +1,19 @@
+{
+  "reported_at": "2026-10-03T15:30:00+00:00",
+  "sensor.soc": {
+    "state": "50",
+    "attributes": {"unit_of_measurement": "%", "sampled_at_utc": "2026-10-03T15:29:00+00:00"}
+  },
+  "select.profile": {
+    "state": "Self-Consumption",
+    "attributes": {"control_update_status": "pending"}
+  },
+  "future_sample": "2026-10-03T16:00:00+00:00",
+  "changes": [
+    ["select.profile", "control_update_status", "unconfirmed", "withheld"],
+    ["select.profile", "control_update_status", "confirmed", "planned"],
+    ["sensor.soc", "sampled_at_utc", "2026-10-03T14:00:00+00:00", "withheld"],
+    ["sensor.soc", "sampled_at_utc", "2026-10-03T15:30:00+00:00", "planned"],
+    ["sensor.soc", "unit_of_measurement", "W", "withheld"]
+  ]
+}

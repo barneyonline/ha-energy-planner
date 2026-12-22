@@ -3434,3 +3434,56 @@ def test_same_watts_renew_a_superseded_draft_before_commit(monkeypatch):
         provider.assert_awaited_once()
 
     asyncio.run(run())
+
+
+def test_battery_export_advice_cannot_add_operations():
+    request = instructions(_context(), {**_OPTIONS, "enphase_battery_export_control_enabled": True,
+                                        "battery_wear_cost": .03}, _TARGETS)
+    assert request_snapshot(request)["battery_export"]["advisory_only"]
+    assert request_snapshot(request)["battery"]["usable_capacity_kwh"] == DEFAULT_OPTIONS["battery_usable_capacity_kwh"]
+    with pytest.raises(ScheduleError):
+        _decode(_reply({**_action(), "operation": "battery_export"}))
+
+
+@pytest.mark.parametrize("charging", [True, False])
+def test_retained_charge_credits_only_energy_to_target(charging):
+    from custom_components.ha_energy_planner.battery_export import _delivery_slots
+
+    context = _context()
+    context.ev_charging = charging
+    context.ev_evidence["ai_reserved_ev_kw"] = 7.0
+    context.ev_target_soc_percent = 41
+    end = _NOW + timedelta(minutes=17)
+    _, projected = project(
+        DryRunPlanner(_OPTIONS), context, _decode(_reply()), status="ai_accepted", active_ends={"vehicle": end},
+    )
+    assert projected.slots[0].projected_ev_load_kw == 7
+    energy = sum(
+        slot.expected_ev_load_kw * (slot.end_at - slot.valid_at).total_seconds() / 3600
+        for slot in _delivery_slots(projected.slots, [], 5) if slot.valid_at < end
+    )
+    assert energy == pytest.approx(.5 if charging else 0)
+
+
+@pytest.mark.parametrize("gap", [0, 15])
+def test_retained_charge_prefix_survives_new_allocation(gap):
+    from custom_components.ha_energy_planner.battery_export import _delivery_slots
+
+    context = _context()
+    planner = DryRunPlanner(_OPTIONS)
+    original, _ = project(planner, context, _decode(_reply(_action())), status="ai_accepted")
+    owned = {"vehicle": {"end": _action()["end"], "intent": control_signature(original.actions[0])}} if not gap else {}
+    context.ev_charging = True
+    context.ev_evidence["ai_reserved_ev_kw"] = 7.0
+    end = _NOW + timedelta(minutes=7)
+    start = end + timedelta(minutes=gap)
+    schedule = _decode(_reply({**_action(), "start": start.isoformat(),
+                               "end": (_NOW + timedelta(minutes=50)).isoformat()}))
+    plan, projected = project(
+        planner, context, schedule, status="ai_response_ready", new_response=True, active_windows=owned,
+        active_ends={"vehicle": end if gap else _NOW + timedelta(minutes=35)},
+    )
+    slots = list(_delivery_slots(projected.slots, plan.actions, 5))
+    assert any(slot.end_at == end and slot.expected_ev_load_kw == 7 for slot in slots)
+    assert all(slot.expected_ev_load_kw == 0 for slot in slots if end <= slot.valid_at < start)
+    assert any(slot.valid_at == start and slot.expected_ev_load_kw > 0 for slot in slots)

@@ -80,6 +80,23 @@ class _HistoricalDay:
     values: dict[int, float]
 
 
+@dataclass(slots=True)
+class LoadCleaning:
+    """Track any cleaning separately from coverage across contributing chunks."""
+
+    ev_intervals_excluded: bool = False
+    hvac_power_subtracted: bool = False
+    ev_clean_all_chunks: bool = True
+    hvac_clean_all_chunks: bool = True
+
+    def record(self, ev: bool, hvac: bool, contributes: bool) -> None:
+        self.ev_intervals_excluded |= ev
+        self.hvac_power_subtracted |= hvac
+        if contributes:
+            self.ev_clean_all_chunks &= ev
+            self.hvac_clean_all_chunks &= hvac
+
+
 def build_load_forecast_model(
     load_states: list[Any],
     *,
@@ -104,14 +121,15 @@ def build_load_forecast_model(
         end=now_utc,
         timezone=timezone,
     )
+    cleaning = LoadCleaning()
+    cleaning.record(ev_excluded, hvac_subtracted, bool(bucket_values))
     return build_load_forecast_model_from_buckets(
         bucket_values,
         now=now_utc,
         timezone=timezone,
         source_entity_id=source_entity_id,
         history_start=effective_start or start,
-        ev_intervals_excluded=ev_excluded,
-        hvac_power_subtracted=hvac_subtracted,
+        cleaning=cleaning,
     )
 
 
@@ -157,8 +175,7 @@ def build_load_forecast_model_from_buckets(
     timezone: str,
     source_entity_id: str,
     history_start: datetime,
-    ev_intervals_excluded: bool = False,
-    hvac_power_subtracted: bool = False,
+    cleaning: LoadCleaning,
 ) -> dict[str, Any]:
     """Build a compact model from already-cleaned 15-minute history buckets."""
     now_utc = _as_utc(now)
@@ -225,8 +242,10 @@ def build_load_forecast_model_from_buckets(
         "history_coverage": round(history_coverage, 6),
         "uncertainty_buffer_kw": round(uncertainty_buffer, 6),
         "cleaning": {
-            "ev_intervals_excluded": ev_intervals_excluded,
-            "hvac_power_subtracted": hvac_power_subtracted,
+            "ev_intervals_excluded": cleaning.ev_intervals_excluded,
+            "hvac_power_subtracted": cleaning.hvac_power_subtracted,
+            "ev_clean_all_chunks": bool(bucket_values) and cleaning.ev_clean_all_chunks,
+            "hvac_clean_all_chunks": bool(bucket_values) and cleaning.hvac_clean_all_chunks,
         },
         "validation": validation,
         "profiles": profiles,

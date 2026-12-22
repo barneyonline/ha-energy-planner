@@ -9,6 +9,12 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 ## Covered
 
+- [Battery export recommendations](battery-export.md) use the shared forecast
+  horizon and physical battery model. `tests/test_battery_export.py` checks
+  incremental value, forecast revisions, caps and the absence of battery
+  commands or measured savings credit. Automatic export remains blocked
+  pending a verified one-shot device capability.
+
 - Climate schedule restoration retains previously enabled schedules if Home
   Assistant stops before or during re-enablement. Recovery checks live state
   again and leaves schedules that were originally disabled alone.
@@ -722,7 +728,7 @@ use throughout; the Docker and pull-request gates enforce that result.
   history while publishing their detailed live attributes. Home Assistant state
   writes and Recorder serialization exercise retained history in
   `tests/test_next_actions_publication.py`. A synthetic Recorder database
-  comparison covers all 27 planner entities. See [Recorder history for planner
+  comparison covered the 27 entities available before battery export advice. See [Recorder history for planner
   status sensors](entity-publication.md#recorder-history-for-planner-status-sensors).
 - Forecast safety weighting is calculated from source metadata where exposed
   and uses a conservative lower weight for point-sensor fallback. The weight

@@ -170,7 +170,7 @@ def test_automatic_control_switch_retains_requested_intent_while_disarmed() -> N
     assert PlannerSwitch.is_on.fget(switch) is True
 
 
-def test_switches_expose_one_master_and_four_device_controls() -> None:
+def test_switches_expose_one_master_and_five_device_controls() -> None:
     descriptions = {description.key: description for description in SWITCHES}
     keys = set(descriptions)
 
@@ -180,6 +180,7 @@ def test_switches_expose_one_master_and_four_device_controls() -> None:
         "ev_control",
         "enphase_control",
         "enphase_export_limit_control",
+        "enphase_battery_export_control",
     }
     assert all(
         descriptions[key].entity_category is None

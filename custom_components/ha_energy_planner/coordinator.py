@@ -109,6 +109,7 @@ from .const import (
     CONF_AMBER_IMPORT_PRICE,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_SOC,
+    CONF_BATTERY_WEAR_COST,
     CONF_CARBON_INTENSITY_FORECAST,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
     CONF_CLIMATE_CONTROL_ENABLED,
@@ -122,6 +123,7 @@ from .const import (
     CONF_DEDICATED_EV_CHARGE_RATE_KW,
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
+    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
@@ -249,6 +251,7 @@ from .models import (
     ActionAsset,
     ActionKind,
     ActionOutcome,
+    BatteryExportEvidence,
     DecisionContext,
     DecisionSlot,
     EnergyPlan,
@@ -3553,6 +3556,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         tariff_fingerprint_issues: dict[str, dict[str, str]] = {}
         refreshable_readings: dict[str, Any] = {}
         anchors = self.__dict__.setdefault("_ai_material_values", {})
+        local_export = not ai_mode and options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True
         decision_fingerprint = _decision_input_fingerprint(
             self.hass,
             _decision_mapping(entry_data),
@@ -3580,6 +3584,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             and decision_fingerprint is not None
             and decision_fingerprint == getattr(self, "_last_decision_fingerprint", None)
             and getattr(self, "data", None) is not None
+            and (not local_export or self._battery_export_inputs_unchanged(entry_data, options))
         ):
             self._increment_refresh_counter("fingerprint_skipped")
             if (refresh_timing := current_timing()) is not None:
@@ -3641,6 +3646,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return self.data
 
         context: DecisionContext = observed_context
+        if local_export:
+            context.battery_export_evidence.update(self._battery_export_reservations())
         if ai_mode and not _tariff_fingerprints_current(
             self.hass, tariff_fingerprints, now=context.created_at, options=options,
             export_entity=entry_data.get(CONF_AMBER_EXPORT_PRICE),
@@ -4183,6 +4190,28 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if result.ev_changed or result.load_changed:
                 self._schedule_debounced_refresh("history_training", debounce_seconds=0, force=True)
 
+    def _battery_export_reservations(self) -> BatteryExportEvidence:
+        """Count other entries only. This vehicle is already in the local plan."""
+        _, other_kw, limit_kw = self.executor.ai_grid_capacity()
+        return {"other_ev_kw": other_kw, "grid_limit_kw": limit_kw}
+
+    def _battery_export_inputs_unchanged(self, data: dict[str, Any], options: dict[str, Any]) -> bool:
+        """Compare time-sensitive evidence with the published plan before reusing it."""
+        now = dt_util.utcnow()
+        # A short sale may start and finish inside one fingerprint bucket.
+        # Once due, recalculate remaining duration and value on each refresh.
+        audit = self.data.decision_audit if self.data is not None else {}
+        windows = audit.get("battery_export", {}).get("windows", [])
+        if windows and datetime.fromisoformat(windows[0]["start"]) <= now:
+            return False
+        prior = getattr(self._last_decision_context, "battery_export_evidence", {})
+        current = InputManager(
+            self.hass, data, options, load_forecast_model=self.store.data.get("built_in_load_forecast"),
+            observe_export_limit=bool(self.store.data.get("ownership", {}).get(EXPORT_ASSET)),
+        ).battery_export_evidence(now)
+        current.update(self._battery_export_reservations())
+        return all(prior.get(key) == value for key, value in current.items())
+
     async def async_request_replan(self) -> None:
         """Refresh explicitly even while Core's request cooldown is active."""
         # A refresh alone does not withdraw an in-flight start. Actual input,
@@ -4540,6 +4569,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # Physical capabilities, entity mappings and safety thresholds retain
             # the full disarm/recovery path below.
             hot_policy_keys = {
+                CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED, CONF_BATTERY_WEAR_COST,
                 *AI_PLANNING_OPTIONS,
                 "max_daily_ev_actions", "max_daily_climate_actions", "max_daily_enphase_actions",
                 CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
@@ -5707,6 +5737,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             CONF_ENPHASE_CONTROL_ENABLED: "enphase",
             CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: EXPORT_ASSET,
         }
+        if option_key == CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED:
+            # Advisory only. Never arm an executor area or resume a gateway.
+            self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, option_key: enabled})
+            await self.async_handle_options_update()
+            return
         if option_key not in control_areas:
             raise ValueError(f"Unsupported device control option: {option_key}")
         if strict_bool(self.options.get(option_key), default=False) is enabled:

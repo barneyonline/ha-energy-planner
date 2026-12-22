@@ -14,6 +14,7 @@ Energy Planner reads existing Home Assistant entities and calls their integratio
 
 ## Feature reference
 
+- Optional [Enphase battery export recommendations](battery-export.md) in Review and Automatic control.
 - Tariff-aware EV scheduling with ready-by, target SOC, solar, battery-reserve and grid constraints.
 - Climate preconditioning with room comfort protection, learned heating/cooling rates and guarded restoration.
 - A read-only **Climate control active** binary sensor for coordinating other HVAC automations; see [automation guards](climate-decisions.md#coordinating-other-automations).

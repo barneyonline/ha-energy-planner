@@ -21,6 +21,7 @@ from .models import ActionOutcome, EnergyPlan, Override, to_jsonable
 from .preconditioning import outcome_capability_issues, record_acquisition, record_outcome, record_plan
 
 _LIST_FIELDS = {
+    "battery_export_history",
     "ai_decisions",
     "ai_recommendations",
     "execution_audit",
@@ -143,6 +144,11 @@ class PlannerStore:
         )
         self.data["active_plan"] = serialized
         audit = plan.decision_audit
+        if advice := audit.get("battery_export"):
+            history = self.data.get("battery_export_history", [])
+            row = {"at": plan.created_at.isoformat(), "status": advice["status"],
+                   "reason": advice["reason"], "net_benefit": advice.get("net_benefit")}
+            self.data["battery_export_history"] = [*history, row][-100:]
         if audit.get("source") == "ai":
             # Store only local codes and translated contract choices. Never copy a response.
             from .ai_schedule import MAX_ACTIONS, RATIONALES
@@ -726,6 +732,7 @@ def _ai_decision_row(at: Any, plan_id: Any, summary: dict[str, Any]) -> dict[str
 def _default_data() -> dict[str, Any]:
     return {
         "active_plan": None,
+        "battery_export_history": [],
         "ai_decisions": [],
         "calendar_history": {},
         "execution_audit": [],

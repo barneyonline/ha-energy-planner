@@ -20,6 +20,7 @@ from .const import (
     AI_END,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_DAIKIN_CLIMATE,
+    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_PROFILE,
@@ -306,6 +307,17 @@ def _calendar_windows(
                 description=recorder_safe_text(description, max_bytes=4_096), location="Enphase Export Limit",
                 uid=recorder_safe_identifier(
                     f"{coordinator.entry.entry_id}-export-limit-{first['start']}", max_bytes=255),
+            ), None))
+    if not confirmed_only and coordinator.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True:
+        advice = plan.decision_audit.get("battery_export", {})
+        for window in advice.get("windows", []):
+            events.append((CalendarEvent(
+                start=block_time(window["start"]), end=block_time(window["end"]),
+                summary="Battery export recommendation only",
+                description=recorder_safe_text(f"{window['reason']} {advice['execution_blocker']}", max_bytes=4_096),
+                location="Battery export",
+                uid=recorder_safe_identifier(
+                    f"{coordinator.entry.entry_id}-battery-export-{window['start']}", max_bytes=255),
             ), None))
     return sorted(events, key=lambda item: item[0].start)
 

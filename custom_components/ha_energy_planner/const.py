@@ -49,6 +49,7 @@ CONF_GRID_NET_POWER = "grid_net_power_entity"
 CONF_PV_OBSERVED = "pv_observed_entity"
 CONF_BASELINE_LOAD_OBSERVED = "baseline_load_observed_entity"
 CONF_HOUSEHOLD_LOAD = "household_load_entity"
+PERCENT_SENSOR_UNITS = ("%", "percent", "percentage")
 CONF_BATTERY_SOC = "battery_soc_entity"
 CONF_ENPHASE_EXPORT_LIMIT_ENTITY = "enphase_export_limit_entity"
 CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED = "enphase_export_limit_control_enabled"
@@ -103,6 +104,8 @@ CONF_BATTERY_MIN_SOC_PERCENT = "battery_min_soc_percent"
 CONF_BATTERY_USABLE_CAPACITY_KWH = "battery_usable_capacity_kwh"
 CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT = "battery_round_trip_efficiency_percent"
 CONF_BATTERY_MAX_CHARGE_KW = "battery_max_charge_kw"
+CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED = "enphase_battery_export_control_enabled"
+CONF_BATTERY_WEAR_COST = "battery_wear_cost"
 CONF_BATTERY_MAX_DISCHARGE_KW = "battery_max_discharge_kw"
 # Retained only so config-entry migration can discard the legacy SOC options.
 CONF_EV_MIN_SOC_PERCENT = "ev_min_soc_percent"
@@ -201,6 +204,8 @@ DEFAULT_OPTIONS = {
     CONF_BATTERY_USABLE_CAPACITY_KWH: 10.0,
     CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT: 90.0,
     CONF_BATTERY_MAX_CHARGE_KW: 5.0,
+    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED: False,
+    CONF_BATTERY_WEAR_COST: 0.05,
     CONF_BATTERY_MAX_DISCHARGE_KW: 5.0,
     CONF_EV_CHARGE_RATE_KW: 7.0,
     # Approximately a 50 kWh usable EV battery. The previous 5%/kWh default

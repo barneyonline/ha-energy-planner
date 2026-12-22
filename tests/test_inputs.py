@@ -2563,6 +2563,7 @@ def test_ev_horizon_extension_recomputes_the_previous_partial_tail_average(monke
     for profile in model['profiles'].values():
         profile['expected'][21 * 4 + 1] = profile['upper'][21 * 4 + 1] = 10
     manager = InputManager(hass, data, {**DEFAULT_OPTIONS, 'planning_interval_minutes': 15,
+                'enphase_battery_export_control_enabled': True,
                 'planning_horizon_hours': 1, 'default_ready_by': '23:00'}, load_forecast_model=model)
     parse = Mock(wraps=inputs_module.parse_forecast_source)
     monkeypatch.setattr(inputs_module, "parse_forecast_source", parse)
@@ -2576,6 +2577,7 @@ def test_ev_horizon_extension_recomputes_the_previous_partial_tail_average(monke
     tail = next(s for s in context.slots if s.valid_at == now.replace(hour=21, minute=2))
     assert tail.end_at == now.replace(hour=21, minute=17)
     assert tail.baseline_load_forecast_kw == 2.2
+    assert context.battery_export_evidence["extension_unsafe"]
     # Boundary and slot prices share one row preparation per tariff entity.
     assert prepare_tariff.call_count == 2
     assert parse.call_count == 1 + use_secondary

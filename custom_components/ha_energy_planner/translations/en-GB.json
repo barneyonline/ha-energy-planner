@@ -153,6 +153,7 @@
               "battery_min_soc_percent": "Minimum battery SOC",
               "battery_usable_capacity_kwh": "Usable battery capacity (kWh)",
               "battery_max_charge_kw": "Battery maximum charge power (kW)",
+              "battery_wear_cost": "Battery wear cost ($/kWh discharged)",
               "battery_max_discharge_kw": "Battery maximum discharge power (kW)",
               "grid_import_limit_kw": "Grid import limit",
               "grid_export_limit_kw": "Grid export limit",
@@ -170,6 +171,7 @@
               "battery_min_soc_percent": "Minimum home battery state of charge the planner tries to preserve.",
               "battery_usable_capacity_kwh": "Usable home battery capacity available for planning decisions.",
               "battery_max_charge_kw": "Maximum battery charge power used when estimating whether surplus solar can be absorbed.",
+              "battery_wear_cost": "Estimated wear per kWh delivered by the battery for export comparisons only.",
               "battery_max_discharge_kw": "Maximum battery discharge power used when estimating whether stored energy can serve load or export.",
               "grid_import_limit_kw": "Maximum grid import power allowed in planned actions.",
               "grid_export_limit_kw": "Maximum grid export power allowed in planned actions.",
@@ -778,6 +780,9 @@
       },
       "enphase_control": {
         "name": "Enphase Profile control"
+      },
+      "enphase_battery_export_control": {
+        "name": "Enphase Battery Export Control"
       },
       "enphase_export_limit_control": {
         "name": "Enphase Export Limit control"

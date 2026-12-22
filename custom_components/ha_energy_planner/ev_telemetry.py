@@ -36,15 +36,15 @@ def synchronized_power(state: Any, gross_at: datetime | None, now: datetime) -> 
 
 def current_sample_reported_at(
     state: Any, now: datetime, *, received_at: datetime | None = None,
-    signal_clock: EVImplicitSignalClock | None = None,
+    signal_clock: EVImplicitSignalClock | None = None, max_age_seconds: int = 600,
 ) -> datetime | None:
     """Require a recent sample whose source clock was valid when HA received it."""
     if state is None:
         return None
-    explicit = "sampled_at_utc" in state.attributes
+    explicit = "sampled_at_utc" in (getattr(state, "attributes", {}) or {})
     # Consecutive reports can reuse a State object whose last_reported has already advanced.
     stamp = received_at if received_at is not None and not explicit else reported_at(state)
-    if stamp is None or not 0 <= (now - stamp).total_seconds() <= 600:
+    if stamp is None or not 0 <= (now - stamp).total_seconds() <= max_age_seconds:
         return None
     updated_at = timestamp(getattr(state, "last_updated", None))
     if not explicit:

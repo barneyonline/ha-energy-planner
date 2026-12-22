@@ -8,7 +8,7 @@
 
 ### ✨ New features
 
-- None
+- Compare Enphase battery export opportunities with retaining energy for future demand. The optional [battery export recommendations](docs/battery-export.md) stay advisory because weekday schedules can repeat.
 
 ### 🐛 Bug fixes
 

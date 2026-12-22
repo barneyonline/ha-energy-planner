@@ -20,6 +20,7 @@ from .load_forecast import (
     FORECAST_CONTRACT_VERSION,
     HISTORY_LOOKBACK,
     MODEL_VERSION,
+    LoadCleaning,
     build_load_forecast_model_from_buckets,
     clean_load_history_buckets,
     current_load_model_contract,
@@ -454,8 +455,7 @@ def _build_household_load_forecast_model(
     preferred_chunk_days = INITIAL_LOAD_FORECAST_CHUNK_DAYS
     effective_start: datetime | None = None
     buckets: list[tuple[datetime, float]] = []
-    ev_intervals_excluded = False
-    hvac_power_subtracted = False
+    cleaning = LoadCleaning()
     while chunk_start < now:
         chunk_end = _next_load_forecast_chunk_end(chunk_start, now, preferred_chunk_days)
         while True:
@@ -500,11 +500,10 @@ def _build_household_load_forecast_model(
             end=chunk_end,
             timezone=timezone,
         )
+        cleaning.record(ev_excluded, hvac_subtracted, bool(chunk_buckets))
         buckets.extend(chunk_buckets)
         if effective_start is None and chunk_effective_start is not None:
             effective_start = chunk_effective_start
-        ev_intervals_excluded = ev_intervals_excluded or ev_excluded
-        hvac_power_subtracted = hvac_power_subtracted or hvac_subtracted
         chunk_start = chunk_end
     return build_load_forecast_model_from_buckets(
         buckets,
@@ -512,8 +511,7 @@ def _build_household_load_forecast_model(
         timezone=timezone,
         source_entity_id=load_entity,
         history_start=effective_start or history_start,
-        ev_intervals_excluded=ev_intervals_excluded,
-        hvac_power_subtracted=hvac_power_subtracted,
+        cleaning=cleaning,
     )
 
 

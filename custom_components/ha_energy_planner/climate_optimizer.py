@@ -549,7 +549,7 @@ def optimise(
                 release,
                 mode,
                 target,
-                trajectory,
+                _bounded_trajectory(trajectory, conservative, lower_demand),
                 saving,
                 lower_saving,
                 base_cost,
@@ -650,7 +650,15 @@ def revalidate_fixed_windows(
             or candidate_cost.terminal_battery_kwh + TERMINAL_BATTERY_TOLERANCE_KWH
             < baseline_cost.terminal_battery_kwh):
         return None
-    return candidate, baseline, saving
+    return _bounded_trajectory(candidate, upper, lower), baseline, saving
+
+
+def _bounded_trajectory(
+    central: ClimateTrajectory, upper: ClimateTrajectory, lower: ClimateTrajectory,
+) -> ClimateTrajectory:
+    """Retain recovery demand even when the high-power run finishes earlier."""
+    powers = tuple(max(pair) for pair in zip(upper.powers_kw, lower.powers_kw, strict=True))
+    return replace(central, upper_powers_kw=powers)
 
 
 def schedule_timing(options: dict[str, Any]) -> dict[str, Any]:
@@ -782,7 +790,11 @@ def revalidate_schedule(
         end_index,
         mode,
         scheduled["target"],
-        collapse_trajectory(context, original, candidate, options),
+        _bounded_trajectory(
+            collapse_trajectory(context, original, candidate, options),
+            collapse_trajectory(context, original, conservative, options),
+            collapse_trajectory(context, original, lower_demand, options),
+        ),
         saving,
         lower,
         base_cost,

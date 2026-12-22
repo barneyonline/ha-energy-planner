@@ -53,6 +53,7 @@ from .const import (
     CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
     CONF_BATTERY_SOC,
     CONF_BATTERY_USABLE_CAPACITY_KWH,
+    CONF_BATTERY_WEAR_COST,
     CONF_CARBON_INTENSITY_FORECAST,
     CONF_CLIMATE_AUTOMATIONS,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
@@ -154,6 +155,7 @@ from .const import (
     ENPHASE_PROFILE_DEFAULTS,
     HVAC_PRECONDITION_LEAD_LIMIT_MINUTES,
     INTEGRATION_NAME,
+    PERCENT_SENSOR_UNITS,
 )
 from .enphase_profiles import enphase_profile_roles_valid, native_profile_options
 from .entry_data import DEDICATED_EV_MAPPING_KEYS, combined_entry_data, entry_options_for_storage
@@ -199,7 +201,6 @@ _PRIORITY_OBJECTIVES = (
 _PRICE_SENSOR_UNITS = ("$/kWh", "AUD/kWh", "A$/kWh", "c/kWh", "¢/kWh", "cent/kWh", "cents/kWh")
 _POWER_SENSOR_UNITS = ("W", "kW", "MW")
 _FORECAST_SENSOR_UNITS = (*_POWER_SENSOR_UNITS, "Wh", "kWh", "MWh")
-_PERCENT_SENSOR_UNITS = ("%", "percent", "percentage")
 _CARBON_INTENSITY_SENSOR_UNITS = (
     "gCO2/kWh",
     "gCO₂/kWh",
@@ -208,8 +209,8 @@ _CARBON_INTENSITY_SENSOR_UNITS = (
 )
 _EV_TARGET_SOC_FILTER: list[EntityWithDeviceFilterSelectorConfig] = [
     {"domain": ["number", "input_number", "select", "input_select"]},
-    {"domain": "sensor", "device_class": "battery", "unit_of_measurement": list(_PERCENT_SENSOR_UNITS)},
-    {"domain": "sensor", "unit_of_measurement": list(_PERCENT_SENSOR_UNITS)},
+    {"domain": "sensor", "device_class": "battery", "unit_of_measurement": list(PERCENT_SENSOR_UNITS)},
+    {"domain": "sensor", "unit_of_measurement": list(PERCENT_SENSOR_UNITS)},
 ]
 
 
@@ -257,7 +258,7 @@ ENERGY_DATA_SCHEMA = vol.Schema(
         vol.Optional(CONF_PV_OBSERVED): _entity_selector(entity_filter=_sensor_filter(_POWER_SENSOR_UNITS)),
         vol.Optional(CONF_GRID_NET_POWER): _entity_selector(entity_filter=_sensor_filter(_POWER_SENSOR_UNITS)),
         vol.Optional(CONF_BATTERY_NET_POWER): _entity_selector(entity_filter=_sensor_filter(_POWER_SENSOR_UNITS)),
-        vol.Optional(CONF_BATTERY_SOC): _entity_selector(entity_filter=_sensor_filter(_PERCENT_SENSOR_UNITS)),
+        vol.Optional(CONF_BATTERY_SOC): _entity_selector(entity_filter=_sensor_filter(PERCENT_SENSOR_UNITS)),
     }
 )
 
@@ -314,7 +315,7 @@ EV_DATA_SCHEMA = vol.Schema(
         vol.Optional("ev_power_entity"): _entity_selector(entity_filter=_sensor_filter(_POWER_SENSOR_UNITS)),
         vol.Optional("ev_energy_entity"): _entity_selector("sensor"),
         vol.Optional("ev_power_limit_entity"): _entity_selector("number"),
-        vol.Optional(CONF_EV_SOC): _entity_selector(entity_filter=_sensor_filter(_PERCENT_SENSOR_UNITS)),
+        vol.Optional(CONF_EV_SOC): _entity_selector(entity_filter=_sensor_filter(PERCENT_SENSOR_UNITS)),
         vol.Optional(CONF_EV_CHARGING): _entity_selector(["binary_sensor", "sensor", "switch"]),
         vol.Optional(CONF_EV_CONNECTED): _entity_selector(["binary_sensor", "sensor"]),
         vol.Optional(CONF_EV_SMART_CHARGING_TARGET_SOC): _entity_selector(entity_filter=_EV_TARGET_SOC_FILTER),
@@ -395,7 +396,7 @@ _SETTINGS_SECTION_OPTION_FIELDS = {
         CONF_BATTERY_USABLE_CAPACITY_KWH,
         CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
         CONF_BATTERY_MAX_CHARGE_KW,
-        CONF_BATTERY_MAX_DISCHARGE_KW,
+        CONF_BATTERY_MAX_DISCHARGE_KW, CONF_BATTERY_WEAR_COST,
         CONF_GRID_IMPORT_LIMIT_KW,
         CONF_GRID_EXPORT_LIMIT_KW,
         CONF_PRICE_FRESHNESS_MINUTES,
@@ -519,7 +520,7 @@ _ADVANCED_FIELDS = _LEGACY_TUNING_FIELDS | frozenset({
 
 _BATTERY_ONLY_FIELDS = (
     CONF_BATTERY_MIN_SOC_PERCENT, CONF_BATTERY_USABLE_CAPACITY_KWH,
-    CONF_BATTERY_MAX_CHARGE_KW, CONF_BATTERY_MAX_DISCHARGE_KW,
+    CONF_BATTERY_MAX_CHARGE_KW, CONF_BATTERY_MAX_DISCHARGE_KW, CONF_BATTERY_WEAR_COST,
 )
 _EV_AMP_FIELDS = ("ev_voltage", "ev_phases")
 _EV_POWER_LIMIT_FIELDS = ("ev_limit_min", "ev_limit_max", *_EV_AMP_FIELDS)
@@ -635,6 +636,9 @@ def _option_selector(field: str) -> Any:
         ),
         CONF_BATTERY_MAX_CHARGE_KW: NumberSelector(
             NumberSelectorConfig(min=0, max=50, step=0.1, mode=NumberSelectorMode.BOX)
+        ),
+        CONF_BATTERY_WEAR_COST: NumberSelector(
+            NumberSelectorConfig(min=0, max=2, step=0.01, mode=NumberSelectorMode.BOX)
         ),
         CONF_BATTERY_MAX_DISCHARGE_KW: NumberSelector(
             NumberSelectorConfig(min=0, max=50, step=0.1, mode=NumberSelectorMode.BOX)
@@ -1786,7 +1790,7 @@ def _vehicle_settings_fields(*, shared: bool = False) -> dict[Any, Any]:
     """Return the vehicle mappings and completion deadline for either charger mode."""
     marker = vol.Required if shared else vol.Optional
     return {
-        marker(CONF_EV_SOC): _entity_selector(entity_filter=_sensor_filter(_PERCENT_SENSOR_UNITS)),
+        marker(CONF_EV_SOC): _entity_selector(entity_filter=_sensor_filter(PERCENT_SENSOR_UNITS)),
         marker(CONF_EV_SMART_CHARGING_TARGET_SOC): _entity_selector("sensor") if shared
         else _entity_selector(entity_filter=_EV_TARGET_SOC_FILTER),
         vol.Required(CONF_DEFAULT_READY_BY): TextSelector(),
@@ -2227,7 +2231,7 @@ _ENERGY_UNITS = {
     "megawatt-hours",
     "megawatthours",
 }
-_PERCENT_UNITS = {"%", "percent", "percentage"}
+_PERCENT_UNITS = set(PERCENT_SENSOR_UNITS)
 _CARBON_INTENSITY_UNITS = {"gco2/kwh", "kgco2/kwh"}
 
 _ENTITY_UNIT_RULES = {

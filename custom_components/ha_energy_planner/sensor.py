@@ -25,6 +25,7 @@ from .const import (
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
+    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
@@ -179,6 +180,7 @@ class PlannerSensor(PlannerStatusEntity, SensorEntity):
 
 _PLAN_IDENTITY = ("plan_id", "plan_created_at")
 _PLAN_SNAPSHOT_METADATA = frozenset({
+    "battery_export",
     "attributes_truncated", "available_attribute_keys", *_PLAN_IDENTITY,
 })
 
@@ -430,6 +432,13 @@ def _ev_charging_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]
     )
 
 
+def _battery_advice(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
+    advice = getattr(coordinator.data, "decision_audit", {}).get("battery_export")
+    if not advice or coordinator.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is not True:
+        return {}
+    return {"battery_export": {"window_count": len(advice["windows"]), **advice, "windows": advice["windows"][:6]}}
+
+
 def _decision_summary_state(coordinator: EnergyPlannerCoordinator) -> str:
     """Return concise accepted/planned and rejected decision counts."""
     plan = coordinator.data
@@ -452,6 +461,7 @@ def _decision_summary_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, 
     return {
         "plan_id": plan.plan_id,
         "plan_created_at": plan.created_at.isoformat(),
+        **_battery_advice(coordinator),
         "summary": audit.get("summary") or plan.summary,
         "policy_order": bounded_json(audit.get("policy_order", [])),
         "marginal_budget": bounded_json(audit.get("marginal_budget", {})),
@@ -526,6 +536,7 @@ def _plan_health_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
     return {
         "plan_id": plan.plan_id,
         "plan_created_at": plan.created_at.isoformat(),
+        **_battery_advice(coordinator),
         "plan_status": "stale" if runtime.get("stalled") else plan.status,
         "mode": str(plan.mode),
         "summary": plan.summary,
@@ -672,6 +683,7 @@ def _controlled_state_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, 
         "plan_created_at": None if plan is None else plan.created_at.isoformat(),
         "mode": "Unknown" if plan is None else display_state(plan.mode),
         "health": "Unknown" if plan is None else display_state(_plan_health_state(coordinator)),
+        **_battery_advice(coordinator),
         "controlled_assets": _controlled_state_groups(coordinator),
     }
     runtime = planning_status(coordinator)
@@ -890,6 +902,7 @@ def _next_actions_attrs(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]
         "health": display_state(_plan_health_state(coordinator)),
         "planning_status": planning_status(coordinator),
         "data_quality": decision_data_quality_attrs(coordinator),
+        **_battery_advice(coordinator),
         "decision_summary": audit.get("summary"),
         "policy_order": bounded_json(audit.get("policy_order", [])),
         "marginal_budget": bounded_json(audit.get("marginal_budget", {})),

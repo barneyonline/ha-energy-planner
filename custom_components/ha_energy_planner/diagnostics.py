@@ -88,6 +88,8 @@ async def async_get_config_entry_diagnostics(
             "confidence": plan.confidence,
             "summary": plan.summary,
             **decision_source_attrs(plan, coordinator),
+            "battery_export": getattr(plan, "decision_audit", {}).get("battery_export"),
+            "battery_export_history": store_data.get("battery_export_history", [])[-20:],
             "estimated_daily_cost": plan.estimated_daily_cost,
             "estimated_cost_horizon_hours": plan.estimated_cost_horizon_hours,
             "action_count": len(plan.actions),

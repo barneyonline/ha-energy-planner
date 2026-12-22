@@ -10,6 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     CONF_CLIMATE_CONTROL_ENABLED,
+    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_EV_CONTROL_ENABLED,
@@ -35,6 +36,10 @@ SWITCHES: tuple[PlannerSwitchDescription, ...] = (
     PlannerSwitchDescription(
         key="enphase_export_limit_control", translation_key="enphase_export_limit_control",
         option_key=CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED, default=False,
+    ),
+    PlannerSwitchDescription(
+        key="enphase_battery_export_control", translation_key="enphase_battery_export_control",
+        option_key=CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED, default=False,
     ),
     PlannerSwitchDescription(
         key="active_control",
@@ -122,6 +127,7 @@ class PlannerSwitch(PlannerStatusEntity, SwitchEntity):
         option_key = self.entity_description.option_key
         assert option_key is not None
         assert option_key in {
+            CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
             CONF_CLIMATE_CONTROL_ENABLED,
             CONF_EV_CONTROL_ENABLED,
             CONF_ENPHASE_CONTROL_ENABLED,

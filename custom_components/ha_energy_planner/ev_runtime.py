@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -312,3 +313,20 @@ def price_stop_required(
         or price > float(options.get("ev_emergency_price", 0))
         or float(record.get("emergency_spend", 0)) >= float(options.get("ev_emergency_budget", 0))
     )
+
+
+def allocated_deliveries(
+    state: dict[str, Any], current: datetime | None,
+) -> Iterator[tuple[datetime, datetime, float]]:
+    """Yield charging intervals and delivered kWh after target and suspension limits."""
+    for row in state.get("allocated_slots", []):
+        if (state.get("charging_reason") == "ev_vehicle_suspended"
+                and current is not None and row["valid_at"] == current.isoformat()):
+            continue
+        start = datetime.fromisoformat(row["interval_start"])
+        end = datetime.fromisoformat(row["interval_end"])
+        energy = row["energy_kwh"]
+        if state.get("charging_reason") == "ai_schedule":
+            energy = row["added_soc_percent"] / state["soc_per_kwh"]
+            end = min(end, start + timedelta(hours=energy / row["physical_power_kw"]))
+        yield start, end, energy
