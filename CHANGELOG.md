@@ -8,17 +8,11 @@
 
 ### ✨ New features
 
-- Add a default-off [battery discharge executor](docs/battery-discharge.md). Starts stay blocked without verified native one-shot protection.
-- Set the regular Planner update interval independently of household planning slots.
-- Evaluate battery export recommendations on Amber’s five-minute trading clock, including partial intervals.
-- Compare Enphase battery export opportunities with retaining energy for future demand. The optional [battery export recommendations](docs/battery-export.md) stay advisory because weekday schedules can repeat.
+- None
 
 ### 🐛 Bug fixes
 
-- Reduce slow Plan calendar updates by reconciling history once per Home Assistant state write.
-- Suppress stale EV power warnings while fresh charger feedback confirms
-  the vehicle is unplugged and charging is inactive. Power controls still
-  require fresh readings.
+- None
 
 ### 🔧 Improvements
 
@@ -27,6 +21,36 @@
 ### 🔄 Other changes
 
 - None
+
+## 1.9.7 - 2026-12-23
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- Add a default-off [battery discharge executor](docs/battery-discharge.md). Starts stay blocked without verified native one-shot protection.
+- Set the regular Planner update interval independently of household planning slots.
+- Evaluate battery export recommendations on Amber’s five-minute trading clock, including partial intervals.
+- Compare Enphase battery export opportunities with retaining energy for future demand. The optional [battery export recommendations](docs/battery-export.md) stay advisory because weekday schedules can repeat.
+
+### 🐛 Bug fixes
+
+- If Home Assistant shuts down during climate schedule restoration, Planner retries after restart. Schedules that were already off stay off.
+- Reduce slow Plan calendar updates by reconciling history once per Home Assistant state write.
+- Suppress stale EV power warnings while fresh charger feedback confirms
+  the vehicle is unplugged and charging is inactive. Power controls still
+  require fresh readings.
+
+### 🔧 Improvements
+
+- Availability warnings identify the affected sensor, control, comfort helper or forecast source.
+- Speed up climate model validation by reusing daily history and skip redundant work during Planner updates.
+
+### 🔄 Other changes
+
+- Restore automatic pull request assignment.
 
 ## 1.9.6 - 2026-12-18
 
