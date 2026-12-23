@@ -114,7 +114,17 @@ def test_diagnostics_redacts_sensitive_keys() -> None:
         ),
     )
 
+    transitions = [
+        {"status": "pending", "reason": "awaiting_readback", "at": f"2026-12-22T08:00:{i:02d}+00:00",
+         "end": "2026-12-22T08:05:00+00:00"} for i in range(25)
+    ]
+    entry.runtime_data.store.data["battery_dispatch"] = {
+        "history": [{**row, "command_id": "private-command", "site": "private-site"} for row in transitions],
+        "request": {"command_id": "private-command", "site": "private-site"},
+    }
     diagnostics = asyncio.run(async_get_config_entry_diagnostics(None, entry))
+    assert diagnostics["plan"]["battery_dispatch_history"] == transitions[-20:]
+    assert "private-command" not in str(diagnostics) and "private-site" not in str(diagnostics)
     json.dumps(diagnostics)
     assert diagnostics["weather_forecast"]["last_successful_fetch_at"] == plan.created_at.isoformat()
     assert diagnostics["ai_decisions"][0]["summary"]["status"] == "ai_accepted"

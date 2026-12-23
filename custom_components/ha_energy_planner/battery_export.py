@@ -1,7 +1,7 @@
 """Compare time-limited, full-power discharge with the same home's self-consumption.
 
-These are counterfactuals only. Enphase exposes recurring weekday schedules,
-without a device-enforced one-shot expiry. Never construct a PlanAction here.
+These comparisons convey no authority. The separate local executor requires
+verified one-shot expiry. Never construct a PlanAction here.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from math import isfinite, sqrt
 from typing import Any, NamedTuple
 
 from .const import (
+    CONF_BATTERY_DISCHARGE,
     CONF_BATTERY_WEAR_COST,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_GRID_EXPORT_LIMIT_KW,
@@ -81,7 +82,7 @@ class Balance:
 
 class ExportRun(NamedTuple):
     period_index: int
-    minutes: int
+    minutes: float
 
 
 @dataclass(slots=True)
@@ -195,7 +196,7 @@ class Model:
         """Net site export during a full-power discharge, including concurrent PV."""
         return self.power - p.net
 
-    def flow(self, p: Period, stored: float, minutes: int) -> Flow:
+    def flow(self, p: Period, stored: float, minutes: float) -> Flow:
         """Discharge first, then resume ordinary solar charging or self-consumption."""
         run = minutes / 60
         remaining = p.hours - run
@@ -221,21 +222,23 @@ class Model:
         possible_pv_credit = 0.0 if p.verified else exported * max(p.sell, 0)
         return Flow(after, imports, credit_risk, revenue, possible_pv_credit, throughput * self.wear, unsupported)
 
-    def battery_to_grid_kwh(self, p: Period, minutes: int) -> float:
+    def battery_to_grid_kwh(self, p: Period, minutes: float) -> float:
         """Exclude simultaneous PV export and discharge serving the home."""
         return min(self.power, max(self.net_export_kw(p), 0)) * minutes / 60
 
-    def risk(self, p: Period, minutes: int) -> float:
+    def risk(self, p: Period, minutes: float) -> float:
         return (1 - self.confidence) * self.battery_to_grid_kwh(p, minutes) * p.sell
 
-    def choices(self, p: Period, stored: float) -> set[int]:
+    def available_minutes(self, p: Period, stored: float) -> float:
         """Never depend on a net export cap throttling the inverter."""
         net_export = self.net_export_kw(p)
         if (not p.verified or p.sell < 0 or not 0 < net_export <= p.cap
                 or not 0 < self.power - p.inflexible_net_kw <= p.cap):
-            return {0}
-        duration = max(0, int(60 * min(p.hours, (stored - self.floor) * self.efficiency / self.power) + 1e-9))
-        return {0, duration // 4, duration // 2, 3 * duration // 4, duration}
+            return 0
+        return max(0, 60 * min(p.hours, (stored - self.floor) * self.efficiency / self.power))
+
+    def choices(self, p: Period, stored: float) -> set[float]:
+        return set(range(int(self.available_minutes(p, stored) + 1e-9) + 1))
 
     def import_conflict(self, p: Period, baseline: Flow, candidate: Flow) -> bool:
         return p.net > self.import_limit and candidate.unsupported_hours > baseline.unsupported_hours + 1e-8
@@ -245,20 +248,26 @@ class Model:
         return normal.cost - sale.cost - (normal.stored - sale.stored) * self.terminal
 
     def advance(
-        self, p: Period, prior: Balance, minutes: int, baseline: Flow | None = None,
+        self, p: Period, prior: Balance, minutes: float, baseline: Flow | None = None,
     ) -> tuple[Balance, Flow]:
         flow = self.flow(p, prior.stored, minutes)
         cost = flow.adjusted_cost(self.risk(p, minutes), baseline or flow)
         return Balance(flow.stored, prior.cost + cost), flow
 
-    def optimise(self, periods: list[Period], expected: list[Period], initial: float) -> tuple[Path, Path]:
+    def optimise(
+        self, periods: list[Period], expected: list[Period], initial: float, remaining: float = 0,
+    ) -> tuple[Path, Path]:
         """Rank each schedule by its lower benefit across both forecasts.
 
-        Retain the exact no-sale path plus a bounded frontier at ~1% SOC
-        resolution. The central net demand is never above the upper bound,
+        Retain the exact no-sale path plus a bounded frontier at one-minute discharge
+        resolution where possible. The central net demand is never above the upper bound,
         so the conservative SOC sets the maximum feasible duration.
         """
         normal = Path(Balance(initial, 0), Balance(initial, 0), (), 0)
+        # At 4 kW a minute moves only 0.067 kWh. A fixed 1% SOC bucket
+        # could discard full five-minute runs before later replenishment.
+        capacity = self.battery["capacity_kwh"]
+        buckets = min(200, max(100, 60 * capacity * self.efficiency / self.power + 1))
         frontier = [normal]
         for i, (p, central) in enumerate(zip(periods, expected, strict=True)):
             candidates: dict[int, Path] = {}
@@ -266,14 +275,19 @@ class Model:
             reference, reference_flow = self.advance(central, normal.central, 0)
             normal = Path(base, reference, (), 0)
             for path in frontier:
-                for minutes in self.choices(p, path.conservative.stored):
+                choices = self.choices(p, path.conservative.stored)
+                # Reprice the exact remainder of a device-owned trade, even
+                # when less than a whole minute is left. Never extend it.
+                if i == 0 and 0 < remaining <= self.available_minutes(p, initial) + 1e-9:
+                    choices.add(remaining)
+                for minutes in choices:
                     sale, flow = self.advance(p, path.conservative, minutes, base_flow)
                     alternative, expected_flow = self.advance(central, path.central, minutes, reference_flow)
                     if (self.import_conflict(p, base_flow, flow)
                             or self.import_conflict(central, reference_flow, expected_flow)):
                         continue
                     gain = min(self.benefit(base, sale), self.benefit(reference, alternative))
-                    key = round(100 * sale.stored / self.battery["capacity_kwh"])
+                    key = round(buckets * sale.stored / capacity)
                     prior = candidates.get(key)
                     if prior is None or gain > prior.lower_gain:
                         windows = path.windows + (ExportRun(i, minutes),) if minutes else path.windows
@@ -372,6 +386,8 @@ def recommendation(
     gateway = context.export_limit
     if gateway.get("ownership", {}).get("pending") or gateway.get("feedback", {}).get("pending"):
         return {**result, "reason": "Awaiting confirmation of a gateway export limit change."}
+    if gateway.get("reason") in ("export_tariff_overlap_or_duration", "export_tariff_ambiguous_duration"):
+        return {**result, "reason": "Gateway protection requires non-overlapping 30-minute feed-in forecast rows."}
     if gateway and not (gateway.get("feedback_ready") and (gateway.get("ready") or
             gateway.get("reason") == "export_limit_change_rate_limited")):
         return {**result, "reason": "Gateway export limit is unavailable or unsettled."}
@@ -406,7 +422,19 @@ def recommendation(
     model = Model(b, efficiency, floor, b["max_discharge_kw"], options[CONF_BATTERY_WEAR_COST],
                   terminal, confidence, site_limit)
     expected = [replace(p, net=p.expected_net_kw) for p in periods]
-    normal, best = model.optimise(periods, expected, initial)
+    active_end = evidence.get("active_discharge_end", context.created_at)
+    remaining = (active_end - context.created_at).total_seconds() / 60
+    normal, best = model.optimise(periods, expected, initial, remaining)
+    if options.get(CONF_BATTERY_DISCHARGE) is True and best.windows and best.windows[0].period_index == 0:
+        first = best.windows[:1]
+        # The horizon's limiting forecast need not be the limiting one
+        # for a single irrevocable command. Check both without future sales.
+        trials = [model.report(path, initial, first)[0] for path in (periods, expected)]
+        limiting = min(trials, key=lambda t: (not t["import_limit_conflict"], t["net_benefit"]))
+        result["discharge"] = {**limiting, "dispatch_trials": [
+            {"benefit": t["net_benefit"], "battery": t["battery_to_grid_kwh"], "grid": t["net_grid_kwh"]}
+            for t in trials
+        ]}
     gain = best.lower_gain
     conservative_gain = model.benefit(normal.conservative, best.conservative)
     expected_gain = model.benefit(normal.central, best.central)
@@ -420,6 +448,8 @@ def recommendation(
         "timing": "retain",
         "reason": f"Retain energy. Net gain after replacement, wear and risk is below ${MIN_GAIN:.2f}.",
     })
+    if options.get(CONF_BATTERY_DISCHARGE) is True:
+        result["execution_blocker"] = "Requires verified one-shot expiry. See battery_dispatch."
     if clears_margin:
         windows = model.report(periods, initial, best.windows)
         result.update({
@@ -427,7 +457,7 @@ def recommendation(
             "timing": "now" if best.windows[0].period_index == 0 else "later",
             "scenario_end_soc_percent": scenario.stored * 100 / b["capacity_kwh"],
             "status": "planned", "windows": windows, "net_benefit": gain, "risk_adjusted_cost": scenario.cost,
-            "reason": f"{windows[0]['reason']} Total forecast benefit ${gain:.2f}. Recommendation only.",
+            "reason": f"{windows[0]['reason']} Total forecast benefit ${gain:.2f}.",
         })
     elif minutes := max(model.choices(periods[0], initial)):
         # Show the opportunity cost of an immediate full-duration sale, even

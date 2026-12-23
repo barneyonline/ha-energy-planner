@@ -9,9 +9,24 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 ## Covered
 
+- [Battery discharge](battery-discharge.md) uses a separately gated executor,
+  durable request reservation and command-specific reconciliation.
+  `test_battery_export.py` checks economics, `test_coordinator.py` and
+  `test_lifecycle.py` check orchestration and `test_export_limit.py` checks
+  gateway retry protection. `test_battery_discharge.py` simulates the provider.
+  The synthetic contract fixture
+  `tests/fixtures/battery_export/native_discharge_v1.json` exercises request
+  deadlines, physical observation and terminal readback. Removal preserves
+  unresolved commands and interrupted writes restore action budgets. The existing Enphase
+  integration cannot supply the required native expiry.
+
 - [Battery export recommendations](battery-export.md) use the shared forecast
-  horizon and physical battery model. `tests/test_battery_export.py` checks
-  incremental value, forecast revisions, caps and the absence of battery
+  horizon and physical battery model with five-minute UTC trading cuts.
+  The optional regular update interval changes coordinator scheduling and
+  cache expiry independently of household slots. `tests/test_coordinator.py`
+  and `tests/test_config_flow.py` check rescheduling, evidence and validation.
+  `tests/test_inputs.py` replays a 24-hour mixed-cadence Amber forecast.
+  `tests/test_battery_export.py` checks incremental value, forecast revisions, caps and the absence of battery
   commands or measured savings credit. Automatic export remains blocked
   pending a verified one-shot device capability.
 

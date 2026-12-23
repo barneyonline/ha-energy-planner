@@ -30,6 +30,7 @@ from .storage import (
     ai_decision_history,
     audit_records,
     climate_audit_records,
+    dispatch_history,
 )
 from .thermal_learning import summary as thermal_learning_summary
 from .type_defs import EnergyPlannerConfigEntry
@@ -89,6 +90,7 @@ async def async_get_config_entry_diagnostics(
             "summary": plan.summary,
             **decision_source_attrs(plan, coordinator),
             "battery_export": getattr(plan, "decision_audit", {}).get("battery_export"),
+            "battery_dispatch_history": dispatch_history(store_data.get("battery_dispatch", {}))[-20:],
             "battery_export_history": store_data.get("battery_export_history", [])[-20:],
             "estimated_daily_cost": plan.estimated_daily_cost,
             "estimated_cost_horizon_hours": plan.estimated_cost_horizon_hours,

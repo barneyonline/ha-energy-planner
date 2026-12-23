@@ -52,7 +52,9 @@ def test_competing_spikes_and_residual_value():
     context = home(.35, -.05, 1, .80, 0)
     result = advice(context)
     assert result["status"] == "planned"
-    assert [w["start"] for w in result["windows"]] == [s.valid_at.isoformat() for s in context.slots[2:4]]
+    assert [w["start"] for w in result["windows"]] == [
+        (NOW + timedelta(minutes=i)).isoformat() for i in range(60, 120, 5)
+    ]
     assert result["windows"][-1]["end_soc_percent"] == pytest.approx(10)
     assert result["net_benefit"] == pytest.approx(3.60 - .20 - .80)
     assert sum(w["net_benefit"] for w in result["windows"]) == pytest.approx(result["net_benefit"])
@@ -71,12 +73,12 @@ def test_overnight_commitments_beat_immediate_sale(field):
     setattr(context.slots[1], field, 4)
     context.slots[1].import_price = 1.2
     assert advice(context)["status"] == "retain"
-    assert "$2.40 in later imports" in advice(context)["reason"]
+    assert "$0.40 in later imports" in advice(context)["reason"]
     context.slots[1].import_price = -.10
-    window = advice(context)["windows"][0]
-    assert window["replacement_import_cost"] == pytest.approx(-.20)
-    assert window["incremental_wear"] == pytest.approx(0)
-    assert window["net_benefit"] == pytest.approx(1.60)
+    windows = advice(context)["windows"]
+    assert sum(w["replacement_import_cost"] for w in windows) == pytest.approx(-.20)
+    assert sum(w["incremental_wear"] for w in windows) == pytest.approx(0)
+    assert sum(w["net_benefit"] for w in windows) == pytest.approx(1.60)
     context.battery_export_evidence["grid_limit_kw"] = 3
     retained = advice(context)
     assert retained["status"] == "retain"
@@ -101,9 +103,9 @@ def test_solar_replenishment_lost_pv_credit_and_forecast_bounds():
 def test_duration_efficiency_floor_and_confidence():
     context = home(1, soc=20)
     result = advice(context, {**OPTIONS, CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT: 81})
-    row = result["windows"][0]
-    assert row["end"] == (NOW + timedelta(minutes=13)).isoformat()
-    assert row["end_soc_percent"] >= 10
+    assert sum((datetime.fromisoformat(w["end"]) - datetime.fromisoformat(w["start"])).total_seconds()
+               for w in result["windows"]) == 13 * 60
+    assert result["windows"][-1]["end_soc_percent"] >= 10
     context.current_battery_soc_percent = 10
     assert advice(context)["status"] == "retain"
     context.current_battery_soc_percent = 100
@@ -112,8 +114,8 @@ def test_duration_efficiency_floor_and_confidence():
     row = advice(context)["windows"][0]
     assert row["battery_discharge_kw"] == 4
     assert row["net_grid_kw"] == 1
-    assert row["uncertainty_cost"] == pytest.approx(.10)
-    assert row["net_benefit"] == pytest.approx(.5 - .025 - .10 - .10)
+    assert row["uncertainty_cost"] == pytest.approx(.10 / 6)
+    assert advice(context)["net_benefit"] == pytest.approx(.5 - .025 - .10 - .10)
 
 
 def test_unverified_rate_pending_external_and_cooldown():
@@ -131,7 +133,7 @@ def test_unverified_rate_pending_external_and_cooldown():
     }
     row = advice(context)["windows"][0]
     assert row["start"] == context.export_limit["next_eligible_change_at"]
-    assert row["end"] == context.slots[0].end_at.isoformat()
+    assert advice(context)["windows"][-1]["end"] == context.slots[0].end_at.isoformat()
     context.slots[0].pv_forecast_kw = 4
     context.slots[0].pv_forecast_lower_kw = 0
     assert advice(context, {**OPTIONS, CONF_GRID_EXPORT_LIMIT_KW: 5})["status"] == "retain"
@@ -192,7 +194,7 @@ def test_no_commands_or_savings_credit_and_advisory_history():
     store = PlannerStore.__new__(PlannerStore)
     store.data = _normalize_loaded_data({})
     coordinator = SimpleNamespace(data=plan, entry=SimpleNamespace(entry_id="test"), options=OPTIONS, store=store)
-    assert _battery_advice(coordinator)["battery_export"]["window_count"] == 1
+    assert _battery_advice(coordinator)["battery_export"]["window_count"] == 6
     assert calendar_event_records(coordinator, confirmed_only=True) == []
     events = calendar_event_records(coordinator)
     assert "recommendation only" in events[0]["summary"]
@@ -210,7 +212,7 @@ def test_mid_interval_full_battery_only_earns_capped_pv_after_filling():
     result = advice(context)
     # First 15 min fill the last kWh. Only 1 kW for 15 min can then be sold.
     assert result["baseline_cost"] == pytest.approx(-.05)
-    assert result["windows"][0]["incremental_revenue"] == pytest.approx(1.95)
+    assert sum(w["incremental_revenue"] for w in result["windows"]) == pytest.approx(1.95)
 
 
 def test_other_charger_and_extension_confidence():
@@ -305,12 +307,12 @@ def test_paid_import_credit_requires_expected_demand_and_confidence():
     later.import_price = -.40
     later.baseline_load_forecast_upper_kw = 4
     result = advice(context)
-    assert result["immediate_trial"]["net_benefit"] == pytest.approx(-.30)
+    assert result["immediate_trial"]["net_benefit"] == pytest.approx(-.30 / 6)
     assert result["status"] == "retain" and not result["windows"]
     later.baseline_load_forecast_kw = 3
     result = advice(context)
     assert result["central_net_benefit"] == pytest.approx(.375)
-    assert result["windows"][0]["uncertainty_cost"] == pytest.approx(.15)
+    assert sum(w["uncertainty_cost"] for w in result["windows"]) == pytest.approx(.15)
     assert result["conservative_net_benefit"] == pytest.approx(.60)
     assert result["net_benefit"] == pytest.approx(.375)
     later.baseline_load_forecast_kw = 4
@@ -325,7 +327,9 @@ def test_uncertain_paid_imports_do_not_hide_a_later_robust_sale():
     context.slots[1].baseline_load_forecast_upper_kw = 4
     context.slots[2].pv_forecast_kw = 4
     result = advice(context)
-    assert [w["start"] for w in result["windows"]] == [context.slots[3].valid_at.isoformat()]
+    assert [w["start"] for w in result["windows"]] == [
+        (NOW + timedelta(minutes=i)).isoformat() for i in range(90, 120, 5)
+    ]
     assert result["net_benefit"] == pytest.approx(.30)
 
 
@@ -381,12 +385,12 @@ def test_unverified_future_gateway_cap_does_not_make_recharging_free():
     result = advice(context)
     assert result["baseline_cost"] == 0
     assert result["status"] == "retain"
-    assert result["immediate_trial"]["possible_displaced_pv_credit"] == pytest.approx(.60)
-    assert result["immediate_trial"]["net_benefit"] == pytest.approx(-.26)
+    assert result["immediate_trial"]["possible_displaced_pv_credit"] == pytest.approx(.60 / 6)
+    assert result["immediate_trial"]["net_benefit"] == pytest.approx(-.26 / 6)
     context.slots[0].export_price = .50
     result = advice(context)
     assert result["net_benefit"] == pytest.approx(.30)
-    assert result["windows"][0]["net_benefit"] == pytest.approx(.30)
+    assert sum(w["net_benefit"] for w in result["windows"]) == pytest.approx(.30)
 
 
 @pytest.mark.parametrize("source", ["unmanaged", "waiting_ev", "waiting_hvac"])
@@ -439,10 +443,10 @@ def test_charge_now_target_releases_remainder_of_tariff_slot():
     )
     options = {**OPTIONS, "ev_charge_rate_kw": 4, "ev_soc_per_kwh": 3}
     action = mode_action(context, options, CHARGE_NOW)
-    window = recommendation(context, options, [action])["windows"][0]
-    assert window["start"] == (NOW + timedelta(minutes=5)).isoformat()
-    assert window["end"] == context.slots[0].end_at.isoformat()
-    assert window["net_grid_kwh"] == pytest.approx(4 * 25 / 60)
+    windows = recommendation(context, options, [action])["windows"]
+    assert windows[0]["start"] == (NOW + timedelta(minutes=5)).isoformat()
+    assert windows[-1]["end"] == context.slots[0].end_at.isoformat()
+    assert sum(w["net_grid_kwh"] for w in windows) == pytest.approx(4 * 25 / 60)
     assert context.slots[0].projected_ev_load_kw == 4
 
 
@@ -459,7 +463,9 @@ def test_delayed_ai_charge_stops_at_target_and_skips_excess_allocation():
     action = PlanAction("ev", "home", NOW, context.slots[-1].end_at, ActionAsset.EV, ActionKind.EV_SCHEDULE,
                         {"charging_reason": "ai_schedule", "allocated_slots": rows, "soc_per_kwh": 3}, [], [], None, 1)
     result = recommendation(context, OPTIONS, [action])
-    assert [w["start"] for w in result["windows"]] == [NOW.isoformat(), (NOW + timedelta(minutes=10)).isoformat()]
+    assert [w["start"] for w in result["windows"]] == [
+        (NOW + timedelta(minutes=i)).isoformat() for i in (0, 10, 15, 20, 25)
+    ]
     assert result["baseline_end_soc_percent"] == pytest.approx(90 - 10 / 3)
     rows[0]["added_soc_percent"] = 5
     full = recommendation(context, OPTIONS, [action])
@@ -563,8 +569,8 @@ def test_earlier_heating_completion_does_not_erase_later_central_demand(monkeypa
     DryRunPlanner(OPTIONS).project_existing_climate(context, {})
     assert [s.projected_hvac_load_kw for s in context.slots] == [0, 3, 0]
     periods = _periods(context, OPTIONS, [])
-    assert [p.expected_net_kw for p in periods] == [0, 2, 2]
-    assert [p.net for p in periods] == [0, 3, 2]
+    assert [p.expected_net_kw for p in periods] == [0] * 6 + [2] * 12
+    assert [p.net for p in periods] == [0] * 6 + [3] * 6 + [2] * 6
     assert advice(context)["status"] == "retain"
 
 
@@ -712,3 +718,17 @@ def test_local_dry_mode_reserves_current_power_without_changing_control():
     plan = DryRunPlanner(OPTIONS).render_plan(context, [])
     assert plan.decision_audit["battery_export"]["status"] == "retain"
     assert context.slots[0].projected_hvac_load_kw == 0
+
+
+@pytest.mark.parametrize("elapsed", [0, 10, 270])
+def test_discharge_values_exact_remaining_duration(elapsed):
+    context = home(1)
+    context.created_at = NOW + timedelta(seconds=elapsed)
+    context.slots[0].valid_at = context.created_at
+    context.slots[0].end_at = NOW + timedelta(minutes=5)
+    if elapsed:
+        context.battery_export_evidence["active_discharge_end"] = context.slots[0].end_at
+    result = advice(context, {**OPTIONS, "battery_discharge_enabled": True})
+    assert result["discharge"]["end"] == context.slots[0].end_at.isoformat()
+    assert result["discharge"]["net_benefit"] == pytest.approx(.75 * 4 * (300 - elapsed) / 3600)
+    assert result["status"] == ("retain" if elapsed == 270 else "planned")

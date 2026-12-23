@@ -30,6 +30,7 @@ from .forecasts import (
 )
 from .models import ActionAsset, ActionKind, DecisionContext, DecisionSlot, PlanAction
 from .planner_values import parse_datetime
+from .planning_grid import next_battery_trade
 from .safety import is_restored_state
 
 EXPORT_ASSET = "enphase_export_limit"
@@ -458,6 +459,12 @@ def battery_export_intervals(
     boundaries = [evidence.get("next_eligible_change_at"), evidence.get("owned_until")]
     boundaries.extend(block[key] for block in blocks for key in ("start", "end"))
     cuts = {at for value in boundaries if (at := aware_time(value)) is not None and start < at < end}
+    # Native tariff boundaries already delimit the supplied slot. Subdivide
+    # coarser forecasts on the market clock without extending their validity.
+    tick = next_battery_trade(start)
+    while tick < end:
+        cuts.add(tick)
+        tick = next_battery_trade(tick)
     for at, stop in pairwise([start, *sorted(cuts), end]):
         projection = _export_projection(context, at)
         watts = projection.watts

@@ -180,7 +180,7 @@ class PlannerSensor(PlannerStatusEntity, SensorEntity):
 
 _PLAN_IDENTITY = ("plan_id", "plan_created_at")
 _PLAN_SNAPSHOT_METADATA = frozenset({
-    "battery_export",
+    "battery_export", "battery_dispatch",
     "attributes_truncated", "available_attribute_keys", *_PLAN_IDENTITY,
 })
 
@@ -433,10 +433,15 @@ def _ev_charging_status(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]
 
 
 def _battery_advice(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
+    from .battery_discharge import presentation
+
+    dispatch = presentation(coordinator)
     advice = getattr(coordinator.data, "decision_audit", {}).get("battery_export")
     if not advice or coordinator.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is not True:
-        return {}
-    return {"battery_export": {"window_count": len(advice["windows"]), **advice, "windows": advice["windows"][:6]}}
+        return dispatch
+    return {**dispatch, "battery_export": {
+        "window_count": len(advice["windows"]), **advice, "windows": advice["windows"][:6],
+    }}
 
 
 def _decision_summary_state(coordinator: EnergyPlannerCoordinator) -> str:

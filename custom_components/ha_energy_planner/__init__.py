@@ -662,6 +662,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEntr
             await wait_for_options()
         await coordinator.async_wait_for_plan_execution()
         await coordinator.async_wait_for_refresh_shutdown()
+        from . import battery_discharge
+
+        if battery_discharge.unresolved(coordinator):
+            async with coordinator._command_lock:
+                await battery_discharge.run(coordinator)
+            if not whole_system_shutdown and battery_discharge.unresolved(coordinator):
+                return False
         if preserve_automatic_state:
             handoff_pending = configuration_reload_handoff and getattr(coordinator, "hvac_handoff_unresolved", False)
             return False if handoff_pending else await unload_platforms()

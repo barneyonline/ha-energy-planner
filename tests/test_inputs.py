@@ -3338,3 +3338,43 @@ def test_ai_meter_report_advances_between_context_and_validation(monkeypatch):
     assert meter_until() == captured
     meter.attributes["sampled_at_utc"] = observed.isoformat()
     assert meter_until() == captured
+
+
+def test_amber_spike_on_quarter_hour_plan_and_coarse_following_day(monkeypatch):
+    from custom_components.ha_energy_planner.battery_export import _periods, recommendation
+
+    origin = datetime(2026, 10, 3, 15, 30, tzinfo=UTC)
+    now = origin + timedelta(seconds=93)
+    monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
+    rows = [{"startTime": (origin + timedelta(minutes=m)).isoformat(),
+             "endTime": (origin + timedelta(minutes=m + duration)).isoformat(),
+             "duration": duration, "perKwh": 1.15 if m == 5 else -.1}
+            for duration, offsets in [(5, range(0, 30, 5)), (30, range(30, 1470, 30))] for m in offsets]
+    states = {"sensor.sell": FakeState("-.1", {"detailedForecast": rows}),
+              "sensor.buy": FakeState(".2", {"detailedForecast": [{**row, "perKwh": .2} for row in rows]}),
+              "person.home": FakeState("home"), "sensor.pv": FakeState("1", {"forecast": [1] * 100}),
+              "sensor.house": FakeState("1"), "sensor.soc": FakeState("50", {"unit_of_measurement": "%"}),
+              "select.profile": FakeState("Self", {"control_update_status": "idle"})}
+    data = {CONF_PERSON_ENTITIES: ["person.home"], CONF_AMBER_IMPORT_PRICE: "sensor.buy",
+            CONF_AMBER_EXPORT_PRICE: "sensor.sell", CONF_PV_FORECAST: "sensor.pv", CONF_HOUSEHOLD_LOAD: "sensor.house",
+            CONF_BATTERY_SOC: "sensor.soc", CONF_ENPHASE_PROFILE: "select.profile",
+            CONF_ENPHASE_SELF_CONSUMPTION_PROFILE: "Self"}
+    options = {**DEFAULT_OPTIONS, "planning_interval_minutes": 15, "planning_horizon_hours": 24,
+               "enphase_battery_export_control_enabled": True, "battery_max_discharge_kw": 4,
+               "battery_round_trip_efficiency_percent": 100}
+    manager = InputManager(FakeHass(states, "Australia/Melbourne"), data, options)
+    context = manager.build_context()
+    assert context.input_health == InputHealth.HEALTHY, context.input_issues
+    periods = _periods(context, options, [])
+    assert len(periods) == 289
+    assert periods[0].hours == pytest.approx(207 / 3600)
+    assert periods[-1].hours == pytest.approx(93 / 3600)
+    assert sum(p.hours for p in periods) == pytest.approx(24)
+    result = recommendation(context, options, [])
+    assert result["status"] == "planned", result
+    window, = result["windows"]
+    assert window["start"] == rows[1]["startTime"] and window["end"] == rows[1]["endTime"]
+    assert result["net_benefit"] == pytest.approx((1.15 * context.forecast_confidence - .2 - .05) * 4 / 12)
+    assert context.slots[-2].end_at - context.slots[-2].valid_at == timedelta(minutes=15)
+    context.slots[1].export_price = None
+    assert recommendation(context, options, [])["status"] == "withheld"

@@ -174,6 +174,14 @@ class DaylightWindow:
     end: datetime
 
 
+class DischargeTrial(TypedDict):
+    """Incremental dollars and directional energy in kWh for one forecast."""
+
+    benefit: float
+    battery: float
+    grid: float
+
+
 class BatteryExportWindow(TypedDict):
     """One simulated discharge against the preceding prefix of the plan."""
 
@@ -187,6 +195,7 @@ class BatteryExportWindow(TypedDict):
     end_soc_percent: float
     floor_percent: float
     feed_in: float
+    dispatch_trials: NotRequired[list[DischargeTrial]]
     import_limit_conflict: bool
     possible_displaced_pv_credit: float
     gross_revenue: float
@@ -218,11 +227,13 @@ class BatteryExportAdvice(TypedDict):
     conservative_net_benefit: NotRequired[float]
     risk_adjusted_cost: NotRequired[float]
     immediate_trial: NotRequired[BatteryExportWindow]
+    discharge: NotRequired[BatteryExportWindow]
 
 
 class BatteryExportEvidence(TypedDict, total=False):
     """Read-only observations and blockers for the battery comparison."""
 
+    active_discharge_end: datetime
     soc_stale: bool
     profile_stale: bool
     profile_unsettled: bool

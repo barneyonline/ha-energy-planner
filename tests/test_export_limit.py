@@ -9125,3 +9125,38 @@ def test_resumed_control_retains_confirmed_zero_during_negative_block(setup, mon
         assert setup.control.state["restoring"]  # cooldown still applies
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("price", [.1, -.1])
+def test_discharge_recovery_blocks_retry_lift_but_preserves_zero_protection(setup, retry_owner, price):
+    async def run():
+        owner = retry_owner.create()
+        setup.states[ENTITY] = limit_state(5000)
+        await owner._async_reconcile_export_limit_locked()
+        await owner.executor.async_execute_export_limit(action(setup), NOW)
+        setup.store.data["battery_dispatch"] = {"status": "cancelling", "request": {"command_id": "owned"}}
+        advance_clock(setup)
+        setup.states["sensor.export_price"] = price_state((price, 0.0))
+        setup.mode["value"] = "confirm"
+        await owner._async_retry_export_limit()
+        assert retry_owner.upstream.async_apply_guarded.await_count == int(price < 0)
+
+    asyncio.run(run())
+
+
+def test_mixed_feed_in_rows_withhold_discharge_without_relaxing_gateway_policy(setup):
+    from test_battery_export import OPTIONS as battery_options
+    from test_battery_export import advice, home
+
+    state = price_state((1, .1), start=NOW)
+    rows = state.attributes["forecasts"]
+    rows[0]["end_time"] = rows[1]["start_time"] = (NOW + timedelta(minutes=5)).isoformat()
+    rows[1]["end_time"] = (NOW + timedelta(minutes=35)).isoformat()
+    setup.states["sensor.export_price"] = state
+    ctx = home(1, .1)
+    ctx.export_limit = runtime.evidence(setup.hass, DATA, OPTIONS, NOW)
+    assert not ctx.export_limit["ready"]
+    result = advice(ctx, {**battery_options, "battery_discharge_enabled": True,
+                          "enphase_export_limit_control_enabled": True})
+    assert result["status"] == "withheld" and "30-minute" in result["reason"]
+    assert "discharge" not in result

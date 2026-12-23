@@ -46,6 +46,7 @@ from .const import (
     CONF_AI_TIMEOUT_SECONDS,
     CONF_AMBER_EXPORT_PRICE,
     CONF_AMBER_IMPORT_PRICE,
+    CONF_BATTERY_DISCHARGE,
     CONF_BATTERY_MAX_CHARGE_KW,
     CONF_BATTERY_MAX_DISCHARGE_KW,
     CONF_BATTERY_MIN_SOC_PERCENT,
@@ -149,6 +150,7 @@ from .const import (
     CONF_PV_FORECAST,
     CONF_PV_FORECAST_SECONDARY,
     CONF_PV_OBSERVED,
+    CONF_UPDATE_INTERVAL_MINUTES,
     CONF_WEATHER,
     DEFAULT_OPTIONS,
     DOMAIN,
@@ -396,7 +398,7 @@ _SETTINGS_SECTION_OPTION_FIELDS = {
         CONF_BATTERY_USABLE_CAPACITY_KWH,
         CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
         CONF_BATTERY_MAX_CHARGE_KW,
-        CONF_BATTERY_MAX_DISCHARGE_KW, CONF_BATTERY_WEAR_COST,
+        CONF_BATTERY_MAX_DISCHARGE_KW, CONF_BATTERY_WEAR_COST, CONF_BATTERY_DISCHARGE,
         CONF_GRID_IMPORT_LIMIT_KW,
         CONF_GRID_EXPORT_LIMIT_KW,
         CONF_PRICE_FRESHNESS_MINUTES,
@@ -461,6 +463,7 @@ _SETTINGS_SECTION_OPTION_FIELDS = {
     POLICY_STEP_PRIORITIES: (
         CONF_PLANNING_HORIZON_HOURS,
         CONF_PLANNING_INTERVAL_MINUTES,
+        CONF_UPDATE_INTERVAL_MINUTES,
         CONF_PRIORITY_WEIGHTS,
     ),
 }
@@ -500,6 +503,7 @@ _ADVANCED_FIELDS = _LEGACY_TUNING_FIELDS | frozenset({
     CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT,
     CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
     CONF_PRIORITY_WEIGHTS,
+    CONF_UPDATE_INTERVAL_MINUTES,
     CONF_HVAC_POLICY,
     CONF_HVAC_PRECONDITION_MAX_LEAD_MINUTES,
     CONF_HVAC_MIN_CYCLE_MINUTES,
@@ -519,7 +523,7 @@ _ADVANCED_FIELDS = _LEGACY_TUNING_FIELDS | frozenset({
 })
 
 _BATTERY_ONLY_FIELDS = (
-    CONF_BATTERY_MIN_SOC_PERCENT, CONF_BATTERY_USABLE_CAPACITY_KWH,
+    CONF_BATTERY_DISCHARGE, CONF_BATTERY_MIN_SOC_PERCENT, CONF_BATTERY_USABLE_CAPACITY_KWH,
     CONF_BATTERY_MAX_CHARGE_KW, CONF_BATTERY_MAX_DISCHARGE_KW, CONF_BATTERY_WEAR_COST,
 )
 _EV_AMP_FIELDS = ("ev_voltage", "ev_phases")
@@ -621,6 +625,9 @@ def _option_selector(field: str) -> Any:
         CONF_PLANNING_HORIZON_HOURS: NumberSelector(
             NumberSelectorConfig(min=1, max=48, step=1, mode=NumberSelectorMode.BOX)
         ),
+        CONF_UPDATE_INTERVAL_MINUTES: NumberSelector(
+            NumberSelectorConfig(min=0, max=60, step=1, mode=NumberSelectorMode.BOX)
+        ),
         CONF_PLANNING_INTERVAL_MINUTES: NumberSelector(
             NumberSelectorConfig(min=5, max=60, step=5, mode=NumberSelectorMode.BOX)
         ),
@@ -637,11 +644,12 @@ def _option_selector(field: str) -> Any:
         CONF_BATTERY_MAX_CHARGE_KW: NumberSelector(
             NumberSelectorConfig(min=0, max=50, step=0.1, mode=NumberSelectorMode.BOX)
         ),
+        CONF_BATTERY_DISCHARGE: BooleanSelector(),
         CONF_BATTERY_WEAR_COST: NumberSelector(
             NumberSelectorConfig(min=0, max=2, step=0.01, mode=NumberSelectorMode.BOX)
         ),
         CONF_BATTERY_MAX_DISCHARGE_KW: NumberSelector(
-            NumberSelectorConfig(min=0, max=50, step=0.1, mode=NumberSelectorMode.BOX)
+            NumberSelectorConfig(min=0, max=50, step=0.001, mode=NumberSelectorMode.BOX)
         ),
         CONF_EV_CHARGE_RATE_KW: NumberSelector(
             NumberSelectorConfig(min=0.1, max=50, step=0.1, mode=NumberSelectorMode.BOX)
@@ -1848,6 +1856,9 @@ def _validate_options(user_input: dict[str, Any]) -> dict[str, str]:
     errors: dict[str, str] = {}
     if user_input.get(CONF_DECISION_SOURCE, "deterministic") not in {"deterministic", "ai"}:
         errors[CONF_DECISION_SOURCE] = "invalid_decision_source"
+    cadence = finite(user_input.get(CONF_UPDATE_INTERVAL_MINUTES, 0))
+    if cadence is None or not cadence.is_integer() or not 0 <= cadence <= 60:
+        errors[CONF_UPDATE_INTERVAL_MINUTES] = "invalid_update_interval"
     refresh = finite(user_input.get(
         CONF_AI_PLANNING_REFRESH_INTERVAL, DEFAULT_OPTIONS[CONF_AI_PLANNING_REFRESH_INTERVAL],
     ))

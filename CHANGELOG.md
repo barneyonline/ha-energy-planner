@@ -8,6 +8,9 @@
 
 ### ✨ New features
 
+- Add a default-off [battery discharge executor](docs/battery-discharge.md). Starts stay blocked without verified native one-shot protection.
+- Set the regular Planner update interval independently of household planning slots.
+- Evaluate battery export recommendations on Amber’s five-minute trading clock, including partial intervals.
 - Compare Enphase battery export opportunities with retaining energy for future demand. The optional [battery export recommendations](docs/battery-export.md) stay advisory because weekday schedules can repeat.
 
 ### 🐛 Bug fixes

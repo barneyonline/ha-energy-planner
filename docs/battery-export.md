@@ -3,7 +3,9 @@
 **Enphase Battery Export Control** defaults to off. Turning it on opts into
 recommendations while Planner runs, including in Review. Even with Automatic
 Control enabled, Planner cannot safely schedule discharge through the current
-Enphase integration. The switch grants no profile, schedule or gateway writes.
+Enphase integration. The switch alone grants no profile, schedule or gateway writes.
+See [full-power discharge](battery-discharge.md) for the separate, default-off
+execution permission, required native safeguards and recovery behaviour.
 Existing profile and Export Limit controls keep their independent permissions.
 Turning the switch off hides recommendations from the calendar and sensors
 immediately. The next plan refresh replaces the previous decision.
@@ -13,6 +15,33 @@ the generic operating profile, capacity, power limits, efficiency, minimum
 profile hold and wear cost in the scheduling request, even when the provider
 cannot select a profile. The allowed commands stay unchanged. Planner withholds
 recommendations if the projection fails or a profile restoration conflicts.
+
+## Update timing
+
+In **Advanced → Planning and priorities → Update interval (minutes)**,
+choose 1–60 minutes for regular integration updates. The default of 0 follows
+your household planning interval. Changing this setting reschedules the
+coordinator without changing slot lengths, the AI provider request interval,
+source polling, device cooldowns or ownership. Sensor events and control
+deadlines can still cause earlier updates. Ordinary updates can coalesce.
+
+With Planner and battery recommendations enabled, the coordinator also
+checks at five-minute UTC boundaries, even with a 15-minute household plan
+or a longer update interval. It refreshes the shared inputs and projection.
+Both decision sources use the same local battery comparison. Amber import
+and feed-in changes keep their native timestamps. A spike from 19:05 to
+19:10 is valued only for those five minutes. A longer forecast price applies
+across its covered trades, with no extrapolation into gaps. If an update
+arrives partway through a trade, only the remaining whole minutes can be
+sold. If initial planning crosses a trade boundary, Planner queues a catch-up
+when it registers the timer.
+
+**Gateway compatibility.** The independent Enphase Export Limit policy
+requires continuous 30-minute feed-in forecast rows. When that control
+is enabled, mixed five- and 30-minute feed-in rows or a five-minute-only
+feed-in forecast block gateway readiness, battery advice and automatic
+discharge. The five-minute battery clock subdivides valid half-hour prices.
+It cannot recover a price spike absent from the supplied data.
 
 ## Reading the plan
 
@@ -30,7 +59,7 @@ up to 20 entries from the 100-plan decision history.
 - **Withheld** means Planner lacks reliable evidence or the profile, override
   or gateway state prevents the comparison.
 
-The recommendation is replaced on each refresh. It never creates a command,
+With execution off, advice is replaced on each refresh. It never creates a command,
 pending request, confirmed activity, observed flow or completion record.
 A superseded preview does not count as a cancelled or failed device action.
 The existing cost estimate and measured savings exclude this hypothetical
@@ -84,13 +113,13 @@ potential loss at the site limit. Without a gateway mapping only configured site
 1. Simulate normal Self-Consumption using the same battery physics as the
    rest of Planner. Use the square root of round-trip efficiency on each leg.
 2. Compare retention and full-power discharge starting at each interval or
-   cooldown boundary. Try a quarter, half, three quarters and all available
-   time, rounded down to whole minutes. Discard rates exceeding known caps
+   cooldown boundary. Try every feasible whole minute up to the next
+   five-minute boundary. Discard rates exceeding known caps
    under either conservative demand or the central forecast with discretionary
    loads removed. Never assume a gateway
    cap reduces inverter output. Resume ordinary operation after each run.
-3. Keep competing paths in approximately one percentage point SOC buckets
-   and retain the exact baseline. This bounded search can miss a better
+3. Group paths by stored energy using 100–200 subdivisions of capacity,
+   aiming to distinguish a minute of discharge. Keep the exact baseline. This bounded search can miss a better
    duration. It is an estimate, not a guarantee of the global optimum.
 4. Compare import bills minus export credits plus wear. Account for PV
    displaced by recharge, curtailment, cheap or negative later imports and
@@ -130,14 +159,9 @@ enabling a user's switch risks overriding user intent. AI Optimisation can
 make these settings read-only. A clock end and a later Home Assistant delete
 cannot prevent recurrence after an outage.
 
-Automatic dispatch needs a verified device-enforced, non-recurring start
-and expiry with a hard SOC floor, identity-bound command and cancellation,
-fresh inventory and ownership readback. Before enabling it, implement durable
-pre-write reservation, restart and late-command reconciliation, overlap and
-manual-change protection, current grid/backup and installer checks, and
-physical confirmation against synchronized directional battery, SOC, site
-power and tariff data. Refuse writes if any prerequisite fails. A companion
-upgrade alone cannot enable writes in this version.
+The [Planner executor](battery-discharge.md) requires an identity-bound,
+device-enforced non-recurring command, hard SOC and site limits, verified
+interlocks and cancellation. No weekly schedule is an eligible fallback.
 
 The gateway's `set_export_limit` and `disable_export_limit` control net site
 export. Watts, slew in W/s and discharge SOC limits are different quantities.

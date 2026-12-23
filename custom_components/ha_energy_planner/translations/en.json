@@ -36,6 +36,7 @@
       "invalid_climate_configuration": "Check the climate mappings, humidity range and ordered positive COP values.",
       "invalid_decision_source": "Select Deterministic or AI for the decision source.",
       "ai_planning_provider_required": "Select an available Home Assistant AI Task entity for AI planning.",
+      "invalid_update_interval": "Enter a whole number of minutes from 0 to 60.",
       "invalid_ai_planning_cadence": "Enter a whole number of minutes from 1 to 240.",
       "invalid_ev_policy": "Enter valid EV limits; departure priority requires an emergency ceiling above the normal ceiling and a positive extra-spending budget.",
       "retry_not_ready": "Migration is already running or is not ready for repair. Wait for setup to finish, then try again.",
@@ -73,6 +74,7 @@
               "battery_usable_capacity_kwh": "Usable battery capacity (kWh)",
               "battery_max_charge_kw": "Battery maximum charge power (kW)",
               "battery_wear_cost": "Battery wear cost ($/kWh discharged)",
+              "battery_discharge_enabled": "Allow automatic battery discharge",
               "battery_max_discharge_kw": "Battery maximum discharge power (kW)",
               "grid_import_limit_kw": "Grid import limit",
               "grid_export_limit_kw": "Grid export limit",
@@ -91,6 +93,7 @@
               "battery_usable_capacity_kwh": "Usable home battery capacity available for planning decisions.",
               "battery_max_charge_kw": "Maximum battery charge power used when estimating whether surplus solar can be absorbed.",
               "battery_wear_cost": "Estimated wear per kWh delivered by the battery for export comparisons only.",
+              "battery_discharge_enabled": "Requires Automatic Control, Enphase Battery Export Control, Enphase Export Limit Control and verified device-enforced one-time expiry. Weekly schedules are unsupported. Full power only.",
               "battery_max_discharge_kw": "Maximum battery discharge power used when estimating whether stored energy can serve load or export.",
               "grid_import_limit_kw": "Maximum grid import power allowed in planned actions.",
               "grid_export_limit_kw": "Maximum grid export power allowed in planned actions.",
@@ -451,11 +454,13 @@
             "data": {
               "planning_horizon_hours": "Planning horizon",
               "planning_interval_minutes": "Planning interval",
+              "update_interval_minutes": "Update interval (minutes)",
               "priority_weights": "Planning objective order"
             },
             "data_description": {
               "planning_horizon_hours": "How many hours ahead each planning run evaluates. Twelve hours is recommended for Amber forecasts; at least 12 continuous hours is healthy, 8 to under 12 is degraded, and under 8 is unsafe.",
               "planning_interval_minutes": "Size of each planning slot in minutes. Smaller intervals give finer control but create more forecast slots.",
+              "update_interval_minutes": "Set regular Planner updates to 1–60 minutes, or 0 to follow the planning interval. Sensor changes, battery trading intervals and control deadlines can trigger earlier updates.",
               "priority_weights": "List each objective once, in descending order, separated by commas. Use cost, comfort, ev_readiness, battery_reserve, solar_self_consumption and carbon."
             }
           }
@@ -516,6 +521,7 @@
       "invalid_climate_configuration": "Check the climate mappings, humidity range and ordered positive COP values.",
       "invalid_decision_source": "Select Deterministic or AI for the decision source.",
       "ai_planning_provider_required": "Select an available Home Assistant AI Task entity for AI planning.",
+      "invalid_update_interval": "Enter a whole number of minutes from 0 to 60.",
       "invalid_ai_planning_cadence": "Enter a whole number of minutes from 1 to 240.",
       "invalid_ev_policy": "Enter valid EV limits; departure priority requires an emergency ceiling above the normal ceiling and a positive extra-spending budget.",
       "vehicle_name_in_use": "Choose a unique vehicle name other than Auto or Manual.",
