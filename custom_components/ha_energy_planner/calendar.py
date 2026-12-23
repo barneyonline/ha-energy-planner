@@ -9,7 +9,7 @@ from math import isfinite
 from typing import Any, cast
 
 from homeassistant.components.calendar import CalendarEntity, CalendarEvent
-from homeassistant.core import HomeAssistant, State, StateMachine
+from homeassistant.core import HomeAssistant, State, StateMachine, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
@@ -76,9 +76,27 @@ class EnergyPlannerCalendar(EnergyPlannerEntity, CalendarEntity):
         """Initialize the calendar."""
         super().__init__(coordinator, "plan_calendar")
 
+    _writing_state = False
+    _write_event: CalendarEvent | None = None
+
+    @callback
+    def _async_write_ha_state(self) -> None:
+        """Share one event across HA's state, attributes and alarm reads."""
+        previous = self._writing_state, self._write_event
+        self._write_event = self._next_event()
+        self._writing_state = True
+        try:
+            super()._async_write_ha_state()
+        finally:
+            self._writing_state, self._write_event = previous
+
     @property
     def event(self) -> CalendarEvent | None:
         """Return the current or next controlled action."""
+        return self._write_event if self._writing_state else self._next_event()
+
+    def _next_event(self) -> CalendarEvent | None:
+        """Reconcile live feedback and saved history for a fresh read."""
         now = dt_util.utcnow()
         events = _events_with_history(self.coordinator, start_date=now, next_only=True)
         return None if not events else events[0]

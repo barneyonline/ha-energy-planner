@@ -8,8 +8,11 @@ filtering, so those objects are additional work. Confirmed history within the
 365-day/1,000-record retention ceiling participates in validation and reconciliation
 before selection, including archived UID suppression and running-window matching.
 The ceiling also applies when loading legacy Store data. Descriptions,
-confirmation rules and control execution are unchanged. There is no presentation cache: options, plan, feedback, ownership and
-clock changes are read each time.
+confirmation rules and control execution are unchanged.
+Each Home Assistant calendar state write reconciles the event once, including
+when there is no upcoming event. State, attributes and transition alarms share
+that result until the write returns or raises. Each subsequent write, direct
+property read outside a write and range query uses fresh inputs.
 
 ## Reproduction and measurements
 
@@ -23,6 +26,10 @@ benchmark on the current pinned Home Assistant image, run
 ```sh
 scripts/docker-pytest-fast.sh -s tests/test_entity_publication.py
 ```
+
+The direct getter benchmark and the state-write regression are separate.
+The latter calls `async_write_ha_state()` with control enabled, disabled and
+re-enabled and checks one reconciliation per write alongside state and alarms.
 
 The fixture uses 5,000 synthetic confirmed historical actions, one current action
 and nested Unicode evidence. It contains no household history. The calendar test

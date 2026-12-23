@@ -12,7 +12,7 @@
 
 ### 🐛 Bug fixes
 
-- None
+- Reduce slow Plan calendar updates by reconciling history once per Home Assistant state write.
 
 ### 🔧 Improvements
 
