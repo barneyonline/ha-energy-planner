@@ -138,7 +138,9 @@ use throughout; the Docker and pull-request gates enforce that result.
   of the newest 1,000 confirmations, regardless of saved list order. Unsorted
   history and persisted reload regressions are covered by
   `tests/test_calendar_history.py` and `tests/test_storage.py`.
-  `tests/test_entity_publication.py` exercises HA's repeated property sequence,
+  `tests/test_entity_publication.py` verifies one reconciliation per calendar
+  state write across state, attributes and alarms, including empty calendars.
+  It also exercises HA's repeated property sequence,
   historical ranges, archived UID suppression, offset-aware ordering, expiration,
   replans, options, live feedback and ownership changes without replanning, plus
   repeated Next actions compaction and nonmutation. `entity.py` combines Store
