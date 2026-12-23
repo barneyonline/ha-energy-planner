@@ -8,11 +8,15 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from .const import CONF_EV_CHARGING, CONF_EV_CONNECTED
 from .ev import ev_charging_state_proves_active, ev_vehicle_suspended
 from .ev_policy import EV_INPUTS, finite, normal_price_ceiling, power_capability
 from .ev_runtime import MAX_NATIVE_STOP_SAMPLES, EVImplicitSignalClock, settle_spending, timestamp
+from .safety import is_restored_state
+from .vehicles import connection
 
 VERSION = 1
+_MAX_SAMPLE_AGE_SECONDS = 600
 
 
 def reported_at(state: Any) -> datetime | None:
@@ -44,7 +48,7 @@ def current_sample_reported_at(
     explicit = "sampled_at_utc" in state.attributes
     # Consecutive reports can reuse a State object whose last_reported has already advanced.
     stamp = received_at if received_at is not None and not explicit else reported_at(state)
-    if stamp is None or not 0 <= (now - stamp).total_seconds() <= 600:
+    if stamp is None or not 0 <= (now - stamp).total_seconds() <= _MAX_SAMPLE_AGE_SECONDS:
         return None
     updated_at = timestamp(getattr(state, "last_updated", None))
     if not explicit:
@@ -126,9 +130,29 @@ def measured(state: Any, now: datetime, kind: str) -> float | None:
     if state is None:
         return None
     stamp = reported_at(state)
-    if stamp is None or not 0 <= (now - stamp).total_seconds() <= 600:
+    if stamp is None or not 0 <= (now - stamp).total_seconds() <= _MAX_SAMPLE_AGE_SECONDS:
         return None
     return _measurement_value(state, kind)
+
+
+def stale_power_while_disconnected(hass: Any, entry_data: Mapping[str, Any], now: datetime) -> bool:
+    """Only silence stale power when live charger feedback confirms disconnection."""
+    def mapped_state(key: str) -> Any:
+        return hass.states.get(entity_id) if (entity_id := entry_data.get(key)) else None
+
+    power = mapped_state("ev_power_entity")
+    stamp = reported_at(power)
+    if (stamp is None or (now - stamp).total_seconds() <= _MAX_SAMPLE_AGE_SECONDS
+            or is_restored_state(power) or _measurement_value(power, "power") is None):
+        return False
+    plug = mapped_state(CONF_EV_CONNECTED)
+    charging = mapped_state(CONF_EV_CHARGING)
+    for state in (plug, charging):
+        if is_restored_state(state) or current_sample_reported_at(state, now) is None:
+            return False
+    return connection(plug.state) is False and str(charging.state).strip().lower() in {
+        "off", "false", "0", "idle", "not_charging", "disconnected", "unplugged", "not_plugged_in", "available",
+    }
 
 
 def unverified_positive_power(
@@ -138,14 +162,14 @@ def unverified_positive_power(
     if state is None:
         return None
     source = timestamp(state.attributes.get("sampled_at_utc"))
-    if source is not None and (now - source).total_seconds() > 600:
+    if source is not None and (now - source).total_seconds() > _MAX_SAMPLE_AGE_SECONDS:
         return None
     updated_at = timestamp(getattr(state, "last_updated", None))
     reported = received_at or timestamp(getattr(state, "last_reported", None)) or updated_at
     if reported is None:
         return None
     receipt = min(updated_at or reported, reported)
-    if not 0 <= (now - receipt).total_seconds() <= 600:
+    if not 0 <= (now - receipt).total_seconds() <= _MAX_SAMPLE_AGE_SECONDS:
         return None
     draw = _measurement_value(state, "power")
     return (draw, receipt) if draw else None
