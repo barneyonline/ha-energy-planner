@@ -37,7 +37,11 @@ use throughout; the Docker and pull-request gates enforce that result.
 - Availability warnings identify the mapped EV power sensor or control,
   household load source for model and Recorder failures, comfort helpers,
   and the affected forecast source for missing current intervals. Unknown
-  issue text remains redacted. See `tests/test_availability.py`.
+  issue text remains redacted. The coordinator omits stale EV power from
+  availability logs only with fresh, non-restored unplugged and inactive
+  signals. The plan retains the issue and power adjustments still require
+  fresh measurements. See `tests/test_availability.py` and
+  `test_disconnected_ev_power_warning` in `tests/test_coordinator.py`.
 
 - With a full home battery, synchronized solar export can support the
   expected forecast during the initial Green hold. `inputs.py` reads the
@@ -155,7 +159,9 @@ use throughout; the Docker and pull-request gates enforce that result.
   of the newest 1,000 confirmations, regardless of saved list order. Unsorted
   history and persisted reload regressions are covered by
   `tests/test_calendar_history.py` and `tests/test_storage.py`.
-  `tests/test_entity_publication.py` exercises HA's repeated property sequence,
+  `tests/test_entity_publication.py` verifies one reconciliation per calendar
+  state write across state, attributes and alarms, including empty calendars.
+  It also exercises HA's repeated property sequence,
   historical ranges, archived UID suppression, offset-aware ordering, expiration,
   replans, options, live feedback and ownership changes without replanning, plus
   repeated Next actions compaction and nonmutation. `entity.py` combines Store

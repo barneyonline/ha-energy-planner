@@ -15,7 +15,10 @@
 
 ### 🐛 Bug fixes
 
-- None
+- Reduce slow Plan calendar updates by reconciling history once per Home Assistant state write.
+- Suppress stale EV power warnings while fresh charger feedback confirms
+  the vehicle is unplugged and charging is inactive. Power controls still
+  require fresh readings.
 
 ### 🔧 Improvements
 

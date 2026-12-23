@@ -176,3 +176,29 @@ def test_calendar_selection_preserves_reconciliation_and_offset_order(monkeypatc
     ]
     assert calendar.event.uid == "earlier"
     assert [e.uid for e in calendar_module._events_with_history(owner)][-2:] == ["earlier", "later"]
+
+
+def test_calendar_state_write_reconciles_once(status_hass, attach_status_entity):
+    """HA reads the event for state, attributes and alarm scheduling in one write."""
+    async def run():
+        async with status_hass() as hass:
+            owner, _ = publication_fixture()
+            owner.last_update_success = True
+            now = datetime.now(UTC)
+            owner.data.actions = [_action("live", now, now + timedelta(minutes=5))]
+            calendar = attach_status_entity(hass, calendar_module.EnergyPlannerCalendar(owner), "calendar", "plan")
+            calendar._attr_name = "Plan"
+            with patch.object(calendar_module, "update_calendar_history",
+                              wraps=calendar_module.update_calendar_history) as merges:
+                for enabled in (True, False, True):
+                    owner.options["ev_control_enabled"] = enabled
+                    started = perf_counter()
+                    calendar.async_write_ha_state()
+                    print({"write_ms": round((perf_counter() - started) * 1000, 3), "merges": merges.call_count})
+                    state = hass.states.get(calendar.entity_id)
+                    assert state.state == ("on" if enabled else "off")
+                    assert ("message" in state.attributes) == enabled
+                    assert bool(calendar._alarm_unsubs) == enabled
+                assert merges.call_count == 3
+
+    asyncio.run(run())
