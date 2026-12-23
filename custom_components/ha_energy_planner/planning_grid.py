@@ -5,7 +5,16 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .const import BATTERY_TRADING_MINUTES
 from .models import DecisionSlot
+
+
+def next_battery_trade(at: datetime) -> datetime:
+    """Return the next strictly future UTC trading boundary, including across DST."""
+    utc = at.astimezone(UTC)
+    return utc.replace(second=0, microsecond=0) + timedelta(
+        minutes=BATTERY_TRADING_MINUTES - utc.minute % BATTERY_TRADING_MINUTES,
+    )
 
 
 def planning_starts(

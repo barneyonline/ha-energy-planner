@@ -10198,3 +10198,18 @@ def test_manual_start_cannot_reset_newer_refusal_using_cached_charging(offset, c
         "identity": suspension_identity(executor.entry_data), "at": refusal_at.isoformat(), "target_soc": 80}}
     assert asyncio.run(executor.async_manual_ev_charging(True, context)).applied
     assert store.data["ev_telemetry"]["vehicle_suspended"] is not cleared
+
+
+@pytest.mark.parametrize("record", [{"status": "unresolved"}, {"request": {"command_id": "pending"}}])
+def test_discharge_fence_prevents_unowned_profile_fallback(record):
+    store = FakeStore()
+    store.data["battery_dispatch"] = record
+    hass = FakeHass({"select.enphase": "Self Consumption"})
+    executor = Executor(
+        store, hass=hass,
+        entry_data={CONF_ENPHASE_PROFILE: "select.enphase", CONF_ENPHASE_AI_PROFILE: "AI Optimisation"},
+        options={CONF_ENPHASE_CONTROL_ENABLED: True},
+    )
+    asyncio.run(executor.async_restore_safe_state("manual"))
+    assert hass.states.values["select.enphase"] == "Self Consumption"
+    assert not any(call[0] == "select" for call in hass.services.calls)

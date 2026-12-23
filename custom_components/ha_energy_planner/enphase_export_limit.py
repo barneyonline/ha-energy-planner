@@ -225,13 +225,17 @@ def _temporary_rejection(error: ServiceValidationError) -> bool:
 
 def installer_runtime(hass: HomeAssistant, identity: dict[str, str]) -> Any:
     """Find the exact loaded Enphase entry's optional read-only preparation hook."""
+    return getattr(companion_coordinator(hass, identity), "export_limit_runtime", None)
+
+
+def companion_coordinator(hass: HomeAssistant, identity: dict[str, str]) -> Any:
+    """Resolve only the loaded companion bound to this control."""
     get_entry = getattr(getattr(hass, "config_entries", None), "async_get_entry", None)
     entry = get_entry(identity["config_entry_id"]) if get_entry is not None else None
     if (entry is None or entry.domain != "enphase_ev"
             or entry.state is not ConfigEntryState.LOADED or entry.disabled_by is not None):
         return None
-    coordinator = getattr(getattr(entry, "runtime_data", None), "coordinator", None)
-    return getattr(coordinator, "export_limit_runtime", None)
+    return getattr(getattr(entry, "runtime_data", None), "coordinator", None)
 
 
 def installer_entry_transitioning(hass: HomeAssistant, identity: dict[str, str]) -> bool:

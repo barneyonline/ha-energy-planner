@@ -28,7 +28,7 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from . import advice_runtime, startup_recovery, task_lifecycle
+from . import advice_runtime, battery_discharge, startup_recovery, task_lifecycle
 from .action_limits import budget_history, has_future_export_attempt
 from .adapter_helpers import (
     async_call_device_service,
@@ -107,8 +107,10 @@ from .const import (
     CONF_AI_TASK_ENTITY,
     CONF_AMBER_EXPORT_PRICE,
     CONF_AMBER_IMPORT_PRICE,
+    CONF_BATTERY_DISCHARGE,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_SOC,
+    CONF_BATTERY_WEAR_COST,
     CONF_CARBON_INTENSITY_FORECAST,
     CONF_CLIMATE_CHANGE_FROM_SCHEDULER,
     CONF_CLIMATE_CONTROL_ENABLED,
@@ -122,6 +124,7 @@ from .const import (
     CONF_DEDICATED_EV_CHARGE_RATE_KW,
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
+    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
@@ -161,6 +164,7 @@ from .const import (
     CONF_PRIORITY_WEIGHTS,
     CONF_PV_FORECAST,
     CONF_PV_FORECAST_SECONDARY,
+    CONF_UPDATE_INTERVAL_MINUTES,
     CONF_WEATHER,
     DAIKIN_ZONE_TARGET_DELTA_C,
     DEBOUNCE_SECONDS,
@@ -256,6 +260,7 @@ from .models import (
     ActionAsset,
     ActionKind,
     ActionOutcome,
+    BatteryExportEvidence,
     DecisionContext,
     DecisionSlot,
     EnergyPlan,
@@ -267,6 +272,7 @@ from .models import (
 )
 from .planner import DryRunPlanner
 from .planner_values import split_entity_ids
+from .planning_grid import next_battery_trade
 from .preflight import (
     _control_area_report,
     _runtime_control_area_report,
@@ -405,7 +411,9 @@ _MATERIAL_STATE_ATTRIBUTE_KEYS = frozenset(
 
 
 _ROOM_SETTING_KEYS = (CONF_HVAC_ZONE_MAPPINGS, CONF_HVAC_ZONE_CONTROL)
-_SETTINGS_METADATA = frozenset({CONF_AI_PLANNING_PROVIDER_INHERITED, CONF_PRECONDITION_RESUME_LEAD_MINUTES})
+_SETTINGS_METADATA = frozenset({
+    CONF_UPDATE_INTERVAL_MINUTES, CONF_AI_PLANNING_PROVIDER_INHERITED, CONF_PRECONDITION_RESUME_LEAD_MINUTES,
+})
 
 
 def _room_settings_snapshot(data: dict[str, Any]) -> dict[str, Any]:
@@ -708,6 +716,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         self._unsub_listeners: list[Callable[[], None]] = []
         self._debounce_cancel: Callable[[], None] | None = None
+        self.battery_check_cancel: Callable[[], None] | None = None
+        self.battery_tariffs_current: Callable[[], bool] = lambda: False
+        self.battery_command_id: str | None = None
+        self.battery_stop_required = False
+        self.battery_dispatch_status: str | None = None
         self._boundary_cancel: Callable[[], None] | None = None
         self._planning_boundary_at: datetime | None = None
         self._action_boundary_at: datetime | None = None
@@ -1358,6 +1371,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if runtime is not None and runtime.closed:
             self.__dict__.pop("ai_planning")
         self._schedule_next_boundary_refresh()
+        if battery_discharge.journal(self).get("request"):
+            self.battery_stop_required = True
+            battery_discharge.schedule_check(self)
         entry_data = self.entry_data
         self._start_load_forecast_source_listener(entry_data)
         from .daikin_memory import owned_control_data
@@ -2568,8 +2584,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         reference = after if after is not None and now < after <= now + datetime.resolution else now
         deadline = reference + timedelta(seconds=_seconds_until_next_interval_boundary(
             reference,
-            int(self.options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)),
+            _update_minutes(self.options),
         ))
+        selected = plan or getattr(self, "data", None)
+        # Catch up once if initial planning or publication crossed a deadline.
+        # Rearming after delivery or a weather recheck must not replay it.
+        catch_up = after is None and (plan is not None or self._boundary_cancel is None)
+        lower = selected.created_at if selected is not None and catch_up else reference
+        if self.planner_enabled and self.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True:
+            trade = next_battery_trade(min(lower, reference))
+            deadline = min(deadline, max(reference, trade))
         ownership = getattr(getattr(self, "store", None), "data", {}).get("ownership", {})
         deadlines = ai_active_ends(ownership).values()
         self._local_tariff_check_at = None
@@ -2585,7 +2609,6 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 self._local_tariff_check_at = max(reference, check_at)
                 deadline = min(deadline, self._local_tariff_check_at)
         deadline = min([deadline, *(end for end in deadlines if end > reference)])
-        selected = plan or getattr(self, "data", None)
         if (runtime := self.__dict__.get("ai_planning")) is not None:
             # Publication can cross the deadline while replacing its timer.
             # The boundary callback itself has already queued the refresh.
@@ -2597,13 +2620,6 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         self._action_boundary_at = None
         if selected is not None and self.options.get(CONF_DECISION_SOURCE) != "ai":
-            # The first refresh precedes listener registration. Catch a
-            # boundary crossed during planning or persistence once, then
-            # consider only future boundaries when rearming this timer.
-            # Rechecking a weather deadline during a refresh still sees the
-            # previous plan. Do not replay its already delivered transition.
-            catch_up = after is None and (plan is not None or self._boundary_cancel is None)
-            lower = selected.created_at if catch_up else reference
             boundary = min((
                 at for action in selected.actions if action.asset in (ActionAsset.EV, ActionAsset.DAIKIN)
                 for at in (action.execute_not_before, action.execute_not_after) if at > lower
@@ -3369,7 +3385,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 await control.finish_retry(claim, guard_issue, terminal=guard_issue == UPSTREAM_CONTROLS_DISABLED)
                 return
             block = current["blocks"][0]
-            if observed["watts"] == block["watts"]:
+            # Only independent zero-export protection may proceed until
+            # the discharge provider has fenced the original command.
+            if observed["watts"] == block["watts"] or (
+                block["watts"] != 0 and battery_discharge.unresolved(self)
+            ):
                 await control.finish_retry(claim, None)
                 return
             def startup_pending() -> bool:
@@ -3560,6 +3580,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         tariff_fingerprint_issues: dict[str, dict[str, str]] = {}
         refreshable_readings: dict[str, Any] = {}
         anchors = self.__dict__.setdefault("_ai_material_values", {})
+        local_export = not ai_mode and options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True
         decision_fingerprint = _decision_input_fingerprint(
             self.hass,
             _decision_mapping(entry_data),
@@ -3574,6 +3595,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             dry_hvac=dry_hvac,
             dry_takeover_revision=getattr(self, "_dry_takeover_revision", 0),
             dry_during_provisional_off_start=dry_during_provisional_off_start,
+            update_minutes=_update_minutes(self.options),
             include_time_bucket=not ai_mode,
             refreshable_readings=refreshable_readings if ai_mode else None,
         )
@@ -3587,6 +3609,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             and decision_fingerprint is not None
             and decision_fingerprint == getattr(self, "_last_decision_fingerprint", None)
             and getattr(self, "data", None) is not None
+            and (not local_export or self._battery_export_inputs_unchanged(entry_data, options))
         ):
             self._increment_refresh_counter("fingerprint_skipped")
             if (refresh_timing := current_timing()) is not None:
@@ -3648,6 +3671,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return self.data
 
         context: DecisionContext = observed_context
+        if active_sale := battery_discharge.journal(self).get("request"):
+            context.battery_export_evidence["active_discharge_end"] = datetime.fromisoformat(active_sale["end"])
+        if local_export:
+            context.battery_export_evidence.update(self._battery_export_reservations())
         if ai_mode and not _tariff_fingerprints_current(
             self.hass, tariff_fingerprints, now=context.created_at, options=options,
             export_entity=entry_data.get(CONF_AMBER_EXPORT_PRICE),
@@ -4196,6 +4223,31 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if result.ev_changed or result.load_changed:
                 self._schedule_debounced_refresh("history_training", debounce_seconds=0, force=True)
 
+    def _battery_export_reservations(self) -> BatteryExportEvidence:
+        """Count other entries only. This vehicle is already in the local plan."""
+        _, other_kw, limit_kw = self.executor.ai_grid_capacity()
+        return {"other_ev_kw": other_kw, "grid_limit_kw": limit_kw}
+
+    def _battery_export_inputs_unchanged(self, data: dict[str, Any], options: dict[str, Any]) -> bool:
+        """Compare time-sensitive evidence with the published plan before reusing it."""
+        now = dt_util.utcnow()
+        # A short sale may start and finish inside one fingerprint bucket.
+        # Once due, recalculate remaining duration and value on each refresh.
+        audit = self.data.decision_audit if self.data is not None else {}
+        if self.data is not None and self.planner_enabled:
+            if next_battery_trade(self.data.created_at) != next_battery_trade(now):
+                return False
+        windows = audit.get("battery_export", {}).get("windows", [])
+        if windows and datetime.fromisoformat(windows[0]["start"]) <= now:
+            return False
+        prior = getattr(self._last_decision_context, "battery_export_evidence", {})
+        current = InputManager(
+            self.hass, data, options, load_forecast_model=self.store.data.get("built_in_load_forecast"),
+            observe_export_limit=bool(self.store.data.get("ownership", {}).get(EXPORT_ASSET)),
+        ).battery_export_evidence(now)
+        current.update(self._battery_export_reservations())
+        return all(prior.get(key) == value for key, value in current.items())
+
     async def async_request_replan(self) -> None:
         """Refresh explicitly even while Core's request cooldown is active."""
         # A refresh alone does not withdraw an in-flight start. Actual input,
@@ -4532,6 +4584,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 for key in set(previous_options or {}) | set(current_options)
                 if (previous_options or {}).get(key) != current_options.get(key)
             }
+            if previous_options is not None and CONF_UPDATE_INTERVAL_MINUTES in changed_option_keys:
+                self._schedule_next_boundary_refresh()
             changed_option_keys.difference_update(_SETTINGS_METADATA)
             if changed_option_keys - {CONF_DRY_RUN, CONF_PLANNER_ENABLED}:
                 self.forced_areas = ()
@@ -4553,6 +4607,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # Physical capabilities, entity mappings and safety thresholds retain
             # the full disarm/recovery path below.
             hot_policy_keys = {
+                CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED, CONF_BATTERY_WEAR_COST, CONF_BATTERY_DISCHARGE,
                 *AI_PLANNING_OPTIONS,
                 "max_daily_ev_actions", "max_daily_climate_actions", "max_daily_enphase_actions",
                 CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
@@ -4567,6 +4622,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if previous_options is not None and changed_option_keys <= hot_policy_keys:
                 async with self._command_lock:
                     self.executor.options = current_options
+                    await battery_discharge.run(self)
                     if (CONF_DECISION_SOURCE in changed_option_keys
                             and current_options.get(CONF_DECISION_SOURCE) == "ai"):
                         await async_schedule_inherited_release(self.executor, dt_util.utcnow())
@@ -5330,6 +5386,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     preserve_export_retry |= retain_zero_export(
                         self.hass, self.entry_data, self.options, ownership, dt_util.utcnow(),
                     )
+                await battery_discharge.run(self)
                 outcome = await self.executor.async_restore_safe_state(
                     reason, preserve_export_retry=preserve_export_retry,
                 )
@@ -5720,6 +5777,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             CONF_ENPHASE_CONTROL_ENABLED: "enphase",
             CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: EXPORT_ASSET,
         }
+        if option_key == CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED:
+            # This switch alone never arms discharge or resumes a gateway.
+            self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, option_key: enabled})
+            await self.async_handle_options_update()
+            return
         if option_key not in control_areas:
             raise ValueError(f"Unsupported device control option: {option_key}")
         if strict_bool(self.options.get(option_key), default=False) is enabled:
@@ -6078,6 +6140,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 finally:
                     # Restore owned HVAC even if the disarm save fails.
                     async with self._command_lock:
+                        await battery_discharge.run(self)
                         ownership = self.store.data.get("ownership", {})
                         if (not self.hvac_handoff_unresolved
                             and isinstance(ownership, dict) and (
@@ -6603,6 +6666,23 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         default=None,
                     )
 
+        def discharge_current() -> bool:
+            # The EV safety-stop exception cannot authorize a stale export projection.
+            return started_generation == self._refresh_generation and plan_is_current()
+
+        # Retire a conflicting sale before evaluating a replacement plan.
+        pending_discharge = battery_discharge.unresolved(self)
+        if pending_discharge or options.get(CONF_BATTERY_DISCHARGE) is True:
+            self.battery_tariffs_current = tariffs_current or (lambda: False)
+        if pending_discharge:
+            await battery_discharge.run(self, plan, discharge_current)
+            if battery_discharge.unresolved(self):
+                plan = replace(plan, actions=[
+                    action for action in plan.actions
+                    if action.asset not in (ActionAsset.ENPHASE, ActionAsset.ENPHASE_EXPORT_LIMIT)
+                    or (action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT
+                        and action.kind == ActionKind.SET_EXPORT_LIMIT and action.desired_state.get("watts") == 0)
+                ])
         consumed_action = await evaluate(plan)
         evaluated_action = consumed_action if consumed_action in plan.actions else plan.next_action
         for action in plan.actions:
@@ -6630,6 +6710,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # The priority score orders presentation and the first command, but
             # every coordinated device action keeps its own execution gate.
             await evaluate(replace(plan, actions=[action]))
+        if not pending_discharge and options.get(CONF_BATTERY_DISCHARGE) is True and not invalidated:
+            await battery_discharge.run(self, plan, discharge_current)
         return not invalidated and (not verify_ev_capacity_completion or plan_is_current())
 
     _async_get_throttled_ai_advice = advice_runtime._async_get_throttled_ai_advice
@@ -6903,11 +6985,12 @@ def _decision_input_fingerprint(
     dry_hvac: CapabilityEvidence | None = None,
     dry_takeover_revision: int = 0,
     dry_during_provisional_off_start: bool = False,
+    update_minutes: int | None = None,
     include_time_bucket: bool = True,
     refreshable_readings: dict[str, Any] | None = None,
 ) -> str | None:
     """Fingerprint decision state and optionally retain its tariff evidence."""
-    interval_seconds = max(int(options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)), 1) * 60
+    interval_seconds = (update_minutes or _update_minutes(options)) * 60
     price_timeout = _fingerprint_price_timeout(options)
     states: dict[str, Any] = {}
     export_entity = entry_data.get(CONF_AMBER_EXPORT_PRICE)
@@ -7158,6 +7241,11 @@ def _tariff_fingerprints_current(
         except _IncompleteTariffFingerprint:
             return False
     return True
+
+
+def _update_minutes(options: Mapping[str, Any]) -> int:
+    """Use the existing planning cadence until a separate update rate is selected."""
+    return max(1, int(options.get(CONF_UPDATE_INTERVAL_MINUTES) or options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)))
 
 
 def _seconds_until_next_interval_boundary(now: Any, interval_minutes: int) -> float:

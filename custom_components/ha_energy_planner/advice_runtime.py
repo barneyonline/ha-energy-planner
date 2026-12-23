@@ -15,7 +15,7 @@ from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
-from .ai_advisor import AI_ACTION_TARGETS, AIAdviceResult, LocalAIAdvisor
+from .ai_advisor import AI_ACTION_TARGETS, AIAdviceResult, LocalAIAdvisor, battery_export_advice
 from .const import (
     AI_ADVICE_MIN_INTERVAL_SECONDS,
     CONF_AI_TASK_ENTITY,
@@ -408,6 +408,7 @@ def _material_plan_fingerprint(plan: EnergyPlan) -> str:
             }
             for action in plan.actions
         ],
+        **battery_export_advice(plan),
         "estimated_daily_cost": plan.estimated_daily_cost,
         "preview": _material_preview(plan.preview[:24]),
     }

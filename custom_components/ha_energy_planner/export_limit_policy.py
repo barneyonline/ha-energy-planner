@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from math import isfinite
 from operator import itemgetter
 from sys import float_info
@@ -29,6 +30,7 @@ from .forecasts import (
 )
 from .models import ActionAsset, ActionKind, DecisionContext, DecisionSlot, PlanAction
 from .planner_values import parse_datetime
+from .planning_grid import next_battery_trade
 from .safety import is_restored_state
 
 EXPORT_ASSET = "enphase_export_limit"
@@ -446,6 +448,27 @@ def _export_projection(context: DecisionContext, at: datetime) -> _ExportProject
         watts = evidence["feedback"]["watts"]
         return _ExportProjection(None if watts is None else int(watts), True)
     return _ExportProjection(None, not evidence)
+
+
+def battery_export_intervals(
+    context: DecisionContext, start: datetime, end: datetime,
+) -> Iterator[tuple[datetime, datetime, float | None, bool]]:
+    """Split at gateway transitions and withhold exports outside verified coverage."""
+    evidence = context.export_limit
+    blocks = evidence.get("scheduled_blocks", evidence.get("blocks", []))
+    boundaries = [evidence.get("next_eligible_change_at"), evidence.get("owned_until")]
+    boundaries.extend(block[key] for block in blocks for key in ("start", "end"))
+    cuts = {at for value in boundaries if (at := aware_time(value)) is not None and start < at < end}
+    # Native tariff boundaries already delimit the supplied slot. Subdivide
+    # coarser forecasts on the market clock without extending their validity.
+    tick = next_battery_trade(start)
+    while tick < end:
+        cuts.add(tick)
+        tick = next_battery_trade(tick)
+    for at, stop in pairwise([start, *sorted(cuts), end]):
+        projection = _export_projection(context, at)
+        watts = projection.watts
+        yield at, stop, None if watts is None else watts / 1000, projection.verified
 
 
 def assumed_export_limit_watts(context: DecisionContext, at: datetime) -> int | None:

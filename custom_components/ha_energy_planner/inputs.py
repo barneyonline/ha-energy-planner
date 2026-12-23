@@ -32,7 +32,9 @@ from .const import (
     CONF_DAIKIN_POWER,
     CONF_DEFAULT_READY_BY,
     CONF_ENPHASE_AI_PROFILE,
+    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
+    CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
     CONF_ENPHASE_FULL_BACKUP_PROFILE,
     CONF_ENPHASE_PROFILE,
     CONF_ENPHASE_SELF_CONSUMPTION_PROFILE,
@@ -57,13 +59,14 @@ from .const import (
     DEFAULT_ENPHASE_AI_PROFILE,
     DEFAULT_ENPHASE_FULL_BACKUP_PROFILE,
     DEFAULT_ENPHASE_SELF_CONSUMPTION_PROFILE,
+    PERCENT_SENSOR_UNITS,
     STATE_UNKNOWN_VALUES,
 )
 from .enphase_profiles import profile_name as _profile_name
 from .ev import ev_charger_control_entity, ev_charging_state, ev_vehicle_suspended
 from .ev_resilience import load_sample_deadline, load_sample_timestamp, stale_load_source_since
 from .ev_runtime import timestamp
-from .ev_telemetry import measured, synchronized_power
+from .ev_telemetry import current_sample_reported_at, measured, synchronized_power
 from .export_limit_policy import (
     ExportTariffSource,
     export_tariff_is_fresh,
@@ -91,7 +94,16 @@ from .forecasts import (
     tariff_source_attributes,
 )
 from .load_forecast import STALE_MODEL_AGE, load_forecast_from_model, normalize_power_kw
-from .models import AIEvidence, DaylightWindow, DecisionContext, DecisionSlot, InputHealth, OccupancyState, Override
+from .models import (
+    AIEvidence,
+    BatteryExportEvidence,
+    DaylightWindow,
+    DecisionContext,
+    DecisionSlot,
+    InputHealth,
+    OccupancyState,
+    Override,
+)
 from .planner_values import finite_float as _finite_float_or_none
 from .planner_values import split_entity_values as _split_entity_values
 from .planning_grid import planning_starts
@@ -556,6 +568,9 @@ class InputManager:
         context.daylight_windows = extended.daylight_windows
         context.ev_evidence["requested_horizon_hours"] = horizon
         context.ev_evidence["extended_forecast_issues"] = extended.input_issues[:12]
+        if context.battery_export_evidence:
+            context.battery_export_evidence["extension_unsafe"] = extended.input_health != InputHealth.HEALTHY
+            context.battery_export_evidence["extension_confidence"] = extended.forecast_confidence
         return context
 
     def _build_context(
@@ -776,6 +791,7 @@ class InputManager:
         export_limit = self._export_limit_evidence(now) if not ev_extension and self._observe_export_limit else {}
         return DecisionContext(
             export_limit=export_limit,
+            battery_export_evidence=self.battery_export_evidence(now),
             created_at=now,
             plan_id=uuid4().hex,
             slots=slots,
@@ -837,6 +853,34 @@ class InputManager:
                 read_state=self._state,
             ),
         )
+
+    def battery_export_evidence(self, now: datetime) -> BatteryExportEvidence:
+        """Read only for recommendations. Leave tariff authority and other models untouched."""
+        if self.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is not True:
+            return {}
+        from .enphase_export_limit import feedback
+
+        def stale(key: str) -> bool:
+            state = self._state(self.entry_data.get(key))
+            return current_sample_reported_at(state, now, max_age_seconds=15 * 60) is None
+
+        result: BatteryExportEvidence = {
+            "soc_stale": stale(CONF_BATTERY_SOC), "profile_stale": stale(CONF_ENPHASE_PROFILE),
+        }
+        profile = self._state(self.entry_data.get(CONF_ENPHASE_PROFILE))
+        status = (getattr(profile, "attributes", {}) or {}).get("control_update_status")
+        result["profile_unsettled"] = status not in ("idle", "confirmed")
+        soc = self._state(self.entry_data.get(CONF_BATTERY_SOC))
+        unit = _attribute_value(getattr(soc, "attributes", {}) or {}, "unit_of_measurement", "unit")
+        result["invalid_soc_unit"] = str(unit).strip().lower() not in PERCENT_SENSOR_UNITS
+        cleaning = self.load_forecast_model.get("cleaning", {})
+        result["load_excludes_ev"] = cleaning.get("ev_clean_all_chunks") is True
+        result["load_excludes_hvac"] = cleaning.get("hvac_clean_all_chunks") is True
+        if not self._observe_export_limit and (entity := self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY)):
+            observed, issue = feedback(self.hass, entity, now)
+            result["gateway_unsettled"] = bool(issue or observed.get("pending"))
+            result["gateway_cap_kw"] = None if observed.get("watts") is None else observed["watts"] / 1000
+        return result
 
     def _export_limit_evidence(self, now: datetime) -> dict[str, Any]:
         from .enphase_export_limit import evidence, evidence_for_tariff

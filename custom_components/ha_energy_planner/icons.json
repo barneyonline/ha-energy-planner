@@ -82,6 +82,9 @@
       "enphase_control": {
         "default": "mdi:home-battery-outline"
       },
+      "enphase_battery_export_control": {
+        "default": "mdi:battery-arrow-up"
+      },
       "enphase_export_limit_control": {
         "default": "mdi:transmission-tower-export"
       }

@@ -341,7 +341,7 @@ def mode_action(
                 break
             if at == begins:
                 current_kw = selected_kw
-            slot.projected_ev_load_kw = max(slot.projected_ev_load_kw, selected_kw)
+            slot.project_load(ev_kw=selected_kw)
             boundary = min(until, stop)
             hours = min((boundary - at).total_seconds() / 3600, (target - soc) / (selected_kw * soc_per_kwh))
             added = hours * selected_kw * soc_per_kwh
@@ -360,7 +360,7 @@ def mode_action(
     if keep:
         assert cap is not None
         current_kw = cap.power(min(cap.current * cap.kw_per_unit, max_kw))
-        slots[0].projected_ev_load_kw = max(slots[0].projected_ev_load_kw, max_kw)
+        slots[0].project_load(ev_kw=max_kw, reserve_only=True)
     desired: dict[str, Any] = {
         "vehicle_mode": mode, "vehicle_key": context.ev_vehicle_id or DEDICATED,
         "charging_required_now": current_kw > 0, "charging_reason": reason, "charging_observed": context.ev_charging,

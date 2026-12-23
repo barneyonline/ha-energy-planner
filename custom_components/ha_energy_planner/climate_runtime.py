@@ -487,7 +487,9 @@ def _economic_actions(context: DecisionContext, options: dict[str, Any], legacy:
     if not comparisons or comparisons[-1].get("lifecycle_id") != decision.get("lifecycle_id"):
         comparisons.append({**decision, "created_at": now.isoformat()})
     state["comparisons"] = comparisons[-100:]
-    for slot, power in zip(context.slots, candidate.trajectory.powers_kw, strict=True):
+    trajectory = candidate.trajectory
+    for slot, (power, upper) in zip(context.slots, trajectory.power_bounds(), strict=True):
+        slot.upper_hvac_kw = upper
         slot.projected_hvac_load_kw = power
     start = instant(decision["start"])
     stop = instant(decision["stop"])

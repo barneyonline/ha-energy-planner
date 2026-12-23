@@ -75,6 +75,9 @@ def _begin_shutdown(self: EnergyPlannerCoordinator) -> None:
         self._debounce_cancel()
         self._debounce_cancel = None
     self._queued_direct_refresh = None
+    if (cancel := getattr(self, "battery_check_cancel", None)) is not None:
+        cancel()
+        self.battery_check_cancel = None
     if self._boundary_cancel is not None:
         self._boundary_cancel()
         self._boundary_cancel = None

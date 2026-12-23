@@ -1372,3 +1372,21 @@ def test_setup_removes_separate_ev_controls_and_preserves_owned_recovery_before_
     entry = FakeEntry(data=controls, subentries={})
     hass = SimpleNamespace(data={}, config_entries=FakeConfigEntries(), states=SimpleNamespace(get=lambda _: None))
     assert asyncio.run(async_setup_entry(hass, entry))
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+def test_unload_requires_battery_discharge_fence(monkeypatch, resolved):
+    from custom_components.ha_energy_planner import battery_discharge
+
+    coordinator = FakeCoordinator(None, FakeEntry(), FakeStore(None))
+    coordinator._command_lock = asyncio.Lock()
+    coordinator.store.data["battery_dispatch"] = {"request": {"id": "active"}}
+    entry = FakeEntry(runtime_data=coordinator)
+
+    async def stop(owner):
+        if resolved:
+            owner.store.data["battery_dispatch"]["request"] = None
+
+    monkeypatch.setattr(battery_discharge, "run", stop)
+    assert asyncio.run(async_unload_entry(FakeHass(FakeConfigEntries()), entry)) is resolved
+    assert coordinator.start_count == int(not resolved)

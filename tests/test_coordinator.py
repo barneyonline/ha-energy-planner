@@ -15805,3 +15805,205 @@ def test_owned_local_price_forces_expiry_and_grace_checks(monkeypatch, successor
         "interval_boundary", mode=coordinator_module._RefreshMode.IMMEDIATE, force=True,
     )
     assert timers[-1][0] > 0
+
+
+def test_battery_export_toggle_changes_only_advisory_permission():
+    key = "enphase_battery_export_control_enabled"
+    coordinator = _coordinator_for_runtime_services(entry_data={}, options={CONF_DRY_RUN: True})
+    coordinator.hass.config_entries = SimpleNamespace(
+        async_update_entry=lambda entry, options: setattr(entry, "options", options),
+    )
+
+    original = dict(coordinator.entry.options)
+    for requested in (True, False):
+        asyncio.run(coordinator.async_set_device_control(key, requested))
+        assert coordinator.entry.options == {**original, key: requested}
+        assert coordinator.dry_run and not coordinator.active_control
+        assert not coordinator.executor.device_restores
+    assert coordinator.refresh_requested == 2
+
+
+def test_local_battery_refresh_observes_other_ev_reservations(monkeypatch):
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    owner = _coordinator_for_runtime_services(options={
+        CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: True, "enphase_battery_export_control_enabled": True,
+    })
+    owner._schedule_plan_execution = Mock()
+    owner.store.data["built_in_load_forecast"] = {"cleaning": {"ev_clean_all_chunks": True}}
+    owner.executor.ai_grid_capacity = Mock(return_value=(1, 2, 5))
+
+    async def refresh():
+        owner.data = await owner._async_update_data()
+        assert owner._last_decision_context.battery_export_evidence["other_ev_kw"] == 2
+        assert owner._last_decision_context.battery_export_evidence["load_excludes_ev"]
+        assert await owner._async_update_data() is owner.data
+        owner.executor.ai_grid_capacity.return_value = (1, 4, 3)
+        owner.data = await owner._async_update_data()
+        assert owner._last_decision_context.battery_export_evidence["grid_limit_kw"] == 3
+        assert owner._refresh_counters["computed"] == 2
+        owner.data.decision_audit["battery_export"]["windows"] = [{
+            "start": (now + timedelta(minutes=1)).isoformat(), "end": (now + timedelta(minutes=2)).isoformat(),
+        }]
+        assert await owner._async_update_data() is owner.data
+        monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now + timedelta(minutes=3))
+        refreshed = await owner._async_update_data()
+        assert refreshed is not owner.data
+        assert not refreshed.decision_audit["battery_export"]["windows"]
+        assert owner._refresh_counters["computed"] == 3
+
+    asyncio.run(refresh())
+
+
+@pytest.mark.parametrize("source", ["deterministic", "ai"])
+def test_update_clock_rearms_without_changing_household_or_ai_policy(monkeypatch, source):
+    now = datetime(2026, 10, 3, 15, 1, 42, tzinfo=UTC)
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    cancel = Mock()
+    monkeypatch.setattr(coordinator_module, "async_call_later", lambda *_: cancel)
+    owner = _coordinator_for_runtime_services(options={
+        CONF_PLANNER_ENABLED: True, CONF_PLANNING_INTERVAL_MINUTES: 15, "decision_source": source,
+    })
+    policy = owner.planner_options
+    evidence = coordinator_module.production_evidence_fingerprint({}, owner.options)
+    owner._schedule_next_boundary_refresh()
+    assert owner._planning_boundary_at == now.replace(minute=15, second=0)
+    for value, minute in ((2, 2), (30, 30), (0, 15)):
+        owner.entry.options = {**owner.entry.options, "update_interval_minutes": value}
+        asyncio.run(owner.async_handle_options_update())
+        assert owner._planning_boundary_at == now.replace(minute=minute, second=0)
+        assert owner.planner_options == policy
+        assert coordinator_module.production_evidence_fingerprint({}, owner.options) == evidence
+    assert cancel.call_count == 3
+    assert not owner.executor.device_restores
+    owner.entry.options["enphase_battery_export_control_enabled"] = True
+    owner._schedule_next_boundary_refresh()
+    assert owner._planning_boundary_at == now.replace(minute=5, second=0)
+    owner.entry.options["update_interval_minutes"] = 2
+    owner._schedule_next_boundary_refresh()
+    assert owner._planning_boundary_at == now.replace(minute=2, second=0)
+
+
+@pytest.mark.parametrize(("battery", "minutes"), [(True, 5), (False, 2)])
+def test_refresh_clock_recomputes_inside_household_bucket(monkeypatch, battery, minutes):
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    owner = _coordinator_for_runtime_services(options={
+        CONF_PLANNER_ENABLED: True, CONF_PLANNING_INTERVAL_MINUTES: 15, CONF_DRY_RUN: True,
+        "enphase_battery_export_control_enabled": battery, "update_interval_minutes": 30 if battery else minutes,
+    })
+    owner._schedule_plan_execution = Mock()
+    owner.executor.ai_grid_capacity = Mock(return_value=(1, 2, 5))
+
+    async def refresh():
+        owner.data = await owner._async_update_data()
+        assert await owner._async_update_data() is owner.data
+        monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now + timedelta(minutes=minutes))
+        assert await owner._async_update_data() is not owner.data
+        assert owner._refresh_counters["computed"] == 2
+        if battery:
+            owner.entry.options[CONF_PLANNER_ENABLED] = False
+            owner.data = await owner._async_update_data()
+            monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now + timedelta(minutes=10))
+            assert await owner._async_update_data() is owner.data
+
+    asyncio.run(refresh())
+
+
+@pytest.mark.parametrize("source", ["ai", "deterministic"])
+def test_battery_clock_catches_trade_crossed_during_initial_plan_once(monkeypatch, source):
+    now = datetime(2026, 12, 22, 19, 5, 1, tzinfo=UTC)
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    timers = []
+
+    def later(_, delay, callback):
+        timers.append((delay, callback))
+        return Mock()
+
+    monkeypatch.setattr(coordinator_module, "async_call_later", later)
+    owner = _coordinator_for_runtime_services(options={
+        CONF_PLANNER_ENABLED: True, CONF_PLANNING_INTERVAL_MINUTES: 15, "decision_source": source,
+        "enphase_battery_export_control_enabled": True,
+    })
+    owner.data = SimpleNamespace(created_at=now - timedelta(seconds=2), actions=[], decision_audit={})
+    owner._schedule_debounced_refresh = Mock()
+    owner.async_update_listeners = Mock()
+    owner._schedule_next_boundary_refresh()
+    assert timers[0][0] == 0
+    timers[0][1](now)
+    owner._schedule_debounced_refresh.assert_called_once()
+    assert timers[-1][0] == 299
+
+
+def test_discharge_startup_recovers_owned_request_and_stops_timer(monkeypatch):
+    owner = _coordinator_for_runtime_services(store_data={"battery_dispatch": {"request": {"id": "old"}}})
+    cancel = Mock()
+    monkeypatch.setattr(coordinator_module, "async_call_later", lambda *_: Mock())
+    monkeypatch.setattr(coordinator_module.battery_discharge, "async_call_later", lambda *_: cancel)
+    owner.async_start_listeners()
+    assert owner.battery_stop_required
+    owner._begin_shutdown()
+    cancel.assert_called_once()
+    assert owner.battery_check_cancel is None
+
+
+@pytest.mark.parametrize(("pending", "released"), [(True, True), (True, False), (False, False)])
+def test_discharge_fences_conflicting_actions_until_release(monkeypatch, pending, released):
+    owner = _coordinator_for_runtime_services(options={"battery_discharge_enabled": True})
+    plan = _plan("discharge")
+    if pending:
+        owner.store.data["battery_dispatch"] = {"request": {"id": "old"}}
+        plan.actions = [_coordinated_action(plan, "profile", ActionAsset.ENPHASE, ActionKind.SET_PROFILE)]
+    owner._schedule_export_retry = Mock()
+    async def reconcile(*_):
+        if released:
+            owner.store.data["battery_dispatch"]["request"] = None
+
+    run = AsyncMock(side_effect=reconcile)
+    monkeypatch.setattr(coordinator_module.battery_discharge, "run", run)
+    asyncio.run(owner._async_execute_plan_if_current(0, plan, object(), owner.options))
+    run.assert_awaited_once()
+    assert bool(owner.executor.evaluated[0][0].actions) is released
+    assert not owner.battery_tariffs_current()
+
+
+def test_discharge_refresh_preserves_native_deadline(monkeypatch):
+    now = datetime(2026, 6, 27, tzinfo=UTC)
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    end = now + timedelta(minutes=4, seconds=45)
+    owner = _coordinator_for_runtime_services(
+        options={CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: True, "enphase_battery_export_control_enabled": True},
+        store_data={"battery_dispatch": {"request": {"end": end.isoformat()}}},
+    )
+    owner.executor.ai_grid_capacity = Mock(return_value=(1, 2, 5))
+    owner._schedule_plan_execution = Mock()
+    asyncio.run(owner._async_update_data())
+    assert owner._last_decision_context.battery_export_evidence["active_discharge_end"] == end
+
+
+def test_discharge_rejects_export_only_generation_change(monkeypatch):
+    owner = _coordinator_for_runtime_services(options={"battery_discharge_enabled": True})
+    owner._schedule_export_retry = Mock()
+    owner._generation_changed_only_by_export_replan = Mock(return_value=True)
+
+    async def check_guard(coordinator, plan, current):
+        assert current()
+        coordinator._refresh_generation += 1
+        assert not current()
+
+    run = AsyncMock(side_effect=check_guard)
+    monkeypatch.setattr(coordinator_module.battery_discharge, "run", run)
+    asyncio.run(owner._async_execute_plan_if_current(0, _plan("sale"), object(), owner.options))
+    run.assert_awaited_once()
+
+
+def test_discharge_fence_still_allows_zero_export_protection(monkeypatch):
+    owner = _coordinator_for_runtime_services(store_data={"battery_dispatch": {"status": "unresolved"}})
+    owner._schedule_export_retry = Mock()
+    plan = _plan("protect")
+    protect = _coordinated_action(plan, "zero", ActionAsset.ENPHASE_EXPORT_LIMIT, ActionKind.SET_EXPORT_LIMIT)
+    protect.desired_state["watts"] = 0
+    lift = _coordinated_action(plan, "lift", ActionAsset.ENPHASE_EXPORT_LIMIT, ActionKind.DISABLE_EXPORT_LIMIT)
+    plan.actions = [lift, protect]
+    asyncio.run(owner._async_execute_plan_if_current(0, plan, object(), owner.options))
+    assert owner.executor.evaluated[0][0].actions == [protect]

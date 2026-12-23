@@ -285,6 +285,25 @@ def ai_rejection_detail(reason: str) -> dict[str, Any]:
     }
 
 
+def battery_export_advice(plan: EnergyPlan) -> dict[str, Any]:
+    """Share only local explanations and economics, without raw telemetry or provider data."""
+    if not (advice := plan.decision_audit.get("battery_export")):
+        return {}
+    trial = advice.get("immediate_trial", {})
+    return {"battery_export_advice": {
+        "status": advice["status"], "timing": advice.get("timing"),
+        "expected_gain": advice.get("net_benefit"), "execution_blocker": advice["execution_blocker"],
+        "reason": advice["reason"] if not advice["windows"] else "Forecast sale exceeds retention value.",
+        "import_limit_conflict": trial.get("import_limit_conflict"),
+        "replacement_import_cost": trial.get("replacement_import_cost"),
+        "first_windows": [
+            {key: row[key] for key in ("feed_in", "net_grid_kwh", "replacement_import_cost",
+                                      "incremental_wear", "terminal_cost", "uncertainty_cost", "net_benefit")}
+            for row in advice["windows"][:3]
+        ],
+    }}
+
+
 def _build_prompt(context: DecisionContext, plan: EnergyPlan) -> str:
     """Build compact redacted AI prompt."""
     payload = {
@@ -318,6 +337,7 @@ def _build_prompt(context: DecisionContext, plan: EnergyPlan) -> str:
                 for action in plan.actions[:6]
             ],
             "rejected_actions": _rejected_action_evidence(plan),
+            **battery_export_advice(plan),
             "decision_summary": str(plan.decision_audit.get("summary") or "")[:500],
             "forecast": _preview_summary(plan.preview),
         },

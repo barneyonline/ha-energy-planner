@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -15,12 +16,13 @@ from .action_limits import budget_history, reanchor_export_attempts, recent_atte
 from .adapter_helpers import preserve_cancellation
 from .calendar_history import confirm_calendar_action, normalize_calendar_history, update_calendar_history
 from .climate_inputs import climate_storage_value, instant
-from .const import AI_END, AI_ESTIMATED_PRECONDITIONING, STORE_KEY, STORE_VERSION
+from .const import AI_END, AI_ESTIMATED_PRECONDITIONING, BATTERY_DISPATCH_TERMINAL, STORE_KEY, STORE_VERSION
 from .durable_storage import DurableStore as Store
 from .models import ActionOutcome, EnergyPlan, Override, to_jsonable
 from .preconditioning import outcome_capability_issues, record_acquisition, record_outcome, record_plan
 
 _LIST_FIELDS = {
+    "battery_export_history",
     "ai_decisions",
     "ai_recommendations",
     "execution_audit",
@@ -56,7 +58,8 @@ _LEGACY_MIGRATION_MARKER = "_entry_store_migrated_to"
 _PENDING_PLAN_PUBLICATION = "_pending_plan_publication"
 _PENDING_EV_RELEASE = "_pending_ev_release"
 _PENDING_EV_RELEASE_RECOVERY = "_pending_ev_release_recovery"
-_EV_RELEASE_FIELDS = ("ownership", "ev_grid_reservation", "command_rate_limits", "ev_telemetry")
+_CONTROL_RECOVERY_FIELDS = ("battery_dispatch", "action_attempts",
+                      "ownership", "ev_grid_reservation", "command_rate_limits", "ev_telemetry")
 _PUBLICATION_HISTORIES = ("forecast_snapshots", "dry_run_comparisons", "ai_decisions")
 AI_DECISION_HISTORY_LIMIT = 100
 EXECUTION_AUDIT_LIMIT = 100
@@ -143,6 +146,11 @@ class PlannerStore:
         )
         self.data["active_plan"] = serialized
         audit = plan.decision_audit
+        if advice := audit.get("battery_export"):
+            history = self.data.get("battery_export_history", [])
+            row = {"at": plan.created_at.isoformat(), "status": advice["status"],
+                   "reason": advice["reason"], "net_benefit": advice.get("net_benefit")}
+            self.data["battery_export_history"] = [*history, row][-100:]
         if audit.get("source") == "ai":
             # Store only local codes and translated contract choices. Never copy a response.
             from .ai_schedule import MAX_ACTIONS, RATIONALES
@@ -175,6 +183,9 @@ class PlannerStore:
         loaded = await self._store.async_load()
         if loaded is not None:
             loaded = _retained_ev_release_data(loaded)
+            dispatch = _recover_dispatch(loaded.get("battery_dispatch", {}))
+            if dispatch.get("request") or dispatch.get("status") == "unresolved":
+                return False
             ownership = loaded.get("ownership", {})
             reservation = loaded.get("ev_grid_reservation", {})
             native_mode = loaded.get("ev_native_mode", {})
@@ -371,6 +382,10 @@ class PlannerStore:
             hours=24 * 7,
             hard_cap=_DRY_RUN_COMPARISON_HARD_CAP,
         )
+
+    async def async_save_battery_dispatch(self, record: dict[str, Any]) -> None:
+        """Keep the current command and bounded readback log across reloads."""
+        await self._async_set_if_changed("battery_dispatch", record)
 
     async def async_save_forecast_calibration(self, model: dict[str, Any]) -> None:
         """Persist compact forecast calibration statistics."""
@@ -726,6 +741,7 @@ def _ai_decision_row(at: Any, plan_id: Any, summary: dict[str, Any]) -> dict[str
 def _default_data() -> dict[str, Any]:
     return {
         "active_plan": None,
+        "battery_export_history": [],
         "ai_decisions": [],
         "calendar_history": {},
         "execution_audit": [],
@@ -757,9 +773,82 @@ def _default_data() -> dict[str, Any]:
     }
 
 
+def _dispatch_time(value: Any) -> datetime | None:
+    """Reject malformed or out-of-range persisted UTC timestamps."""
+    try:
+        return instant(value) if isinstance(value, str) else None
+    except OverflowError:
+        return None
+
+
+_DISPATCH_STATES = ("requested", "pending", "confirmed", "observed", "cancelling")
+_DISPATCH_REASONS = (
+    "awaiting_readback", "device_readback", "terminal_readback", "withdrawn",
+    "unverified_readback", "withdrawn_or_unsafe",
+)
+
+
+def dispatch_history(record: dict[str, Any]) -> list[dict[str, str]]:
+    """Allow only bounded public transition metadata from the command journal."""
+    rows = record.get("history")
+    if not isinstance(rows, list):
+        return []
+    return [
+        {"at": at.isoformat(), "end": end.isoformat(), "status": row["status"], "reason": row["reason"]}
+        for row in rows[-100:]
+        if isinstance(row, dict) and row.get("status") in (*_DISPATCH_STATES, *BATTERY_DISPATCH_TERMINAL)
+        and row.get("reason") in _DISPATCH_REASONS and (at := _dispatch_time(row.get("at")))
+        and (end := _dispatch_time(row.get("end")))
+    ]
+
+
+def _valid_discharge_request(request: dict[str, Any]) -> bool:
+    """Accept only the exact command and mapped site formats written by Planner."""
+    identity = request.get("identity")
+    requested = _dispatch_time(request.get("requested"))
+    end = _dispatch_time(request.get("end"))
+    trade_end = _dispatch_time(request.get("trade_end"))
+    return bool(
+        isinstance(identity, dict)
+        and all(isinstance(identity.get(k), str) for k in ("entity_id", "config_entry_id", "unique_id", "device_id"))
+        and identity["config_entry_id"].strip() and identity["unique_id"].endswith("_export_limit")
+        and identity["entity_id"].startswith(("select.", "sensor."))
+        and isinstance(request.get("command_id"), str) and isinstance(request.get("site"), str)
+        and re.fullmatch(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", str(request.get("command_id")))
+        and re.fullmatch(r"[0-9a-f]{64}", str(request.get("site")))
+        and requested and end and trade_end and requested < end <= trade_end
+        and trade_end - requested <= timedelta(minutes=5)
+    )
+
+
+def _recover_dispatch(raw: Any) -> dict[str, Any]:
+    """Keep invalid evidence quarantined without breaking household planning."""
+    if isinstance(raw, dict):
+        if not raw:
+            return {}
+        request = raw.get("request")
+        if _dispatch_time(raw.get("trade_end")):
+            terminal = request is None and raw.get("status") in BATTERY_DISPATCH_TERMINAL
+            active = (raw.get("status") in _DISPATCH_STATES
+                      and isinstance(request, dict) and _valid_discharge_request(request)
+                      and request["trade_end"] == raw["trade_end"] and request["end"] == raw.get("end"))
+            if terminal or active:
+                # The top-level event also reaches live sensor attributes.
+                event = dispatch_history({"history": [raw]})
+                return {**(event[0] if event else {}), "status": raw["status"], "trade_end": raw["trade_end"],
+                        "end": raw["end"] if active else (event[0]["end"] if event else None),
+                        "request": request, "history": dispatch_history(raw)}
+        if raw.get("status") == "unresolved" and "retained" in raw:
+            raw = raw["retained"]
+    return {"status": "unresolved", "reason": "invalid_recovery_record", "retained": raw}
+
+
 def _normalize_loaded_data(loaded: dict[str, Any]) -> dict[str, Any]:
     data = _default_data()
-    data.update(_retained_ev_release_data(loaded))
+    loaded = _retained_ev_release_data(loaded)
+    data.update(loaded)
+    if "battery_dispatch" in data:
+        data["battery_dispatch"] = _recover_dispatch(data["battery_dispatch"])
     data.pop(_PENDING_PLAN_PUBLICATION, None)
     data.pop(_PENDING_EV_RELEASE, None)
     data.pop(_PENDING_EV_RELEASE_RECOVERY, None)
@@ -813,7 +902,7 @@ def _retained_ev_release_data(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(recovery, dict):
         return data
     retained = dict(data)
-    for key in _EV_RELEASE_FIELDS:
+    for key in _CONTROL_RECOVERY_FIELDS:
         if key not in recovery:
             continue
         if recovery[key] is None:

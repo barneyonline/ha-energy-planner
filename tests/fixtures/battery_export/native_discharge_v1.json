@@ -1,0 +1,20 @@
+{
+  "protocol": "enphase.native_discharge.v1",
+  "idle": {
+    "status": "idle", "revision": "one", "site": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "profile_entity": "select.profile", "soc_entity": "sensor.soc",
+    "soc": 80, "reserve": 10, "full_kw": 5,
+    "battery_kw": 1, "grid_kw": 0, "to_grid_kw": 0, "load_kw": 2, "solar_kw": 1,
+    "native_expiry": true, "hard_floor": true, "hard_export_trip": true,
+    "exclusive": true, "inventory_clear": true, "grid_connected": true,
+    "storm_clear": true, "backup_clear": true, "vpp_clear": true,
+    "installer_allowed": true, "charge_clear": true, "self_consumption": true,
+    "manual_clear": true, "writable": true
+  },
+  "confirmed": {
+    "status": "confirmed", "limit": 10, "non_recurring": true,
+    "end": "2026-12-22T08:10:00+00:00", "floor": 10
+  },
+  "exporting": {"battery_kw": 5, "grid_kw": -4, "to_grid_kw": 4},
+  "terminal": {"status": "completed", "battery_kw": 1, "grid_kw": 0, "to_grid_kw": 0}
+}

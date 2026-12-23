@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal, NotRequired, TypedDict
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +139,31 @@ class DecisionSlot:
     projected_battery_soc_percent: float | None = None
     planned_battery_profile: str | None = None
     confirmed_export_cap_kw: float | None = None
+    expected_ev_kw: float | None = None
+    expected_hvac_kw: float | None = None
+    expected_ev_until: datetime | None = None
+    upper_hvac_kw: float = 0.0
+
+    @property
+    def expected_ev_load_kw(self) -> float:
+        """Exclude reservations that are only protecting grid headroom."""
+        return self.projected_ev_load_kw if self.expected_ev_kw is None else self.expected_ev_kw
+
+    @property
+    def expected_hvac_load_kw(self) -> float:
+        """Exclude HVAC snapshots with no corresponding forecast window."""
+        return self.projected_hvac_load_kw if self.expected_hvac_kw is None else self.expected_hvac_kw
+
+    def project_load(self, *, ev_kw: float = 0, hvac_kw: float = 0, reserve_only: bool = False) -> None:
+        """Keep unbounded headroom reservations separate from scheduled demand."""
+        if ev_kw > 0:
+            expected = self.expected_ev_load_kw
+            self.expected_ev_kw = expected if reserve_only else max(expected, ev_kw)
+            self.projected_ev_load_kw = max(self.projected_ev_load_kw, ev_kw)
+        if hvac_kw > 0:
+            expected = self.expected_hvac_load_kw
+            self.expected_hvac_kw = expected if reserve_only else max(expected, hvac_kw)
+            self.projected_hvac_load_kw = max(self.projected_hvac_load_kw, hvac_kw)
 
 
 @dataclass(slots=True)
@@ -147,6 +172,82 @@ class DaylightWindow:
 
     start: datetime
     end: datetime
+
+
+class DischargeTrial(TypedDict):
+    """Incremental dollars and directional energy in kWh for one forecast."""
+
+    benefit: float
+    battery: float
+    grid: float
+
+
+class BatteryExportWindow(TypedDict):
+    """One simulated discharge against the preceding prefix of the plan."""
+
+    start: str
+    end: str
+    net_grid_kw: float
+    battery_discharge_kw: float
+    net_grid_kwh: float
+    battery_to_grid_kwh: float
+    start_soc_percent: float
+    end_soc_percent: float
+    floor_percent: float
+    feed_in: float
+    dispatch_trials: NotRequired[list[DischargeTrial]]
+    import_limit_conflict: bool
+    possible_displaced_pv_credit: float
+    gross_revenue: float
+    incremental_revenue: float
+    replacement_import_cost: float
+    terminal_cost: float
+    incremental_wear: float
+    uncertainty_cost: float
+    net_benefit: float
+    confidence: float
+    reason: str
+
+
+class BatteryExportAdvice(TypedDict):
+    """Local estimate only. Withheld comparisons have no financial figures."""
+
+    status: Literal["withheld", "retain", "planned"]
+    reason: str
+    execution_blocker: str
+    realised_benefit: None
+    windows: list[BatteryExportWindow]
+    timing: NotRequired[Literal["now", "later", "retain"]]
+    baseline_cost: NotRequired[float]
+    baseline_end_soc_percent: NotRequired[float]
+    scenario_end_soc_percent: NotRequired[float]
+    terminal_value_per_kwh: NotRequired[float]
+    net_benefit: NotRequired[float]
+    central_net_benefit: NotRequired[float]
+    conservative_net_benefit: NotRequired[float]
+    risk_adjusted_cost: NotRequired[float]
+    immediate_trial: NotRequired[BatteryExportWindow]
+    discharge: NotRequired[BatteryExportWindow]
+
+
+class BatteryExportEvidence(TypedDict, total=False):
+    """Read-only observations and blockers for the battery comparison."""
+
+    active_discharge_end: datetime
+    soc_stale: bool
+    profile_stale: bool
+    profile_unsettled: bool
+    invalid_soc_unit: bool
+    load_excludes_ev: bool
+    load_excludes_hvac: bool
+    gateway_unsettled: bool
+    gateway_cap_kw: float | None
+    extension_unsafe: bool
+    extension_confidence: float
+    projection_failed: bool
+    profile_conflict: bool
+    other_ev_kw: float
+    grid_limit_kw: float
 
 
 @dataclass(slots=True)
@@ -196,6 +297,7 @@ class DecisionContext:
     weather_evidence: dict[str, Any] = field(default_factory=dict)
     ev_evidence: dict[str, Any] = field(default_factory=dict)
     export_limit: dict[str, Any] = field(default_factory=dict)
+    battery_export_evidence: BatteryExportEvidence = field(default_factory=BatteryExportEvidence)
     dry_during_provisional_off_start: bool = False
     ai_results: list[dict[str, str]] = field(default_factory=list)
     ai_previous_windows: list[dict[str, Any]] = field(default_factory=list)

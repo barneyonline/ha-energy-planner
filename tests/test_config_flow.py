@@ -1297,7 +1297,7 @@ def test_options_flow_uses_one_advanced_priority_editor() -> None:
     advanced = flow._settings_schema(advanced=True)
     section = next(item for marker, item in advanced.schema.items() if marker.schema == POLICY_STEP_PRIORITIES)
     assert {marker.schema for marker in section.schema.schema} == {
-        CONF_PRIORITY_WEIGHTS,
+        CONF_PRIORITY_WEIGHTS, "update_interval_minutes",
     }
 
 
@@ -2785,3 +2785,24 @@ def test_battery_efficiency_requires_a_battery_mapping():
     advanced = flow._settings_schema(advanced=True)
     section = next(group for marker, group in advanced.schema.items() if marker.schema == INPUT_STEP_ENERGY)
     assert key not in {marker.schema for marker in section.schema.schema}
+
+
+@pytest.mark.parametrize("value", [-1, .5, 61, None, "invalid"])
+def test_update_frequency_requires_whole_minutes(value):
+    errors = _validate_options({**DEFAULT_OPTIONS, "update_interval_minutes": value})
+    assert errors["update_interval_minutes"] == "invalid_update_interval"
+    for valid in (0, 1, 5, 15, 60):
+        assert "update_interval_minutes" not in _validate_options({**DEFAULT_OPTIONS, "update_interval_minutes": valid})
+
+
+def test_discharge_permission_and_inverter_rating_are_in_normal_energy_settings():
+    flow = OptionsFlow(SimpleNamespace(data={"battery_soc_entity": "sensor.soc"}, options={}))
+    flow.hass = FakeHass(set(), set())
+    for advanced in (False, True):
+        schema = flow._settings_schema(advanced=advanced)
+        energy = next(group for marker, group in schema.schema.items() if marker.schema == INPUT_STEP_ENERGY)
+        fields = {marker.schema: field for marker, field in energy.schema.schema.items()}
+        assert ("battery_discharge_enabled" in fields) is not advanced
+        if not advanced:
+            assert fields["battery_max_discharge_kw"].config["step"] == .001
+            assert fields["battery_max_discharge_kw"](7.68) == 7.68

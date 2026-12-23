@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
 from typing import Any
 
-from .climate_optimizer import revalidate_schedule
+from .battery_export import recommendation
+from .climate_models import ClimateSetting, ClimateTrajectory
+from .climate_optimizer import baseline_mode, revalidate_schedule, simulate
 from .climate_runtime import economic_actions, release_action
 from .const import (
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
+    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_MIN_SAVINGS,
     CONF_EV_CHARGE_RATE_KW,
@@ -80,11 +84,12 @@ from .planner_confidence import (
     plan_asset_meets_confidence_threshold as plan_asset_meets_confidence_threshold,
 )
 from .planner_ev import _daylight_preferred_ev_schedule, _ev_earliest_start, _next_ready_by
-from .planner_hvac import HVACPlanningPolicy
+from .planner_hvac import HVAC_PRECONDITION_PROJECTED_LOAD_KW, HVACPlanningPolicy
 from .planner_presentation import _display_text, _timeline_card_rows, build_device_plans
 from .planning_grid import slot_end, slot_hours
 from .preconditioning import planning_status
 from .safety import strict_bool
+from .thermal_model import thermal_hvac_load_kw
 
 
 class DryRunPlanner:
@@ -113,14 +118,47 @@ class DryRunPlanner:
         # the horizon until charger feedback proves that consumption has stopped.
         if not context.ev_policy_allowed and context.ev_charging is not False and context.ev_connected is not False:
             for slot in context.slots:
-                slot.projected_ev_load_kw = max(slot.projected_ev_load_kw, float(self.options[CONF_EV_CHARGE_RATE_KW]))
+                slot.project_load(ev_kw=float(self.options[CONF_EV_CHARGE_RATE_KW]), reserve_only=True)
         mode = self._mode(context)
         actions = self._actions(context, mode)
+        if self.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) and not any(
+            action.asset == ActionAsset.EV and action.desired_state.get("allocated_slots") for action in actions
+        ):
+            # Rejected plans and keep-on requests reserve headroom. They cannot
+            # earn import credits in the central forecast.
+            for slot in context.slots:
+                slot.expected_ev_kw = 0.0
         if mode != PlannerMode.DISABLED and self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True:
             actions.extend(build_actions(context))
         return self.render_plan(context, actions)
 
-    def render_plan(self, context: DecisionContext, actions: list[PlanAction]) -> EnergyPlan:
+    def project_existing_climate(
+        self, context: DecisionContext, retained: dict[int, ClimateSetting],
+    ) -> ClimateTrajectory | None:
+        """Carry normal HVAC demand and any held thermostat settings."""
+        mode = baseline_mode(context, retained, "")
+        if mode not in {"heat", "cool"} or not context.climate_inputs.get("load_excludes_hvac"):
+            return None
+        model = context.climate_engine.get("model", {})
+        options = dict(self.options)
+        cache: dict[Any, Any] = {}
+        expected = simulate(context, model, options, mode=mode, cache=cache, fixed_windows=retained)
+        upper = simulate(context, model, options, mode=mode, cache=cache, conservative=True, fixed_windows=retained)
+        if upper is None:
+            estimate = thermal_hvac_load_kw(self.thermal_model, HVAC_PRECONDITION_PROJECTED_LOAD_KW)
+            powers = (estimate,) * len(context.slots)
+        else:
+            powers = upper.powers_kw
+        for slot, power in zip(context.slots, powers, strict=True):
+            slot.project_load(hvac_kw=power, reserve_only=True)
+        if expected is not None:
+            for slot, demand in zip(context.slots, expected.powers_kw, strict=True):
+                slot.expected_hvac_kw = max(slot.expected_hvac_load_kw, demand)
+        return expected
+
+    def render_plan(
+        self, context: DecisionContext, actions: list[PlanAction], *, climate_projected: bool = False,
+    ) -> EnergyPlan:
         """Build the shared plan views from actions and already projected inputs."""
         mode = self._mode(context)
         confidence = self._confidence(context)
@@ -152,6 +190,15 @@ class DryRunPlanner:
             device_plans.setdefault("climate", {}).update({"economics": context.climate_decision})
         confidence_breakdown = _confidence_breakdown(context, actions)
         decision_audit = _decision_audit(context, actions, self.options)
+        if mode != PlannerMode.DISABLED and self.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True:
+            comparison = context
+            if (not climate_projected and context.climate_inputs.get("load_excludes_hvac")
+                    and not any(slot.expected_hvac_load_kw for slot in context.slots)):
+                # Normal thermostat demand can resume after an idle snapshot.
+                # Keep this extra forecast isolated from control and validation.
+                comparison = deepcopy(context)
+                self.project_existing_climate(comparison, {})
+            decision_audit["battery_export"] = recommendation(comparison, self.options, actions)
         climate_rejection = _rejected_climate_decision(context, self.options)
         preconditioning = planning_status(context, actions, mode, climate_rejection["reason"], self.options)
         if HVAC_DRY_ZONE_TARGETS_ABSENT in context.input_issues:
@@ -269,6 +316,7 @@ class DryRunPlanner:
         def apply_hvac_projection(powers: list[float]) -> None:
             for slot, power in zip(context.slots, powers, strict=True):
                 slot.projected_hvac_load_kw = power
+                slot.upper_hvac_kw = 0.0
 
         actions: list[PlanAction] = []
         execute_not_before = context.created_at

@@ -2883,12 +2883,14 @@ class Executor:
         hvac_state = dict(ownership.get("climate_automations", {}))
         hvac_zone_state = dict(hvac_control.get("zone_states", {}))
         hvac_main_state = dict(hvac_control.get(_HVAC_MAIN_STATE_OWNERSHIP_KEY, {}))
+        from .battery_discharge import unresolved
+
         enphase_owned = bool(ownership.get("enphase_profile") or ownership.get("enphase_profile_changed_at"))
         restore_ev = (assets is None or "ev" in assets) and command_guard() and self.ev_restore_guard()
         hvac_in_scope = assets is None or "daikin" in assets
         restore_hvac = hvac_in_scope and self.hvac_restore_guard()
         restore_enphase = (assets is None or "enphase" in assets) and (
-            enphase_owned or reason != "startup_recovery_save_failed"
+            enphase_owned or (reason != "startup_recovery_save_failed" and not unresolved(self))
         )
         if assets is None and self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True:
             preserve_export = preserve_export_retry or reason in {

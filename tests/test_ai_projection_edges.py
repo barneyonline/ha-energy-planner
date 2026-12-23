@@ -10,6 +10,7 @@ import pytest
 from ai_schedule_test_helpers import mixed_site_snapshot
 
 from custom_components.ha_energy_planner import ai_projection, climate_optimizer
+from custom_components.ha_energy_planner import planner as planner_module
 from custom_components.ha_energy_planner.ai_ownership import control_signature
 from custom_components.ha_energy_planner.ai_projection import _comfort_outcome, _ev_action, permitted_targets, project
 from custom_components.ha_energy_planner.ai_schedule import Schedule, ScheduleError, decode_schedule
@@ -250,7 +251,7 @@ def test_existing_climate_shares_lookup_cache_without_changing_trajectories_or_l
     model["physical"][mode] = model["physical"]["heat"]
     model["validation"][mode] = {"temperature_p90": 0.35, "energy_error": 0.15}
     planner = DryRunPlanner(options)
-    simulate = ai_projection.simulate
+    simulate = planner_module.simulate
 
     with monkeypatch.context() as original:
         original.setattr(climate_optimizer, "NormalHistoryIndex", lambda rows, timezone: rows)
@@ -266,9 +267,9 @@ def test_existing_climate_shares_lookup_cache_without_changing_trajectories_or_l
         trajectories.append(result)
         return result
 
-    monkeypatch.setattr(ai_projection, "simulate", record)
+    monkeypatch.setattr(planner_module, "simulate", record)
     before = [slot.projected_hvac_load_kw for slot in context.slots]
-    result = ai_projection._project_existing_climate(context, planner, retained)
+    result = planner.project_existing_climate(context, retained)
 
     assert result == expected
     assert trajectories == [expected, upper]
@@ -294,7 +295,7 @@ def test_routine_reprojection_keeps_owned_climate_demand_when_the_compressor_is_
         assert all(setting == ClimateSetting("heat", heat.temperature_c) for setting in fixed_windows.values())
         return ClimateTrajectory((21.0,) * len(powers), powers)
 
-    monkeypatch.setattr(ai_projection, "simulate", simulate)
+    monkeypatch.setattr(planner_module, "simulate", simulate)
     planner = DryRunPlanner({**options, CONF_GRID_IMPORT_LIMIT_KW: options[CONF_EV_CHARGE_RATE_KW] + 5})
     plan, projected = project(
         planner, context, schedule, status="ai_accepted", active_ends=projected_ends, active_windows=ownership,
@@ -326,7 +327,7 @@ def test_unavailable_schedule_keeps_owned_climate_load_until_release(site, monke
         powers = tuple(2.0 if index in fixed_windows else 0.0 for index in range(len(state.slots)))
         return ClimateTrajectory((21.0,) * len(powers), powers)
 
-    monkeypatch.setattr(ai_projection, "simulate", simulate)
+    monkeypatch.setattr(planner_module, "simulate", simulate)
     plan, projected = project(DryRunPlanner(options), context, None, status="ai_provider_unavailable",
                               active_ends={"climate": until}, active_windows={"climate": {"intent": intent}})
     assert not plan.actions
@@ -337,7 +338,7 @@ def test_unavailable_schedule_keeps_owned_climate_load_until_release(site, monke
 def test_expired_climate_end_does_not_extend_demand_forecast(site, monkeypatch):
     context, options, _, _ = site
     context.current_hvac_mode = "off"
-    monkeypatch.setattr(ai_projection, "simulate", lambda *_a, **_kw: pytest.fail("expired window was modeled"))
+    monkeypatch.setattr(planner_module, "simulate", lambda *_a, **_kw: pytest.fail("expired window was modeled"))
     _, projected = project(DryRunPlanner(options), context, None, status="ai_provider_unavailable",
                            active_ends={"climate": context.created_at})
     assert all(slot.projected_hvac_load_kw == 0 for slot in projected.slots)

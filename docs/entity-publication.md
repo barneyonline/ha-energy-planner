@@ -201,8 +201,8 @@ values, recovery, charging, and forecast changes remain available in history.
 
 ### Storage comparison across planner entities
 
-The replay runs in Home Assistant 2026.12.0 and records 240 synthetic one-minute
-refreshes for all 27 planner entities. It covers a 30-refresh load outage,
+The original replay ran in Home Assistant 2026.12.0 and recorded 240 synthetic one-minute
+refreshes for the 27 entities available before the battery export switch. It covered a 30-refresh load outage,
 charging and ownership transitions, an optional vehicle profile, and changes in
 the recent correction factor with stable rounded forecast values. The reference
 profile applies the original five filters from `c672e2a`. Both profiles run the

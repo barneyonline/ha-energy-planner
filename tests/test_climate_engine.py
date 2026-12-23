@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -127,7 +128,8 @@ def test_fixed_window_admission_from_standby_checks_evidence_and_savings(monkeyp
     window = {0: ClimateSetting("heat", 21, requested_target=requested)}
     result = climate_optimizer.revalidate_fixed_windows(ctx, DEFAULT_OPTIONS, model, window)
     if case == "accepted":
-        assert result == (candidate, baseline, pytest.approx(1 / 3))
+        assert result == (replace(candidate, upper_powers_kw=candidate.powers_kw),
+                          baseline, pytest.approx(1 / 3))
     else:
         assert result is None
     assert modes == ([] if case == "unsupported_target" else ["heat"] * 4)
@@ -2601,7 +2603,6 @@ def test_fixed_setting_isolates_completed_room():
     trajectory = simulate(ctx, model, DEFAULT_OPTIONS, mode="cool", fixed_windows={0: setting})
     assert trajectory.zones["switch.main"][0] < 23
     assert trajectory.zones["climate.bed"][0] > 21
-    from dataclasses import replace
 
     assert climate_optimizer.revalidate_fixed_windows(
         ctx, DEFAULT_OPTIONS, model, {0: replace(setting, requested_target=20)},
