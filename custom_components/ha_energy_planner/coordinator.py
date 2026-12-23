@@ -213,7 +213,14 @@ from .ev_adapter import EVChargerAdapter, EVCommandResult
 from .ev_policy import EV_CURRENT_EXPORT_PROJECTION, native_limit_value_matches
 from .ev_resilience import load_sample_deadline
 from .ev_runtime import EVRestoreFeedback, audit_evidence, ev_cap_may_become_active
-from .ev_telemetry import current_sample_reported_at, measured, reported_at, sample_ev, update_ev_telemetry
+from .ev_telemetry import (
+    current_sample_reported_at,
+    measured,
+    reported_at,
+    sample_ev,
+    stale_power_while_disconnected,
+    update_ev_telemetry,
+)
 from .executor import _EV_SAFETY_PLAN_ISSUES, PLAN_FALLBACK_STARTUP_NOTIFICATION_GRACE, Executor, _ev_control_topology
 from .export_limit_cooldown import control_key, cooldown_status, normalized_record, same_control
 from .export_limit_cooldown import interval as export_change_interval
@@ -4081,7 +4088,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     def _log_availability_transition(self, issues: list[str], *, hvac_details: dict[str, Any] | None = None) -> None:
         """Log each input transition with bounded details and recovery duration."""
-        active = availability_details(issues, self.entry_data, hvac_details=hvac_details)
+        entry_data = self.entry_data
+        if "ev_power_feedback_unavailable" in issues and stale_power_while_disconnected(
+            self.hass, entry_data, dt_util.utcnow(),
+        ):
+            # Preserve the plan's evidence and power-control safety gate.
+            issues = [issue for issue in issues if issue != "ev_power_feedback_unavailable"]
+        active = availability_details(issues, entry_data, hvac_details=hvac_details)
         previous: dict[AvailabilityIdentity, tuple[float, str]] = getattr(self, "_availability_outages", {})
         now = monotonic()
         warned: set[AvailabilityIdentity] = getattr(self, "_availability_warned", set())

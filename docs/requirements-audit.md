@@ -16,7 +16,11 @@ use throughout; the Docker and pull-request gates enforce that result.
 - Availability warnings identify the mapped EV power sensor or control,
   household load source for model and Recorder failures, comfort helpers,
   and the affected forecast source for missing current intervals. Unknown
-  issue text remains redacted. See `tests/test_availability.py`.
+  issue text remains redacted. The coordinator omits stale EV power from
+  availability logs only with fresh, non-restored unplugged and inactive
+  signals. The plan retains the issue and power adjustments still require
+  fresh measurements. See `tests/test_availability.py` and
+  `test_disconnected_ev_power_warning` in `tests/test_coordinator.py`.
 
 - With a full home battery, synchronized solar export can support the
   expected forecast during the initial Green hold. `inputs.py` reads the

@@ -10306,6 +10306,68 @@ def test_zone_warning_falls_back_to_configured_entities_without_zone_evidence(ca
     assert f"issue=climate_zone_unavailable entities={','.join(zones)}" in caplog.text
 
 
+@pytest.mark.parametrize(("plug", "charging", "power", "warn"), [
+    ("off", "off", "0", False),
+    ("disconnected", "idle", "0", False),
+    ("on", "off", "0", True),
+    ("off", "charging", "0", True),
+    ("on", "on", "0", True),
+    ("unknown", "off", "0", True),
+    ("off", "unavailable", "0", True),
+    ("off", "off", "unavailable", True),
+    ("restored", "off", "0", True),
+    ("stale", "off", "0", True),
+    ("off", "stale", "0", True),
+])
+def test_disconnected_ev_power_warning(monkeypatch, caplog, plug, charging, power, warn):
+    now = datetime(2026, 12, 23, 8, 26, 55, tzinfo=UTC)
+    monkeypatch.setattr(dt_util, "utcnow", lambda: now)
+    stale = now - timedelta(seconds=605)
+    connected = FakeState("off" if plug in {"restored", "stale"} else plug,
+                          {"restored": plug == "restored"}, stale if plug == "stale" else now)
+    hass = FakeHass({
+        "binary_sensor.plug": connected,
+        "binary_sensor.charging": FakeState("off", {}, stale) if charging == "stale" else FakeState(charging, {}, now),
+        "sensor.power": FakeState(power, {"unit_of_measurement": "W", "sampled_at_utc": stale.isoformat()}, now),
+    })
+    coordinator = _coordinator_for_runtime_services(hass=hass, entry_data={
+        "ev_connected_entity": "binary_sensor.plug",
+        "ev_charging_entity": "binary_sensor.charging",
+        "ev_power_entity": "sensor.power",
+    })
+    issues = ["ev_power_feedback_unavailable", "pv_forecast_entity_stale"]
+    coordinator._log_availability_transition(issues)
+    assert ("issue=ev_power_feedback_unavailable" in caplog.text) is warn
+    assert "issue=pv_forecast_entity_stale" in caplog.text
+    assert issues == ["ev_power_feedback_unavailable", "pv_forecast_entity_stale"]
+    connected.state = "on"
+    coordinator._log_availability_transition(issues)
+    assert caplog.text.count("issue=ev_power_feedback_unavailable") == 1
+
+
+@pytest.mark.parametrize("sample", [None, "invalid", "future", "restored", "missing_charging"])
+def test_disconnected_ev_still_warns_on_invalid_feedback(monkeypatch, caplog, sample):
+    now = datetime(2026, 12, 23, 8, 26, 55, tzinfo=UTC)
+    monkeypatch.setattr(dt_util, "utcnow", lambda: now)
+    stamp = now + timedelta(seconds=1) if sample == "future" else now - timedelta(minutes=11)
+    power = FakeState("0", {
+        "unit_of_measurement": "W",
+        "sampled_at_utc": "invalid" if sample == "invalid" else stamp.isoformat(),
+        "restored": sample == "restored",
+    }, now)
+    coordinator = _coordinator_for_runtime_services(hass=FakeHass({
+        "binary_sensor.plug": FakeState("off", {}, now),
+        "binary_sensor.charging": FakeState("off", {}, now),
+        "sensor.power": power,
+    }), entry_data={
+        "ev_connected_entity": "binary_sensor.plug",
+        "ev_charging_entity": None if sample == "missing_charging" else "binary_sensor.charging",
+        "ev_power_entity": "sensor.power" if sample else None,
+    })
+    coordinator._log_availability_transition(["ev_power_feedback_unavailable"])
+    assert "issue=ev_power_feedback_unavailable" in caplog.text
+
+
 def test_availability_logs_per_input_recovery_duration_and_mapping_changes(caplog: Any, monkeypatch: Any) -> None:
     coordinator = _coordinator_for_runtime_services()
     coordinator.entry.data["household_load_entity"] = "sensor.house"
