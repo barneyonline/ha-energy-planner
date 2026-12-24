@@ -1680,8 +1680,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     # A charger limit change invalidates the pending start even when
                     # generic replanning thresholds would ignore a small change.
                     self._mark_replan_requested()
-                if (entity_id == power_entity and getattr(executor, "green_start_in_progress", False)
-                        and expected_feedback is not None
+                if (entity_id == power_entity and expected_feedback is not None
                         and _idle_ev_meter_refresh(self.hass, entry_data, old, new, now)):
                     # A full sync can inflate the provisional reservation to the
                     # original charger rating and cancel the pending lower cap.

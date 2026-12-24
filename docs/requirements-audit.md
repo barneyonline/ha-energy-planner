@@ -49,11 +49,11 @@ use throughout; the Docker and pull-request gates enforce that result.
   `ev_modes.py` checks each interval. See
   `tests/test_ev_modes.py::test_verified_export_supports_first_green_hold`.
 
-- During a Green start, fresh 0 W reports while the charger switch and
+- During Automatic and Green starts, fresh 0 W reports while the charger switch and
   charging feedback are both off follow the unchanged meter report path.
   This preserves the requested current reservation while Enphase confirms
   the new setpoint. See `coordinator.py` and
-  `tests/test_control_runtime.py::test_green_idle_start_meter_refresh`.
+  `tests/test_control_runtime.py::test_idle_start_meter_refresh`.
 
 - Daily climate validation reuses preceding days within each held-out day.
   `tests/test_climate_engine.py` compares indexed heat and cool predictions with
