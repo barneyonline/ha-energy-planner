@@ -997,7 +997,8 @@ use throughout; the Docker and pull-request gates enforce that result.
   unresolved combined warnings. Failed notification dismissals retain empty cleanup scopes
   until acknowledged; refreshes retry cleanup and failed combined-warning updates without
   device commands. A dedicated lock prevents refresh retries from overwriting concurrent
-  restoration failures. Resolved entry removal cleans up its own report and
+  restoration failures. Startup grace, dry runs, disabled plans and muted fallback
+  warnings preserve the current restore alert across retries. Resolved entry removal cleans up its own report and
   alert IDs. Reports published after startup supersede queued versions before they
   can replay. Regressions: `tests/test_notification_recovery.py`,
   `tests/test_notifications.py`, `tests/test_storage.py`, `tests/test_export_limit.py`,

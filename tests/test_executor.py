@@ -701,20 +701,24 @@ def test_failed_restore_notification_is_actionable_and_deduplicated() -> None:
     ]
 
 
-def test_failed_restore_notification_waits_for_home_assistant_startup(monkeypatch: object) -> None:
-    hass = FakeHass()
-    hass.data = {}
+def _capture_startup_callbacks(hass: FakeHass, monkeypatch: Any) -> list[Any]:
     hass.state = CoreState.starting
+    hass.data = {}
+    started = []
+    monkeypatch.setattr("custom_components.ha_energy_planner.notifications.async_at_started",
+                        lambda hass, callback: started.append(callback) or (lambda: None))
+    return started
+
+
+@pytest.mark.parametrize("scope", [None, "enphase"])
+def test_failed_restore_notification_waits_for_home_assistant_startup(
+    monkeypatch: object, scope: str | None,
+) -> None:
+    hass = FakeHass()
+    start_callbacks = _capture_startup_callbacks(hass, monkeypatch)
     executor = Executor(FakeStore(), hass=hass)
     outcome = SimpleNamespace(result=OutcomeResult.FAILED, reason="enphase_profile_entity_unavailable")
-    start_callbacks: list[Any] = []
-    monkeypatch.setattr(
-        notifications_module,
-        "async_at_started",
-        lambda hass_arg, callback: start_callbacks.append(callback) or (lambda: None),
-    )
-
-    asyncio.run(executor._async_notify_restore(outcome))
+    asyncio.run(executor._async_notify_restore(outcome, scope=scope))
 
     assert hass.services.calls == []
     assert len(start_callbacks) == 1
@@ -725,7 +729,10 @@ def test_failed_restore_notification_waits_for_home_assistant_startup(monkeypatc
 
     assert len(hass.services.calls) == 1
     assert hass.services.calls[0][0:2] == ("persistent_notification", "create")
-    assert executor._plan_fallback_notification_signatures
+    restore_id = "ha_energy_planner_restore_safe_state" + (f"_{scope}" if scope else "")
+    assert hass.services.calls[0][2]["notification_id"] == restore_id
+    assert outcome.reason in hass.services.calls[0][2]["message"]
+    assert restore_id in executor._plan_fallback_notification_signatures
 
 
 def test_recovered_restore_cancels_deferred_startup_notification(monkeypatch: object) -> None:

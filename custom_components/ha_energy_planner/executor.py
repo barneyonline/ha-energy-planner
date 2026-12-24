@@ -503,7 +503,7 @@ class Executor:
         self._native_ev_signal_clocks = self._adopt_native_ev_signal_clocks()
         self._ev_safety_stop_attempted_plan_id: str | None = None
         self._plan_fallback_notification_signatures: dict[str, tuple[str, str]] = {}
-        self._restore_notification_update_pending = False
+        self._pending_restore_message: str | None = None
         self._restore_notification_lock = asyncio.Lock()
 
     def mark_pending_hvac_manual_override(self) -> bool:
@@ -3819,12 +3819,13 @@ class Executor:
 
     async def async_notify_plan_fallback(self, plan: EnergyPlan, violations: list[str]) -> None:
         """Create persistent notifications for major plan fallback classes."""
+        # Dismissals invalidate only their own signatures. A plan refresh
+        # must retain the reason already shown for a pending restore.
         await self.async_resolve_restore_notifications()
         if not strict_bool(
             self.options.get(CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED),
             default=True,
         ):
-            self._plan_fallback_notification_signatures.clear()
             await self._async_dismiss_notifications((
                 *self._plan_fallback_notification_ids(), self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
             ))
@@ -3834,11 +3835,9 @@ class Executor:
             code for code in clean_violations if code in {"grid_import_limit_exceeded", "grid_export_limit_exceeded"}
         ]
         if self._in_notification_grace_period():
-            self._plan_fallback_notification_signatures.clear()
             await self._async_dismiss_notifications(self._plan_fallback_notification_ids())
             return
         if plan.mode in {PlannerMode.DISABLED, PlannerMode.DRY_RUN}:
-            self._plan_fallback_notification_signatures.clear()
             await self._async_dismiss_notifications((
                 *self._plan_fallback_notification_ids(), self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
             ))
@@ -3943,10 +3942,26 @@ class Executor:
     async def async_resolve_restore_notifications(self, *assets: str, all_restored: bool = False) -> None:
         """Serialize recovery cleanup with planner refreshes and device commands."""
         async with self._restore_notification_lock:
-            await self._async_resolve_restore_notifications_locked(*assets, all_restored=all_restored)
+            await self._async_reconcile_restore_notifications_locked(*assets, all_restored=all_restored)
 
-    async def _async_resolve_restore_notifications_locked(self, *assets: str, all_restored: bool = False) -> None:
-        """Clear only alerts whose device restoration has been confirmed."""
+    def _restore_notification_id(self, scope: str = "all") -> str:
+        """Use the entry's combined alert ID unless a device scope is specified."""
+        key = _RESTORE_NOTIFICATION_ID if scope == "all" else f"{_RESTORE_NOTIFICATION_ID}_{scope}"
+        return self._notification_id(key)
+
+    def _record_restore_failure(
+        self, failures: dict[str, list[str]], scope: str, unresolved_assets: set[str] | None,
+    ) -> None:
+        """Merge failed assets and let a new incident replace unconfirmed cleanup."""
+        if failures.get(scope) == []:
+            self._plan_fallback_notification_signatures.pop(self._restore_notification_id(scope), None)
+        failures[scope] = sorted(set(failures.get(scope, [])) | (unresolved_assets or {scope}))
+
+    async def _async_reconcile_restore_notifications_locked(
+        self, *assets: str, all_restored: bool = False,
+        combined_failure: ActionOutcome | None = None, unresolved_assets: set[str] | None = None,
+    ) -> None:
+        """Retire confirmed recoveries and publish the current combined failure, if any."""
         failures = dict(self.store.data.get("restore_notification_failures", {}))
         updated = {
             scope: sorted(set(unresolved) - set(assets))
@@ -3955,7 +3970,7 @@ class Executor:
         pending_dismissals = {scope for scope, unresolved in updated.items() if scope != "all" and not unresolved}
         for asset in sorted(set(assets) | pending_dismissals):
             dismissed = await self._async_dismiss_plan_fallback_notification(
-                self._notification_id(f"{_RESTORE_NOTIFICATION_ID}_{asset}")
+                self._restore_notification_id(asset)
             )
             if dismissed:
                 updated.pop(asset, None)
@@ -3965,24 +3980,43 @@ class Executor:
                 updated[asset] = []
         if all_restored:
             updated["all"] = []
+        if combined_failure is not None:
+            # Store updates memory before flushing. Stage the matching reason
+            # first so even an interrupted flush leaves a retryable warning.
+            self._record_restore_failure(updated, "all", unresolved_assets)
+            reason = combined_failure.reason
+            retained = sorted(set(updated["all"]) - (unresolved_assets or set()) - {"all"})
+            if retained:
+                reason = f"unresolved_restore:{':'.join(retained)}:{reason}"
+            self._pending_restore_message = _restore_notification_message(reason)
+            await self.store.async_save_restore_notification_failures(updated)
+            await self._async_publish_combined_restore(self._pending_restore_message)
+            return
         remaining = updated.get("all")
-        notification_id = self._notification_id(_RESTORE_NOTIFICATION_ID)
+        notification_id = self._restore_notification_id()
         if remaining == []:
+            self._pending_restore_message = None
             if await self._async_dismiss_plan_fallback_notification(notification_id):
                 updated.pop("all", None)
-                self._restore_notification_update_pending = False
-        elif remaining and (
-            remaining != failures.get("all")
-            or self._restore_notification_update_pending
-            or notification_id not in self._plan_fallback_notification_signatures
-        ):
-            self._restore_notification_update_pending = not await self._async_create_plan_fallback_notification(
-                title=self._notification_title("safe-state restore failed"),
-                message=_restore_notification_message("unresolved_restore:" + ":".join(remaining)),
-                notification_id=notification_id,
-            )
+        elif remaining:
+            message = self._pending_restore_message
+            if remaining != failures.get("all") or (
+                message is None and notification_id not in self._plan_fallback_notification_signatures
+            ):
+                message = _restore_notification_message("unresolved_restore:" + ":".join(remaining))
+            if message is not None:
+                await self._async_publish_combined_restore(message)
         if updated != failures:
             await self.store.async_save_restore_notification_failures(updated)
+
+    async def _async_publish_combined_restore(self, message: str) -> None:
+        """Keep the latest undelivered explanation in memory until delivery or recovery."""
+        delivered = await self._async_create_plan_fallback_notification(
+            title=self._notification_title("safe-state restore failed"),
+            message=message,
+            notification_id=self._restore_notification_id(),
+        )
+        self._pending_restore_message = None if delivered else message
 
     async def _async_notify_restore(
         self, outcome: ActionOutcome, *, scope: str | None = None,
@@ -3994,22 +4028,21 @@ class Executor:
                 restored_assets = (set(_RESTORE_ASSETS) if scope is None else {scope}) if (
                     outcome.result == OutcomeResult.RESTORED
                 ) else set()
-            await self._async_resolve_restore_notifications_locked(
+            await self._async_reconcile_restore_notifications_locked(
                 *sorted(restored_assets),
                 all_restored=scope is None and restored_assets == _RESTORE_ASSETS,
+                combined_failure=outcome if scope is None and outcome.result == OutcomeResult.FAILED else None,
+                unresolved_assets=unresolved_assets,
             )
-            if outcome.result != OutcomeResult.FAILED:
+            if outcome.result != OutcomeResult.FAILED or scope is None:
                 return
             failures = dict(self.store.data.get("restore_notification_failures", {}))
-            failures[scope or "all"] = sorted(
-                set(failures.get(scope or "all", [])) | (unresolved_assets or {scope or "all"})
-            )
+            self._record_restore_failure(failures, scope, unresolved_assets)
             await self.store.async_save_restore_notification_failures(failures)
-            notification_key = _RESTORE_NOTIFICATION_ID if scope is None else f"{_RESTORE_NOTIFICATION_ID}_{scope}"
             await self._async_create_plan_fallback_notification(
                 title=self._notification_title("safe-state restore failed"),
                 message=_restore_notification_message(outcome.reason),
-                notification_id=self._notification_id(notification_key),
+                notification_id=self._restore_notification_id(scope),
             )
 
 
@@ -4127,6 +4160,10 @@ class Executor:
         notification_id: str,
     ) -> None:
         """Create a queued notification and record its signature on success."""
+        if notification_id == self._restore_notification_id():
+            # Recheck current failures under the same lock as plan refreshes.
+            await self.async_resolve_restore_notifications()
+            return
         created = await self._async_create_notification(
             title=title,
             message=message,
