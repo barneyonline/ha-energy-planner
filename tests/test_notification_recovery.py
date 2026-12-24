@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from homeassistant.core import CoreState
-from test_executor import FakeHass, FakeStore, _arm_store, _context
+from test_executor import FakeHass, FakeStore, _arm_store, _capture_startup_callbacks, _context
 
 from custom_components.ha_energy_planner.const import DEFAULT_OPTIONS
 from custom_components.ha_energy_planner.ev_adapter import EVCommandResult, NativeEVStopEvidence
@@ -42,6 +42,11 @@ def _plan(*, infeasible: bool = False) -> EnergyPlan:
 def _alerts(hass: FakeHass, service: str) -> list[str]:
     return [data["notification_id"] for domain, name, data in hass.services.calls
             if domain == "persistent_notification" and name == service]
+
+
+def _alert_messages(hass: FakeHass) -> list[str]:
+    return [data["message"] for domain, name, data in hass.services.calls
+            if domain == "persistent_notification" and name == "create"]
 
 
 def _executor() -> Executor:
@@ -123,6 +128,61 @@ def test_safe_stop_with_failed_power_limit_restoration_retains_warning(manual: b
     asyncio.run(run())
 
 
+def _set_notification_policy(executor: Executor, plan: EnergyPlan, policy: str) -> None:
+    if policy == "notifications_disabled":
+        executor.options["plan_fallback_notifications_enabled"] = False
+    elif policy == "ev_disabled":
+        executor.options["ev_control_enabled"] = False
+    elif policy in {"dry_run", "disabled"}:
+        plan.mode = PlannerMode.DRY_RUN if policy == "dry_run" else PlannerMode.DISABLED
+    elif policy == "startup_grace":
+        executor.notification_grace_until = datetime.now(UTC) + timedelta(minutes=10)
+    else:
+        raise ValueError(policy)
+
+
+@pytest.mark.parametrize("policy", ["startup_grace", "dry_run", "disabled", "notifications_disabled"])
+def test_startup_restore_retry_keeps_one_alert_across_plan_refreshes(policy: str, monkeypatch: Any) -> None:
+    executor = _executor()
+    plan = _plan()
+    _set_notification_policy(executor, plan, policy)
+
+    async def run() -> None:
+        failure = SimpleNamespace(
+            result=OutcomeResult.FAILED,
+            reason="startup_auto_recovery:hvac_zone_restore_operator_required",
+        )
+
+        async def retry_and_refresh() -> None:
+            await executor._async_notify_restore(failure, unresolved_assets={"daikin"})
+            await executor.async_notify_plan_fallback(plan, [])
+
+        if policy == "startup_grace":
+            started = _capture_startup_callbacks(executor.hass, monkeypatch)
+            await retry_and_refresh()
+            assert not _alerts(executor.hass, "create")
+            executor.hass.state = CoreState.running
+            # Let the refresh overlap delivery, before HA acknowledges create.
+            original = executor.hass.services.async_call
+
+            async def dispatch(domain: str, service: str, data: dict[str, Any], blocking: bool = False) -> None:
+                if service == "create":
+                    await asyncio.sleep(0)
+                await original(domain, service, data, blocking)
+
+            executor.hass.services.async_call = dispatch
+            await asyncio.gather(started[0](executor.hass), executor.async_notify_plan_fallback(plan, []))
+        for _ in range(3):
+            await retry_and_refresh()
+        restore_id = "ha_energy_planner_restore_safe_state_garage"
+        assert _alerts(executor.hass, "create") == [restore_id]
+        assert failure.reason in _alert_messages(executor.hass)[0]
+        assert restore_id not in _alerts(executor.hass, "dismiss")
+        assert executor.store.data["restore_notification_failures"] == {"all": ["daikin"]}
+
+    asyncio.run(run())
+
+
 def test_partial_recovery_survives_executor_reload_and_updates_global_warning() -> None:
     executor = _executor()
 
@@ -135,12 +195,33 @@ def test_partial_recovery_survives_executor_reload_and_updates_global_warning() 
         executor.hass.services.calls.clear()
         await reloaded.async_resolve_restore_notifications("ev")
         assert "ha_energy_planner_restore_safe_state_garage" not in _alerts(executor.hass, "dismiss")
-        message = next(data["message"] for _, service, data in executor.hass.services.calls if service == "create")
+        message = _alert_messages(executor.hass)[0]
         assert "daikin" in message and "ev_failed" not in message
         assert executor.store.data["restore_notification_failures"] == {"all": ["daikin"]}
         await reloaded.async_release_hvac_control("recovered")
         assert "ha_energy_planner_restore_safe_state_garage" in _alerts(executor.hass, "dismiss")
         assert executor.store.data["restore_notification_failures"] == {}
+
+    asyncio.run(run())
+
+
+def test_combined_warning_keeps_guarded_asset_when_only_other_device_retries() -> None:
+    executor = _executor()
+
+    async def run() -> None:
+        await executor._async_notify_restore(
+            SimpleNamespace(result=OutcomeResult.FAILED, reason="ev_failed:hvac_failed"),
+            unresolved_assets={"ev", "daikin"},
+        )
+        executor.hass.services.calls.clear()
+        for _ in range(2):
+            await executor._async_notify_restore(
+                SimpleNamespace(result=OutcomeResult.FAILED, reason="hvac_failed"),
+                unresolved_assets={"daikin"},
+            )
+        messages = _alert_messages(executor.hass)
+        assert len(messages) == 1
+        assert messages[0].endswith("Reason: unresolved_restore:ev:hvac_failed.")
 
     asyncio.run(run())
 
@@ -210,14 +291,7 @@ def test_current_plan_updates_infeasibility_warning_before_any_execution() -> No
 def test_notification_policy_cannot_recreate_obsolete_ev_feasibility_warning(policy: str) -> None:
     executor = _executor()
     plan = _plan(infeasible=True)
-    if policy == "notifications_disabled":
-        executor.options["plan_fallback_notifications_enabled"] = False
-    elif policy == "ev_disabled":
-        executor.options["ev_control_enabled"] = False
-    elif policy in {"dry_run", "disabled"}:
-        plan.mode = PlannerMode.DRY_RUN if policy == "dry_run" else PlannerMode.DISABLED
-    else:
-        executor.notification_grace_until = datetime.now(UTC) + timedelta(minutes=10)
+    _set_notification_policy(executor, plan, policy)
 
     async def run() -> None:
         await executor.async_notify_plan_fallback(plan, [])
@@ -233,11 +307,7 @@ def test_notification_policy_cannot_recreate_obsolete_ev_feasibility_warning(pol
 
 def test_confirmed_stop_cancels_deferred_restore_warning(monkeypatch: Any) -> None:
     executor = _executor()
-    executor.hass.state = CoreState.starting
-    executor.hass.data = {}
-    started = []
-    monkeypatch.setattr("custom_components.ha_energy_planner.notifications.async_at_started",
-                        lambda hass, callback: started.append(callback) or (lambda: None))
+    started = _capture_startup_callbacks(executor.hass, monkeypatch)
 
     async def run() -> None:
         await executor._async_notify_restore(
@@ -307,7 +377,87 @@ def test_failed_restore_alert_dismissal_retries_after_refresh_and_reload(
     asyncio.run(run())
 
 
-def test_failed_combined_alert_update_retries_without_restoring_another_asset() -> None:
+@pytest.mark.parametrize("scope", [None, "ev"])
+def test_same_failure_recurs_before_dismissal_is_acknowledged(scope: str | None) -> None:
+    executor = _executor()
+    executor.hass.services.has_service = lambda domain, service: service != "dismiss"
+    failure = SimpleNamespace(result=OutcomeResult.FAILED, reason="ev_failed")
+
+    async def run() -> None:
+        await executor._async_notify_restore(failure, scope=scope, unresolved_assets={"ev"})
+        await executor.async_resolve_restore_notifications("ev")
+        assert executor.store.data["restore_notification_failures"][scope or "all"] == []
+        await executor._async_notify_restore(failure, scope=scope, unresolved_assets={"ev"})
+        await executor.async_notify_plan_fallback(_plan(), [])
+        alerts = _alerts(executor.hass, "create")
+        assert len(alerts) == 2
+        assert alerts[0] == alerts[1]
+        assert executor.store.data["restore_notification_failures"][scope or "all"] == ["ev"]
+
+    asyncio.run(run())
+
+
+def test_partial_recovery_keeps_latest_warning_when_store_flush_fails() -> None:
+    executor = _executor()
+    save = executor.store.async_save_restore_notification_failures
+
+    async def interrupted_save(failures: dict[str, Any]) -> None:
+        await save(failures)
+        raise OSError("flush failed after updating memory")
+
+    async def run() -> None:
+        await executor._async_notify_restore(
+            SimpleNamespace(result=OutcomeResult.FAILED, reason="ev_failed:hvac_failed"),
+            unresolved_assets={"ev", "daikin"},
+        )
+        executor.hass.services.calls.clear()
+        executor.store.async_save_restore_notification_failures = interrupted_save
+        with pytest.raises(OSError, match="flush failed"):
+            await executor._async_notify_restore(
+                SimpleNamespace(result=OutcomeResult.FAILED, reason="hvac_failed"),
+                restored_assets={"ev"}, unresolved_assets={"daikin"},
+            )
+        executor.store.async_save_restore_notification_failures = save
+        await executor.async_notify_plan_fallback(_plan(), [])
+        messages = _alert_messages(executor.hass)
+        assert len(messages) == 1
+        assert messages[0].endswith("Reason: hvac_failed.")
+
+    asyncio.run(run())
+
+
+def test_new_restore_result_supersedes_failed_update_without_intermediate_alert() -> None:
+    executor = _executor()
+
+    async def run() -> None:
+        failure = SimpleNamespace(result=OutcomeResult.FAILED, reason="hvac_failed")
+        await executor._async_notify_restore(failure, unresolved_assets={"daikin"})
+        services = executor.hass.services
+        original = services.has_service
+        services.has_service = lambda domain, name: name != "create"
+        await executor._async_notify_restore(
+            SimpleNamespace(result=OutcomeResult.FAILED, reason="hvac_feedback_missing"),
+            unresolved_assets={"daikin"},
+        )
+        services.has_service = original
+        services.calls.clear()
+        await executor._async_notify_restore(failure, unresolved_assets={"daikin"})
+        await executor.async_notify_plan_fallback(_plan(), [])
+        assert not _alerts(executor.hass, "create")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("operation", "initial", "initial_reason", "remaining", "expected"),
+    [
+        ("ev_failure", {"daikin"}, "hvac_failed", ["daikin", "ev"], "ev_failed:hvac_failed"),
+        ("ev_recovery", {"daikin", "ev"}, "ev_failed:hvac_failed", ["daikin"], "unresolved_restore:daikin"),
+    ],
+)
+def test_failed_combined_alert_update_retries_without_restoring_another_asset(
+    operation: str, initial: set[str], initial_reason: str, remaining: list[str], expected: str,
+) -> None:
     executor = _executor()
     services = executor.hass.services
     original = services.async_call
@@ -323,19 +473,26 @@ def test_failed_combined_alert_update_retries_without_restoring_another_asset() 
     async def run() -> None:
         nonlocal fail
         await executor._async_notify_restore(
-            SimpleNamespace(result=OutcomeResult.FAILED, reason="ev_failed:hvac_failed"),
-            unresolved_assets={"ev", "daikin"},
+            SimpleNamespace(result=OutcomeResult.FAILED, reason=initial_reason),
+            unresolved_assets=initial,
         )
         fail = True
-        await executor.async_resolve_restore_notifications("ev")
-        assert executor.store.data["restore_notification_failures"] == {"all": ["daikin"]}
+        if operation == "ev_failure":
+            await executor._async_notify_restore(
+                SimpleNamespace(result=OutcomeResult.FAILED, reason="ev_failed:hvac_failed"),
+                unresolved_assets={"daikin", "ev"},
+            )
+        else:
+            assert operation == "ev_recovery"
+            await executor.async_resolve_restore_notifications("ev")
+        assert executor.store.data["restore_notification_failures"] == {"all": remaining}
         services.calls.clear()
         fail = False
         await executor.async_notify_plan_fallback(_plan(), [])
-        updated = [data["message"] for _, name, data in services.calls if name == "create"]
+        updated = _alert_messages(executor.hass)
         assert len(updated) == 1
-        assert "daikin" in updated[0] and "ev_failed" not in updated[0]
-        assert executor.store.data["restore_notification_failures"] == {"all": ["daikin"]}
+        assert updated[0].endswith(f"Reason: {expected}.")
+        assert executor.store.data["restore_notification_failures"] == {"all": remaining}
         services.calls.clear()
         await executor.async_notify_plan_fallback(_plan(), [])
         assert not _alerts(executor.hass, "create")

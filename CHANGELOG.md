@@ -12,7 +12,7 @@
 
 ### 🐛 Bug fixes
 
-- None
+- Energy Planner now keeps the existing safe-state restore alert when startup retries report the same failure.
 
 ### 🔧 Improvements
 
