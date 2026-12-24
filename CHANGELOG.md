@@ -12,7 +12,7 @@
 
 ### 🐛 Bug fixes
 
-- None
+- Automatic EV charging now keeps the requested current limit when the idle charger reports 0 W during startup.
 
 ### 🔧 Improvements
 

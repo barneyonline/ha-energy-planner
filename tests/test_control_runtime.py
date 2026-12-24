@@ -86,6 +86,7 @@ from custom_components.ha_energy_planner.enphase_export_limit import ExportLimit
 from custom_components.ha_energy_planner.entry_data import combined_entry_data
 from custom_components.ha_energy_planner.ev_adapter import EVChargerAdapter, EVCommandResult
 from custom_components.ha_energy_planner.ev_control import ev_grid_headroom_reason
+from custom_components.ha_energy_planner.ev_modes import AUTO, GREEN
 from custom_components.ha_energy_planner.ev_runtime import (
     EV_RETIRED_CAP_KW,
     MAX_EV_CAP_HISTORY,
@@ -10395,10 +10396,12 @@ def test_ai_joint_dispatch_does_not_count_synchronised_ev_rise_twice(tmp_path) -
     pytest.param(None, {"actual_charging": True}, False, False, id="active"),
     pytest.param(None, {}, True, False, id="unplug"),
 ])
-def test_green_idle_start_meter_refresh(tmp_path, monkeypatch, before, after, unplug, should_start):
-    """A fresh idle meter sample while Enphase applies 11 A must not restore 32 A."""
+@pytest.mark.parametrize("mode", [GREEN, AUTO])
+def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, unplug, should_start):
+    """A fresh idle meter sample while Enphase lowers the current must not restore 32 A."""
     from custom_components.ha_energy_planner import enphase_charger as native
-    from custom_components.ha_energy_planner.ev_modes import GREEN
+
+    amps = 11 if mode == GREEN else 29
 
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -10432,11 +10435,11 @@ def test_green_idle_start_meter_refresh(tmp_path, monkeypatch, before, after, un
         async def set_limit(call):
             value = call.data["value"]
             calls.append(value)
-            if value == 11 and before is not None:
+            if value == amps and before is not None:
                 report_power(**before)
                 await asyncio.sleep(0)
             hass.states.async_set("number.amps", value, attributes)
-            if value == 11 and after is not None:
+            if value == amps and after is not None:
                 report_power(**after)
                 if unplug:
                     hass.states.async_set("binary_sensor.connected", "off")
@@ -10450,7 +10453,7 @@ def test_green_idle_start_meter_refresh(tmp_path, monkeypatch, before, after, un
         hass.services.async_register("number", "set_value", set_limit)
         hass.services.async_register("switch", "turn_on", start)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Green EV", source="user", unique_id=None, version=5, minor_version=1,
+            domain=DOMAIN, title="EV", source="user", unique_id=None, version=5, minor_version=1,
             discovery_keys=MappingProxyType({}), subentries_data=[], data=data, options=options,
         )
         loader.async_setup(hass)
@@ -10467,20 +10470,25 @@ def test_green_idle_start_meter_refresh(tmp_path, monkeypatch, before, after, un
             owner.async_start_listeners()
             plan, ctx = _command("ev")
             ctx.ev_target_soc_percent = 80
-            ctx.ev_evidence.update(vehicle_mode=GREEN)
+            ctx.ev_evidence.update(vehicle_mode=mode)
+            if mode == GREEN:
+                plan.actions[0].desired_state.update(
+                    vehicle_mode=GREEN, vehicle_key="dedicated", observed_amps=32, green_adjustment=False,
+                )
+            else:
+                plan.actions[0].kind = ActionKind.EV_SCHEDULE
             plan.actions[0].desired_state.update(
-                vehicle_mode=GREEN, vehicle_key="dedicated", observed_amps=32, green_adjustment=False,
-                power_limit={"entity_id": "number.amps", "unit": "A", "value": 11, "physical_power_kw": 11 * .24},
-                projected_load_kw_now=11 * .24, allocation_run_end=(ctx.created_at + timedelta(hours=1)).isoformat(),
+                power_limit={"entity_id": "number.amps", "unit": "A", "value": amps, "physical_power_kw": amps * .24},
+                projected_load_kw_now=amps * .24, allocation_run_end=(ctx.created_at + timedelta(hours=1)).isoformat(),
             )
             async with owner._command_lock:
                 await owner._async_execute_plan_if_current(owner._refresh_generation, plan, ctx, owner.planner_options)
             if not should_start:
-                assert calls[0] == 11 and "start" not in calls
+                assert calls[0] == amps and "start" not in calls
                 if not unplug:
                     assert store.data["execution_audit"][-1]["reason"] == "plan_superseded_before_dispatch"
                 return
-            assert calls == [11, "start"], store.data["execution_audit"][-1]["reason"]
+            assert calls == [amps, "start"], store.data["execution_audit"][-1]["reason"]
             assert store.data["ownership"]["ev_smart_charging_state"]["ev_power_limit_entity"] == "32"
         finally:
             await owner.async_shutdown()

@@ -6,7 +6,7 @@
 # economics, stale telemetry and gateway restrictions. See docs/battery-export.md.
 # tests/test_ev_modes.py verifies synchronized solar export, forecast bounds and Green hold limits
 # in inputs.py, vehicle_runtime.py and ev_modes.py. See docs/ev-scheduling.md.
-# Green startup evidence in tests/test_control_runtime.py covers idle meter reports before and after amp confirmation,
+# tests/test_control_runtime.py covers Automatic and Green starts with idle reports before and after amp confirmation,
 # real draw, invalid samples and unplugging during dispatch. See coordinator.py and docs/requirements-audit.md.
 # Refresh performance regressions cover indexed climate history, model publication,
 # dirty writes, AI admission and exact tariff comparison in tests/test_climate_engine.py,

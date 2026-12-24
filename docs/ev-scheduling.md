@@ -151,6 +151,12 @@ and search that did not find a feasible schedule.
 
 ### Starting an idle charger
 
+While the charger confirms a requested current limit, consecutive fresh 0 W
+readings preserve the planned reservation if both the switch and charging
+feedback remain off. This lets Automatic and Green charging start at the
+confirmed limit. Actual draw, stale or unavailable readings, and unplugging
+still trigger safety checks.
+
 When an automatic start is eligible, the optimiser deliberately evaluates a
 schedule that skips the current interval. Split and Adaptive test whole charging
 windows before reserving refinement for each start choice. All strategies test
