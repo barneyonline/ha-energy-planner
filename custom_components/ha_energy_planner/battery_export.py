@@ -268,11 +268,13 @@ class Model:
         # could discard full five-minute runs before later replenishment.
         capacity = self.battery["capacity_kwh"]
         buckets = min(200, max(100, 60 * capacity * self.efficiency / self.power + 1))
+        # Only share balances when both trajectories match for the entire horizon.
+        shared = periods is expected
         frontier = [normal]
         for i, (p, central) in enumerate(zip(periods, expected, strict=True)):
             candidates: dict[int, Path] = {}
             base, base_flow = self.advance(p, normal.conservative, 0)
-            reference, reference_flow = self.advance(central, normal.central, 0)
+            reference, reference_flow = (base, base_flow) if shared else self.advance(central, normal.central, 0)
             normal = Path(base, reference, (), 0)
             for path in frontier:
                 choices = self.choices(p, path.conservative.stored)
@@ -282,7 +284,10 @@ class Model:
                     choices.add(remaining)
                 for minutes in choices:
                     sale, flow = self.advance(p, path.conservative, minutes, base_flow)
-                    alternative, expected_flow = self.advance(central, path.central, minutes, reference_flow)
+                    if shared:
+                        alternative, expected_flow = sale, flow
+                    else:
+                        alternative, expected_flow = self.advance(central, path.central, minutes, reference_flow)
                     if (self.import_conflict(p, base_flow, flow)
                             or self.import_conflict(central, reference_flow, expected_flow)):
                         continue
@@ -294,6 +299,13 @@ class Model:
                         candidates[key] = Path(sale, alternative, windows, gain)
             frontier = [normal, *(path for path in candidates.values() if path.windows)]
         return normal, max(frontier, key=lambda path: path.lower_gain)
+
+    def immediate_trials(
+        self, periods: list[Period], expected: list[Period], initial: float, run: ExportRun,
+    ) -> tuple[BatteryExportWindow, BatteryExportWindow]:
+        """Price one irrevocable command under both forecasts without future sales."""
+        trial = self.report(periods, initial, (run,))[0]
+        return trial, trial if expected is periods else self.report(expected, initial, (run,))[0]
 
     def report(
         self, periods: list[Period], initial: float, windows: tuple[ExportRun, ...],
@@ -421,15 +433,14 @@ def recommendation(
     site_limit = evidence.get("grid_limit_kw", options[CONF_GRID_IMPORT_LIMIT_KW])
     model = Model(b, efficiency, floor, b["max_discharge_kw"], options[CONF_BATTERY_WEAR_COST],
                   terminal, confidence, site_limit)
-    expected = [replace(p, net=p.expected_net_kw) for p in periods]
+    expected = periods
+    if any(p.net != p.expected_net_kw for p in periods):
+        expected = [replace(p, net=p.expected_net_kw) for p in periods]
     active_end = evidence.get("active_discharge_end", context.created_at)
     remaining = (active_end - context.created_at).total_seconds() / 60
     normal, best = model.optimise(periods, expected, initial, remaining)
     if options.get(CONF_BATTERY_DISCHARGE) is True and best.windows and best.windows[0].period_index == 0:
-        first = best.windows[:1]
-        # The horizon's limiting forecast need not be the limiting one
-        # for a single irrevocable command. Check both without future sales.
-        trials = [model.report(path, initial, first)[0] for path in (periods, expected)]
+        trials = model.immediate_trials(periods, expected, initial, best.windows[0])
         limiting = min(trials, key=lambda t: (not t["import_limit_conflict"], t["net_benefit"]))
         result["discharge"] = {**limiting, "dispatch_trials": [
             {"benefit": t["net_benefit"], "battery": t["battery_to_grid_kwh"], "grid": t["net_grid_kwh"]}
@@ -462,8 +473,7 @@ def recommendation(
     elif minutes := max(model.choices(periods[0], initial)):
         # Show the opportunity cost of an immediate full-duration sale, even
         # when no export path clears the margin. Never put it on the calendar.
-        trial = model.report(periods, initial, (ExportRun(0, minutes),))[0]
-        central_trial = model.report(expected, initial, (ExportRun(0, minutes),))[0]
+        trial, central_trial = model.immediate_trials(periods, expected, initial, ExportRun(0, minutes))
         if central_trial["import_limit_conflict"] or (
             not trial["import_limit_conflict"] and central_trial["net_benefit"] < trial["net_benefit"]
         ):

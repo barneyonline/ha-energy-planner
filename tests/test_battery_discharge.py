@@ -32,6 +32,7 @@ def rig(monkeypatch):
     ))
     clock = [NOW]
     monkeypatch.setattr(bd.dt_util, "utcnow", lambda: clock[0])
+    monkeypatch.setattr(bd, "monotonic", lambda: (clock[0] - NOW).total_seconds())
     timers = []
     monkeypatch.setattr(bd, "async_call_later", lambda _, delay, cb: timers.append(cb) or Mock())
     disk = SimpleNamespace(async_save=AsyncMock())
@@ -581,3 +582,214 @@ def test_provider_failure_preserves_interrupted_cancellation(rig):
     rig.provider.async_cancel.assert_awaited_once()
     assert rig.owner.battery_stop_required
     assert bd.unresolved(rig.owner)
+
+
+def test_stale_readback_coalesces_successful_cancel_until_retry(rig):
+    execute(rig)
+    rig.sample.update(status="cancelled", sample_at=(NOW - timedelta(seconds=1)).isoformat())
+    for _ in range(6):
+        execute(rig)
+    assert status(rig) == "cancelling"
+    rig.provider.async_cancel.assert_awaited_once()
+    writes = rig.disk.async_save.await_count
+    rig.clock[0] += timedelta(seconds=bd.POLL_SECONDS)
+    rig.provider.async_cancel.side_effect = TimeoutError
+    rig.timers.pop()(None)
+    assert rig.provider.async_cancel.await_count == 2
+    rig.provider.async_cancel.side_effect = None
+    execute(rig)
+    assert rig.provider.async_cancel.await_count == 3
+    assert rig.disk.async_save.await_count == writes
+    del rig.sample["sample_at"]
+    rig.timers.pop()(None)
+    assert status(rig) == "cancelled"
+    assert not rig.timers
+    assert rig.owner.battery_cancel_receipt is None
+
+
+def begin_cancellation(rig, *stages, **readings):
+    execute(rig)
+    rig.owner.active_control = False
+    rig.sample.update(status="pending")
+    for stage in stages:
+        rig.sample.update(rig.replay[stage])
+    rig.sample.update(readings)
+    execute(rig)
+    rig.provider.async_cancel.assert_awaited_once()
+
+
+def assert_one_immediate_retry(rig):
+    expected = rig.provider.async_cancel.await_count + 1
+    execute(rig)
+    assert rig.provider.async_cancel.await_count == expected
+    execute(rig)
+    assert rig.provider.async_cancel.await_count == expected
+
+
+def test_cancel_rechecks_late_confirmation_and_restart(rig):
+    begin_cancellation(rig)
+    execute(rig)
+    rig.provider.async_cancel.assert_awaited_once()
+    rig.sample.update(rig.replay["confirmed"])
+    execute(rig)
+    assert rig.provider.async_cancel.await_count == 2
+    rig.sample.update(rig.replay["exporting"])
+    execute(rig)
+    assert rig.provider.async_cancel.await_count == 3
+    del rig.owner.battery_cancel_receipt
+    execute(rig)
+    assert rig.provider.async_cancel.await_count == 4
+    assert status(rig) == "cancelling"
+
+
+def test_cancel_ignores_meter_jitter_but_tracks_grid_export_and_revision(rig):
+    begin_cancellation(rig)
+    for power in (1, 1.01, 1.02):
+        rig.sample.update(battery_kw=power, grid_kw=rig.sample["load_kw"] - rig.sample["solar_kw"] - power)
+        execute(rig)
+    rig.provider.async_cancel.assert_awaited_once()
+    rig.sample.update(rig.replay["confirmed"])
+    rig.sample.update(battery_kw=5, to_grid_kw=.2, grid_kw=0)
+    execute(rig)
+    rig.sample.update(grid_kw=-.2)
+    execute(rig)
+    assert rig.provider.async_cancel.await_count == 3
+    rig.sample.update(revision="two")
+    execute(rig)
+    assert rig.provider.async_cancel.await_count == 4
+
+
+@pytest.mark.parametrize("interlock", bd.INTERLOCKS)
+def test_cancel_retries_immediately_on_new_interlock_failure(rig, interlock):
+    begin_cancellation(rig)
+    rig.sample[interlock] = False
+    assert_one_immediate_retry(rig)
+    assert status(rig) == "cancelling"
+
+
+def test_cancel_retries_on_new_reserve_floor_and_export_trips(rig):
+    begin_cancellation(rig, "confirmed", "exporting")
+    for count, change in enumerate(({"reserve": 20}, {"soc": 10}, {"grid_kw": -11}), start=2):
+        rig.sample.update(change)
+        assert_one_immediate_retry(rig)
+        assert rig.provider.async_cancel.await_count == count
+
+
+def test_cancel_between_polls_retries_at_original_deadline(rig, monkeypatch):
+    delays = []
+
+    def schedule(_, delay, callback):
+        delays.append(delay)
+        rig.timers.append(callback)
+        return Mock()
+
+    monkeypatch.setattr(bd, "async_call_later", schedule)
+    execute(rig)
+    rig.clock[0] += timedelta(seconds=1)
+    rig.owner.active_control = False
+    rig.sample.update(status="pending")
+    execute(rig)
+    rig.clock[0] += timedelta(seconds=9)
+    rig.timers.pop()(None)
+    rig.provider.async_cancel.assert_awaited_once()
+    assert delays == [10, 1]
+    rig.clock[0] += timedelta(seconds=1)
+    rig.timers.pop()(None)
+    assert rig.provider.async_cancel.await_count == 2
+    assert delays == [10, 1, 10]
+
+
+@pytest.mark.parametrize("change", [{"floor": 5}, {"limit": 15}, {"end": NOW.isoformat()}, {"non_recurring": False}])
+def test_cancel_retries_when_confirmed_protection_changes(rig, change):
+    begin_cancellation(rig, "confirmed")
+    rig.sample.update(change)
+    assert_one_immediate_retry(rig)
+
+
+def test_cancel_retries_when_gateway_limit_drops_during_export(rig):
+    begin_cancellation(rig, "confirmed", "exporting")
+    rig.gateway["watts"] = 3000
+    assert_one_immediate_retry(rig)
+
+
+def test_cancel_retries_when_full_power_would_exceed_limit(rig):
+    rig.gateway["watts"] = 4500
+    begin_cancellation(rig, battery_kw=0, solar_kw=0, load_kw=1, grid_kw=1)
+    rig.sample.update(load_kw=.25, grid_kw=.25)
+    assert_one_immediate_retry(rig)
+
+
+def test_cancel_retries_on_loss_of_verified_gateway_limit(rig):
+    begin_cancellation(rig)
+    rig.gateway["pending"] = True
+    assert_one_immediate_retry(rig)
+
+
+def test_cancel_retries_when_discharge_exceeds_rating(rig):
+    begin_cancellation(rig, "confirmed", "exporting")
+    rig.sample.update(battery_kw=5.5, grid_kw=-4.5, to_grid_kw=4.5)
+    assert_one_immediate_retry(rig)
+
+
+@pytest.mark.parametrize("setting,first,second", [("limit", 12, 15), ("reserve", 20, 30), ("floor", 8, 5)])
+def test_cancel_tracks_further_changes_to_unsafe_settings(rig, setting, first, second):
+    begin_cancellation(rig, "confirmed", **{setting: first})
+    rig.sample[setting] = second
+    assert_one_immediate_retry(rig)
+
+
+@pytest.mark.parametrize("failure", ["gateway", "load_kw", "reserve", "full_kw"])
+def test_cancel_preserves_command_transitions_with_incomplete_telemetry(rig, monkeypatch, failure):
+    begin_cancellation(rig)
+    if failure == "gateway":
+        monkeypatch.setattr(bd.gateway, "feedback", Mock(side_effect=RuntimeError))
+    else:
+        del rig.sample[failure]
+    assert_one_immediate_retry(rig)
+    rig.sample.update(rig.replay["confirmed"])
+    assert_one_immediate_retry(rig)
+    rig.sample.update(rig.replay["exporting"])
+    assert_one_immediate_retry(rig)
+
+
+def test_missing_status_preserves_export_and_interlock_changes(rig):
+    execute(rig)
+    del rig.sample["status"]
+    assert_one_immediate_retry(rig)
+    rig.sample.update(rig.replay["exporting"])
+    assert_one_immediate_retry(rig)
+    rig.sample["grid_connected"] = False
+    assert_one_immediate_retry(rig)
+    assert status(rig) == "cancelling"
+
+
+def test_successful_cancel_survives_failed_journal_flush(rig):
+    execute(rig)
+    rig.owner.active_control = False
+    rig.sample.update(status="pending")
+    rig.disk.async_save.side_effect = OSError
+    assert_one_immediate_retry(rig)
+    assert rig.owner.battery_dispatch_status == "dispatch_uncertain"
+    assert status(rig) == "cancelling"
+    rig.disk.async_save.side_effect = None
+    rig.sample.update(status="cancelled")
+    execute(rig)
+    assert rig.disk.async_save.call_args.args[0][bd.KEY]["status"] == "cancelled"
+
+
+def test_gateway_outage_does_not_mask_original_export_limit_crossing(rig):
+    begin_cancellation(rig, "confirmed", "exporting")
+    rig.gateway["pending"] = True
+    assert_one_immediate_retry(rig)
+    # More PV raises site export from 4 to 11 kW with the same battery output.
+    rig.sample.update(solar_kw=8, grid_kw=-11)
+    assert_one_immediate_retry(rig)
+
+
+def test_stale_command_still_tracks_independent_gateway_limit(rig):
+    execute(rig)
+    rig.sample.update(status="cancelled", sample_at=(NOW - timedelta(seconds=1)).isoformat())
+    assert_one_immediate_retry(rig)
+    rig.gateway["watts"] = 3000
+    assert_one_immediate_retry(rig)
+    assert status(rig) == "cancelling"
