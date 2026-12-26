@@ -69,7 +69,7 @@ class CandidatePackageTests(unittest.TestCase):
                 ).read_text()
                 self.assertEqual(f"{first['sha256']}  {filename}\n", checksum)
 
-    def test_planner_preserves_its_packager_and_project_version_contract(self) -> None:
+    def test_planner_uses_manifest_version_when_project_version_differs(self) -> None:
         component = self.component("ha_energy_planner")
         (component / "icons.json").write_text("{}")
         (self.root / "scripts").mkdir()
@@ -82,16 +82,13 @@ class CandidatePackageTests(unittest.TestCase):
         if not planner_script.exists():
             self.skipTest("Planner's repository-specific packager is tested in Planner")
         shutil.copy2(planner_script, self.root / "scripts/package-release.py")
-        (self.root / "pyproject.toml").write_text('[project]\nversion = "1.2.3"\n')
+        (self.root / "pyproject.toml").write_text('[project]\nversion = "1.2.4"\n')
         # Model the actual trusted tooling location when the real Planner helper
         # is available in a sibling checkout; candidate code remains untrusted.
         trusted_module = planner_script.parent / "package_candidate.py"
         with patch.object(package, "__file__", str(trusted_module)):
             result = self.build("ha_energy_planner")
             self.assertEqual("ha-energy-planner-v1.2.3.zip", result["archive"])
-            (self.root / "pyproject.toml").write_text('[project]\nversion = "1.2.4"\n')
-            with self.assertRaises(ValueError):
-                self.build("ha_energy_planner")
 
     def test_excludes_caches_dotfiles_and_bytecode(self) -> None:
         component = self.component()

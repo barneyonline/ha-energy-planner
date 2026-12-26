@@ -71,11 +71,6 @@ jobs:
           if manifest["single_config_entry"] is not False:
               raise SystemExit("Energy Planner must support multiple config entries")
           pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-          project_version = pyproject["project"]["version"]
-          if manifest["version"] != project_version:
-              raise SystemExit(
-                  f"manifest version {manifest['version']} does not match pyproject {project_version}"
-              )
           hacs = json.loads(Path("hacs.json").read_text(encoding="utf-8"))
           if hacs.get("name") != manifest["name"]:
               raise SystemExit(f"hacs name {hacs.get('name')} does not match manifest name {manifest['name']}")

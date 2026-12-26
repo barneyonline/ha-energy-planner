@@ -44,8 +44,8 @@ numbers, collections, and blank text are rejected.
 
 ## Package and publication
 
-1. Update manifest and pyproject together; move Unreleased notes into a dated
-   changelog section. Tests compare sources without duplicating release numbers.
+1. Update the release version in `manifest.json`. The `pyproject.toml` version
+   is independent. Move Unreleased notes into a dated changelog section.
    Keep an empty Unreleased template. Use a release candidate before the first
    stable 1.0 milestone.
 2. Freeze the final release commit, including its version metadata, and complete
@@ -64,7 +64,7 @@ numbers, collections, and blank text are rejected.
 6. Publish the reviewed version/commit and verify metadata, ZIP and SHA-256.
    Publication repeats package validation; it does not replace prepublication review.
 
-The Release Assets workflow checks tag/manifest/project version agreement, builds
+The Release Assets workflow checks tag/manifest version agreement, builds
 the ZIP/checksum and runs the packaged runtime smoke test before uploading. To
 repair missing assets on an existing release, run this workflow manually from
 `main` with its `release_tag` input (for example `v1.3.0`). It checks out that exact

@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -14,9 +13,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 def package_release(root: Path, output: Path, expected_version: str | None = None) -> Path:
     component = root / "custom_components/ha_energy_planner"
     version = json.loads((component / "manifest.json").read_text())["version"]
-    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
-    if version != project or (expected_version is not None and expected_version.removeprefix("v") != version):
-        raise ValueError("Release tag, manifest and project versions must match")
+    if expected_version is not None and expected_version.removeprefix("v") != version:
+        raise ValueError("Release tag and manifest versions must match")
     for required in ("__init__.py", "config_flow.py", "strings.json", "icons.json", "translations/en.json"):
         if not (component / required).is_file():
             raise ValueError(f"Missing component resource: {required}")
