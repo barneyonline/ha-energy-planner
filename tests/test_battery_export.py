@@ -732,3 +732,33 @@ def test_discharge_values_exact_remaining_duration(elapsed):
     assert result["discharge"]["end"] == context.slots[0].end_at.isoformat()
     assert result["discharge"]["net_benefit"] == pytest.approx(.75 * 4 * (300 - elapsed) / 3600)
     assert result["status"] == ("retain" if elapsed == 270 else "planned")
+
+
+@pytest.mark.parametrize("price,diverges", [(1, False), (.05, False), (1, True)])
+def test_forecast_reuse_matches_independent_balances(monkeypatch, price, diverges):
+    from custom_components.ha_energy_planner.battery_export import Model
+
+    context = home(price, 0)
+    context.battery_export_evidence["active_discharge_end"] = NOW + timedelta(seconds=90)
+    if diverges:
+        context.slots[-1].baseline_load_forecast_upper_kw = 2
+    options = {**OPTIONS, "battery_discharge_enabled": True}
+    advance, optimise = Model.advance, Model.optimise
+    calls = 0
+
+    def counted(*args):
+        nonlocal calls
+        calls += 1
+        return advance(*args)
+
+    def independent(self, periods, expected, initial, remaining):
+        assert (periods is expected) == (not diverges)
+        return optimise(self, periods, list(expected), initial, remaining)
+
+    monkeypatch.setattr(Model, "advance", counted)
+    result = advice(context, options)
+    shared_calls, calls = calls, 0
+    monkeypatch.setattr(Model, "optimise", independent)
+    assert result == advice(context, options)
+    assert shared_calls > 0
+    assert calls == shared_calls * (1 if diverges else 2)

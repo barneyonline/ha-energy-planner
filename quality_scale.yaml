@@ -1,4 +1,6 @@
 # Household load training uses 10 completed local days. load_forecast.py and recorder_import.py recover cleaned intervals before Recorder retention and expose latest-attempt coverage and exclusions. tests/test_load_forecast.py and tests/test_recorder_import.py verify local boundaries, purge recovery and outage rejection. See docs/requirements-audit.md.
+# Battery tests verify identical forecast reuse, independent divergent trajectories,
+# cancellation coalescing, failed retries and late confirmation recovery.
 # battery_discharge.py and tests/test_battery_discharge.py exercise native
 # expiry guards, authorization, durable reservation, removal safety and device readback.
 # Coordinator update cadence and five-minute battery decisions are covered by

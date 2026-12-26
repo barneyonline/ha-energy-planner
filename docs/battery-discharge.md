@@ -71,7 +71,13 @@ power, floor, cap and UTC end before the write. Readback follows every
 ten seconds, with a 20-second pending deadline and a 30-second maximum
 to observe physical export. Both deadlines run from the durable request
 timestamp. A first confirmation or observation after its deadline triggers
-cancellation. Readback must be at least as recent as the request. A failed response is ambiguous. The supervisor
+cancellation. After a successful cancellation call, the supervisor suppresses
+duplicate writes for up to ten seconds while continuing to check readback.
+A failed call, restart, changed provider or late confirmation permits an
+immediate retry. Changes to interlocks, reserve or export safety thresholds
+and physical export state also trigger a retry. Small power fluctuations
+within the same operating state do not. Only verified terminal evidence releases the reservation.
+Readback must be at least as recent as the request. A failed response is ambiguous. The supervisor
 retains the reservation and fences the original token even after a
 restart or loss of authority. An unresolved fence blocks ordinary unload
 and conflicting discretionary commands. Entry deletion retains unresolved

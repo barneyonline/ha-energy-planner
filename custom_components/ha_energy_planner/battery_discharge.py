@@ -10,8 +10,9 @@ import asyncio
 import sys
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
-from math import isfinite, sqrt
-from typing import Any, Protocol, TypedDict
+from math import isfinite, nan, sqrt
+from time import monotonic
+from typing import Any, NamedTuple, Protocol, TypedDict
 from uuid import uuid4
 
 from homeassistant.core import callback
@@ -86,6 +87,43 @@ class DischargeProvider(Protocol):
         """Fence only the original command."""
 
 
+class DischargeEvidence(NamedTuple):
+    """Readback used for admission, supervision and cancellation retries."""
+
+    status: str
+    revision: str
+    full_discharge: bool
+    feeding_grid: bool
+    site_export: bool
+    missing_readings: frozenset[str]
+    failed_interlocks: frozenset[str]
+    end: str | None
+    floor: float | None
+    limit: float | None
+    non_recurring: bool
+    reserve: float | None
+    full_kw: float | None
+    at_floor: bool
+    export_limit: float
+    power_violations: frozenset[str]
+
+
+class GatewayOnlyEvidence(NamedTuple):
+    """The independently verified ceiling when command readback is unavailable."""
+
+    export_limit: float
+
+
+class CancelReceipt(NamedTuple):
+    """Process-local record of a completed provider call, never terminal evidence."""
+
+    provider: DischargeProvider
+    site: str
+    command_id: str
+    evidence: DischargeEvidence | GatewayOnlyEvidence
+    retry_at: float
+
+
 def journal(owner: Any) -> Record:
     """Read the optional discharge ledger even during early setup or cleanup."""
     record: Record = getattr(getattr(owner, "store", None), "data", {}).get(KEY, {})
@@ -150,37 +188,75 @@ def _trip_limit(owner: Any, observed: Record) -> float:
     return limit if observed["watts"] is None else min(limit, observed["watts"] / 1000)
 
 
-def _safe(owner: Any, request: DischargeRequest, sample: Snapshot, now: datetime) -> bool:
+def _verified_trip_limit(owner: Any, request: DischargeRequest, now: datetime) -> float:
+    """Fail closed when the original gateway cannot confirm the current ceiling."""
+    try:
+        entity = owner.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY)
+        observed, issue = gateway.feedback(owner.hass, entity, now)
+        if (issue or observed.get("pending") or observed.get("identity") != request["identity"]
+                or not observed.get("gateway_identity") or observed["gateway_identity"] != request["site"]):
+            return 0.0
+        return _trip_limit(owner, observed)
+    except Exception:
+        # A failed gateway read must not obscure a companion command transition.
+        return 0.0
+
+
+def _power_violations(sample: Snapshot, request: DischargeRequest, trip_limit: float) -> frozenset[str]:
+    """Use the same AC safety boundaries for admission and cancellation retries."""
+    power = request["power"]
+    net = sample["load_kw"] - sample["solar_kw"]
+    battery, grid = sample["battery_kw"], sample["grid_kw"]
+    checks = {
+        "nonnegative_load": min(sample["load_kw"], sample["solar_kw"], sample["to_grid_kw"]) >= 0,
+        "power_balance": abs(net - battery - grid) <= .25,
+        "discharge_rating": battery <= power + .1,
+        # A lower live ceiling must not mask a later breach of the original command.
+        "command_limit": grid >= -request["limit"],
+        "site_limit": grid >= -trip_limit,
+        "battery_export": sample["to_grid_kw"] <= max(0, min(battery, -grid)) + .15,
+        "net_export": .1 < power - net,
+        "projected_command_limit": power - net <= request["limit"],
+        "projected_site_limit": power - net <= trip_limit,
+    }
+    return frozenset(name for name, passed in checks.items() if not passed)
+
+
+def _missing_readings(sample: Snapshot) -> frozenset[str]:
+    return frozenset(
+        name for name in NUMBERS if type(sample.get(name)) not in (int, float) or not isfinite(sample[name])
+    )
+
+
+def _failed_interlocks(sample: Snapshot) -> frozenset[str]:
+    return frozenset(name for name in INTERLOCKS if sample.get(name) is not True)
+
+
+def _safe(
+    owner: Any, request: DischargeRequest, sample: Snapshot, now: datetime, evidence: DischargeEvidence,
+) -> bool:
     """Validate coherent signed AC telemetry and the full remaining energy budget."""
-    if not all(sample.get(k) is True for k in INTERLOCKS) or not _fresh(sample, now):
+    if evidence.failed_interlocks or not _fresh(sample, now):
         return False
-    if not all(type(sample.get(k)) in (int, float) and isfinite(sample[k]) for k in NUMBERS):
+    if evidence.missing_readings:
         return False
     data, options = owner.entry_data, owner.options
-    observed, issue = gateway.feedback(owner.hass, data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY), now)
-    if (issue or observed.get("pending") or observed.get("identity") != request["identity"]
-            or not observed.get("gateway_identity") or observed["gateway_identity"] != request["site"]
-            or sample["site"] != request["site"] or sample["profile_entity"] != data[CONF_ENPHASE_PROFILE]
+    if (sample["site"] != request["site"] or sample["profile_entity"] != data[CONF_ENPHASE_PROFILE]
             or sample["soc_entity"] != data[CONF_BATTERY_SOC]):
         return False
     power, floor = request["power"], request["floor"]
     limit = request["limit"]
-    net = sample["load_kw"] - sample["solar_kw"]
     hours = (datetime.fromisoformat(request["end"]) - now).total_seconds() / 3600
     available = ((sample["soc"] - floor) / 100 * options[CONF_BATTERY_USABLE_CAPACITY_KWH]
                  * sqrt(options[CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT] / 100))
     return bool(
         isinstance(sample.get("revision"), str) and sample["revision"].strip()
-        and 0 < limit <= _trip_limit(owner, observed)
+        and 0 < limit <= evidence.export_limit
         and 0 <= sample["reserve"] <= floor < sample["soc"] <= 100
         and options[CONF_BATTERY_MIN_SOC_PERCENT] <= floor
         and 0 < sample["full_kw"] == power == options[CONF_BATTERY_MAX_DISCHARGE_KW]
         and 0 < hours * power <= available + 1e-8
-        and min(sample["load_kw"], sample["solar_kw"], sample["to_grid_kw"]) >= 0
-        and abs(net - sample["battery_kw"] - sample["grid_kw"]) <= .25
-        and sample["battery_kw"] <= power + .1 and sample["grid_kw"] >= -limit
-        and sample["to_grid_kw"] <= max(0, min(sample["battery_kw"], -sample["grid_kw"])) + .15
-        and .1 < power - net <= limit
+        and not evidence.power_violations
     )
 
 
@@ -253,7 +329,8 @@ async def _start(owner: Any, plan: EnergyPlan, current: Callable[[], bool], prio
             and now <= at <= plan.created_at + timedelta(seconds=15)
             and datetime.fromisoformat(request["end"]) - at >= timedelta(seconds=30)
             and live["status"] == "idle" and live["revision"] == request["revision"]
-            and live["to_grid_kw"] < .1 and _safe(owner, request, live, at)
+            and live["to_grid_kw"] < .1
+            and _safe(owner, request, live, at, _discharge_evidence(owner, request, live, at))
             and abs(live["soc"] - window["start_soc_percent"]) <= .5
             and _live_margin(window, live, at, starting=True) >= MIN_GAIN
         )
@@ -303,9 +380,48 @@ async def _start(owner: Any, plan: EnergyPlan, current: Callable[[], bool], prio
     await _stop(owner, pending, provider, "withdrawn")
 
 
-async def _stop(owner: Any, record: Record, provider: DischargeProvider, reason: str) -> None:
+def _discharge_evidence(
+    owner: Any, request: DischargeRequest, sample: Snapshot, now: datetime,
+) -> DischargeEvidence:
+    """Keep command changes observable through incomplete power readings."""
+    trip_limit = _verified_trip_limit(owner, request, now)
+    missing = _missing_readings(sample)
+    # Unknown measurements cannot authorize control. Preserve the remaining
+    # signals for cancellation even if one measurement is absent.
+    readings = {name: nan if name in missing else sample[name] for name in NUMBERS}
+    return DischargeEvidence(
+        status=str(sample.get("status")),
+        revision=str(sample.get("revision")),
+        full_discharge=readings["battery_kw"] >= request["power"] * .95,
+        feeding_grid=readings["to_grid_kw"] > .1,
+        site_export=readings["grid_kw"] < -.1,
+        missing_readings=missing,
+        failed_interlocks=_failed_interlocks(sample),
+        end=sample.get("end"),
+        floor=sample.get("floor"),
+        limit=sample.get("limit"),
+        non_recurring=sample.get("non_recurring") is True,
+        reserve=None if "reserve" in missing else sample["reserve"],
+        full_kw=None if "full_kw" in missing else sample["full_kw"],
+        at_floor=readings["soc"] <= request["floor"],
+        export_limit=trip_limit,
+        power_violations=_power_violations(readings, request, trip_limit),
+    )
+
+
+async def _stop(
+    owner: Any, record: Record, provider: DischargeProvider, reason: str, evidence: DischargeEvidence | None = None,
+) -> None:
     request = record["request"]
     owner.battery_stop_required = True
+    current = evidence or GatewayOnlyEvidence(_verified_trip_limit(owner, request, dt_util.utcnow()))
+    # A successful call only fences duplicate writes. Keep polling until terminal readback.
+    previous: CancelReceipt | None = getattr(owner, "battery_cancel_receipt", None)
+    if (record["status"] == "cancelling" and previous is not None and previous.provider is provider
+            and previous.site == request["site"] and previous.command_id == request["command_id"]
+            and previous.evidence == current and monotonic() < previous.retry_at):
+        return
+    owner.battery_cancel_receipt = None
     try:
         if record["status"] != "cancelling":
             await owner.store.async_save_battery_dispatch(
@@ -315,35 +431,43 @@ async def _stop(owner: Any, record: Record, provider: DischargeProvider, reason:
         with preserve_cancellation(sys.exception()):
             async with asyncio.timeout(8):
                 await provider.async_cancel(request["site"], request["command_id"])
+            owner.battery_cancel_receipt = CancelReceipt(
+                provider, request["site"], request["command_id"], current, monotonic() + POLL_SECONDS,
+            )
 
 
 async def _reconcile(owner: Any, record: Record, plan: EnergyPlan | None) -> None:
     request = record["request"]
     provider = _provider(owner, request["identity"])
     if provider is None:
+        owner.battery_cancel_receipt = None
         owner.battery_stop_required = True
         owner.battery_dispatch_status = "waiting_for_original_site"
         return
+    evidence = None
     try:
         sample = provider.snapshot(request["command_id"])
         now = dt_util.utcnow()
         requested = datetime.fromisoformat(request["requested"])
-        status = sample["status"]
+        status = sample.get("status")
         if (sample["site"] != request["site"] or sample["command_id"] != request["command_id"]
                 or not _fresh(sample, now) or datetime.fromisoformat(sample["sample_at"]) < requested):
             raise ValueError("Unverified command readback")
-        if status in BATTERY_DISPATCH_TERMINAL:
+        if isinstance(status, str) and status in BATTERY_DISPATCH_TERMINAL:
             if status == "completed" and record["status"] != "observed":
                 status = "failed"
             await owner.store.async_save_battery_dispatch(
                 _record(record, request, status, "terminal_readback", now),
             )
+            owner.battery_cancel_receipt = None
             owner.battery_stop_required = False
             owner.battery_dispatch_status = None
             if (not owner._tearing_down and owner.options.get(CONF_BATTERY_DISCHARGE) is True
                     and now >= datetime.fromisoformat(request["trade_end"])):
                 owner._schedule_debounced_refresh("battery_discharge_settled", debounce_seconds=0, force=True)
             return
+        # Compare physical transitions, not meter jitter between snapshots.
+        evidence = _discharge_evidence(owner, request, sample, now)
         unobserved = record["status"] != "observed"
         if (_ready(provider) and getattr(owner, "battery_command_id", None) == request["command_id"]
                 and not getattr(owner, "battery_stop_required", False) and record["status"] != "cancelling"
@@ -353,17 +477,16 @@ async def _reconcile(owner: Any, record: Record, plan: EnergyPlan | None) -> Non
                 and window["confidence"] * 100 >= owner.options[CONF_MIN_ENPHASE_CONFIDENCE]
                 and owner.battery_tariffs_current()
                 and _live_margin(window, sample, now, starting=unobserved) > 0
-                and _safe(owner, request, sample, now)):
+                and _safe(owner, request, sample, now, evidence)):
             age = (now - requested).total_seconds()
             awaiting = record["status"] in ("requested", "pending")
             if status == "pending" and age < PENDING_TIMEOUT and awaiting:
                 return
             if (status == "confirmed" and (not awaiting or age <= PENDING_TIMEOUT)
-                    and sample["end"] == request["end"] and sample["floor"] == request["floor"]
-                    and sample["limit"] == request["limit"] and sample["non_recurring"] is True):
+                    and evidence.end == request["end"] and evidence.floor == request["floor"]
+                    and evidence.limit == request["limit"] and evidence.non_recurring):
                 exporting = (datetime.fromisoformat(sample["sample_at"]) > requested
-                             and sample["battery_kw"] >= request["power"] * .95
-                             and sample["to_grid_kw"] > .1 and sample["grid_kw"] < -.1
+                             and evidence.full_discharge and evidence.feeding_grid and evidence.site_export
                              and _live_margin(window, sample, now, starting=unobserved, measured=True) > 0)
                 if (exporting and (record["status"] == "observed" or age <= OBSERVATION_TIMEOUT)
                         or not exporting and age < OBSERVATION_TIMEOUT and unobserved):
@@ -374,9 +497,9 @@ async def _reconcile(owner: Any, record: Record, plan: EnergyPlan | None) -> Non
                         )
                     return
     except Exception:
-        await _stop(owner, record, provider, "unverified_readback")
+        await _stop(owner, record, provider, "unverified_readback", evidence)
         return
-    await _stop(owner, record, provider, "withdrawn_or_unsafe")
+    await _stop(owner, record, provider, "withdrawn_or_unsafe", evidence)
 
 
 def schedule_check(owner: Any) -> None:
@@ -402,11 +525,20 @@ def schedule_check(owner: Any) -> None:
         elapsed = (dt_util.utcnow() - datetime.fromisoformat(record["request"]["requested"])).total_seconds()
         deadline = OBSERVATION_TIMEOUT if record["status"] == "confirmed" else PENDING_TIMEOUT
         delay = max(0.0, min(delay, deadline - elapsed))
+    # A cancellation between polls can leave only a fraction of the retry interval.
+    receipt: CancelReceipt | None = getattr(owner, "battery_cancel_receipt", None)
+    if receipt is not None:
+        delay = max(0.0, min(delay, receipt.retry_at - monotonic()))
     owner.battery_check_cancel = async_call_later(owner.hass, delay, due)
 
 
 async def run(owner: Any, plan: EnergyPlan | None = None, current: Callable[[], bool] | None = None) -> None:
     """Serialized coordinator hook. Only fresh plan execution can supply a start guard."""
+    # Expire old receipts even when lookup fails. A journal exception can
+    # propagate after a successful provider call, so preserve new receipts.
+    receipt: CancelReceipt | None = getattr(owner, "battery_cancel_receipt", None)
+    if receipt is not None and receipt.retry_at <= monotonic():
+        owner.battery_cancel_receipt = None
     try:
         record = journal(owner)
         if record.get("request"):

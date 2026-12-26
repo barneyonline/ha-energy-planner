@@ -13,7 +13,10 @@ use throughout; the Docker and pull-request gates enforce that result.
   durable request reservation and command-specific reconciliation.
   `test_battery_export.py` checks economics, `test_coordinator.py` and
   `test_lifecycle.py` check orchestration and `test_export_limit.py` checks
-  gateway retry protection. `test_battery_discharge.py` simulates the provider.
+  gateway retry protection. `test_battery_discharge.py` simulates the provider,
+  duplicate cancellation, retry after timeout and late confirmation.
+  `test_battery_export.py` compares shared and independent forecast balances
+  and counts transitions when the last slot diverges.
   The synthetic contract fixture
   `tests/fixtures/battery_export/native_discharge_v1.json` exercises request
   deadlines, physical observation and terminal readback. Removal preserves
