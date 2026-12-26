@@ -1,3 +1,9 @@
+# Household load training uses 10 completed local days. load_forecast.py and
+# recorder_import.py recover cleaned intervals before the first Recorder observation.
+# tests/test_load_forecast.py and tests/test_recorder_import.py verify DST boundaries,
+# cache eligibility, outage rejection, remapping and retry timing. tests/test_sensor.py
+# and tests/test_diagnostics.py cover training history and cache redaction.
+# See docs/requirements-audit.md for the household load training requirements.
 # Battery tests verify identical forecast reuse, independent divergent trajectories,
 # cancellation coalescing, failed retries and late confirmation recovery.
 # battery_discharge.py and tests/test_battery_discharge.py exercise native

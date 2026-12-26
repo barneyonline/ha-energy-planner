@@ -327,7 +327,7 @@ def _load_forecast_summary(value: Any) -> dict[str, Any]:
     """Return model health without large per-slot profiles."""
     if not isinstance(value, dict):
         return {}
-    return {key: item for key, item in value.items() if key != "profiles"}
+    return {key: item for key, item in value.items() if key not in {"profiles", "load_history"}}
 
 
 def _ev_charge_calibration_summary(value: Any) -> dict[str, Any]:

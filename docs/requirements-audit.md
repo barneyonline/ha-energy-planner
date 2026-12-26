@@ -1318,10 +1318,33 @@ use throughout; the Docker and pull-request gates enforce that result.
   expired index entries are dropped while PV observations are unavailable.
 - Built-in household-load forecasting is implemented in
   `custom_components/ha_energy_planner/load_forecast.py` and trained through
-  `recorder_import.py`. Up to 28 days of Recorder state changes are converted
-  into time-weighted 15-minute local buckets. Known EV-charging intervals are
-  excluded, aligned HVAC power is subtracted and clamped at zero, and unknown
-  cleaning intervals are not admitted as clean observations. Robust clock-time
+  `recorder_import.py`. Training queries the last 10 completed local
+  calendar days, excluding DST transition days from scoring. The planner stores
+  up to 960 cleaned 15-minute kW averages locally with the model. When Recorder
+  purges the start of the window, only intervals wholly before the earliest
+  load, EV or HVAC observation can be restored. Reuse requires matching
+  sources, units, timezone and model contract. To score cached intervals,
+  yesterday must be a non-transition day with at least 80% usable intervals
+  from Recorder alone. Recorder-only training retains its existing gates.
+  Empty queries preserve matching history in the window without scoring it.
+  Only dates contributing cached intervals count as cached days.
+  Recorder observations always win.
+  The cache cannot fill outages or bypass coverage, validation or expiry checks.
+  The Current load forecast sensor and diagnostics expose `last_training_history`
+  with the latest attempt's coverage fraction, usable and expected interval
+  counts, cached days and the main reason for each rejected Recorder interval
+  on eligible full dates. A partial first day without a restored prefix is
+  omitted. The reported reasons cover unavailable inputs and EV charging
+  (load unavailable, EV charging, EV unknown or HVAC unknown). Missing records
+  and gaps in cached days may have no attributable reason. A rejected attempt
+  updates this evidence separately from the retained model's training time.
+  After a quality rejection, the next refresh after local midnight can retrain
+  as soon as a new day is available. Recorder errors retain the normal backoff.
+  Tests live in `tests/test_load_forecast.py` and `tests/test_recorder_import.py`.
+  Known EV-charging intervals are excluded, aligned HVAC power is subtracted
+  and clamped at zero, and unknown cleaning intervals are not admitted as
+  clean observations. A configured EV or HVAC source with no Recorder events
+  counts as unknown throughout that chunk. Robust clock-time
   medians are blended with weekday/weekend evidence using `n / (n + 3)`.
   Expected and conservative profiles require three observations per bucket;
   only gaps of at most 30 minutes are interpolated. A bounded recent-load
@@ -1406,12 +1429,14 @@ use throughout; the Docker and pull-request gates enforce that result.
   failures remain silent; missing mapping, unavailable Recorder after a model
   becomes unsafe, history exceeding the bounded query limit, and a model that
   remains unusable for 72 hours are actionable. Training occurs at startup,
-  after source changes, and no more than every six hours, with failed-attempt
-  backoff. Recorder reads
+  after source changes, and every six hours when due. A quality rejection
+  allows an earlier retry on a new local day. Recorder errors retain the
+  six-hour backoff. Recorder reads
   use adaptive UTC-aligned chunks with a per-entity state limit, beginning at
   seven days and narrowing to one day when necessary, and compact each chunk
-  before continuing. Only aggregate profiles, validation metrics, source
-  and contract identity, and timestamps are persisted.
+  before continuing. Persisted training data includes profiles, validation
+  metrics, source and contract identity, timestamps and the bounded cleaned
+  load cache. Diagnostics exclude the cached interval values.
 - A mapped load entity that has not yet been restored during Home Assistant
   startup leaves the persisted model and training cadence unchanged. The next
   coordinator refresh after the source appears can therefore train immediately

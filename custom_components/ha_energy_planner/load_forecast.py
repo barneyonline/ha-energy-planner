@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from math import ceil, isfinite, sqrt
 from statistics import median
@@ -15,7 +16,7 @@ from .planner_values import parse_utc_datetime
 
 MODEL_VERSION = 3
 FORECAST_CONTRACT_VERSION = 4
-HISTORY_LOOKBACK = timedelta(days=28)
+HISTORY_LOOKBACK = timedelta(days=10)
 TRAIN_INTERVAL = timedelta(hours=6)
 HEALTHY_MODEL_AGE = timedelta(hours=24)
 STALE_MODEL_AGE = timedelta(hours=72)
@@ -88,6 +89,20 @@ class LoadCleaning:
     hvac_power_subtracted: bool = False
     ev_clean_all_chunks: bool = True
     hvac_clean_all_chunks: bool = True
+    first_observation: datetime | None = None
+    excluded: dict[date, Counter[str]] = field(default_factory=dict)
+
+    def observe_chunk(self, start: datetime, *sources: list[_HistoryEvent]) -> None:
+        """Set the cache boundary before synthesizing any missing cleaner events."""
+        if self.first_observation is None:
+            self.first_observation = min(
+                (max(start, events[0].at) for events in sources if events), default=None,
+            )
+
+    def record_exclusion(self, day: date, seconds: dict[str, float]) -> None:
+        """Count the longest cause once per rejected bucket."""
+        cause = max(seconds, key=seconds.__getitem__)
+        self.excluded.setdefault(day, Counter())[cause] += 1
 
     def record(self, ev: bool, hvac: bool, contributes: bool) -> None:
         self.ev_intervals_excluded |= ev
@@ -95,6 +110,13 @@ class LoadCleaning:
         if contributes:
             self.ev_clean_all_chunks &= ev
             self.hvac_clean_all_chunks &= hvac
+
+
+def training_window(now: datetime, timezone: str) -> tuple[datetime, datetime]:
+    """Return the last ten completed local calendar days as UTC query bounds."""
+    zone = _timezone(timezone)
+    midnight = datetime.combine(_as_utc(now).astimezone(zone).date(), time.min, tzinfo=zone)
+    return (midnight - HISTORY_LOOKBACK).astimezone(UTC), midnight.astimezone(UTC)
 
 
 def build_load_forecast_model(
@@ -110,19 +132,19 @@ def build_load_forecast_model(
 ) -> dict[str, Any]:
     """Build a compact deterministic model from Recorder state changes."""
     now_utc = _as_utc(now)
-    start = now_utc - HISTORY_LOOKBACK
-    bucket_values, effective_start, ev_excluded, hvac_subtracted = clean_load_history_buckets(
+    start, end = training_window(now, timezone)
+    cleaning = LoadCleaning()
+    bucket_values, effective_start = clean_load_history_buckets(
         load_states,
         load_unit=load_unit,
         ev_charging_states=ev_charging_states,
         hvac_power_states=hvac_power_states,
         hvac_power_unit=hvac_power_unit,
         start=start,
-        end=now_utc,
+        end=end,
         timezone=timezone,
+        cleaning=cleaning,
     )
-    cleaning = LoadCleaning()
-    cleaning.record(ev_excluded, hvac_subtracted, bool(bucket_values))
     return build_load_forecast_model_from_buckets(
         bucket_values,
         now=now_utc,
@@ -131,6 +153,11 @@ def build_load_forecast_model(
         history_start=effective_start or start,
         cleaning=cleaning,
     )
+
+
+def _mapped_events(events: list[_HistoryEvent], mapped: bool, start: datetime) -> list[_HistoryEvent]:
+    """A configured cleaner with no readings is unknown, not optional."""
+    return [_HistoryEvent(start, None)] if mapped and not events else events
 
 
 def clean_load_history_buckets(
@@ -143,29 +170,60 @@ def clean_load_history_buckets(
     ev_charging_states: list[Any] | None = None,
     hvac_power_states: list[Any] | None = None,
     hvac_power_unit: str = "",
-) -> tuple[list[tuple[datetime, float]], datetime | None, bool, bool]:
+    cleaning: LoadCleaning,
+) -> tuple[list[tuple[datetime, float]], datetime | None]:
     """Normalize and clean one bounded Recorder history chunk."""
     start_utc = _as_utc(start)
     end_utc = _as_utc(end)
     load_events = _power_events(load_states, load_unit)
     ev_events = _bool_events(ev_charging_states or [])
     hvac_events = _power_events(hvac_power_states or [], hvac_power_unit)
+    cleaning.observe_chunk(start_utc, load_events, ev_events, hvac_events)
     if not load_events:
-        return [], None, bool(ev_events), bool(hvac_events)
+        return [], None
+    ev_events = _mapped_events(ev_events, ev_charging_states is not None, start_utc)
+    hvac_events = _mapped_events(hvac_events, hvac_power_states is not None, start_utc)
     effective_start = max(start_utc, load_events[0].at)
-    return (
-        _time_weighted_buckets(
-            load_events,
-            ev_events,
-            hvac_events,
-            start=effective_start,
-            end=end_utc,
-            zone=_timezone(timezone),
-        ),
-        effective_start,
-        bool(ev_events),
-        bool(hvac_events),
+    buckets = _time_weighted_buckets(
+        load_events, ev_events, hvac_events, start=effective_start, end=end_utc,
+        zone=_timezone(timezone), cleaning=cleaning,
     )
+    cleaning.record(bool(ev_events), bool(hvac_events), bool(buckets))
+    return buckets, effective_start
+
+
+def _cached_prefix(
+    cache: Any,
+    key: dict[str, str | None] | None,
+    first_observation: datetime,
+    now: datetime,
+    zone: ZoneInfo,
+) -> tuple[list[tuple[datetime, float]], datetime, int]:
+    """Restore only intervals wholly before the first Recorder observation."""
+    if not (key and isinstance(cache, dict) and cache.get("key") == key):
+        return [], first_observation, 0
+    saved = cache.get("days")
+    earliest = now.astimezone(zone).date() - HISTORY_LOOKBACK
+    cache_start = first_observation
+    cursor = (first_observation - timedelta(microseconds=1)).astimezone(zone).date()
+    prefix: list[tuple[datetime, float]] = []
+    cutoff = _floor_bucket(first_observation)
+    while isinstance(saved, dict) and cursor >= earliest:
+        if cursor.isoformat() not in saved or _is_dst_transition_day(cursor, zone):
+            cursor -= timedelta(days=1)
+            continue
+        row = saved.get(cursor.isoformat())
+        if (not isinstance(row, list) or len(row) != BUCKETS_PER_DAY
+                or not all(map(_valid_profile_number, row))):
+            break
+        midnight = datetime.combine(cursor, time.min, tzinfo=zone)
+        for index, value in enumerate(row):
+            at = midnight + timedelta(minutes=index * BUCKET_MINUTES)
+            if value is not None and at < cutoff:
+                prefix.append((at, value))
+        cache_start = midnight.astimezone(UTC)
+        cursor -= timedelta(days=1)
+    return prefix, cache_start, len({at.date() for at, _ in prefix})
 
 
 def build_load_forecast_model_from_buckets(
@@ -176,28 +234,40 @@ def build_load_forecast_model_from_buckets(
     source_entity_id: str,
     history_start: datetime,
     cleaning: LoadCleaning,
+    cache_key: dict[str, str | None] | None = None,
+    cache: Any = None,
 ) -> dict[str, Any]:
     """Build a compact model from already-cleaned 15-minute history buckets."""
     now_utc = _as_utc(now)
     zone = _timezone(timezone)
-    effective_start = _as_utc(history_start)
-    all_days, eligible_day_count = _historical_days(
-        bucket_values,
-        start=effective_start,
-        end=now_utc,
-        zone=zone,
+    recorder_start = _as_utc(history_start)
+    prefix, cache_start, cached_days = _cached_prefix(
+        cache, cache_key, cleaning.first_observation or recorder_start, now_utc, zone,
     )
+    effective_start = cache_start if prefix else recorder_start
+    # Preserve purged data for the next attempt even when today's query
+    # cannot qualify it for scoring. Never override a Recorder interval.
+    saved_days, eligible_day_count = _historical_days(
+        prefix + bucket_values, start=effective_start, end=now_utc, zone=zone,
+    )
+    all_days = saved_days
+    yesterday = now_utc.astimezone(zone).date() - timedelta(days=1)
+    # A token fresh reading must not renew a profile trained entirely from cache.
+    fresh_slots = {at for at, _ in bucket_values if at.date() == yesterday}
+    if _is_dst_transition_day(yesterday, zone) or len(fresh_slots) / BUCKETS_PER_DAY < MIN_DAY_COVERAGE:
+        all_days, eligible_day_count = _historical_days(
+            bucket_values, start=recorder_start, end=now_utc, zone=zone,
+        )
+        cached_days = 0
     fully_observed_days = [day for day in all_days if len(day.values) == BUCKETS_PER_DAY]
     training_days = [
         day
         for day in all_days
         if len(day.values) / BUCKETS_PER_DAY >= MIN_DAY_COVERAGE
     ]
-    history_coverage = (
-        sum(len(day.values) for day in all_days) / (eligible_day_count * BUCKETS_PER_DAY)
-        if eligible_day_count
-        else 0.0
-    )
+    usable_intervals = sum(len(day.values) for day in all_days)
+    expected_intervals = eligible_day_count * BUCKETS_PER_DAY
+    history_coverage = usable_intervals / expected_intervals if expected_intervals else 0.0
     validation = _rolling_validation(training_days, comparison_days=all_days)
     uncertainty_buffer = float(validation.get("calibration_buffer_kw") or 0.0)
     profiles = {
@@ -217,7 +287,24 @@ def build_load_forecast_model_from_buckets(
     status = "ready" if not quality_failures else "learning" if insufficient_history else "failed"
     first_day = min((day.local_date for day in all_days), default=None)
     last_day = max((day.local_date for day in all_days), default=None)
+    excluded: Counter[str] = Counter()
+    for day in all_days:
+        excluded.update(cleaning.excluded.get(day.local_date, {}))
     return {
+        "last_training_history": {
+            "coverage": round(history_coverage, 6),
+            "usable_intervals": usable_intervals,
+            "expected_intervals": expected_intervals,
+            "cached_days": cached_days,
+            "excluded": dict(excluded),
+        },
+        "load_history": {
+            "key": cache_key,
+            "days": {
+                day.local_date.isoformat(): [day.values.get(i) for i in range(BUCKETS_PER_DAY)]
+                for day in saved_days if cache_key
+            },
+        },
         "model_version": MODEL_VERSION,
         "contract_version": FORECAST_CONTRACT_VERSION,
         "status": status,
@@ -384,6 +471,12 @@ def training_due(
     last_attempt = parse_utc_datetime(model.get("last_attempt_at"))
     attempt_matches = attempted_source == source_entity_id and (timezone is None or attempted_timezone == timezone)
     if attempt_matches and last_attempt is not None:
+        # A new completed day can resolve a rejected history window immediately.
+        rejected = model.get("last_training_status", model.get("status")) in ("learning", "failed")
+        if rejected and model.get("last_training_history") and timezone:
+            _, midnight = training_window(now_utc, timezone)
+            if last_attempt < midnight:
+                return True
         return last_attempt > now_utc + timedelta(minutes=5) or now_utc >= last_attempt + TRAIN_INTERVAL
     trained_at = parse_utc_datetime(model.get("trained_at"))
     return trained_at is None or trained_at > now_utc + timedelta(minutes=5) or now_utc >= trained_at + TRAIN_INTERVAL
@@ -451,6 +544,7 @@ def _time_weighted_buckets(
     start: datetime,
     end: datetime,
     zone: ZoneInfo,
+    cleaning: LoadCleaning,
 ) -> list[tuple[datetime, float]]:
     if not load_events:
         return []
@@ -468,17 +562,20 @@ def _time_weighted_buckets(
         ordered = sorted(boundaries)
         weighted = 0.0
         valid_seconds = 0.0
+        rejected: defaultdict[str, float] = defaultdict(float)
         for segment_start, segment_end in zip(ordered, ordered[1:], strict=False):
             seconds = (segment_end - segment_start).total_seconds()
             load = _event_value(load_events, event_times[0], segment_start)
             ev_charging = _event_value(ev_events, event_times[1], segment_start)
             hvac = _event_value(hvac_events, event_times[2], segment_start)
-            if (
-                not isinstance(load, int | float)
-                or ev_charging is True
-                or (ev_events and ev_charging is None)
-                or (hvac_events and not isinstance(hvac, int | float))
-            ):
+            if not isinstance(load, int | float):
+                rejected["load_unavailable"] += seconds
+                continue
+            if ev_charging is True or (ev_events and ev_charging is None):
+                rejected["ev_charging" if ev_charging is True else "ev_unknown"] += seconds
+                continue
+            if hvac_events and not isinstance(hvac, int | float):
+                rejected["hvac_unknown"] += seconds
                 continue
             cleaned = max(float(load) - (float(hvac) if isinstance(hvac, int | float) else 0.0), 0.0)
             weighted += cleaned * seconds
@@ -486,6 +583,8 @@ def _time_weighted_buckets(
         bucket_seconds = (bucket_end - bucket_start).total_seconds()
         if bucket_seconds > 0 and valid_seconds / bucket_seconds >= MIN_DAY_COVERAGE:
             result.append((bucket_start.astimezone(zone), weighted / valid_seconds))
+        else:
+            cleaning.record_exclusion(bucket_start.astimezone(zone).date(), rejected)
         bucket_start += timedelta(minutes=BUCKET_MINUTES)
     return result
 
@@ -904,6 +1003,7 @@ def _distance_to_profile_value(values: list[Any], index: int, direction: int) ->
 
 def _model_details(model: dict[str, Any] | None, status: str, age_hours: float) -> dict[str, Any]:
     source = model if isinstance(model, dict) else {}
+    latest_failures = source.get("last_training_quality_failures", source.get("quality_failures", []))
     return {
         "source": "built_in_recorder_history",
         "source_entity_id": source.get("source_entity_id"),
@@ -913,10 +1013,9 @@ def _model_details(model: dict[str, Any] | None, status: str, age_hours: float) 
         "trained_at": source.get("trained_at"),
         "last_attempt_at": source.get("last_attempt_at"),
         "last_attempt_source_entity_id": source.get("last_attempt_source_entity_id"),
+        "last_training_history": source.get("last_training_history", {}),
         "last_training_status": source.get("last_training_status"),
-        "last_training_quality_failures": list(source.get("last_training_quality_failures", []))[:8]
-        if isinstance(source.get("last_training_quality_failures", []), list)
-        else [],
+        "last_training_quality_failures": latest_failures[:8] if isinstance(latest_failures, list) else [],
         "last_training_validation": dict(source.get("last_training_validation", {}))
         if isinstance(source.get("last_training_validation"), dict)
         else {},

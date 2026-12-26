@@ -533,6 +533,7 @@ def built_in_load_forecast_attrs(coordinator: EnergyPlannerCoordinator) -> dict[
         "trained_at",
         "last_attempt_at",
         "last_attempt_source_entity_id",
+        "last_training_history",
         "last_training_status",
         "last_training_quality_failures",
         "last_training_validation",

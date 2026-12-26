@@ -18,13 +18,13 @@ from .const import (
 from .ev import EV_CHARGE_CALIBRATION_MODEL_VERSION, build_ev_charge_calibration, ev_charge_calibration_matches
 from .load_forecast import (
     FORECAST_CONTRACT_VERSION,
-    HISTORY_LOOKBACK,
     MODEL_VERSION,
     LoadCleaning,
     build_load_forecast_model_from_buckets,
     clean_load_history_buckets,
     current_load_model_contract,
     training_due,
+    training_window,
 )
 
 RECORDER_IMPORT_INTERVAL = timedelta(hours=24)
@@ -83,20 +83,19 @@ async def async_update_builtin_load_forecast(
         timezone=timezone,
     ):
         return model, False, "load_forecast_training_recent"
-    model_contract_current = current_load_model_contract(model)
-    can_retain_model = (
-        model_contract_current
-        and model.get("quality_ready") is True
+    model_compatible = (
+        current_load_model_contract(model)
         and model.get("source_entity_id") == load_entity
         and model.get("timezone") == timezone
     )
+    can_retain_model = model_compatible and model.get("quality_ready") is True
     attempted = {
-        **model,
+        **(model if model_compatible else {}),
         "last_attempt_at": now.isoformat(),
         "last_attempt_source_entity_id": load_entity,
         "last_attempt_timezone": timezone,
     }
-    if not model_contract_current:
+    if not model_compatible:
         attempted.update(
             {
                 "model_version": MODEL_VERSION,
@@ -107,6 +106,7 @@ async def async_update_builtin_load_forecast(
                 "source_entity_id": load_entity,
                 "timezone": timezone,
                 "profiles": {},
+                "load_history": {},
                 "safety_gates_bypassed": False,
             }
         )
@@ -126,13 +126,13 @@ async def async_update_builtin_load_forecast(
             timezone,
             load_unit,
             _state_unit(hvac_state),
+            model.get("load_history") if model_compatible else None,
         )
         if updated.get("status") != "ready" and can_retain_model:
             retained = {
-                **model,
-                "last_attempt_at": now.isoformat(),
-                "last_attempt_source_entity_id": load_entity,
-                "last_attempt_timezone": timezone,
+                **attempted,
+                "load_history": updated.get("load_history", {}),
+                "last_training_history": updated.get("last_training_history", {}),
                 "last_training_status": updated.get("status"),
                 "last_training_quality_failures": list(updated.get("quality_failures", []))[:8],
                 "last_training_validation": dict(updated.get("validation", {})),
@@ -157,12 +157,13 @@ async def async_update_builtin_load_forecast(
         )
         attempted.update(
             {
+                "last_training_history": {},
                 "last_training_status": "failed",
                 "last_training_quality_failures": [failure],
                 "last_training_validation": {},
             }
         )
-        if not model_contract_current:
+        if not model_compatible:
             attempted["quality_failures"] = [failure]
         if not can_retain_model:
             attempted["unusable_since"] = (
@@ -448,16 +449,17 @@ def _build_household_load_forecast_model(
     timezone: str,
     load_unit: str,
     hvac_power_unit: str,
+    cache: Any = None,
 ) -> dict[str, Any]:
     """Query, clean, and compact Recorder history one bounded UTC chunk at a time."""
-    history_start = now - HISTORY_LOOKBACK
+    history_start, history_end = training_window(now, timezone)
     chunk_start = history_start
     preferred_chunk_days = INITIAL_LOAD_FORECAST_CHUNK_DAYS
     effective_start: datetime | None = None
     buckets: list[tuple[datetime, float]] = []
     cleaning = LoadCleaning()
-    while chunk_start < now:
-        chunk_end = _next_load_forecast_chunk_end(chunk_start, now, preferred_chunk_days)
+    while chunk_start < history_end:
+        chunk_end = _next_load_forecast_chunk_end(chunk_start, history_end, preferred_chunk_days)
         while True:
             try:
                 histories = _load_household_forecast_states(
@@ -489,29 +491,39 @@ def _build_household_load_forecast_model(
                 raise LoadForecastHistoryLimitError(dense_entity)
             chunk_days = max(int(duration.total_seconds() // timedelta(days=1).total_seconds()), 1)
             preferred_chunk_days = max(chunk_days // 2, 1)
-            chunk_end = min(chunk_start + timedelta(days=preferred_chunk_days), now)
-        chunk_buckets, chunk_effective_start, ev_excluded, hvac_subtracted = clean_load_history_buckets(
+            chunk_end = min(chunk_start + timedelta(days=preferred_chunk_days), history_end)
+        chunk_buckets, chunk_effective_start = clean_load_history_buckets(
             histories["load"],
             load_unit=load_unit,
-            ev_charging_states=histories["ev_charging"],
-            hvac_power_states=histories["hvac_power"],
+            ev_charging_states=histories["ev_charging"] if ev_entity else None,
+            hvac_power_states=histories["hvac_power"] if hvac_entity else None,
             hvac_power_unit=hvac_power_unit,
             start=chunk_start,
             end=chunk_end,
             timezone=timezone,
+            cleaning=cleaning,
         )
-        cleaning.record(ev_excluded, hvac_subtracted, bool(chunk_buckets))
         buckets.extend(chunk_buckets)
         if effective_start is None and chunk_effective_start is not None:
             effective_start = chunk_effective_start
         chunk_start = chunk_end
+    cache_key = {
+        "load": load_entity,
+        "ev": ev_entity,
+        "hvac": hvac_entity,
+        "timezone": timezone,
+        "load_unit": load_unit,
+        "hvac_unit": hvac_power_unit,
+    }
     return build_load_forecast_model_from_buckets(
         buckets,
         now=now,
         timezone=timezone,
         source_entity_id=load_entity,
-        history_start=effective_start or history_start,
+        history_start=effective_start or history_end,
         cleaning=cleaning,
+        cache_key=cache_key,
+        cache=cache,
     )
 
 
