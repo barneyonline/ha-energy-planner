@@ -1320,9 +1320,16 @@ use throughout; the Docker and pull-request gates enforce that result.
   `custom_components/ha_energy_planner/load_forecast.py` and trained through
   `recorder_import.py`. Training queries the last 10 completed local
   calendar days, excluding DST transition days from scoring. The planner stores
-  up to 960 cleaned 15-minute kW averages locally with the model. When Recorder
-  purges the start of the window, only intervals wholly before the earliest
-  load, EV or HVAC observation can be restored. Reuse requires matching
+  up to 1,344 cleaned 15-minute kW averages locally with the model. When
+  the normal window has less than 80% usable history, training selects
+  the shortest extension of up to four preceding cached days that reaches
+  80%. If none qualifies, the normal window remains in effect. The longer window counts
+  missing intervals and must pass the same history and accuracy gates.
+  Window selection precedes holdout scoring. No additional Recorder query
+  is needed. See `test_outage_recovery_scores_extended_history_only_with_fresh_evidence`.
+  When Recorder purges the start of the window, only intervals wholly
+  before the earliest load, EV or HVAC observation can be restored.
+  Reuse requires matching
   sources, units, timezone and model contract. To score cached intervals,
   yesterday must be a non-transition day with at least 80% usable intervals
   from Recorder alone. Recorder-only training retains its existing gates.
@@ -1334,7 +1341,8 @@ use throughout; the Docker and pull-request gates enforce that result.
   with the latest attempt's coverage fraction, usable and expected interval
   counts, cached days and the main reason for each rejected Recorder interval
   on eligible full dates. A partial first day without a restored prefix is
-  omitted. The reported reasons cover unavailable inputs and EV charging
+  omitted from the normal window. When an extension starts before that day,
+  its missing intervals count against coverage like any other internal gap. The reported reasons cover unavailable inputs and EV charging
   (load unavailable, EV charging, EV unknown or HVAC unknown). Missing records
   and gaps in cached days may have no attributable reason. A rejected attempt
   updates this evidence separately from the retained model's training time.
