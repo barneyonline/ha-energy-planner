@@ -17,6 +17,7 @@ from .planner_values import parse_utc_datetime
 MODEL_VERSION = 3
 FORECAST_CONTRACT_VERSION = 4
 HISTORY_LOOKBACK = timedelta(days=10)
+RECOVERY_LOOKBACK = timedelta(days=14)
 TRAIN_INTERVAL = timedelta(hours=6)
 HEALTHY_MODEL_AGE = timedelta(hours=24)
 STALE_MODEL_AGE = timedelta(hours=72)
@@ -198,12 +199,12 @@ def _cached_prefix(
     first_observation: datetime,
     now: datetime,
     zone: ZoneInfo,
-) -> tuple[list[tuple[datetime, float]], datetime, int]:
+) -> tuple[list[tuple[datetime, float]], datetime]:
     """Restore only intervals wholly before the first Recorder observation."""
     if not (key and isinstance(cache, dict) and cache.get("key") == key):
-        return [], first_observation, 0
+        return [], first_observation
     saved = cache.get("days")
-    earliest = now.astimezone(zone).date() - HISTORY_LOOKBACK
+    earliest = now.astimezone(zone).date() - RECOVERY_LOOKBACK
     cache_start = first_observation
     cursor = (first_observation - timedelta(microseconds=1)).astimezone(zone).date()
     prefix: list[tuple[datetime, float]] = []
@@ -223,7 +224,42 @@ def _cached_prefix(
                 prefix.append((at, value))
         cache_start = midnight.astimezone(UTC)
         cursor -= timedelta(days=1)
-    return prefix, cache_start, len({at.date() for at, _ in prefix})
+    return prefix, cache_start
+
+
+@dataclass(frozen=True, slots=True)
+class _HistoryCoverage:
+    usable: int
+    expected: int
+
+    @property
+    def fraction(self) -> float:
+        return self.usable / self.expected if self.expected else 0.0
+
+    @property
+    def sufficient(self) -> bool:
+        return self.fraction >= MIN_DAY_COVERAGE
+
+    @classmethod
+    def from_days(cls, days: list[_HistoricalDay]) -> _HistoryCoverage:
+        return cls(sum(len(day.values) for day in days), len(days) * BUCKETS_PER_DAY)
+
+
+def _recovery_window(
+    recent: list[_HistoricalDay], saved: list[_HistoricalDay], cutoff: date,
+) -> list[_HistoricalDay]:
+    """Select by history coverage alone, before any holdout scoring."""
+    if _HistoryCoverage.from_days(recent).sufficient:
+        return recent
+    # Include intervening gaps. An older sparse day must never disqualify
+    # a shorter window that already has sufficient observations.
+    for index in reversed(range(len(saved))):
+        if saved[index].local_date >= cutoff:
+            continue
+        candidate = saved[index:]
+        if _HistoryCoverage.from_days(candidate).sufficient:
+            return candidate
+    return recent
 
 
 def build_load_forecast_model_from_buckets(
@@ -241,33 +277,41 @@ def build_load_forecast_model_from_buckets(
     now_utc = _as_utc(now)
     zone = _timezone(timezone)
     recorder_start = _as_utc(history_start)
-    prefix, cache_start, cached_days = _cached_prefix(
+    prefix, cache_start = _cached_prefix(
         cache, cache_key, cleaning.first_observation or recorder_start, now_utc, zone,
     )
     effective_start = cache_start if prefix else recorder_start
     # Preserve purged data for the next attempt even when today's query
     # cannot qualify it for scoring. Never override a Recorder interval.
-    saved_days, eligible_day_count = _historical_days(
+    saved_days = _historical_days(
         prefix + bucket_values, start=effective_start, end=now_utc, zone=zone,
     )
-    all_days = saved_days
     yesterday = now_utc.astimezone(zone).date() - timedelta(days=1)
     # A token fresh reading must not renew a profile trained entirely from cache.
     fresh_slots = {at for at, _ in bucket_values if at.date() == yesterday}
-    if _is_dst_transition_day(yesterday, zone) or len(fresh_slots) / BUCKETS_PER_DAY < MIN_DAY_COVERAGE:
-        all_days, eligible_day_count = _historical_days(
-            bucket_values, start=recorder_start, end=now_utc, zone=zone,
-        )
-        cached_days = 0
+    cache_eligible = (
+        not _is_dst_transition_day(yesterday, zone)
+        and len(fresh_slots) / BUCKETS_PER_DAY >= MIN_DAY_COVERAGE
+    )
+    cutoff = now_utc.astimezone(zone).date() - HISTORY_LOOKBACK
+    cached_dates = {at.date() for at, _ in prefix} if cache_eligible else set()
+    if not prefix:
+        recent = saved_days
+    elif any(day >= cutoff for day in cached_dates):
+        recent = [day for day in saved_days if day.local_date >= cutoff]
+    else:
+        # Omit a partial leading day until it falls inside an extended window.
+        recent = _historical_days(bucket_values, start=recorder_start, end=now_utc, zone=zone)
+    all_days = _recovery_window(recent, saved_days, cutoff) if cached_dates else recent
+    cached_days = sum(day.local_date in cached_dates for day in all_days)
     fully_observed_days = [day for day in all_days if len(day.values) == BUCKETS_PER_DAY]
     training_days = [
         day
         for day in all_days
         if len(day.values) / BUCKETS_PER_DAY >= MIN_DAY_COVERAGE
     ]
-    usable_intervals = sum(len(day.values) for day in all_days)
-    expected_intervals = eligible_day_count * BUCKETS_PER_DAY
-    history_coverage = usable_intervals / expected_intervals if expected_intervals else 0.0
+    coverage = _HistoryCoverage.from_days(all_days)
+    history_coverage = coverage.fraction
     validation = _rolling_validation(training_days, comparison_days=all_days)
     uncertainty_buffer = float(validation.get("calibration_buffer_kw") or 0.0)
     profiles = {
@@ -293,8 +337,8 @@ def build_load_forecast_model_from_buckets(
     return {
         "last_training_history": {
             "coverage": round(history_coverage, 6),
-            "usable_intervals": usable_intervals,
-            "expected_intervals": expected_intervals,
+            "usable_intervals": coverage.usable,
+            "expected_intervals": coverage.expected,
             "cached_days": cached_days,
             "excluded": dict(excluded),
         },
@@ -602,7 +646,7 @@ def _historical_days(
     start: datetime,
     end: datetime,
     zone: ZoneInfo,
-) -> tuple[list[_HistoricalDay], int]:
+) -> list[_HistoricalDay]:
     accumulated: dict[date, dict[int, list[float]]] = {}
     for local, value in buckets:
         local_date = local.date()
@@ -616,11 +660,9 @@ def _historical_days(
         first_date += timedelta(days=1)
     last_date = end.astimezone(zone).date() - timedelta(days=1)
     days: list[_HistoricalDay] = []
-    eligible = 0
     current = first_date
     while current <= last_date:
         if not _is_dst_transition_day(current, zone):
-            eligible += 1
             values = {
                 index: sum(samples) / len(samples)
                 for index, samples in accumulated.get(current, {}).items()
@@ -628,7 +670,7 @@ def _historical_days(
             }
             days.append(_HistoricalDay(current, _day_type(current), values))
         current += timedelta(days=1)
-    return days, eligible
+    return days
 
 
 def _is_dst_transition_day(local_date: date, zone: ZoneInfo) -> bool:

@@ -32,6 +32,7 @@ from custom_components.ha_energy_planner.load_forecast import (
     _time_weighted_buckets,
     _timezone,
     build_load_forecast_model,
+    build_load_forecast_model_from_buckets,
     clean_load_history_buckets,
     load_forecast_from_model,
     load_forecast_model_status,
@@ -955,13 +956,70 @@ def test_rejected_window_retries_on_new_local_day_without_retry_loop() -> None:
 
 def test_partial_current_day_is_ignored_even_if_supplied_in_buckets() -> None:
     midnight = datetime(2026, 6, 27, tzinfo=UTC)
-    days, count = _historical_days(
+    days = _historical_days(
         [(midnight, 1.0)], start=midnight, end=midnight + timedelta(hours=1), zone=ZoneInfo("UTC"),
     )
-    assert days == [] and count == 0
+    assert days == []
 
 def test_repeated_midnight_has_one_training_boundary() -> None:
     midnight = datetime(2026, 10, 25, tzinfo=UTC)
     for minutes in (15, 75):
         now = midnight + timedelta(minutes=minutes)
         assert training_window(now, "Atlantic/Azores") == (midnight - timedelta(days=10), midnight)
+
+
+def test_outage_recovery_scores_extended_history_only_with_fresh_evidence() -> None:
+    """Two long outages must not strand a well-supported, accurate model."""
+    now = datetime(2026, 12, 27, tzinfo=UTC)
+    start = now - timedelta(days=10)
+    key = {"load": "sensor.house_load"}
+    cache = {
+        "key": key,
+        "days": {
+            (start - timedelta(days=i)).date().isoformat(): [1.0] * 96
+            for i in range(1, 7)
+        },
+    }
+
+    yesterday = 9 * BUCKETS_PER_DAY
+
+    def train(
+        missing: int, *, recent: int = BUCKETS_PER_DAY, spike: bool = False, first_slot: int = 0,
+    ) -> dict[str, Any]:
+        first = start + timedelta(minutes=15 * first_slot)
+        # Separate outages on the second and fifth days, before both holdouts.
+        unavailable = set(range(BUCKETS_PER_DAY, BUCKETS_PER_DAY + missing // 2))
+        unavailable.update(range(4 * BUCKETS_PER_DAY, 4 * BUCKETS_PER_DAY + missing - missing // 2))
+        return build_load_forecast_model_from_buckets(
+            [
+                (start + timedelta(minutes=15 * i), 5.0 if spike and i >= yesterday else 1.0)
+                for i in range(first_slot, yesterday + recent)
+                if i not in unavailable
+            ],
+            now=now, timezone="UTC", source_entity_id="sensor.house_load",
+            history_start=first, cleaning=LoadCleaning(first_observation=first),
+            cache_key=key, cache=cache,
+        )
+
+    normal = train(192)
+    assert normal["history_days"] == 10
+    assert len(normal["load_history"]["days"]) == 14
+    recovered = train(260)
+    assert recovered["status"] == "ready"
+    assert recovered["last_training_history"]["cached_days"] == 4
+    assert recovered["last_training_history"]["usable_intervals"] == 14 * BUCKETS_PER_DAY - 260
+    assert train(214, recent=76)["status"] == "learning"
+    assert train(270)["status"] == "learning"
+    assert "conservative_bound_coverage_below_gate" in train(214, spike=True)["quality_failures"]
+
+    # A sparse oldest day must not disqualify a shorter, sufficient window.
+    cache["days"][(start - timedelta(days=4)).date().isoformat()] = [None] * BUCKETS_PER_DAY
+    shorter = train(240)
+    assert shorter["status"] == "ready"
+    assert shorter["history_days"] == 13
+    assert shorter["last_training_history"]["cached_days"] == 3
+
+    # Once the window starts before Recorder, the missing half-day is internal.
+    partial = train(184, first_slot=48)
+    assert partial["history_days"] == 13
+    assert partial["last_training_history"]["usable_intervals"] == 13 * BUCKETS_PER_DAY - 184 - 48
