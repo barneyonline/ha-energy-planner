@@ -22,6 +22,28 @@
 
 - None
 
+## 1.9.10 - 2026-12-27
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Household load forecasts can now recover after outages by using up to four extra days of locally cached history when the usual 10-day window has less than 80% usable data. The same coverage and accuracy checks still apply.
+
+### 🔧 Improvements
+
+- None
+
+### 🔄 Other changes
+
+- None
+
 ## 1.9.9 - 2026-12-26
 
 ### 🚧 Breaking changes
