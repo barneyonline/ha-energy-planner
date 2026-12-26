@@ -193,7 +193,7 @@ def test_builtin_load_forecast_loads_optional_cleaning_histories_and_persists_on
     def fake_train(*args: Any) -> dict[str, Any]:
         training_calls.append(args)
         assert args[1:4] == ("sensor.house_load", "sensor.ev_charging", "sensor.hvac_power")
-        assert args[-2:] == ("W", "kW")
+        assert args[6:8] == ("W", "kW")
         return {
             "model_version": 1,
             "source_entity_id": "sensor.house_load",
@@ -505,11 +505,20 @@ def test_household_forecast_builder_queries_bounded_utc_chunks(monkeypatch: Any)
         "",
     )
 
-    assert len(windows) == 5
+    assert len(windows) == 2
+    assert windows[0][0] == datetime(2026, 6, 17, tzinfo=UTC)
+    assert windows[-1][1] == datetime(2026, 6, 27, tzinfo=UTC)
     assert all(end - start <= timedelta(days=7) for start, end in windows)
     assert all(end.minute == 0 and end.second == 0 for _start, end in windows[:-1])
     assert model["source_entity_id"] == "sensor.house_load"
     assert model["status"] == "ready"
+
+    windows.clear()
+    recorder_import._build_household_load_forecast_model(
+        object(), "sensor.house_load", None, None, now, "Australia/Sydney", "kW", "",
+    )
+    assert windows[0] == (datetime(2026, 6, 16, 14, tzinfo=UTC), datetime(2026, 6, 17, tzinfo=UTC))
+    assert windows[-1][1] == datetime(2026, 6, 26, 14, tzinfo=UTC)
 
 
 def test_chunked_forecast_training_matches_monolithic_history(monkeypatch: Any) -> None:
@@ -579,8 +588,11 @@ def test_chunked_forecast_training_matches_monolithic_history(monkeypatch: Any) 
         object(), "sensor.house_load", "binary_sensor.ev_charging", "sensor.hvac_power", now, "UTC", "kW", "kW",
     )
     assert mixed["cleaning"]["ev_intervals_excluded"] and mixed["cleaning"]["hvac_power_subtracted"]
-    assert not mixed["cleaning"]["ev_clean_all_chunks"]
-    assert not mixed["cleaning"]["hvac_clean_all_chunks"]
+    assert mixed["cleaning"]["ev_clean_all_chunks"]
+    assert mixed["cleaning"]["hvac_clean_all_chunks"]
+    assert mixed["status"] == "learning"
+    # The first observations arrive at 12:07, too late to qualify the 12:00 bucket.
+    assert mixed["last_training_history"]["excluded"] == {"ev_unknown": 913}
 
 
 def test_household_forecast_builder_rejects_dense_chunk(monkeypatch: Any) -> None:
@@ -1118,3 +1130,177 @@ def test_ev_calibration_build_executes_off_loop_and_cancellation_propagates(monk
                 {}, charge_rate_kw=7, now=datetime(2026, 6, 27, tzinfo=UTC),
             )
     asyncio.run(run())
+
+
+class RetainedLoadHistory:
+    """Recorder double with a movable cutoff and a single household load state."""
+
+    def __init__(self, cutoff: datetime) -> None:
+        self.cutoff = cutoff
+        self.state = "1"
+
+    def __call__(self, *args: Any) -> dict[str, list[Any]]:
+        start, end = args[-2:]
+        rows = [RecorderState(self.state, max(start, self.cutoff))] if end > self.cutoff else []
+        return {"load": rows, "ev_charging": [], "hvac_power": []}
+
+
+def test_load_history_survives_purge_without_masking_outages(monkeypatch: Any) -> None:
+    now = datetime(2026, 6, 27, 12, tzinfo=UTC)
+    history = RetainedLoadHistory(datetime(2026, 6, 17, tzinfo=UTC))
+    monkeypatch.setattr(recorder_import, "_load_household_forecast_states", history)
+    hass = ForecastHass({"sensor.house_load": CurrentState("1")})
+
+    def train(model: dict[str, Any]) -> dict[str, Any]:
+        return asyncio.run(recorder_import.async_update_builtin_load_forecast(
+            hass, {CONF_HOUSEHOLD_LOAD: "sensor.house_load"}, model, now=now, timezone="UTC", force=True,
+        ))[0]
+
+    first = train({})
+    assert first["history_days"] == 10
+    original_cutoff = history.cutoff
+    history.cutoff = now + timedelta(days=2)
+    now += timedelta(days=1)
+    empty = train(first)
+    assert empty["trained_at"] == first["trained_at"]
+    assert empty["last_training_history"]["usable_intervals"] == 0
+    assert empty["load_history"]["days"]["2026-06-26"] == [1.0] * 96
+    history.cutoff = datetime(2026, 6, 27, 23, 45, tzinfo=UTC)
+    sparse_yesterday = train(first)
+    assert sparse_yesterday["trained_at"] == first["trained_at"]
+    assert sparse_yesterday["last_training_history"]["cached_days"] == 0
+    history.cutoff = original_cutoff + timedelta(days=8)
+    assert train(empty)["last_training_history"]["usable_intervals"] == 960
+    with monkeypatch.context() as failing:
+        def fail(*args: Any) -> None:
+            raise RuntimeError("Recorder unavailable")
+
+        failing.setattr(recorder_import, "_load_household_forecast_states", fail)
+        reset = train({**first, "contract_version": FORECAST_CONTRACT_VERSION - 1})
+    assert reset["load_history"] == {}
+    assert train(reset)["last_training_history"]["cached_days"] == 0
+    restored = train(first)
+    assert restored["status"] == "ready"
+    assert restored["history_days"] == 10
+    assert restored["last_training_history"]["cached_days"] == 7
+    assert restored["history_started_on"] == "2026-06-18"
+    assert restored["last_training_history"]["usable_intervals"] == 960
+    for bad in (
+        {},
+        {**first["load_history"], "key": {**first["load_history"]["key"], "load": "sensor.replaced"}},
+        {"key": first["load_history"]["key"], "days": {"2026-06-24": [-1] * 96}},
+    ):
+        assert train({**first, "load_history": bad})["last_training_history"]["cached_days"] == 0
+    sparse = {**first["load_history"], "days": {**first["load_history"]["days"], "2026-06-24": [None] * 96}}
+    assert train({**first, "load_history": sparse})["last_training_history"]["cached_days"] == 6
+    history.cutoff += timedelta(minutes=5)
+    assert train(first)["last_training_history"]["cached_days"] == 7
+    history.cutoff += timedelta(minutes=115)
+    partial = train(first)
+    assert partial["last_training_history"]["usable_intervals"] == 960
+    history.cutoff -= timedelta(hours=2)
+    history.state = "unavailable"
+    now += timedelta(hours=6)
+    retained = train(restored)
+    assert retained["trained_at"] == restored["trained_at"]
+    assert retained["last_training_history"]["coverage"] == 0
+    assert retained["last_training_history"]["cached_days"] == 0
+    assert retained["last_training_history"]["excluded"]["load_unavailable"] == 288
+    assert "insufficient_history_coverage" in retained["last_training_quality_failures"]
+
+
+def test_purge_recovery_skips_sydney_dst_transition(monkeypatch: Any) -> None:
+    history = RetainedLoadHistory(datetime(2026, 9, 20, tzinfo=UTC))
+    monkeypatch.setattr(recorder_import, "_load_household_forecast_states", history)
+
+    def train(day: int, cache: Any = None) -> dict[str, Any]:
+        return recorder_import._build_household_load_forecast_model(
+            object(), "sensor.load", None, None, datetime(2026, 10, day, tzinfo=UTC),
+            "Australia/Sydney", "kW", "", cache,
+        )
+
+    original = train(4)
+    history.cutoff = datetime(2026, 10, 3, 14, tzinfo=UTC)
+    transition = train(5, original["load_history"])
+    assert transition["last_training_history"]["cached_days"] == 0
+    assert transition["status"] == "learning"
+    assert "2026-10-04" not in transition["load_history"]["days"]
+    history.cutoff = datetime(2026, 10, 4, 13, tzinfo=UTC)  # Oct 5 midnight in Sydney
+    partial = train(7, transition["load_history"])
+    assert partial["last_training_history"]["cached_days"] == 7
+    # Oct 5 has no eligible previous day for the persistence comparison.
+    assert "insufficient_holdout_samples" in partial["quality_failures"]
+    restored = train(8, partial["load_history"])
+    assert restored["last_training_history"]["cached_days"] == 6
+    assert restored["history_days"] == 9
+    assert restored["status"] == "ready"
+
+@pytest.mark.parametrize(
+    ("ev", "hvac", "reason"),
+    [("binary_sensor.charging", None, "ev_unknown"), (None, "sensor.hvac_power", "hvac_unknown")],
+)
+def test_mapped_empty_cleaner_cannot_train_on_gross_load(
+    monkeypatch: Any, ev: str | None, hvac: str | None, reason: str,
+) -> None:
+    history = RetainedLoadHistory(datetime(2026, 6, 1, tzinfo=UTC))
+    monkeypatch.setattr(recorder_import, "_load_household_forecast_states", history)
+    model = recorder_import._build_household_load_forecast_model(
+        object(), "sensor.load", ev, hvac, datetime(2026, 6, 27, tzinfo=UTC), "UTC", "kW", "kW",
+    )
+    assert model["status"] == "learning"
+    assert model["last_training_history"]["excluded"] == {reason: 960}
+    assert model["last_training_history"]["usable_intervals"] == 0
+
+def test_cleaner_only_chunk_prevents_reuse_of_conflicting_cached_load(monkeypatch: Any) -> None:
+    start = datetime(2026, 6, 17, tzinfo=UTC)
+    history = RetainedLoadHistory(start)
+    charging = start
+
+    def read(*args: Any) -> dict[str, list[Any]]:
+        rows = history(*args)
+        chunk_start, chunk_end = args[-2:]
+        if charging < chunk_end:
+            state = "on" if charging > start and chunk_start < history.cutoff else "off"
+            rows["ev_charging"] = [RecorderState(state, max(chunk_start, charging))]
+        return rows
+
+    monkeypatch.setattr(recorder_import, "_load_household_forecast_states", read)
+    args = (object(), "sensor.load", "binary_sensor.charging", None, start + timedelta(days=10), "UTC", "kW", "")
+    first = recorder_import._build_household_load_forecast_model(*args)
+    history.cutoff = start + timedelta(days=7)
+    charging = history.cutoff - timedelta(days=1)
+    retrained = recorder_import._build_household_load_forecast_model(*args, first["load_history"])
+    assert retrained["last_training_history"]["cached_days"] == 6
+    assert retrained["load_history"]["days"]["2026-06-23"] == [None] * 96
+    assert retrained["history_coverage"] == 0.9
+
+
+@pytest.mark.parametrize(
+    ("previous_source", "previous_zone"),
+    [("sensor.previous", "UTC"), ("sensor.load", "Australia/Sydney")],
+)
+def test_recorder_failure_after_remap_respects_backoff(
+    monkeypatch: Any, previous_source: str, previous_zone: str,
+) -> None:
+    now = datetime(2026, 6, 27, 23, 45, tzinfo=UTC)
+    previous = build_load_forecast_model(
+        [RecorderState("1", now - timedelta(days=11))], now=now, timezone=previous_zone,
+        source_entity_id=previous_source, load_unit="kW",
+    )
+    assert previous["status"] == "ready"
+
+    def unavailable(*args: Any) -> None:
+        raise recorder_import.LoadForecastRecorderError
+
+    monkeypatch.setattr(recorder_import, "_build_household_load_forecast_model", unavailable)
+    failed, _, _ = asyncio.run(recorder_import.async_update_builtin_load_forecast(
+        ForecastHass({"sensor.load": CurrentState("1")}), {CONF_HOUSEHOLD_LOAD: "sensor.load"},
+        previous, now=now, timezone="UTC",
+    ))
+    assert failed["status"] == "failed"
+    assert "trained_at" not in failed
+    assert failed["load_history"] == {}
+    for minutes, expected in [(1, False), (16, False), (360, True)]:
+        assert recorder_import.training_due(
+            failed, now=now + timedelta(minutes=minutes), source_entity_id="sensor.load", timezone="UTC",
+        ) is expected

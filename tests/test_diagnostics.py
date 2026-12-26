@@ -249,6 +249,7 @@ def test_diagnostics_exposes_compact_operational_metadata() -> None:
                         "status": "ready",
                         "source_entity_id": "sensor.house_load",
                         "profiles": {"weekday": [1.0]},
+                        "load_history": {"days": {"2026-06-26": [0.42] * 96}},
                     },
                 }
             ),

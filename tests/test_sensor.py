@@ -427,6 +427,8 @@ def test_current_load_forecast_sensor_exposes_expected_and_conservative_power() 
                     "created_at": "2026-06-27T00:00:00+00:00",
                     "built_in_load_forecast": {
                         "status": "ready",
+                        "last_training_history": {"coverage": 0.75},
+                        "last_training_quality_failures": ["insufficient_history_coverage"],
                         "model_age_hours": 2.5,
                         "trained_at": "2026-06-26T21:30:00+00:00",
                         "source_entity_id": "sensor.whole_home_power",
@@ -458,6 +460,8 @@ def test_current_load_forecast_sensor_exposes_expected_and_conservative_power() 
         "conservative_forecast_kw": 1.8,
         "forecast_horizon_coverage_percent": 99.5,
         "model_status": "ready",
+        "last_training_history": {"coverage": 0.75},
+        "last_training_quality_failures": ["insufficient_history_coverage"],
         "model_age_hours": 2.5,
         "trained_at": "2026-06-26T21:30:00+00:00",
         "source_entity_id": "sensor.whole_home_power",

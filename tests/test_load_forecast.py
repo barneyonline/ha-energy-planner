@@ -15,9 +15,11 @@ from custom_components.ha_energy_planner.load_forecast import (
     BUCKETS_PER_DAY,
     FORECAST_CONTRACT_VERSION,
     MODEL_VERSION,
+    LoadCleaning,
     _bool_events,
     _distance_to_profile_value,
     _finite_sample_upper_quantile,
+    _historical_days,
     _HistoricalDay,
     _leave_one_out_buffer,
     _percentile,
@@ -35,6 +37,7 @@ from custom_components.ha_energy_planner.load_forecast import (
     load_forecast_model_status,
     normalize_power_kw,
     training_due,
+    training_window,
 )
 
 
@@ -111,7 +114,8 @@ def test_power_normalization_rejects_invalid_values_and_units() -> None:
         start=now - timedelta(hours=1),
         end=now,
         timezone="UTC",
-    ) == ([], None, False, False)
+        cleaning=LoadCleaning(),
+    ) == ([], None)
     assert _time_weighted_buckets(
         [],
         [],
@@ -119,6 +123,7 @@ def test_power_normalization_rejects_invalid_values_and_units() -> None:
         start=now - timedelta(hours=1),
         end=now,
         zone=ZoneInfo("UTC"),
+        cleaning=LoadCleaning(),
     ) == []
 
 
@@ -214,6 +219,7 @@ def test_history_cleaning_excludes_ev_and_subtracts_hvac_power() -> None:
         start=start,
         end=start + timedelta(minutes=30),
         zone=ZoneInfo("UTC"),
+        cleaning=LoadCleaning(),
     )
 
     assert buckets == [(start + timedelta(minutes=15), 3.0)]
@@ -237,6 +243,7 @@ def test_history_cleaning_drops_unknown_ev_and_hvac_intervals() -> None:
         start=start,
         end=start + timedelta(minutes=30),
         zone=ZoneInfo("UTC"),
+        cleaning=LoadCleaning(),
     )
 
     assert buckets == [(start + timedelta(minutes=15), 2.0)]
@@ -283,6 +290,10 @@ def test_three_complete_days_can_train_while_short_or_gappy_history_remains_lear
     assert short["complete_days"] == 2
     assert short["status"] == "learning"
     assert "insufficient_training_days" in short["quality_failures"]
+    details = load_forecast_from_model(
+        short, now=now, timezone="UTC", horizon_hours=1, interval_minutes=15, source_entity_id="sensor.house_load",
+    ).details
+    assert details["last_training_quality_failures"] == short["quality_failures"]
     assert gappy["status"] in {"learning", "failed"}
 
 
@@ -487,8 +498,8 @@ def test_exact_midnight_history_start_retains_first_complete_day() -> None:
         load_unit="kW",
     )
 
-    assert model["history_days"] == 28
-    assert model["complete_days"] == 28
+    assert model["history_days"] == 10
+    assert model["complete_days"] == 10
 
 
 def test_profile_interpolation_accepts_only_gaps_up_to_thirty_minutes() -> None:
@@ -641,6 +652,7 @@ def test_model_age_transitions_and_source_or_shape_mismatch_fail_closed() -> Non
         "quality_ready": False,
         "unusable_since": (now - timedelta(hours=73)).isoformat(),
     }
+    assert load_forecast_model_status({**long_learning, "unusable_since": now.isoformat()}, now=now)[0] == "learning"
     assert load_forecast_model_status(long_learning, now=now)[0] == "failed"
 
     wrong_source = load_forecast_from_model(
@@ -891,3 +903,65 @@ def test_dst_transition_day_is_excluded_but_timezone_forecast_is_continuous() ->
     assert forecast.status == "ready"
     assert len(forecast.expected_kw) == 288
     assert all(value is not None for value in forecast.expected_kw)
+
+
+def test_training_exclusion_counts_and_local_midnight() -> None:
+    zone = ZoneInfo("Australia/Sydney")
+    start = datetime(2026, 12, 16, tzinfo=zone)
+    now = start + timedelta(days=10, hours=12)
+    model = build_load_forecast_model(
+        [HistoryState("2", start), HistoryState("unavailable", start + timedelta(days=10))],
+        now=now,
+        timezone=str(zone),
+        source_entity_id="sensor.load",
+        load_unit="kW",
+        ev_charging_states=[
+            HistoryState("on", start), HistoryState("unknown", start + timedelta(minutes=15)),
+            HistoryState("off", start + timedelta(minutes=30)),
+        ],
+        hvac_power_states=[HistoryState("unknown", start), HistoryState("0", start + timedelta(minutes=45))],
+        hvac_power_unit="kW",
+    )
+    assert model["history_started_on"] == "2026-12-16"
+    assert model["history_ended_on"] == "2026-12-25"
+    assert model["last_training_history"] == {
+        "usable_intervals": 957,
+        "expected_intervals": 960,
+        "coverage": 0.996875,
+        "cached_days": 0,
+        "excluded": {"ev_charging": 1, "ev_unknown": 1, "hvac_unknown": 1},
+    }
+
+
+def test_rejected_window_retries_on_new_local_day_without_retry_loop() -> None:
+    now = datetime(2026, 12, 26, 12, 45, tzinfo=UTC)
+    model = build_load_forecast_model(
+        _history(now), now=now, timezone="Australia/Sydney", source_entity_id="sensor.load", load_unit="kW",
+    )
+
+    def due(minutes: int) -> bool:
+        return training_due(
+            model, now=now + timedelta(minutes=minutes), source_entity_id="sensor.load", timezone="Australia/Sydney",
+        )
+
+    assert not due(16)
+    model["last_training_status"] = "learning"
+    assert not due(14)
+    assert due(15)
+    model["last_training_history"] = {}
+    assert not due(16)
+    assert due(360)
+
+
+def test_partial_current_day_is_ignored_even_if_supplied_in_buckets() -> None:
+    midnight = datetime(2026, 6, 27, tzinfo=UTC)
+    days, count = _historical_days(
+        [(midnight, 1.0)], start=midnight, end=midnight + timedelta(hours=1), zone=ZoneInfo("UTC"),
+    )
+    assert days == [] and count == 0
+
+def test_repeated_midnight_has_one_training_boundary() -> None:
+    midnight = datetime(2026, 10, 25, tzinfo=UTC)
+    for minutes in (15, 75):
+        now = midnight + timedelta(minutes=minutes)
+        assert training_window(now, "Atlantic/Azores") == (midnight - timedelta(days=10), midnight)

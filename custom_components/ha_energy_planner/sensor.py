@@ -598,6 +598,8 @@ def _current_load_forecast_attrs(
         "forecast_horizon_coverage_percent": None if coverage is None else round(coverage * 100, 1),
         "model_status": model.get("status"),
         "model_age_hours": model.get("model_age_hours"),
+        "last_training_history": model.get("last_training_history", {}),
+        "last_training_quality_failures": model.get("last_training_quality_failures", []),
         "trained_at": model.get("trained_at"),
         "source_entity_id": model.get("source_entity_id"),
         "live_source_status": model.get("live_source_status"),
