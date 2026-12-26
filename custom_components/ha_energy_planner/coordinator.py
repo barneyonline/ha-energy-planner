@@ -719,6 +719,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self.battery_check_cancel: Callable[[], None] | None = None
         self.battery_tariffs_current: Callable[[], bool] = lambda: False
         self.battery_command_id: str | None = None
+        self.battery_cancel_receipt: battery_discharge.CancelReceipt | None = None
         self.battery_stop_required = False
         self.battery_dispatch_status: str | None = None
         self._boundary_cancel: Callable[[], None] | None = None
