@@ -2038,8 +2038,8 @@ use throughout; the Docker and pull-request gates enforce that result.
   policy are in `docs/stable-release.md`; the old specification is archived.
 - `docs/release-checklist.md` retains real operating evidence as a manual stable
   release acceptance check. Synthetic validation does not claim household acceptance.
-  Release asset packaging independently checks version agreement and packaged
-  runtime behavior without requiring an observation attachment. The Release Assets
+  Release asset packaging checks the release tag against the manifest version and
+  verifies packaged runtime behavior without requiring an observation attachment. The Release Assets
   workflow supports manual repair using an existing tag and attaches assets to
   that same release without moving the tag.
   `tests/scripts/test_release_tools.py` verifies that every scenario rejects
