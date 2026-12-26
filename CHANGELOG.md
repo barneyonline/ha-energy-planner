@@ -12,11 +12,34 @@
 
 ### 🐛 Bug fixes
 
-- Energy Planner now keeps the existing safe-state restore alert when startup retries report the same failure.
+- None
 
 ### 🔧 Improvements
 
 - None
+
+### 🔄 Other changes
+
+- None
+
+## 1.9.9 - 2026-12-26
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Energy Planner now keeps the existing safe-state restore alert when startup retries report the same failure.
+
+### 🔧 Improvements
+
+- Household load forecasts now train on the last 10 completed local days and can reuse locally saved 15-minute averages when Home Assistant purges older history.
+- Battery planning now reuses matching forecast calculations and combines duplicate discharge cancellation requests.
 
 ### 🔄 Other changes
 
