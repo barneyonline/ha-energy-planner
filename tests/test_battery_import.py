@@ -306,6 +306,24 @@ def acknowledge(site):
     execute(site)
 
 
+@pytest.mark.parametrize("source", ["inventory", "unresolved"])
+def test_later_ownership_allows_release(site, monkeypatch, source):
+    create = runtime.actions.create
+
+    async def indirect_create(hass, entry, command):
+        await create(hass, entry, command)
+        return {"schedule_id": None if source == "unresolved" else "candidate",
+                "id_source": source, "ownership_verified": False}
+
+    monkeypatch.setattr(runtime.actions, "create", indirect_create)
+    execute(site)
+    assert runtime.journal(site.owner)["pending"]["created_id"] is None
+    acknowledge(site)
+    assert runtime.journal(site.owner)["owned"] == "own"
+    execute(site, release=True)
+    assert site.calls.await_args.args[2] == "delete_schedule"
+
+
 def test_service_lifecycle(site):
     assert site.context.battery_export_evidence["schedule_ready"] == ["cfg"]
     execute(site)
@@ -981,15 +999,17 @@ def test_partial_validation_failure_retains_create_key(site):
 
 
 @pytest.mark.parametrize("received", [True, False])
-def test_delayed_counter_settles_after_withdrawal(site, received):
+@pytest.mark.parametrize(("interval", "previous"), [(300, 300), (60, 555), (180, 435)])
+def test_delayed_counter_settles_after_withdrawal(site, received, interval, previous):
     execute(site)
     acknowledge(site)
     owner = site.owner
     state = runtime.journal(owner)
-    state.update(observed_start=state["operation"]["start"], observed_end=(NOW + timedelta(seconds=300)).isoformat())
+    previous_at = (NOW + timedelta(seconds=previous)).isoformat()
+    state.update(observed_start=state["operation"]["start"], observed_end=previous_at)
     site.plan.decision_audit["battery_export"] = {}
     meter = site.states["battery_power_from_grid"]
-    meter.attributes.update(last_window_seconds=300, sampled_at_utc=(NOW+timedelta(seconds=300)).isoformat())
+    meter.attributes.update(last_window_seconds=interval, sampled_at_utc=previous_at)
     site.states["soc"].state = "51"
     for seconds in (600, 610, 612, 615 if received else 661):
         now = site.clock[0] = NOW+timedelta(seconds=seconds)
@@ -1000,7 +1020,7 @@ def test_delayed_counter_settles_after_withdrawal(site, received):
             site.states["battery_cfg_schedules"].attributes["schedules"] = []
             site.states["charge_from_grid_schedule"].state = "off"
         if seconds == 615:
-            meter.attributes.update(sampled_at_utc=(NOW+timedelta(seconds=600)).isoformat())
+            meter.attributes.update(sampled_at_utc=(NOW+timedelta(seconds=previous + interval)).isoformat())
             meter.state = "6000"
         execute(site)
         if seconds == 600:
