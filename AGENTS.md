@@ -50,3 +50,14 @@
 - The AI scheduler can request only listed whole-system operations. Keep estimated power separate from measured model readiness.
 - For unpaired mixed-zone tariff preparation, preserve existing airflow. Never infer switch pairs, wake closed zones or use an off thermostat's displayed target as a rollback baseline. Save only active same-mode thermostat targets before dispatch.
 - Preserve explicit zone intent, installer airflow rules, manual supersession, dwell and restoration checks. Test both visible and hidden off-zone targets, mid-command changes and rollback. A scheduled action alone does not verify execution.
+
+## Development and review procedure
+- Read CONTRIBUTING.md and docs/planning-and-control.md before cross-cutting work. Use the repository Docker environment. Check the active worktree mount before reusing a container.
+- Use the focused loop above during development. Run scripts/docker-validate.sh without skip flags on the final revision. This includes Ruff, scripts/docker-mypy.sh and coverage. Reuse evidence for unchanged inputs.
+- Maintain 100% statement and branch coverage. Test actual service arguments, failure paths, cancellation, restart, rollback, diagnostics redaction and task cleanup. Separate simulated outcomes from observed device execution.
+- Prefer Home Assistant or standard library dependencies. Keep exceptions narrow and logging lazy. Use ConfigEntryNotReady for transient setup failures and ConfigEntryAuthFailed for invalid credentials when reauthentication applies.
+- Synchronise strings.json and every locale including en, en-AU and en-GB. Test placeholders and affected consumers.
+- Change CHANGELOG.md only alongside a release manifest bump. Review every merged change since the last release for user impact and migration notes.
+- Fetch the base, inspect git status and divergence, preserve unrelated work and stage only scoped files. Use feature/, bugfix/ or docs/ branches. Review the staged diff before committing.
+- Before publishing, check for an existing PR by head and base. Create or update it using the template and a body file. Include exact commands or linked evidence and disclose skipped, failed or pending checks.
+- Verify the published head, base, checks and review feedback. Keep unresolved blockers visible and issues open until verified release delivery.
