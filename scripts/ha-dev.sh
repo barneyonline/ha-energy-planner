@@ -14,7 +14,7 @@ CA_BUNDLE="${HEP_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 fingerprint() {
-  sha256sum Dockerfile.dev .dockerignore pyproject.toml tests/requirements.txt | sha256sum | cut -d ' ' -f 1
+  sha256sum hacs.json Dockerfile.dev .dockerignore pyproject.toml tests/requirements.txt | sha256sum | cut -d ' ' -f 1
 }
 check_ca() {
   if [[ -n "${HEP_CA_BUNDLE:-}${CODEX_PROXY_CERT:-}" && ! -r "$CA_BUNDLE" ]]; then

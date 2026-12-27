@@ -1216,3 +1216,4 @@ rules:
 # See docs/requirements-audit.md and scripts/docker-validate.sh.
 
 # tests/test_export_limit.py verifies the Recovery sensor retains the latest AI wait across retries.
+# Repository validation: .github/workflows/tests.yml aggregates the reusable checks tested in tests/scripts/test_repository_checks.py.

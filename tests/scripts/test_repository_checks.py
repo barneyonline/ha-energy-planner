@@ -33,14 +33,10 @@ class RepositoryChecksTests(unittest.TestCase):
                     text=True,
                     check=False,
                 )
-                self.assertEqual(
-                    result in {"success", "skipped"}, completed.returncode == 0
-                )
+                self.assertEqual(result in {"success", "skipped"}, completed.returncode == 0)
 
     def test_required_check_runs_for_every_pr_and_main_or_release_push(self) -> None:
-        workflow = yaml.load(
-            (ROOT / ".github/workflows/tests.yml").read_text(), Loader=yaml.BaseLoader
-        )
+        workflow = yaml.load((ROOT / ".github/workflows/tests.yml").read_text(), Loader=yaml.BaseLoader)
         events = workflow["on"]
         self.assertIn("pull_request", events)
         self.assertFalse(events["pull_request"])
