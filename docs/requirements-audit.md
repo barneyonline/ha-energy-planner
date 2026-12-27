@@ -496,7 +496,10 @@ use throughout; the Docker and pull-request gates enforce that result.
   and leave missing values in ordered or timestamped inferred forecasts.
   In timestamped inferred forecasts, an invalid price retains its slot as a
   gap when other usable timestamped prices remain. A valid row at the same
-  timestamp supplies the price.
+  timestamp supplies the price. When several valid rows share an instant,
+  the planning grid and inferred tariff boundaries use the last valid price
+  in source order. `tests/test_forecasts.py` checks both price orders across
+  equivalent UTC and local timestamps.
   The refresh checks that tariff States are still current before sampling and drops
   overrides that expired during parsing. Tariff snapshot capture, state listeners,
   and the refresh fingerprint share the same source metadata and row field filters.

@@ -527,9 +527,10 @@ def tariff_intervals_from_source(
                 for start, end, price in _tariff_window(intervals, slot_starts)]
     if details is not None:
         details.update(source_validity="inferred_intervals", normalized_intervals=0)
-    priced_points = {(at, price) for at, price in source.points if price is not None}
+    # Points are stably sorted by time. Match _value_for_slot's last price at each instant.
+    priced_points = {at: price for at, price in source.points if price is not None}
     intervals = [(at, at + min(source.cadence, _LATEST_FORECAST_END - at), price)
-                 for at, price in sorted(priced_points)]
+                 for at, price in priced_points.items()]
     return [{"start": start.isoformat(), "end": end.isoformat(), "price": price}
             for start, end, price in _tariff_window(intervals, slot_starts)]
 

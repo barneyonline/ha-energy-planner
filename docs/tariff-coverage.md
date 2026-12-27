@@ -22,6 +22,11 @@ publishes both native data and a convenience forecast with minute-formatted
 timestamps. They are two representations of the same source, not independent
 confirmation. Energy Planner uses the native price precision and metadata.
 
+For forecasts without declared intervals, repeated timestamps produce one
+boundary. The planning grid and climate decisions use the last valid price
+reported for that instant, even when rows use different UTC offsets.
+Overlapping declared intervals still invalidate the native series.
+
 ## Safety and recovery
 
 Real leading, internal and tail gaps remain missing. Explicit ends prevent

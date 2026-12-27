@@ -239,6 +239,26 @@ def test_inferred_tariff_boundaries_and_series_preserve_reported_price_gaps(midd
     )
 
 
+@pytest.mark.parametrize(("first", "last"), [(0.50, -0.10), (-0.10, 0.50)])
+def test_inferred_tariff_boundaries_match_grid_for_duplicate_timestamps(first, last):
+    now = datetime(2026, 11, 19, 5, tzinfo=UTC)
+    later = now + timedelta(minutes=30)
+    state = FakeState("0.15", {"forecast": [
+        {"time": now.isoformat(), "value": first},
+        {"time": later.isoformat(), "value": 0.40},
+        {"time": "2026-11-19T16:00:00+11:00", "value": last},
+    ]})
+
+    series = forecast_series_from_state(
+        state, issued_at=now, horizon_hours=1, interval_minutes=15, value_keys=("value",), value_kind="price",
+    )
+    assert series == [last, last, 0.40, 0.40]
+    assert forecasts_module.tariff_source_intervals(state, 15) == [
+        {"start": now.isoformat(), "end": later.isoformat(), "price": last},
+        {"start": later.isoformat(), "end": (now + timedelta(hours=1)).isoformat(), "price": 0.40},
+    ]
+
+
 @pytest.mark.parametrize("kind", ["value", "cadence", "energy", "naive"])
 def test_oversized_forecasts_preserve_full_source_semantics(kind) -> None:
     now = datetime(2026, 6, 27, tzinfo=UTC)
