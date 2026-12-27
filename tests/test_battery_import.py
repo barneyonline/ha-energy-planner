@@ -1005,10 +1005,11 @@ def test_delayed_counter_settles_after_withdrawal(site, received, interval, prev
     acknowledge(site)
     owner = site.owner
     state = runtime.journal(owner)
-    state.update(observed_start=state["operation"]["start"], observed_end=(NOW + timedelta(seconds=previous)).isoformat())
+    previous_at = (NOW + timedelta(seconds=previous)).isoformat()
+    state.update(observed_start=state["operation"]["start"], observed_end=previous_at)
     site.plan.decision_audit["battery_export"] = {}
     meter = site.states["battery_power_from_grid"]
-    meter.attributes.update(last_window_seconds=interval, sampled_at_utc=(NOW+timedelta(seconds=previous)).isoformat())
+    meter.attributes.update(last_window_seconds=interval, sampled_at_utc=previous_at)
     site.states["soc"].state = "51"
     for seconds in (600, 610, 612, 615 if received else 661):
         now = site.clock[0] = NOW+timedelta(seconds=seconds)
