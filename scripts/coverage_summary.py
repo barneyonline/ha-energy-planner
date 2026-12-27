@@ -2,10 +2,11 @@
 
 import json
 import sys
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 
-def summary(report, paths):
+def summary(report: dict, paths: Iterable[str]) -> Iterator[str]:
     for path in sorted(set(paths)):
         if path.startswith("custom_components/ha_energy_planner/") and path.endswith(".py"):
             stats = report["files"][path]["summary"]
