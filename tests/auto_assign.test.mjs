@@ -63,3 +63,13 @@ test('skip self-review, managed reviews and existing requests', async () => {
   assert.deepEqual(await simulate({ branch: 'codex/issue-42' }), [assignment]);
   assert.deepEqual(await simulate({ changes: { assignees: [user] } }), [review]);
 });
+
+test('scheduled recovery assigns only missing PRs without requesting reviews', async () => {
+  const calls = [];
+  const github = {
+    paginate: async () => [{ number: 7, assignees: [] }, { number: 8, assignees: [{ login: 'barneyonline' }] }],
+    rest: { pulls: { list: 'list' }, issues: { addAssignees: async params => calls.push(params) } },
+  };
+  await assign({ repo: target, eventName: 'schedule', payload: {} }, github, {});
+  assert.deepEqual(calls, [assignment]);
+});

@@ -23,8 +23,14 @@ jobs:
        ))
     runs-on: ubuntu-26.04
     steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: scripts/issue_labeling.py
+          sparse-checkout-cone-mode: false
       - name: Reconcile automation labels
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
@@ -90,28 +96,6 @@ jobs:
                 description: "Running from a development checkout",
               },
             };
-            const areaMap = {
-              "Configuration, setup, or entities": "area/configuration",
-              "Energy tariffs, load, battery, or core planning": "area/energy",
-              "Solar forecast, weather, or forecast confidence": "area/solar-forecast",
-              "EV charging or trip history": "area/ev",
-              "Climate control, presence, or thermal model": "area/climate",
-              "Enphase profile or battery mode control": "area/enphase",
-              "AI advisory service": "area/ai",
-              "HAEO optimizer integration": "area/haeo",
-              "Diagnostics, repairs, or logs": "area/diagnostics",
-              "Documentation": "area/docs",
-              "Developer workflow / repository tooling": "area/tooling",
-            };
-            const sourceMap = {
-              "Manual install in custom_components": "source/manual-install",
-              "Development checkout": "source/dev-checkout",
-            };
-            const diagnosticsNeedsLabel = new Set([
-              "Not yet, but I can upload them",
-              "I cannot capture diagnostics",
-            ]);
-
             const { owner, repo } = context.repo;
 
             async function ensureLabel(name) {
@@ -127,53 +111,14 @@ jobs:
               });
             }
 
-            function firstFormValue(body, heading) {
-              const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              const match = (body || "").match(new RegExp(`^### ${escaped}\\s*\\n([\\s\\S]*?)(?=^### |$)`, "m"));
-              if (!match) return "";
-              return match[1]
-                .split(/\r?\n/)
-                .map((line) => line.trim().replace(/^- /, ""))
-                .find((line) => line && line !== "_No response_" && !line.startsWith("<!--")) || "";
-            }
-
             async function reconcileIssue(issue) {
-              const existing = new Set(issue.labels.map((label) => typeof label === "string" ? label : label.name));
-              if (existing.has("automation/hal")) {
-                return;
-              }
-              const title = issue.title || "";
-              if (!title.startsWith("[Bug]:") && !title.startsWith("[Feature]:")) {
-                return;
-              }
-              const body = issue.body || "";
-              const desired = new Set(["status/needs-triage"]);
-              const area = title.startsWith("[Bug]:")
-                ? firstFormValue(body, "Primary affected area")
-                : firstFormValue(body, "Area");
-              if (areaMap[area]) desired.add(areaMap[area]);
-
-              if (title.startsWith("[Bug]:")) {
-                const source = firstFormValue(body, "Installation method");
-                const diagnostics = firstFormValue(body, "Diagnostics attached?");
-                if (sourceMap[source]) desired.add(sourceMap[source]);
-                if (diagnosticsNeedsLabel.has(diagnostics)) {
-                  desired.add("status/needs-diagnostics");
-                }
-              }
-
-              for (const label of desired) {
-                await ensureLabel(label);
-              }
-
-              const managedExisting = [...existing].filter((label) =>
-                label === "status/needs-triage" ||
-                label === "status/needs-diagnostics" ||
-                label.startsWith("area/") ||
-                label.startsWith("source/")
-              );
-              const toRemove = managedExisting.filter((label) => !desired.has(label));
-              const toAdd = [...desired].filter((label) => !existing.has(label));
+              const plan = JSON.parse(require('node:child_process').execFileSync(
+                'python3', ['-I', 'scripts/issue_labeling.py'],
+                {input: JSON.stringify(issue), encoding: 'utf8'}
+              ));
+              if (!plan) return;
+              const { desired, remove: toRemove, add: toAdd } = plan;
+              for (const label of desired) await ensureLabel(label);
 
               if (toRemove.length) {
                 await Promise.all(toRemove.map((label) =>
