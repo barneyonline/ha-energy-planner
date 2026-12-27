@@ -122,7 +122,9 @@ jobs:
         if: always()
         with:
           name: pytest-runtime-warnings
-          path: pytest-warnings.log
+          path: |
+            pytest-warnings.log
+            junit.xml
           retention-days: 7
       - name: Check report file budgets
         id: report_budget

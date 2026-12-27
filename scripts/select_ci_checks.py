@@ -21,6 +21,7 @@ class CheckSelection:
 
 
 _ALL_CHECKS = {
+    "hacs.json",
     "Dockerfile.dev",
     ".dockerignore",
     "docker-compose.yml",
@@ -112,7 +113,7 @@ COMPONENT = "custom_components/ha_energy_planner/"
 MANIFEST = COMPONENT + "manifest.json"
 
 
-def only_version(paths, base, head):
+def only_version(paths: list[str], base: str | None, head: str | None) -> bool:
     """Compare the entire manifest against the PR merge base before narrowing checks."""
     if not base or not head or MANIFEST not in paths or set(paths) - {MANIFEST, "CHANGELOG.md"}:
         return False
@@ -124,7 +125,11 @@ def only_version(paths, base, head):
         if not isinstance(before, dict) or not isinstance(after, dict):
             return False
         old, new = before.pop("version"), after.pop("version")
-        return all(isinstance(v, str) and v.strip() for v in (old, new)) and old != new and before == after
+        return (
+            all(isinstance(v, str) and v.strip() for v in (old, new))
+            and old != new
+            and json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True)
+        )
     except (KeyError, ValueError, subprocess.CalledProcessError):
         return False
 
