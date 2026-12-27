@@ -17,7 +17,7 @@ jobs:
   validate-manifest:
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Validate custom integration metadata
         run: |
           python - <<'PY'
@@ -73,7 +73,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Build pinned HACS validator
         run: docker build --file .github/Dockerfile.hacs --tag planner-hacs-validator .
       - name: Verify HACS Home Assistant version
