@@ -15,6 +15,7 @@ import probatio
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.selector import selector
 
+from . import battery_policy
 from .ai_climate import (
     OBJECTIVE,
     RoomPrediction,
@@ -37,7 +38,6 @@ from .const import (
     CONF_BATTERY_WEAR_COST,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_DEFAULT_READY_BY,
-    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
     CONF_EV_CHARGE_RATE_KW,
     CONF_EV_EARLIEST_START,
@@ -464,12 +464,16 @@ def _schedule_request(
         },
         "owned_until": context.ev_evidence.get("ai_owned_until", {}),
     }
-    if options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True:
+    if "cfg" in battery_policy.strategies(options, execute=False):
+        data["battery_import"] = {
+            "advisory_only": True, "rule": "Local optimisation reserves grid capacity. Never command battery trades.",
+        }
+    if "dtg" in battery_policy.strategies(options, execute=False):
         data["battery_export"] = {
             "advisory_only": True, "wear_per_delivered_kwh": options[CONF_BATTERY_WEAR_COST],
             "rule": "Consider future feed-in value and replacement cost. Never schedule or assume battery export.",
         }
-    if "battery_profile" in targets or "battery_export" in data:
+    if "battery_profile" in targets or "battery_export" in data or "battery_import" in data:
         profile = context.current_enphase_profile
         data["battery"] = {
             "profile": "self_consumption" if profile and profile == context.enphase_self_consumption_profile

@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant, State, StateMachine, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
+from . import battery_policy, battery_runtime
 from .ai_ownership import control_windows
 from .calendar_history import calendar_records, update_calendar_history
 from .climate_inputs import hvac_feedback_is_assumed
@@ -20,7 +21,6 @@ from .const import (
     AI_END,
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_DAIKIN_CLIMATE,
-    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_PROFILE,
@@ -326,18 +326,72 @@ def _calendar_windows(
                 uid=recorder_safe_identifier(
                     f"{coordinator.entry.entry_id}-export-limit-{first['start']}", max_bytes=255),
             ), None))
-    if not confirmed_only and coordinator.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True:
-        advice = plan.decision_audit.get("battery_export", {})
-        for window in advice.get("windows", []):
-            events.append((CalendarEvent(
-                start=block_time(window["start"]), end=block_time(window["end"]),
-                summary="Battery export recommendation only",
-                description=recorder_safe_text(f"{window['reason']} {advice['execution_blocker']}", max_bytes=4_096),
-                location="Battery export",
-                uid=recorder_safe_identifier(
-                    f"{coordinator.entry.entry_id}-battery-export-{window['start']}", max_bytes=255),
-            ), None))
+    if feedback_asset is None:
+        events.extend(_battery_windows(coordinator, plan, now, confirmed_only))
     return sorted(events, key=lambda item: item[0].start)
+
+
+def _battery_windows(
+    coordinator: EnergyPlannerCoordinator, plan: EnergyPlan, now: datetime, confirmed_only: bool,
+) -> list[tuple[CalendarEvent, datetime | None]]:
+    """Separate metered activity from installed schedules and proposed trades."""
+    events: list[tuple[CalendarEvent, datetime | None]] = []
+    config = getattr(getattr(coordinator, "hass", None), "config", None)
+    currency = getattr(config, "currency", None) or ""
+    unit = f" {currency}" if currency else ""
+    schedule = battery_runtime.journal(coordinator)
+    active = schedule.get("operation")
+    if active:
+        kind = active["schedule_type"]
+        label = battery_policy.LABEL[kind]
+        start, end = block_time(active["start"]), block_time(active["end"])
+        observed_start = _calendar_datetime(schedule.get("observed_start"))
+        observed_end = _calendar_datetime(schedule.get("observed_end"))
+        uid = f"{coordinator.entry.entry_id}-battery-owned-{active['start']}"
+        remaining = start
+        if (observed_start is not None and observed_end is not None
+                and start <= observed_start < observed_end <= min(now, end)):
+            events.append((CalendarEvent(
+                start=observed_start, end=observed_end, location=label,
+                summary=f"{label} · {battery_policy.OBSERVED[kind]}",
+                description="Measured battery activity. Financial benefit remains an estimate.",
+                uid=recorder_safe_identifier(f"{uid}-measured", max_bytes=255),
+            ), observed_start))
+            remaining = observed_end
+        if not confirmed_only and remaining < end:
+            status = schedule["status"]
+            if status == battery_policy.OBSERVED[kind]:
+                status = "awaiting measurement"
+            events.append((CalendarEvent(
+                start=remaining, end=end, location=label,
+                summary=f"{label} schedule ({status})",
+                description=f"Schedule limit {active['limit']}%. Forecast plan benefit {active['gain']:.2f}{unit}.",
+                uid=recorder_safe_identifier(uid, max_bytes=255),
+            ), None))
+    if confirmed_only or not battery_policy.enabled(coordinator.options):
+        return events
+    advice = plan.decision_audit.get("battery_export", {})
+    for window in advice.get("windows", []):
+        operation = window.get("operation", "dtg")
+        proposed_start, proposed_end = block_time(window["start"]), block_time(window["end"])
+        if active and start < proposed_end and proposed_start < end:
+            continue
+        label = battery_policy.LABEL[operation]
+        detail = ""
+        if "target_soc_percent" in window:
+            detail = f" Target {window['target_soc_percent']}%. Plan benefit {advice['net_benefit']:.2f}{unit}."
+            detail += f" Estimated bill change {window['bill_delta']:+.2f}{unit}."
+        suffix = "recommendation only" if advice["execution_blocker"] else "planned"
+        events.append((CalendarEvent(
+            start=proposed_start, end=proposed_end,
+            summary=f"{label} {suffix}",
+            description=recorder_safe_text(
+                f"{window['reason']}{detail} {advice['execution_blocker']}", max_bytes=4_096),
+            location=label,
+            uid=recorder_safe_identifier(
+                f"{coordinator.entry.entry_id}-battery-{operation}-{window['start']}", max_bytes=255),
+        ), None))
+    return events
 
 
 def _owned_ai_windows(

@@ -289,6 +289,8 @@ def battery_export_advice(plan: EnergyPlan) -> dict[str, Any]:
     """Share only local explanations and economics, without raw telemetry or provider data."""
     if not (advice := plan.decision_audit.get("battery_export")):
         return {}
+    if any("operation" in row for row in advice["windows"]):
+        return {"battery_optimisation": {**advice, "windows": advice["windows"][:3]}}
     trial = advice.get("immediate_trial", {})
     return {"battery_export_advice": {
         "status": advice["status"], "timing": advice.get("timing"),

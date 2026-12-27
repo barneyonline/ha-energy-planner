@@ -13,6 +13,7 @@ from math import sqrt
 from statistics import median
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
+from .battery_policy import planning_limit
 from .ev import (
     ChargeEconomics,
     EVChargeAllocation,
@@ -497,7 +498,7 @@ def optimise_ev(
     )
     capability = context.ev_evidence.get("power_capability")
     power_mapping_invalid = bool(context.ev_evidence.get("power_limit_mapped") and capability is None)
-    grid_limit = float(options.get("grid_import_limit_kw", 0))
+    grid_limit = planning_limit(options)
     slots: list[ChargeSlot] = []
     excluded_capacity = 0
     forecast_missing = False

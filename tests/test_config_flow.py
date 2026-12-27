@@ -562,12 +562,12 @@ def test_energy_flow_filters_sensor_selectors_by_expected_units() -> None:
     assert battery_filter["unit_of_measurement"] == ["%", "percent", "percentage"]
 
 
-def test_recommended_default_planning_horizon_is_twelve_hours() -> None:
-    assert DEFAULT_OPTIONS[CONF_PLANNING_HORIZON_HOURS] == 12
+def test_recommended_default_planning_horizon_is_twenty_four_hours() -> None:
+    assert DEFAULT_OPTIONS[CONF_PLANNING_HORIZON_HOURS] == 24
     flow = OptionsFlow(SimpleNamespace(data={}, options={}))
     advanced = flow._settings_schema(advanced=True)
     planning = next(group for marker, group in advanced.schema.items() if marker.schema == POLICY_STEP_PRIORITIES)
-    assert CONF_PLANNING_HORIZON_HOURS not in {marker.schema for marker in planning.schema.schema}
+    assert CONF_PLANNING_HORIZON_HOURS in {marker.schema for marker in planning.schema.schema}
 
 
 def test_observed_power_sensor_must_not_be_the_forecast_sensor() -> None:
@@ -1017,7 +1017,7 @@ def test_options_flow_saves_all_sections_together_and_preserves_options() -> Non
         data={CONF_INSTANCE_NAME: "Energy Planner"},
         options={
             CONF_EV_CHARGE_RATE_KW: 5.5,
-            CONF_PLANNING_HORIZON_HOURS: 24,
+            CONF_PLANNING_HORIZON_HOURS: 18,
             CONF_PLANNING_INTERVAL_MINUTES: 15,
             CONF_PRIORITY_WEIGHTS: "comfort,cost,ev_readiness,battery_reserve,solar_self_consumption,carbon",
         },
@@ -1297,7 +1297,7 @@ def test_options_flow_uses_one_advanced_priority_editor() -> None:
     advanced = flow._settings_schema(advanced=True)
     section = next(item for marker, item in advanced.schema.items() if marker.schema == POLICY_STEP_PRIORITIES)
     assert {marker.schema for marker in section.schema.schema} == {
-        CONF_PRIORITY_WEIGHTS, "update_interval_minutes",
+        CONF_PLANNING_HORIZON_HOURS, CONF_PRIORITY_WEIGHTS, "update_interval_minutes",
     }
 
 
@@ -2795,14 +2795,16 @@ def test_update_frequency_requires_whole_minutes(value):
         assert "update_interval_minutes" not in _validate_options({**DEFAULT_OPTIONS, "update_interval_minutes": valid})
 
 
-def test_discharge_permission_and_inverter_rating_are_in_normal_energy_settings():
+def test_advanced_battery_permissions_and_normal_inverter_rating():
     flow = OptionsFlow(SimpleNamespace(data={"battery_soc_entity": "sensor.soc"}, options={}))
     flow.hass = FakeHass(set(), set())
     for advanced in (False, True):
         schema = flow._settings_schema(advanced=advanced)
         energy = next(group for marker, group in schema.schema.items() if marker.schema == INPUT_STEP_ENERGY)
         fields = {marker.schema: field for marker, field in energy.schema.schema.items()}
-        assert ("battery_discharge_enabled" in fields) is not advanced
+        for key in ("battery_discharge_enabled", "battery_charge_enabled", "battery_preserve_enabled",
+                    "grid_import_headroom_percent"):
+            assert (key in fields) is advanced
         if not advanced:
             assert fields["battery_max_discharge_kw"].config["step"] == .001
             assert fields["battery_max_discharge_kw"](7.68) == 7.68

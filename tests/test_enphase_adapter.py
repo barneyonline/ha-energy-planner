@@ -743,3 +743,17 @@ def test_enphase_predispatch_rejection_restores_previous_ownership_without_comma
             assert store.data["ownership"] == previous
 
     asyncio.run(run())
+
+
+def test_profile_rejected_by_home_assistant_before_delivery():
+    from homeassistant.exceptions import ServiceValidationError
+
+    hass = FakeHass({"select.enphase_profile": "Self-Consumption"})
+
+    async def reject(*args, **kwargs):
+        raise ServiceValidationError("profile rejected")
+
+    hass.services.async_call = reject
+    result = asyncio.run(EnphaseProfileAdapter(hass, _entry_data()).async_restore_profile("Full Backup"))
+    assert not result.applied and not result.command_sent
+    assert result.reason == "enphase_profile_service_failed"

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from .battery_policy import planning_limit
 from .climate_inputs import finite
 from .climate_models import SiteCost
-from .const import CONF_GRID_EXPORT_LIMIT_KW, CONF_GRID_IMPORT_LIMIT_KW, CONF_PLANNING_INTERVAL_MINUTES
+from .const import CONF_GRID_EXPORT_LIMIT_KW, CONF_PLANNING_INTERVAL_MINUTES
 from .export_limit_policy import assumed_export_limit_watts
 from .models import DecisionContext
 from .planner_battery import _battery_model, self_consumption_step
@@ -57,7 +58,7 @@ def site_cost(
             stored, net = self_consumption_step(
                 battery, stored, net, duration, discharge=profile == self_consumption,
             )
-        if net / duration > float(options[CONF_GRID_IMPORT_LIMIT_KW]) or -net / duration > float(
+        if net / duration > planning_limit(options) or -net / duration > float(
             options[CONF_GRID_EXPORT_LIMIT_KW]
         ):
             return None

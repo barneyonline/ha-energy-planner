@@ -4,11 +4,21 @@
 
 ### 🚧 Breaking changes
 
-- None
+- The shared planning horizon now defaults to 24 hours. Saved 12-hour values
+  migrate to 24. Existing automatic discharge opt-ins carry over and may now
+  allow Planner to suspend all three Enphase schedule families and temporarily
+  edit an existing schedule. Weekly records can recur after failed cleanup.
+  Review permissions before upgrading.
 
 ### ✨ New features
 
-- None
+- [Battery optimisation](docs/battery-optimisation.md) compares grid charging,
+  preservation, self-consumption and export. Adds an Import Control switch,
+  two sensors and separate permissions for weekly Enphase schedules. With
+  compatible Energy Manager actions, Planner verifies new schedules by
+  ownership, can reuse a single disabled schedule and explains blockers by
+  operation. It accounts for delayed readings and reduced power when
+  checking delivery and updating forecasts.
 
 ### 🐛 Bug fixes
 

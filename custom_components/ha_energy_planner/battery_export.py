@@ -1,7 +1,6 @@
 """Compare time-limited, full-power discharge with the same home's self-consumption.
 
-These comparisons convey no authority. The separate local executor requires
-verified one-shot expiry. Never construct a PlanAction here.
+Authority and schedule ownership are independently rechecked by the executor.
 """
 
 from __future__ import annotations
@@ -12,12 +11,14 @@ from datetime import datetime, timedelta
 from math import isfinite, sqrt
 from typing import Any, NamedTuple
 
+from .battery_policy import MIN_GAIN as MIN_GAIN
 from .const import (
     CONF_BATTERY_DISCHARGE,
     CONF_BATTERY_WEAR_COST,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_GRID_EXPORT_LIMIT_KW,
     CONF_GRID_IMPORT_LIMIT_KW,
+    CONF_PLANNING_HORIZON_HOURS,
     CONF_PLANNING_INTERVAL_MINUTES,
 )
 from .ev_runtime import allocated_deliveries
@@ -35,10 +36,9 @@ from .planner_battery import _battery_model, self_consumption_step
 from .planning_grid import slot_end
 
 BLOCKER = (
-    "Enphase weekday schedules can repeat. No verified one-shot expiry. "
+    "Weekly schedules require verified ownership, operation and cleanup. "
     "Estimates use the configured SOC floor. Device reserve is unverified."
 )
-MIN_GAIN = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +53,10 @@ class Period:
     available: bool
     inflexible_net_kw: float
     expected_net_kw: float
+    low_net_kw: float = 0.0
+    wait: bool = False
+    observed_charge_kw: float = 0.
+    observed_discharge_kw: float = 0.
 
 
 class Flow(NamedTuple):
@@ -151,10 +155,10 @@ def _periods(
                 or any(not isfinite(x) or x < 0 for x in
                        (pv, load, slot.projected_ev_load_kw, slot.projected_hvac_load_kw, other,
                         slot.expected_ev_load_kw, slot.expected_hvac_load_kw, slot.upper_hvac_kw))):
-            return []
+            return periods if slot.valid_at >= start else []
         if (slot.pv_forecast_kw is None or slot.baseline_load_forecast_kw is None
                 or not pv <= slot.pv_forecast_kw < float("inf") or not 0 <= slot.baseline_load_forecast_kw <= load):
-            return []
+            return periods
         # Another entry's reservation protects headroom but does not prove a
         # future charging schedule. Check the sale without it as well.
         # The higher-power climate trajectory can reach its target sooner.
@@ -176,7 +180,9 @@ def _periods(
             profile = slot.planned_battery_profile or context.current_enphase_profile
             available = bool(profile and profile == context.enphase_self_consumption_profile)
             periods.append(Period(at, duration, net, buy, sell, cap, verified, available, inflexible_net_kw,
-                                  inflexible_net_kw + flexible))
+                                  inflexible_net_kw + flexible,
+                                  max(0, 2 * slot.baseline_load_forecast_kw - load) + flexible
+                                  - (2 * slot.pv_forecast_kw - pv)))
         start = end
     return periods
 
@@ -192,15 +198,21 @@ class Model:
     confidence: float
     import_limit: float
 
+    def charge_kw(self, p: Period) -> float:
+        return p.observed_charge_kw or self.battery["max_charge_kw"]
+
+    def discharge_kw(self, p: Period) -> float:
+        return p.observed_discharge_kw or self.power
+
     def net_export_kw(self, p: Period) -> float:
-        """Net site export during a full-power discharge, including concurrent PV."""
-        return self.power - p.net
+        """Net site export during a scheduled discharge, including concurrent PV."""
+        return self.discharge_kw(p) - p.net
 
     def flow(self, p: Period, stored: float, minutes: float) -> Flow:
         """Discharge first, then resume ordinary solar charging or self-consumption."""
         run = minutes / 60
         remaining = p.hours - run
-        delivered = self.power * run
+        delivered = self.discharge_kw(p) * run
         stored -= delivered / self.efficiency
         demand = p.net * remaining
         after, grid = self_consumption_step(self.battery, stored, demand, remaining, discharge=True)
@@ -224,7 +236,7 @@ class Model:
 
     def battery_to_grid_kwh(self, p: Period, minutes: float) -> float:
         """Exclude simultaneous PV export and discharge serving the home."""
-        return min(self.power, max(self.net_export_kw(p), 0)) * minutes / 60
+        return min(self.discharge_kw(p), max(self.net_export_kw(p), 0)) * minutes / 60
 
     def risk(self, p: Period, minutes: float) -> float:
         return (1 - self.confidence) * self.battery_to_grid_kwh(p, minutes) * p.sell
@@ -232,10 +244,11 @@ class Model:
     def available_minutes(self, p: Period, stored: float) -> float:
         """Never depend on a net export cap throttling the inverter."""
         net_export = self.net_export_kw(p)
-        if (not p.verified or p.sell < 0 or not 0 < net_export <= p.cap
+        if (p.wait or not p.verified or p.sell < 0 or not 0 < net_export <= self.power - p.net <= p.cap
                 or not 0 < self.power - p.inflexible_net_kw <= p.cap):
             return 0
-        return max(0, 60 * min(p.hours, (stored - self.floor) * self.efficiency / self.power))
+        power = self.discharge_kw(p)
+        return max(0, 60 * min(p.hours, (stored - self.floor) * self.efficiency / power))
 
     def choices(self, p: Period, stored: float) -> set[float]:
         return set(range(int(self.available_minutes(p, stored) + 1e-9) + 1))
@@ -365,12 +378,20 @@ class Model:
 def recommendation(
     context: DecisionContext, options: Mapping[str, Any], actions: list[PlanAction],
 ) -> BatteryExportAdvice:
-    """Only assess a complete, continuous horizon. No device permission is inferred."""
+    """Assess a continuous forecast, protecting committed departures. No device permission is inferred."""
+    from .battery_policy import joint_planning, planning_limit, strategies
+    from .battery_schedules import ceil_minute
+
     b = _battery_model(context, options)
+    b["reserve_soc_percent"] = max(b["reserve_soc_percent"], context.battery_export_evidence.get("reserve", 0))
+    joint = joint_planning(options, context.battery_export_evidence)
     result: BatteryExportAdvice = {
         "status": "withheld", "execution_blocker": BLOCKER, "realised_benefit": None, "windows": [],
         "reason": "Incomplete or unsafe forecast, SOC or battery model.",
     }
+    incumbent = context.battery_export_evidence.get("incumbent")
+    if incumbent is not None:
+        result["incumbent_gain"] = 0.
     if context.battery_export_evidence.get("projection_failed"):
         return {**result, "reason": "Waiting for a valid whole-home projection."}
     if any(slot.expected_hvac_load_kw or slot.upper_hvac_kw for slot in context.slots) and (
@@ -425,6 +446,21 @@ def recommendation(
         return result
     if evidence.get("profile_conflict") or not all(p.available for p in periods) or context.active_overrides:
         return {**result, "reason": "Requires uninterrupted Self-Consumption without manual overrides."}
+    target = context.created_at + timedelta(hours=options[CONF_PLANNING_HORIZON_HOURS])
+    ev_target = context.ev_target_soc_percent
+    if (context.ev_ready_by and ev_target is not None and context.ev_connected is not False
+            and (context.current_ev_soc_percent is None or context.current_ev_soc_percent < ev_target)):
+        from .planner_ev import _next_ready_by
+
+        ready = _next_ready_by(context.created_at, context.ev_ready_by, context.local_timezone)
+        if periods[-1].start + timedelta(hours=periods[-1].hours) < ready:
+            return {**result, "reason": "Forecast ends before the committed EV departure."}
+        target = max(target, ready)
+    periods = [replace(p, hours=min(p.hours, (target - p.start).total_seconds() / 3600))
+               for p in periods if p.start < target]
+    requested = (target - context.created_at).total_seconds() / 3600
+    covered = sum(p.hours for p in periods)
+    shortfall = max(0., requested - covered)
     efficiency = sqrt(b["round_trip_efficiency"])
     initial = b["capacity_kwh"] * b["soc_percent"] / 100
     floor = b["capacity_kwh"] * b["reserve_soc_percent"] / 100
@@ -433,11 +469,36 @@ def recommendation(
     site_limit = evidence.get("grid_limit_kw", options[CONF_GRID_IMPORT_LIMIT_KW])
     model = Model(b, efficiency, floor, b["max_discharge_kw"], options[CONF_BATTERY_WEAR_COST],
                   terminal, confidence, site_limit)
+    active_end = evidence.get("active_discharge_end", context.created_at)
+    remaining = (active_end - context.created_at).total_seconds() / 60
+    # Round new starts. Owned operations are separately repriced through fractional minutes.
+    if joint or remaining <= 0:
+        earliest = evidence.get("earliest_schedule", context.created_at)
+        adjusted = []
+        for period in periods:
+            # Preserve the ordinary flow up to the first executable minute.
+            at = ceil_minute(max(period.start, earliest))
+            delay = min(period.hours, (at - period.start).total_seconds() / 3600)
+            if delay:
+                adjusted.append(replace(period, hours=delay, wait=True))
+            if delay < period.hours:
+                adjusted.append(replace(period, start=at, hours=period.hours - delay))
+        periods = adjusted
+    if joint:
+        from .battery_optimisation import optimise
+
+        model.import_limit = planning_limit(options, site_limit)
+        allowed = strategies(options, execute=False)
+        if context.battery_export_evidence.get("schedule_ready"):
+            allowed &= set(context.battery_export_evidence["schedule_ready"])
+        advice = optimise(model, periods, initial, allowed, incumbent)
+        advice["coverage_shortfall_hours"] = shortfall
+        return advice
+    result["coverage_hours"] = covered
+    result["coverage_shortfall_hours"] = shortfall
     expected = periods
     if any(p.net != p.expected_net_kw for p in periods):
         expected = [replace(p, net=p.expected_net_kw) for p in periods]
-    active_end = evidence.get("active_discharge_end", context.created_at)
-    remaining = (active_end - context.created_at).total_seconds() / 60
     normal, best = model.optimise(periods, expected, initial, remaining)
     if options.get(CONF_BATTERY_DISCHARGE) is True and best.windows and best.windows[0].period_index == 0:
         trials = model.immediate_trials(periods, expected, initial, best.windows[0])
@@ -454,13 +515,14 @@ def recommendation(
     if clears_margin and expected_gain < conservative_gain:
         periods, baseline, scenario = expected, normal.central, best.central
     result.update({
+        "deliverable_kwh": max(0., (scenario if clears_margin else baseline).stored - floor) * efficiency,
         "status": "retain", "baseline_cost": baseline.cost, "net_benefit": 0.0,
         "terminal_value_per_kwh": terminal, "baseline_end_soc_percent": baseline.stored * 100 / b["capacity_kwh"],
         "timing": "retain",
         "reason": f"Retain energy. Net gain after replacement, wear and risk is below ${MIN_GAIN:.2f}.",
     })
     if options.get(CONF_BATTERY_DISCHARGE) is True:
-        result["execution_blocker"] = "Requires verified one-shot expiry. See battery_dispatch."
+        result["execution_blocker"] = "Requires verified weekly schedules and discharge authority."
     if clears_margin:
         windows = model.report(periods, initial, best.windows)
         result.update({

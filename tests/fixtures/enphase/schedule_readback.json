@@ -1,0 +1,21 @@
+{
+  "description": "Example schedule and directional measurement for simulated action readback.",
+  "inventory": {
+    "schedule_id": "own",
+    "schedule_type": "cfg",
+    "start_time": "00:02",
+    "end_time": "00:10",
+    "limit": 58,
+    "days": [
+      7
+    ],
+    "enabled": true,
+    "timezone": "UTC",
+    "schedule_status": "active"
+  },
+  "directional": {
+    "sampled_at_utc": "2026-11-01T00:00:00+00:00",
+    "last_window_seconds": 60,
+    "unit_of_measurement": "W"
+  }
+}

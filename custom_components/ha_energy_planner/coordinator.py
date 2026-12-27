@@ -28,7 +28,7 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from . import advice_runtime, battery_discharge, startup_recovery, task_lifecycle
+from . import advice_runtime, battery_discharge, battery_policy, battery_runtime, startup_recovery, task_lifecycle
 from .action_limits import budget_history, has_future_export_attempt
 from .adapter_helpers import (
     async_call_device_service,
@@ -107,8 +107,10 @@ from .const import (
     CONF_AI_TASK_ENTITY,
     CONF_AMBER_EXPORT_PRICE,
     CONF_AMBER_IMPORT_PRICE,
+    CONF_BATTERY_CHARGE,
     CONF_BATTERY_DISCHARGE,
     CONF_BATTERY_MIN_SOC_PERCENT,
+    CONF_BATTERY_PRESERVE,
     CONF_BATTERY_SOC,
     CONF_BATTERY_WEAR_COST,
     CONF_CARBON_INTENSITY_FORECAST,
@@ -125,6 +127,7 @@ from .const import (
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
     CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
+    CONF_ENPHASE_BATTERY_IMPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
@@ -719,6 +722,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self.battery_check_cancel: Callable[[], None] | None = None
         self.battery_tariffs_current: Callable[[], bool] = lambda: False
         self.battery_command_id: str | None = None
+        self._battery_wake: Callable[[], None] | None = None
         self.battery_cancel_receipt: battery_discharge.CancelReceipt | None = None
         self.battery_stop_required = False
         self.battery_dispatch_status: str | None = None
@@ -2591,7 +2595,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         # Rearming after delivery or a weather recheck must not replay it.
         catch_up = after is None and (plan is not None or self._boundary_cancel is None)
         lower = selected.created_at if selected is not None and catch_up else reference
-        if self.planner_enabled and self.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True:
+        if self.planner_enabled and battery_policy.enabled(self.options):
             trade = next_battery_trade(min(lower, reference))
             deadline = min(deadline, max(reference, trade))
         ownership = getattr(getattr(self, "store", None), "data", {}).get("ownership", {})
@@ -3580,7 +3584,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         tariff_fingerprint_issues: dict[str, dict[str, str]] = {}
         refreshable_readings: dict[str, Any] = {}
         anchors = self.__dict__.setdefault("_ai_material_values", {})
-        local_export = not ai_mode and options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True
+        local_export = not ai_mode and battery_policy.enabled(options)
         decision_fingerprint = _decision_input_fingerprint(
             self.hass,
             _decision_mapping(entry_data),
@@ -3671,6 +3675,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return self.data
 
         context: DecisionContext = observed_context
+        if battery_policy.enabled(options):
+            await battery_runtime.observe(self, context)
         if active_sale := battery_discharge.journal(self).get("request"):
             context.battery_export_evidence["active_discharge_end"] = datetime.fromisoformat(active_sale["end"])
         if local_export:
@@ -4607,6 +4613,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # Physical capabilities, entity mappings and safety thresholds retain
             # the full disarm/recovery path below.
             hot_policy_keys = {
+                CONF_ENPHASE_BATTERY_IMPORT_CONTROL_ENABLED, CONF_BATTERY_CHARGE, CONF_BATTERY_PRESERVE,
                 CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED, CONF_BATTERY_WEAR_COST, CONF_BATTERY_DISCHARGE,
                 *AI_PLANNING_OPTIONS,
                 "max_daily_ev_actions", "max_daily_climate_actions", "max_daily_enphase_actions",
@@ -4623,6 +4630,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 async with self._command_lock:
                     self.executor.options = current_options
                     await battery_discharge.run(self)
+                    if battery_runtime.journal(self):
+                        allowed = battery_policy.strategies(current_options, execute=True)
+                        operation = battery_runtime.journal(self).get("operation", {})
+                        if operation.get("schedule_type") not in allowed:
+                            await battery_runtime.run(self, release=not allowed)
                     if (CONF_DECISION_SOURCE in changed_option_keys
                             and current_options.get(CONF_DECISION_SOURCE) == "ai"):
                         await async_schedule_inherited_release(self.executor, dt_util.utcnow())
@@ -5587,16 +5599,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self.hass.config_entries.async_update_entry(self.entry, options=options)
         await self.async_handle_options_update()
 
-        device_control_selected = any(
-            strict_bool(self.options.get(key), default=False)
-            for key in (
-                CONF_EV_CONTROL_ENABLED,
-                CONF_CLIMATE_CONTROL_ENABLED,
-                CONF_ENPHASE_CONTROL_ENABLED,
-                CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
-            )
-        )
-        if not device_control_selected:
+        if not _control_area_report(self.entry_data, self.options)["enabled"]:
             raise HomeAssistantError(
                 "Automatic control requires at least one selected device control area",
                 translation_domain=DOMAIN,
@@ -5777,7 +5780,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             CONF_ENPHASE_CONTROL_ENABLED: "enphase",
             CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: EXPORT_ASSET,
         }
-        if option_key == CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED:
+        if option_key in (CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED, CONF_ENPHASE_BATTERY_IMPORT_CONTROL_ENABLED):
             # This switch alone never arms discharge or resumes a gateway.
             self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, option_key: enabled})
             await self.async_handle_options_update()
@@ -6141,6 +6144,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     # Restore owned HVAC even if the disarm save fails.
                     async with self._command_lock:
                         await battery_discharge.run(self)
+                        await battery_runtime.run(self, release=True)
                         ownership = self.store.data.get("ownership", {})
                         if (not self.hvac_handoff_unresolved
                             and isinstance(ownership, dict) and (
@@ -6197,6 +6201,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             async with self._command_lock:
                 await ExportLimitControl(self.hass, self.store, self.entry_data).resume()
             self._schedule_export_retry()
+        if asset in {"all", "enphase"} and battery_runtime.journal(self).get("manual"):
+            async with self._command_lock:
+                await battery_runtime.run(self, resume=True)
         self._mark_forced_refresh("control_resumed")
         await self.async_request_refresh()
 
@@ -6710,7 +6717,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # The priority score orders presentation and the first command, but
             # every coordinated device action keeps its own execution gate.
             await evaluate(replace(plan, actions=[action]))
-        if not pending_discharge and options.get(CONF_BATTERY_DISCHARGE) is True and not invalidated:
+        advice = plan.decision_audit.get("battery_export", {})
+        if battery_runtime.journal(self) or advice.get("execution_blocker") == "":
+            await battery_runtime.run(self, plan, discharge_current)
+        elif (not pending_discharge and options.get(CONF_BATTERY_DISCHARGE) is True and not invalidated
+              and not battery_policy.strategies(options, execute=True)):
             await battery_discharge.run(self, plan, discharge_current)
         return not invalidated and (not verify_ev_capacity_completion or plan_is_current())
 

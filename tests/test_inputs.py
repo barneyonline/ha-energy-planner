@@ -2487,7 +2487,8 @@ def test_native_grid_retains_partial_intervals_and_exact_horizon(monkeypatch):
                      'sensor.house': FakeState('1', {}, now), 'sensor.battery': FakeState('50', {}, now)})
     calibration = {'pv_forecast_kw': {'model_version': 4, 'buckets': {
         '0': {'enabled': True, 'factor': 1.2}, '1': {'enabled': True, 'factor': .8}}}}
-    manager = InputManager(hass, data, {**DEFAULT_OPTIONS, 'planning_interval_minutes': 15},
+    manager = InputManager(hass, data, {**DEFAULT_OPTIONS,
+                                        "planning_horizon_hours": 12, 'planning_interval_minutes': 15},
                            forecast_calibration=calibration)
     context = manager.build_context()
     assert context.slots[0].valid_at == now
@@ -2504,7 +2505,8 @@ def test_native_grid_retains_partial_intervals_and_exact_horizon(monkeypatch):
     assert manager.retained_hvac_tariff_slots(context) == context.slots
     # An export grid must not promote untimestamped import arrays to native evidence.
     hass.states.values['sensor.import'] = FakeState('.1', {'forecast': [.1] * 48}, now)
-    relative = InputManager(hass, data, {**DEFAULT_OPTIONS, 'planning_interval_minutes': 15})
+    relative = InputManager(hass, data, {**DEFAULT_OPTIONS,
+                                        "planning_horizon_hours": 12, 'planning_interval_minutes': 15})
     relative_context = relative.build_context()
     relative_context.hvac_control = dict(context.hvac_control)
     assert relative.retained_hvac_tariff_slots(relative_context) == []
@@ -2645,7 +2647,8 @@ def test_captured_amber_inputs_share_grid_lifecycle_and_health(monkeypatch, seco
     data = {CONF_PERSON_ENTITIES: ["person.home"],
             CONF_AMBER_IMPORT_PRICE: "sensor.tariff_import", CONF_AMBER_EXPORT_PRICE: "sensor.tariff_export",
             CONF_PV_FORECAST: "sensor.pv", CONF_HOUSEHOLD_LOAD: "sensor.house", CONF_BATTERY_SOC: "sensor.battery"}
-    manager = InputManager(FakeHass(states), data, {**DEFAULT_OPTIONS, "planning_interval_minutes": 15})
+    manager = InputManager(FakeHass(states), data, {**DEFAULT_OPTIONS,
+                                                    "planning_horizon_hours": 12, "planning_interval_minutes": 15})
     context = manager.build_context()
     assert context.input_health == InputHealth.HEALTHY, context.input_issues
     assert len(context.slots) == 49
@@ -3377,4 +3380,8 @@ def test_amber_spike_on_quarter_hour_plan_and_coarse_following_day(monkeypatch):
     assert result["net_benefit"] == pytest.approx((1.15 * context.forecast_confidence - .2 - .05) * 4 / 12)
     assert context.slots[-2].end_at - context.slots[-2].valid_at == timedelta(minutes=15)
     context.slots[1].export_price = None
-    assert recommendation(context, options, [])["status"] == "withheld"
+    # Only the continuous prefix before the missing feed-in price is priced.
+    prefix = recommendation(context, options, [])
+    assert prefix["status"] == "retain"
+    assert prefix["coverage_hours"] == pytest.approx((300 - 93) / 3600)
+    assert prefix["coverage_shortfall_hours"] == pytest.approx(24 - prefix["coverage_hours"])

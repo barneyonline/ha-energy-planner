@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 
+from . import battery_policy
 from .ai_climate import climate_available_from, maximum_preparation, preparation_context, recovery_boundary
 from .ai_ownership import control_signature, ev_load_evidence_usable, local_tariff_window, minimum_window
 from .ai_schedule import (
@@ -31,7 +32,6 @@ from .const import (
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
-    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_EV_CHARGE_RATE_KW,
@@ -120,7 +120,8 @@ def permitted_targets(context: DecisionContext, options: dict[str, Any]) -> dict
         and not any(override.kind == "manual_hvac" for override in context.active_overrides)
     ):
         targets.update({mode: "climate" for mode in ("heat", "cool") if mode_allowed(options, mode)})
-    if (options.get(CONF_ENPHASE_CONTROL_ENABLED) is True and context.current_enphase_profile
+    if (not context.battery_export_evidence.get("schedule_ready")
+            and options.get(CONF_ENPHASE_CONTROL_ENABLED) is True and context.current_enphase_profile
             and "enphase" in available and asset_meets_confidence_threshold(ActionAsset.ENPHASE, context, options)):
         targets["battery_profile"] = "battery"
     return targets
@@ -371,6 +372,10 @@ def _battery_projection(
     upper_stored = stored
     self_consumption = context.enphase_self_consumption_profile or context.enphase_arbitrage_profile
     def baseline_profile(at: datetime) -> str | None:
+        # The local schedule manager owns the authorised transition. Preserve
+        # any existing profile reservation and its distinct restoration target.
+        if owned_end is None and context.battery_export_evidence.get("schedule_ready"):
+            return self_consumption
         profile = saved_profile if owned_end is not None and at >= owned_end else context.current_enphase_profile
         return profile if profile in {self_consumption, context.enphase_full_backup_profile} else None
     actions: list[PlanAction] = []
@@ -383,7 +388,7 @@ def _battery_projection(
         hours = (stop - start).total_seconds() / 3600
         if hours <= 0:
             return
-        if options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True and profile != self_consumption:
+        if battery_policy.enabled(options) and profile != self_consumption:
             # Include post-ownership restoration while waiting for the provider.
             # An unknown restored profile cannot inherit today's Self-Consumption.
             context.battery_export_evidence["profile_conflict"] = True
@@ -585,7 +590,7 @@ def _project(
         context.export_limit["scheduled_blocks"] = []
         if (export_end := owned_ends.get("export")) is not None:
             context.export_limit["owned_until"] = export_end.isoformat()
-    if options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True:
+    if battery_policy.enabled(options):
         context.battery_export_evidence["other_ev_kw"] = context.ev_evidence.get("ai_other_ev_kw", 0)
         context.battery_export_evidence["grid_limit_kw"] = context.ev_evidence.get(
             "ai_grid_limit_kw", options[CONF_GRID_IMPORT_LIMIT_KW],

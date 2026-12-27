@@ -9,6 +9,27 @@ use throughout; the Docker and pull-request gates enforce that result.
 
 ## Covered
 
+- [Battery optimisation](battery-optimisation.md) compares import,
+  preservation, self-consumption and export. `battery_runtime.py` binds
+  the Energy Manager site, checks independent operating permissions and
+  exposes per-family availability and blockers through `sensor.py`.
+  `tests/test_battery_import.py` simulates the site, profile transition,
+  interlocks and commands. `tests/test_lifecycle.py` checks permission and
+  horizon migration. `scripts/benchmark_battery.py` exercises 24 and 48 hours.
+- `battery_schedule_adapter.py` uses Energy Manager's response-bearing
+  refresh and tracked creation services. `tests/test_battery_schedule_adapter.py`
+  exercises `tests/fixtures/enphase/managed_inventory.json`, invalid and
+  pending reports, uncertain IDs and ownership checks. `battery_schedules.py`
+  and `storage.py` preserve original settings across restart.
+  `tests/test_disabled_schedules.py`, `tests/test_schedule_recovery.py`
+  and `tests/test_schedule_storage.py` cover in-place overrides, overlapping
+  windows, supersession, ambiguous creates and recovery. Weekly records can
+  recur after a failed cleanup. No live execution or expiry guarantee is claimed.
+- `battery_observation.py` checks configured ratings, reserve and shutdown
+  floors, grid protections and directional power. `tests/test_battery_observation.py`
+  exercises delayed readings and verifies that `battery_optimisation.py`
+  reprices both current and competing schedules for reduced delivery.
+
 - [Battery discharge](battery-discharge.md) uses a separately gated executor,
   durable request reservation and command-specific reconciliation.
   `test_battery_export.py` checks economics, `test_coordinator.py` and
@@ -30,8 +51,8 @@ use throughout; the Docker and pull-request gates enforce that result.
   and `tests/test_config_flow.py` check rescheduling, evidence and validation.
   `tests/test_inputs.py` replays a 24-hour mixed-cadence Amber forecast.
   `tests/test_battery_export.py` checks incremental value, forecast revisions, caps and the absence of battery
-  commands or measured savings credit. Automatic export remains blocked
-  pending a verified one-shot device capability.
+  commands or measured savings credit from recommendations alone.
+  `tests/test_battery_pricing.py` checks repricing.
 
 - Climate schedule restoration retains previously enabled schedules if Home
   Assistant stops before or during re-enablement. Recovery checks live state
@@ -1518,7 +1539,7 @@ use throughout; the Docker and pull-request gates enforce that result.
 - HVAC active planning is conservative: away mode off is preserved outside a
   persisted `precondition -> pre_peak_coast -> peak_coast -> release` tariff lifecycle. Every
   valid tariff slot in the configured 1-48 hour horizon is scanned, with the
-  current 12-hour default unchanged. Relative pre-window baselines, both price
+  new 24-hour default. Relative pre-window baselines, both price
   deltas persisted at acquisition, contiguous peak boundaries, weather-led heat/cool selection, exact
   high/low comfort targets, least-cost thermally feasible runs, comfort coast,
   conservative maintenance load, and tariff-change fail-safe release are

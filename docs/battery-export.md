@@ -1,11 +1,10 @@
 # Enphase battery export recommendations
 
 **Enphase Battery Export Control** defaults to off. Turning it on opts into
-recommendations while Planner runs, including in Review. Even with Automatic
-Control enabled, Planner cannot safely schedule discharge through the current
-Enphase integration. The switch alone grants no profile, schedule or gateway writes.
-See [full-power discharge](battery-discharge.md) for the separate, default-off
-execution permission, required native safeguards and recovery behaviour.
+recommendations while Planner runs, including in Review. See [battery optimisation](battery-optimisation.md) for
+automatic weekly schedules and the separate permissions. The comparison
+below describes export-only advice. The optional native discharge protocol
+has its own [device requirements](battery-discharge.md).
 Existing profile and Export Limit controls keep their independent permissions.
 Turning the switch off hides recommendations from the calendar and sensors
 immediately. The next plan refresh replaces the previous decision.
@@ -78,7 +77,7 @@ installation before relying on the estimate. Battery wear cost defaults to
 $0.05 per AC kWh discharged. Adjust it in energy settings.
 
 The comparison uses the configured horizon, including tomorrow when the
-forecast extends that far. The default is 12 hours. For each remaining UTC
+forecast extends that far. The default is 24 hours. For each remaining UTC
 tariff interval Planner uses the lower solar and upper household forecast
 when supplied, plus projected EV, other vehicle and climate demand. Weather
 affects the projections through those inputs. It requires healthy continuous
@@ -147,26 +146,7 @@ $0.20 wear and $0.80 of remaining energy value gives $2.60 incremental
 benefit. In another test selling 2 kWh at $0.70 would force $2.40 of later
 imports for a committed load. Retaining the energy wins.
 
-## Companion dependency before automation
+## Execution
 
-The companion's `services.py`, `battery_schedule_editor.py`, `battery_runtime.py`
-and `switch.py` expose weekly weekday/time schedules. `enphase_ev.add_schedule`
-requires battery write access, checks days, limits and overlaps and creates
-an enabled schedule. `validate_schedule` checks the schedule family with
-the vendor. It cannot guarantee delivery or expiry. Update and delete use
-existing IDs and explicit confirmation. Editing an existing schedule or
-enabling a user's switch risks overriding user intent. AI Optimisation can
-make these settings read-only. A clock end and a later Home Assistant delete
-cannot prevent recurrence after an outage.
-
-The [Planner executor](battery-discharge.md) requires an identity-bound,
-device-enforced non-recurring command, hard SOC and site limits, verified
-interlocks and cancellation. No weekly schedule is an eligible fallback.
-
-The gateway's `set_export_limit` and `disable_export_limit` control net site
-export. Watts, slew in W/s and discharge SOC limits are different quantities.
-The reported 7.668 kW discharge plus 0.787 kW solar less 1.835 kW consumption
-is consistent with 6.620 kW net export. It does not establish that a 3 kW
-site cap modulates battery power or preserves PV. That needs a separately
-authorised measurement. See [Export Limit timing](export-limit-timing.md)
-for the only gateway writer, readback and cooldown rules.
+See [schedule management](battery-optimisation.md) for ownership and
+recurrence risks. Gateway watts cannot be used to infer battery power.

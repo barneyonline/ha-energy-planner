@@ -74,7 +74,6 @@
               "battery_usable_capacity_kwh": "Usable battery capacity (kWh)",
               "battery_max_charge_kw": "Battery maximum charge power (kW)",
               "battery_wear_cost": "Battery wear cost ($/kWh discharged)",
-              "battery_discharge_enabled": "Allow automatic battery discharge",
               "battery_max_discharge_kw": "Battery maximum discharge power (kW)",
               "grid_import_limit_kw": "Grid import limit",
               "grid_export_limit_kw": "Grid export limit",
@@ -92,8 +91,7 @@
               "battery_min_soc_percent": "Minimum home battery state of charge the planner tries to preserve.",
               "battery_usable_capacity_kwh": "Usable home battery capacity available for planning decisions.",
               "battery_max_charge_kw": "Maximum battery charge power used when estimating whether surplus solar can be absorbed.",
-              "battery_wear_cost": "Estimated wear per kWh delivered by the battery for export comparisons only.",
-              "battery_discharge_enabled": "Requires Automatic Control, Enphase Battery Export Control, Enphase Export Limit Control and verified device-enforced one-time expiry. Weekly schedules are unsupported. Full power only.",
+              "battery_wear_cost": "Estimated wear per kWh discharged when comparing battery strategies.",
               "battery_max_discharge_kw": "Maximum battery discharge power used when estimating whether stored energy can serve load or export.",
               "grid_import_limit_kw": "Maximum grid import power allowed in planned actions.",
               "grid_export_limit_kw": "Maximum grid export power allowed in planned actions.",
@@ -340,7 +338,11 @@
               "minimum_climate_confidence": "Minimum climate confidence",
               "minimum_ev_confidence": "Minimum EV confidence",
               "minimum_enphase_confidence": "Minimum Enphase confidence",
-              "load_recovery_max_age_minutes": "Consumption recovery sample age"
+              "load_recovery_max_age_minutes": "Consumption recovery sample age",
+              "battery_charge_enabled": "Allow automatic battery grid charging",
+              "battery_discharge_enabled": "Allow automatic battery discharge to grid",
+              "battery_preserve_enabled": "Allow automatic battery discharge restriction",
+              "grid_import_headroom_percent": "Grid import headroom (%)"
             },
             "data_description": {
               "battery_round_trip_efficiency_percent": "Estimated battery round-trip efficiency used when valuing stored solar or tariff arbitrage.",
@@ -354,7 +356,11 @@
               "minimum_climate_confidence": "Lowest climate confidence allowed before climate decisions should be treated as degraded.",
               "minimum_ev_confidence": "Lowest EV confidence allowed before EV charging decisions should be treated as degraded.",
               "minimum_enphase_confidence": "Lowest Enphase confidence allowed before battery profile decisions should be treated as degraded.",
-              "load_recovery_max_age_minutes": "Maximum age in minutes of the newest consumption recovery sample. Use 15 for delayed cloud sources or 10 for faster sources. Older paired samples may be retained for 30 minutes."
+              "load_recovery_max_age_minutes": "Maximum age in minutes of the newest consumption recovery sample. Use 15 for delayed cloud sources or 10 for faster sources. Older paired samples may be retained for 30 minutes.",
+              "battery_charge_enabled": "Allows Planner to suspend battery schedules and temporarily edit one schedule and enable grid charging. Enphase may record its disclaimer acknowledgement. Weekly schedules can recur during outages.",
+              "battery_discharge_enabled": "Requires Export Control and Export Limit Control. Existing permissions carry over. Planner can suspend battery schedules and temporarily edit one schedule. Weekly schedules can recur if cleanup fails.",
+              "battery_preserve_enabled": "Allows Planner to suspend battery schedules and temporarily edit one schedule to preserve stored energy. Weekly schedules can recur during outages.",
+              "grid_import_headroom_percent": "Reserve this percentage of the import limit when planning flexible demand."
             }
           },
           "climate_inputs": {
@@ -458,7 +464,7 @@
               "priority_weights": "Planning objective order"
             },
             "data_description": {
-              "planning_horizon_hours": "How many hours ahead each planning run evaluates. Twelve hours is recommended for Amber forecasts; at least 12 continuous hours is healthy, 8 to under 12 is degraded, and under 8 is unsafe.",
+              "planning_horizon_hours": "How many hours ahead each planning run evaluates. The default is 24 hours; at least 12 continuous hours is healthy, 8 to under 12 is degraded, and under 8 is unsafe.",
               "planning_interval_minutes": "Size of each planning slot in minutes. Smaller intervals give finer control but create more forecast slots.",
               "update_interval_minutes": "Set regular Planner updates to 1–60 minutes, or 0 to follow the planning interval. Sensor changes, battery trading intervals and control deadlines can trigger earlier updates.",
               "priority_weights": "List each objective once, in descending order, separated by commas. Use cost, comfort, ev_readiness, battery_reserve, solar_self_consumption and carbon."
@@ -681,6 +687,31 @@
       },
       "vehicle_charging_decision": {
         "name": "Charging decision"
+      },
+      "battery_optimisation": {
+        "name": "Battery Optimisation",
+        "state": {
+          "disabled": "Disabled",
+          "self_consumption": "Self consumption",
+          "blocked": "Blocked",
+          "import_planned": "Import planned",
+          "preservation_planned": "Preservation planned",
+          "export_planned": "Export planned",
+          "requested": "Requested",
+          "pending": "Pending",
+          "confirmed": "Confirmed",
+          "importing": "Importing",
+          "preserving": "Preserving",
+          "exporting": "Exporting",
+          "suspended": "Suspended",
+          "recovering": "Recovering",
+          "completed": "Completed",
+          "cancelled": "Cancelled",
+          "failed": "Failed"
+        }
+      },
+      "battery_forecast_benefit": {
+        "name": "Battery Optimisation Forecast Benefit"
       }
     },
     "binary_sensor": {
@@ -714,6 +745,9 @@
       },
       "enphase_export_limit_control": {
         "name": "Enphase Export Limit control"
+      },
+      "enphase_battery_import_control": {
+        "name": "Enphase Battery Import Control"
       }
     },
     "button": {
@@ -816,6 +850,10 @@
     "safety_bypass_retired": {
       "title": "Energy Planner safety bypass removed",
       "description": "{title} has returned to Review. Check its Mode and Recovery sensors, then turn on Automatic control when preflight passes."
+    },
+    "battery_schedule_recovery": {
+      "title": "Battery schedule recovery required",
+      "description": "{reason} Check the original Enphase settings and weekly schedules. A schedule left enabled may run again. Planner will retry safe cleanup."
     }
   },
   "selector": {

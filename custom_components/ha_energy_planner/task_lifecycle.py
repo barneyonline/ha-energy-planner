@@ -56,6 +56,9 @@ def _begin_shutdown(self: EnergyPlannerCoordinator) -> None:
     # A refresh task may already be queued even after its timer/listener is
     # cancelled. Suppress its eventual commit until setup is resumed.
     self._tearing_down = True
+    if wake := getattr(self, "_battery_wake", None):
+        wake()
+        self._battery_wake = None
     self._production_arm_request = None
     if "history_training" in self.__dict__:
         self.history_training.stop()

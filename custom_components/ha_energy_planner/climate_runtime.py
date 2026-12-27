@@ -626,7 +626,7 @@ def command_rejection(
             entry_data,
             options,
             now,
-            max(end, now + timedelta(hours=float(options.get(CONF_PLANNING_HORIZON_HOURS, 12)))),
+            max(end, now + timedelta(hours=float(options.get(CONF_PLANNING_HORIZON_HOURS, 24)))),
             {},
         )
         if live.get("arrival") != desired.get("arrival"):

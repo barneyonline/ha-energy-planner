@@ -7111,7 +7111,8 @@ def test_production_control_runtime_methods_update_store_and_refresh() -> None:
     assert coordinator._pending_refresh_trigger == "control_resumed"
 
 
-def test_combined_active_control_respects_selected_areas_and_arms(monkeypatch: object) -> None:
+@pytest.mark.parametrize("permission", [None, "battery_charge_enabled", "battery_preserve_enabled"])
+def test_combined_active_control_respects_selected_areas_and_arms(monkeypatch: object, permission: str | None) -> None:
     class ConfigEntries:
         def async_update_entry(self, entry: FakeEntry, *, options: dict[str, object]) -> None:
             entry.options = options
@@ -7125,9 +7126,10 @@ def test_combined_active_control_respects_selected_areas_and_arms(monkeypatch: o
         options={
             CONF_PLANNER_ENABLED: False,
             CONF_DRY_RUN: True,
-            CONF_EV_CONTROL_ENABLED: True,
+            CONF_EV_CONTROL_ENABLED: permission is None,
             CONF_CLIMATE_CONTROL_ENABLED: False,
-            CONF_ENPHASE_CONTROL_ENABLED: True,
+            CONF_ENPHASE_CONTROL_ENABLED: permission is None,
+            **({"enphase_battery_import_control_enabled": True, permission: True} if permission else {}),
         },
     )
     coordinator.hass.config_entries = ConfigEntries()
@@ -7148,9 +7150,9 @@ def test_combined_active_control_respects_selected_areas_and_arms(monkeypatch: o
 
     assert coordinator.entry.options[CONF_PLANNER_ENABLED] is True
     assert coordinator.entry.options[CONF_DRY_RUN] is False
-    assert coordinator.entry.options[CONF_EV_CONTROL_ENABLED] is True
+    assert coordinator.entry.options[CONF_EV_CONTROL_ENABLED] is (permission is None)
     assert coordinator.entry.options[CONF_CLIMATE_CONTROL_ENABLED] is False
-    assert coordinator.entry.options[CONF_ENPHASE_CONTROL_ENABLED] is True
+    assert coordinator.entry.options[CONF_ENPHASE_CONTROL_ENABLED] is (permission is None)
     assert coordinator.store.data["production"]["armed"] is True
     assert coordinator.store.data["production"]["armed_reason"] == "automatic_control_enabled"
     assert coordinator.active_control is True
@@ -16007,3 +16009,36 @@ def test_discharge_fence_still_allows_zero_export_protection(monkeypatch):
     plan.actions = [lift, protect]
     asyncio.run(owner._async_execute_plan_if_current(0, plan, object(), owner.options))
     assert owner.executor.evaluated[0][0].actions == [protect]
+
+
+def test_battery_schedule_coordinator_lifecycle(monkeypatch):
+    owner = _coordinator_for_runtime_services(options={CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: True,
+        "enphase_battery_import_control_enabled": True, "battery_charge_enabled": True})
+    owner.executor.ai_grid_capacity = Mock(return_value=(1, 0, 10))
+    owner._schedule_plan_execution = Mock()
+    manager = coordinator_module.battery_runtime
+    runner = AsyncMock()
+    monkeypatch.setattr(manager, "run", runner)
+    asyncio.run(owner._async_update_data())
+    assert "schedule_blocker" in owner._last_decision_context.battery_export_evidence
+    owner.store.data["battery_schedule"] = {"manual": True}
+    asyncio.run(owner.async_resume_control(asset="enphase"))
+    runner.assert_awaited_with(owner, resume=True)
+    owner._schedule_export_retry = Mock()
+    plan = _plan("schedule")
+    asyncio.run(owner._async_execute_plan_if_current(owner._refresh_generation, plan, object(), owner.options))
+    assert runner.await_args.args[1] is plan
+    owner.hass.config_entries = SimpleNamespace(
+        async_update_entry=lambda entry, options: setattr(entry, "options", options),
+    )
+    owner.store.data["battery_schedule"] = {"operation": {"schedule_type": "cfg"}}
+    runner.reset_mock()
+    owner.entry.options = {**owner.entry.options, "battery_preserve_enabled": True}
+    asyncio.run(owner.async_handle_options_update())
+    runner.assert_not_awaited()
+    asyncio.run(owner.async_set_device_control("enphase_battery_import_control_enabled", False))
+    runner.assert_awaited_with(owner, release=True)
+    wake = Mock()
+    owner._battery_wake = wake
+    owner._begin_shutdown()
+    wake.assert_called_once()

@@ -35,6 +35,7 @@ from .const import (
     CONF_HVAC_ZONE_CONTROL,
     CONF_HVAC_ZONE_MAPPINGS,
     CONF_INSTANCE_NAME,
+    CONF_PLANNING_HORIZON_HOURS,
     DEFAULT_OPTIONS,
     DOMAIN,
     EV_RESERVATION_EXTERNAL_BASELINE,
@@ -150,7 +151,9 @@ async def async_migrate_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEnt
                 translation_key="safety_bypass_retired",
                 translation_placeholders={"title": entry.title},
             )
-    hass.config_entries.async_update_entry(entry, data=data, options=options, version=5, minor_version=3)
+    if (version < 5 or getattr(entry, "minor_version", 1) < 4) and options.get(CONF_PLANNING_HORIZON_HOURS) == 12:
+        options[CONF_PLANNING_HORIZON_HOURS] = 24
+    hass.config_entries.async_update_entry(entry, data=data, options=options, version=5, minor_version=4)
     async_clear_migration_issue(hass, entry.entry_id)
     return True
 
@@ -662,7 +665,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: EnergyPlannerConfigEntr
             await wait_for_options()
         await coordinator.async_wait_for_plan_execution()
         await coordinator.async_wait_for_refresh_shutdown()
-        from . import battery_discharge
+        from . import battery_discharge, battery_runtime
+
+        if battery_runtime.journal(coordinator) and not preserve_automatic_state:
+            async with coordinator._command_lock:
+                await battery_runtime.run(coordinator, release=True)
+            if battery_runtime.journal(coordinator):
+                return False
 
         if battery_discharge.unresolved(coordinator):
             async with coordinator._command_lock:

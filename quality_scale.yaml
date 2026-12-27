@@ -666,6 +666,14 @@ rules:
     comment: Dockerized pytest, explicit three-day EV and bounded-gap household-history boundaries, bounded/chunked EV Recorder import, coordinator execution-lock and newest-plan coalescing coverage, hourly weather response/cache/DST coverage, short household-load outage grace boundaries, climate rollback-target race rejection, deferred-zone command-context recovery, PV unit-contract calibration migration, refresh-storm thermal maturation, effective AI/pause diagnostics, bucketed forecast persistence, consolidated settings and EV option placement, startup source-appearance retry coverage, EV opportunistic-charging, complete daylight-window preference and ready-by fallback, earliest-start, and delayed command-feedback tests, external forecast coverage/stitching fixtures, deterministic Recorder-backed load-model cleaning/quality/DST/age/resampling, day-block conservative calibration, explicit combined-bypass isolation and score visibility, and contract-transition tests, conservative grid-bound and action-time evidence tests, replay fixtures, dependency-free core live-schema and Recorder-history profiles, rolling-origin persistence and conservative-coverage gates, Home Assistant check_config, and the completion-driven Energy Planner Docker smoke path are enforced by scripts/docker-validate.sh. Pull requests select affected expensive jobs with a fail-safe changed-path classifier; behavioral changes, pushes and manual runs include minimum-version, pinned-baseline and stable runtime and smoke checks. Statement and branch coverage both require exactly 100 percent using raw counts; no branch gap allowance remains. Codecov project and patch targets are 100 percent with zero threshold. The supported HA 2026.12.0 baseline and stable compatibility runs use combined execution with preserved failure statuses. Real registry tests initialize config entries before entity-registry loading; upgrade and repair tests initialize the frame helper. Empty registry loads have ten-second bounds, pytest dumps blocked-thread stacks after 60 seconds, and coverage/runtime CI jobs have 15-minute limits; see docs/validation-warnings.md. Runtime smoke installs a deterministic release package and upgrade tests preserve previous-release recovery evidence.
     references:
       tests:
+        - tests/test_battery_import.py
+        - tests/test_battery_pricing.py
+        - tests/test_battery_schedule_adapter.py
+        - tests/fixtures/enphase/managed_inventory.json
+        - tests/test_battery_observation.py
+        - tests/test_disabled_schedules.py
+        - tests/test_schedule_recovery.py
+        - tests/test_schedule_storage.py
         - tests/test_climate_engine.py
         - tests/test_ha_runtime.py
         - tests/test_control_runtime.py
@@ -699,6 +707,11 @@ rules:
         - tests/test_load_forecast.py
         - tests/test_recorder_import.py
       code:
+        - custom_components/ha_energy_planner/battery_runtime.py
+        - custom_components/ha_energy_planner/battery_schedule_adapter.py
+        - custom_components/ha_energy_planner/battery_observation.py
+        - custom_components/ha_energy_planner/battery_optimisation.py
+        - custom_components/ha_energy_planner/battery_schedules.py
         - custom_components/ha_energy_planner/load_forecast.py
         - custom_components/ha_energy_planner/recorder_import.py
         - scripts/docker-validate.sh
@@ -707,6 +720,7 @@ rules:
         - scripts/validate-real-history-fixture.py
         - .github/workflows/release-assets.yml
       docs:
+        - docs/battery-optimisation.md
         - docs/validation-warnings.md
   devices:
     status: done
@@ -730,9 +744,10 @@ rules:
         - scripts/docker-ha-smoke.sh
   diagnostics:
     status: done
-    comment: Diagnostics include bounded AI decisions, execution results and JSON-compatible timestamps. Redacted diagnostics include current load-fallback status, reason, explanation and remaining grace, bounded model state, rolling refresh metrics, trigger/coalescing counters, phase timing, usable optimization horizon, detailed dry-run evidence, and current or pending AI advice. Persistent notifications are queued by stable ID until Home Assistant reaches its running state, with queued alerts cancelled on recovery, and the Explain control publishes bounded pending, accepted, rejected, and failure notifications. Every recorder-facing sensor and binary-sensor payload has a tested UTF-8 byte budget below Recorder's hard limit; compaction avoids full mapping copies and iterates only retained nested entries; calendar event metadata is explicitly byte-bounded, grouped into readable sections, and uses local time for embedded timestamps. Calendar publication and range queries select reconciled records before constructing returned HA event objects; current-plan window expansion remains before filtering, and confirmed history within the 365-day/1,000-record retention ceiling participates in reconciliation. Store conversion and normalization share one container walk, preserving existing container/type representation; AI matching hashes the safe current plan once per getter call. Decision Summary thermal diagnostics share freshness filtering within each read. Synthetic repeated-read, expiry, rollover, feedback, historical query and compaction evidence is documented in docs/entity-publication.md. Recorder filters retain health, recovery, charging and forecast history while keeping repeated diagnostic fields available live. The original storage benchmark measured the 27 core planner entities available before the battery export switch, excluding optional vehicle devices in disposable Recorder databases.
+    comment: Battery Optimisation reports per-family availability, inventory checks, profile transitions, execution blockers and schedule recovery. Diagnostics include bounded AI decisions, execution results and JSON-compatible timestamps. Redacted diagnostics include current load-fallback status, reason, explanation and remaining grace, bounded model state, rolling refresh metrics, trigger/coalescing counters, phase timing, usable optimization horizon, detailed dry-run evidence, and current or pending AI advice. Persistent notifications are queued by stable ID until Home Assistant reaches its running state, with queued alerts cancelled on recovery, and the Explain control publishes bounded pending, accepted, rejected, and failure notifications. Every recorder-facing sensor and binary-sensor payload has a tested UTF-8 byte budget below Recorder's hard limit; compaction avoids full mapping copies and iterates only retained nested entries; calendar event metadata is explicitly byte-bounded, grouped into readable sections, and uses local time for embedded timestamps. Calendar publication and range queries select reconciled records before constructing returned HA event objects; current-plan window expansion remains before filtering, and confirmed history within the 365-day/1,000-record retention ceiling participates in reconciliation. Store conversion and normalization share one container walk, preserving existing container/type representation; AI matching hashes the safe current plan once per getter call. Decision Summary thermal diagnostics share freshness filtering within each read. Synthetic repeated-read, expiry, rollover, feedback, historical query and compaction evidence is documented in docs/entity-publication.md. Recorder filters retain health, recovery, charging and forecast history while keeping repeated diagnostic fields available live. The original storage benchmark measured the 27 core planner entities available before the battery export switch, excluding optional vehicle devices in disposable Recorder databases.
     references:
       code:
+        - custom_components/ha_energy_planner/battery_runtime.py
         - custom_components/ha_energy_planner/storage.py
         - custom_components/ha_energy_planner/coordinator.py
         - custom_components/ha_energy_planner/diagnostics.py
@@ -741,6 +756,7 @@ rules:
         - custom_components/ha_energy_planner/binary_sensor.py
         - custom_components/ha_energy_planner/calendar.py
       tests:
+        - tests/test_battery_import.py
         - tests/test_diagnostics.py
         - tests/test_storage.py
         - tests/test_coordinator.py
@@ -753,6 +769,7 @@ rules:
         - scripts/benchmark_recorder_storage.py
         - scripts/docker-ha-smoke.sh
       docs:
+        - docs/battery-optimisation.md
         - docs/ai-decision-mode.md
         - docs/entity-publication.md
   discovery-update-info:
@@ -838,7 +855,7 @@ rules:
         - scripts/docker-ha-smoke.sh
   entity-category:
     status: done
-    comment: Decision summary climate attributes distinguish preconditioning status, actual blockers, candidate threshold measurements, and persisted missed windows; tests/test_preconditioning.py covers late outcomes, interrupted audit persistence, coasting-only ownership, final validation, simultaneous-blocker explanation consistency, and retry evidence. Tariff-tail replacement regressions require confirmed execution or committed preparation ownership, matching configuration, mode, target, peak and deadline across lifecycle IDs; existing proof follows only complete overlapping records, including revised deadlines, regenerated starts and earlier away-off takeover. Proof retains its original window and attempt time separately from latest-outcome and strict-ID fulfillment state; hvac_control.py preserves preparation start through coast, and out-of-window or untimed results cannot become cross-ID proof on refresh. Future replacement/cancellation never creates a missed record before the saved episode start; future timing or descriptor changes reset pending bookkeeping without inheriting an unstarted boundary. Regressions cover tail extension/shortening, repeated refresh, reload, cancellation, start-boundary misses, true expiry and actual confirmation. Persisted premature replacement reports are cleared only from valid original recording/start times without later or untimed attempt evidence; actual failures survive older planning snapshots and reloads. Matching provisional acquisitions durably retain an attempt_started marker with ownership, including unchanged-ownership saves, so rollback/reload before the outcome write cannot discard history or imply fulfillment; cross-ID retention needs a matching descriptor and issued intent within the saved bounds, and unrelated/coasting ownership stays isolated. Failed, cancelled, uncertain and unrelated episodes remain unfulfilled, and old history retains strict matching. The three device control selectors remain in Controls; EV policy such as Keep charger on is central configuration, while the compact Armed, Current state, Next actions, and Plan calendar status surface remains primary. Decision summary, Plan health, Current load forecast, Planning duration, and Load forecast coverage score are categorized as diagnostics. Current state, Next actions, and the Plan calendar follow the device selectors and omit disabled control areas.
+    comment: Decision summary climate attributes distinguish preconditioning status, actual blockers, candidate threshold measurements, and persisted missed windows; tests/test_preconditioning.py covers late outcomes, interrupted audit persistence, coasting-only ownership, final validation, simultaneous-blocker explanation consistency, and retry evidence. Tariff-tail replacement regressions require confirmed execution or committed preparation ownership, matching configuration, mode, target, peak and deadline across lifecycle IDs; existing proof follows only complete overlapping records, including revised deadlines, regenerated starts and earlier away-off takeover. Proof retains its original window and attempt time separately from latest-outcome and strict-ID fulfillment state; hvac_control.py preserves preparation start through coast, and out-of-window or untimed results cannot become cross-ID proof on refresh. Future replacement/cancellation never creates a missed record before the saved episode start; future timing or descriptor changes reset pending bookkeeping without inheriting an unstarted boundary. Regressions cover tail extension/shortening, repeated refresh, reload, cancellation, start-boundary misses, true expiry and actual confirmation. Persisted premature replacement reports are cleared only from valid original recording/start times without later or untimed attempt evidence; actual failures survive older planning snapshots and reloads. Matching provisional acquisitions durably retain an attempt_started marker with ownership, including unchanged-ownership saves, so rollback/reload before the outcome write cannot discard history or imply fulfillment; cross-ID retention needs a matching descriptor and issued intent within the saved bounds, and unrelated/coasting ownership stays isolated. Failed, cancelled, uncertain and unrelated episodes remain unfulfilled, and old history retains strict matching. The six device control selectors remain in Controls; EV policy such as Keep charger on is central configuration, while the compact Armed, Current state, Next actions, and Plan calendar status surface remains primary. Decision summary, Plan health, Current load forecast, Planning duration, and Load forecast coverage score are categorized as diagnostics. Current state, Next actions, and the Plan calendar follow the device selectors and omit disabled control areas.
     references:
       code:
         - custom_components/ha_energy_planner/sensor.py
@@ -858,7 +875,7 @@ rules:
         - tests/test_storage.py
   entity-device-class:
     status: done
-    comment: Armed uses the running device class, Plan health uses enum, Current load forecast uses power in kW, and Planning duration uses duration in milliseconds. Climate control active reports ownership as On/Off without a running device class; compressor operation is independent. The consolidated text status sensors and read-only action calendar have no applicable device class.
+    comment: Armed uses the running device class, Plan health and Battery Optimisation use enum, Battery Optimisation Forecast Benefit uses monetary with the configured currency, Current load forecast uses power in kW, and Planning duration uses duration in milliseconds. Climate control active reports ownership as On/Off without a running device class; compressor operation is independent. The consolidated text status sensors and read-only action calendar have no applicable device class.
     references:
       code:
         - custom_components/ha_energy_planner/sensor.py
@@ -870,7 +887,7 @@ rules:
         - scripts/docker-ha-smoke.sh
   entity-disabled-by-default:
     status: done
-    comment: Advanced preflight, arm/disarm, replan, and resume buttons are disabled by default; fixed-duration pause buttons are retired in favour of the pause service, Run safety check always returns its pass/fail notification when enabled, Automatic control remains the sole master intent switch and stays on through post-startup recovery, Mode exposes that Recovery lifecycle, Armed exposes effective command authority, manual arming cannot bypass stale reviewed evidence, and the three visible device switches select its control areas. Climate control active is enabled by default for automation coordination, follows store ownership transitions before HVAC dispatch, and retains unresolved restoration independently of control intent.
+    comment: Advanced preflight, arm/disarm, replan, and resume buttons are disabled by default; fixed-duration pause buttons are retired in favour of the pause service, Run safety check always returns its pass/fail notification when enabled, Automatic control remains the sole master intent switch and stays on through post-startup recovery, Mode exposes that Recovery lifecycle, Armed exposes effective command authority, manual arming cannot bypass stale reviewed evidence, and the six visible device switches select its control areas. Climate control active is enabled by default for automation coordination, follows store ownership transitions before HVAC dispatch, and retains unresolved restoration independently of control intent.
     references:
       code:
         - custom_components/ha_energy_planner/sensor.py

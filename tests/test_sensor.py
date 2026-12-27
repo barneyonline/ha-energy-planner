@@ -36,12 +36,25 @@ from custom_components.ha_energy_planner.models import (
 from custom_components.ha_energy_planner.sensor import SENSORS, PlannerSensor
 
 
+def test_battery_sensor_metadata() -> None:
+    descriptions = {description.key: description for description in SENSORS}
+    status = descriptions["battery_optimisation"]
+    assert status.device_class == SensorDeviceClass.ENUM
+    assert descriptions["battery_forecast_benefit"].device_class == SensorDeviceClass.MONETARY
+    root = Path(sensor_module.__file__).parent
+    for source in (root / "strings.json", *(root / "translations").glob("en*.json")):
+        states = json.loads(source.read_text())["entity"]["sensor"]["battery_optimisation"]["state"]
+        assert set(status.options) == set(states)
+
+
 def test_sensors_expose_safe_empty_values_without_plan() -> None:
     coordinator = _coordinator(None)
     values = {description.key: description.value_fn(coordinator) for description in SENSORS}
     attrs = {description.key: description.attrs_fn(coordinator) for description in SENSORS}
 
     assert values == {
+        "battery_optimisation": "disabled",
+        "battery_forecast_benefit": None,
         "ev_charging_status": "Waiting for charging evidence",
         "recovery": "No recovery pending",
         "mode": "review",

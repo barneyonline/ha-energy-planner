@@ -3440,6 +3440,8 @@ def test_battery_export_advice_cannot_add_operations():
     request = instructions(_context(), {**_OPTIONS, "enphase_battery_export_control_enabled": True,
                                         "battery_wear_cost": .03}, _TARGETS)
     assert request_snapshot(request)["battery_export"]["advisory_only"]
+    imports = instructions(_context(), {**_OPTIONS, "enphase_battery_import_control_enabled": True}, _TARGETS)
+    assert request_snapshot(imports)["battery_import"]["advisory_only"]
     assert request_snapshot(request)["battery"]["usable_capacity_kwh"] == DEFAULT_OPTIONS["battery_usable_capacity_kwh"]
     with pytest.raises(ScheduleError):
         _decode(_reply({**_action(), "operation": "battery_export"}))
@@ -3487,3 +3489,21 @@ def test_retained_charge_prefix_survives_new_allocation(gap):
     assert any(slot.end_at == end and slot.expected_ev_load_kw == 7 for slot in slots)
     assert all(slot.expected_ev_load_kw == 0 for slot in slots if end <= slot.valid_at < start)
     assert any(slot.valid_at == start and slot.expected_ev_load_kw > 0 for slot in slots)
+
+
+def test_local_schedule_manager_projects_authorised_self_consumption():
+    context = _context()
+    context.current_enphase_profile = context.enphase_ai_profile = "AI"
+    context.enphase_self_consumption_profile = "Self"
+    context.ev_connected = False
+    context.battery_export_evidence.update(schedule_ready=["cfg"], load_excludes_ev=True, load_excludes_hvac=True)
+    for slot in context.slots:
+        slot.import_price = -1.
+    options = {**_OPTIONS, CONF_DRY_RUN: False, CONF_ENPHASE_CONTROL_ENABLED: True,
+               "enphase_battery_import_control_enabled": True, "battery_charge_enabled": True}
+    assert "battery_profile" not in permitted_targets(context, options)
+    plan, projected = project(DryRunPlanner(options), context, _decode(_reply()), status="ai_accepted")
+    assert projected.current_enphase_profile == "AI"
+    assert not projected.battery_export_evidence.get("profile_conflict")
+    assert plan.decision_audit["battery_export"]["windows"][0]["operation"] == "cfg"
+    assert not any(action.asset == ActionAsset.ENPHASE for action in plan.actions)
