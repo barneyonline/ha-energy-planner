@@ -6,7 +6,7 @@ cd "$ROOT_DIR"
 
 policy() { python3 scripts/support_policy.py "$1"; }
 HA_IMAGE="$(policy image)"
-DEV_IMAGE="ha-energy-planner-dev:$(policy baseline)"
+DEV_IMAGE="ha-energy-planner-dev:$(policy minimum)"
 DEV_CONTAINER="${HEP_DEV_CONTAINER:-ha-energy-planner-ha-dev}"
 OWNER_LABEL=io.ha-energy-planner.workspace
 SOURCE_LABEL=io.ha-energy-planner.dev-source

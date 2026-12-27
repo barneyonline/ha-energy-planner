@@ -40,14 +40,14 @@ jobs:
           docker run --rm
           -v "$PWD:/work"
           -w /work
-          ghcr.io/home-assistant/home-assistant:stable
+          "$(python3 scripts/support_policy.py image)"
           python3 scripts/validate_quality_scale.py
       - name: Test quality scale validator in Home Assistant Docker
         run: >
           docker run --rm
           -v "$PWD:/work"
           -w /work
-          ghcr.io/home-assistant/home-assistant:stable
+          "$(python3 scripts/support_policy.py image)"
           sh -c 'sh scripts/install-test-dependencies.sh && python3 -m pytest -q
           tests/scripts/test_validate_quality_scale.py
           tests/test_manifest.py'
