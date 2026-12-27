@@ -1364,7 +1364,7 @@ def test_room_without_presence_uses_household_occupancy():
 
 def test_horizon_interval_and_occupancy_changes_invalidate_climate_identity():
     original = climate_identity({}, DEFAULT_OPTIONS)
-    for key, value in (("planning_horizon_hours", 24), ("planning_interval_minutes", 15)):
+    for key, value in (("planning_horizon_hours", 12), ("planning_interval_minutes", 15)):
         assert climate_identity({}, {**DEFAULT_OPTIONS, key: value}) != original
     assert climate_identity({"person_entities": ["person.someone"]}, DEFAULT_OPTIONS) != original
 

@@ -379,7 +379,7 @@ def test_settings_migration_retires_safety_bypass_and_keeps_device_and_automatio
         hass.config_entries._entries[entry.entry_id] = entry
         try:
             assert await async_migrate_entry(hass, entry)
-            assert entry.minor_version == ConfigFlow.MINOR_VERSION == 3
+            assert entry.minor_version == ConfigFlow.MINOR_VERSION == 4
             assert dict(entry.data) == original
             assert dict(entry.options) == {**custom, "dry_run": True, "planner_enabled": True}
             assert ir.async_get(hass).async_get_issue(DOMAIN, f"safety_bypass_retired_{entry.entry_id}")

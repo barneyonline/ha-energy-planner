@@ -10,6 +10,7 @@ from typing import Any
 
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, State
+from homeassistant.exceptions import ServiceNotFound, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from .adapter_helpers import (
@@ -170,6 +171,8 @@ class EnphaseProfileAdapter:
                 saved_profile=current_profile,
                 changed_profile_at=False,
             )
+        except (ServiceValidationError, ServiceNotFound):
+            return self._result(False, "enphase_profile_service_failed", pre_state, current_profile, False)
         except Exception:  # noqa: BLE001 - device adapter must fail closed on service-layer errors.
             service_failed = True
         superseded = False

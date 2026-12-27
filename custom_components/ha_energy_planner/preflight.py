@@ -13,13 +13,16 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
 from .ai_ownership import minimum_window
+from .battery_policy import strategies
 from .const import (
     AI_PLANNING_OPTIONS,
     CONF_AI_ADVISOR_SERVICE,
     CONF_AI_PLANNING_PROVIDER,
     CONF_AMBER_EXPORT_PRICE,
+    CONF_BATTERY_CHARGE,
     CONF_BATTERY_DISCHARGE,
     CONF_BATTERY_NET_POWER,
+    CONF_BATTERY_PRESERVE,
     CONF_BATTERY_WEAR_COST,
     CONF_BYPASS_SAFETY_GATES,
     CONF_CLIMATE_AUTOMATIONS,
@@ -30,6 +33,7 @@ from .const import (
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
     CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
+    CONF_ENPHASE_BATTERY_IMPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
@@ -73,7 +77,8 @@ _EVIDENCE_OPTION_EXCLUSIONS = {
     CONF_AI_ADVISOR_SERVICE,
     CONF_DEFAULT_READY_BY,
     CONF_PRECONDITION_RESUME_LEAD_MINUTES,
-    CONF_UPDATE_INTERVAL_MINUTES, CONF_BATTERY_DISCHARGE,
+    CONF_UPDATE_INTERVAL_MINUTES, CONF_BATTERY_DISCHARGE, CONF_BATTERY_CHARGE, CONF_BATTERY_PRESERVE,
+    CONF_ENPHASE_BATTERY_IMPORT_CONTROL_ENABLED,
     CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED, CONF_BATTERY_WEAR_COST,
     "ai_enabled",
     "ai_timeout_seconds",
@@ -632,6 +637,13 @@ def _safety_report(options: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _requires_enphase_control(options: dict[str, Any]) -> bool:
+    """Profile control and automatic import strategies share Enphase preflight."""
+    return strict_bool(options.get(CONF_ENPHASE_CONTROL_ENABLED), default=False) or bool(
+        strategies(options, execute=True) & {"cfg", "rbd"}
+    )
+
+
 def _production_report(
     store_data: dict[str, Any],
     options: dict[str, Any],
@@ -650,7 +662,7 @@ def _production_report(
     device_controls = {
         "ev": strict_bool(options.get(CONF_EV_CONTROL_ENABLED), default=False),
         "climate": strict_bool(options.get(CONF_CLIMATE_CONTROL_ENABLED), default=False),
-        "enphase": strict_bool(options.get(CONF_ENPHASE_CONTROL_ENABLED), default=False),
+        "enphase": _requires_enphase_control(options),
         EXPORT_ASSET: strict_bool(options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED), default=False),
     }
     required_control_areas = list(control_areas.get("required", []))
@@ -735,7 +747,7 @@ def _control_area_report(entry_data: dict[str, Any], options: dict[str, Any]) ->
     enabled = {
         "ev": strict_bool(options.get(CONF_EV_CONTROL_ENABLED), default=False),
         "hvac": strict_bool(options.get(CONF_CLIMATE_CONTROL_ENABLED), default=False),
-        "enphase": strict_bool(options.get(CONF_ENPHASE_CONTROL_ENABLED), default=False),
+        "enphase": _requires_enphase_control(options),
         EXPORT_ASSET: strict_bool(options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED), default=False),
     }
     required = [area for area in ("ev", "hvac", "enphase", EXPORT_ASSET) if enabled[area]]

@@ -41,6 +41,7 @@ REDACT_KEYS = {
     "api_key",
     "auth",
     "credential",
+    "external_id",
     "latitude",
     "location",
     "longitude",
@@ -91,6 +92,10 @@ async def async_get_config_entry_diagnostics(
             **decision_source_attrs(plan, coordinator),
             "battery_export": getattr(plan, "decision_audit", {}).get("battery_export"),
             "battery_dispatch_history": dispatch_history(store_data.get("battery_dispatch", {}))[-20:],
+            "battery_schedule": {
+                key: value for key, value in store_data.get("battery_schedule", {}).items()
+                if key in ("status", "reason", "operation", "sent")
+            },
             "battery_export_history": store_data.get("battery_export_history", [])[-20:],
             "estimated_daily_cost": plan.estimated_daily_cost,
             "estimated_cost_horizon_hours": plan.estimated_cost_horizon_hours,

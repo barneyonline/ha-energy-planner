@@ -1,12 +1,12 @@
-# Full-power battery discharge
+# Legacy native full-power battery discharge
 
-## Required Enphase Energy dependency
+This protocol is separate from the [weekly schedule manager](battery-optimisation.md). Its expiry requirements apply only to the native command path.
 
-The installed Enphase Energy integration and the inspected companion source
-(`81427d9b5`) do **not** expose a verified non-recurring device command.
-Its weekday schedule editor cannot implement this contract. No companion
-changes or live tests are part of this change. Until a provider implements
-and verifies the contract below the Planner executor must withhold starts.
+## Required native command support
+
+Energy Manager for Enphase supports weekly schedules. Its schedule
+actions report no native expiry support. The legacy executor must withhold
+starts until a provider implements and verifies the contract below.
 Do not implement it with an HA timer, a schedule switch or a delayed delete.
 
 The mapped gateway's loaded Enphase entry must expose
@@ -43,14 +43,15 @@ late delivery, manual takeover and interruption tests on supported firmware.
 
 Map the Battery SOC sensor in **Settings → Energy, grid and battery**.
 Enter the exact inverter rating in kW (for example, 7.68).
-Leave **Allow automatic battery discharge** off for
-advice only. It defaults off, including for upgrades. A start also requires
+Leave **Allow automatic battery discharge to grid** off for
+advice only. Existing opt-ins carry over on upgrade and may permit weekly
+schedule management. A start also requires
 Enphase Battery Export Control, armed Automatic Control and independently
 authorised Enphase Export Limit Control for verified site protection. The
 latter can change gateway settings under its own policy. Discharge does
 not turn on any other control or switch the profile. The system must
 already be in Self-Consumption. An EV or climate grant cannot authorise
-the battery. With today's companion leave execution off.
+the battery.
 
 The local comparison checks the immediate trade independently under both
 forecast paths. The lower standalone benefit must cover the five-cent

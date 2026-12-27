@@ -195,6 +195,18 @@ class BatteryExportWindow(TypedDict):
     end_soc_percent: float
     floor_percent: float
     feed_in: float
+    operation: NotRequired[str]
+    expected_direction_kw: NotRequired[float]
+    expected_household_net_kw: NotRequired[float]
+    target_soc_percent: NotRequired[int]
+    bill_delta: NotRequired[float]
+    wear_delta: NotRequired[float]
+    grid_import_kwh: NotRequired[float]
+    purchase_cost: NotRequired[float]
+    import_price: NotRequired[float]
+    avoided_import_cost: NotRequired[float]
+    interval_count: NotRequired[int]
+    intervals: NotRequired[list[dict[str, Any]]]
     dispatch_trials: NotRequired[list[DischargeTrial]]
     import_limit_conflict: bool
     possible_displaced_pv_credit: float
@@ -218,6 +230,16 @@ class BatteryExportAdvice(TypedDict):
     realised_benefit: None
     windows: list[BatteryExportWindow]
     timing: NotRequired[Literal["now", "later", "retain"]]
+    normal_grid_bill: NotRequired[float]
+    planned_grid_bill: NotRequired[float]
+    coverage_hours: NotRequired[float]
+    coverage_shortfall_hours: NotRequired[float]
+    deliverable_kwh: NotRequired[float]
+    incumbent_gain: NotRequired[float]
+    incremental_wear: NotRequired[float]
+    current_soc_percent: NotRequired[float]
+    high_solar_net_benefit: NotRequired[float]
+    residual_value: NotRequired[float]
     baseline_cost: NotRequired[float]
     baseline_end_soc_percent: NotRequired[float]
     scenario_end_soc_percent: NotRequired[float]
@@ -233,6 +255,13 @@ class BatteryExportAdvice(TypedDict):
 class BatteryExportEvidence(TypedDict, total=False):
     """Read-only observations and blockers for the battery comparison."""
 
+    reserve: float
+    earliest_schedule: datetime
+    schedule_ready: list[str]
+    incumbent: dict[str, Any]
+    schedule_inventory: dict[str, Any]
+    schedule_zone: str
+    schedule_blocker: str
     active_discharge_end: datetime
     soc_stale: bool
     profile_stale: bool

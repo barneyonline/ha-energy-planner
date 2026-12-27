@@ -147,7 +147,7 @@ def test_migration_upgrades_legacy_fallback_once(grace, minor, expected):
     assert asyncio.run(async_migrate_entry(FakeHass(manager), entry)) is True
     changes = manager.updated_entries[-1][1]
     assert changes["options"][CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES] == expected
-    assert changes["minor_version"] == 3
+    assert changes["minor_version"] == 4
 
 
 def test_config_entry_migration_uses_only_measured_legacy_load() -> None:
@@ -1390,3 +1390,32 @@ def test_unload_requires_battery_discharge_fence(monkeypatch, resolved):
     monkeypatch.setattr(battery_discharge, "run", stop)
     assert asyncio.run(async_unload_entry(FakeHass(FakeConfigEntries()), entry)) is resolved
     assert coordinator.start_count == int(not resolved)
+
+
+@pytest.mark.parametrize(("saved", "expected"), [(12, 24), (36, 36)])
+@pytest.mark.parametrize("permission", [True, False])
+def test_battery_upgrade_preserves_discharge_permission(saved, expected, permission):
+    entry = SimpleNamespace(entry_id="test", version=5, minor_version=3, data={},
+                            options={"planning_horizon_hours": saved, "battery_discharge_enabled": permission})
+    manager = FakeConfigEntries()
+    assert asyncio.run(async_migrate_entry(FakeHass(manager), entry))
+    changes = manager.updated_entries[-1][1]
+    assert changes["options"] == {"planning_horizon_hours": expected, "battery_discharge_enabled": permission}
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+def test_weekly_schedule_unload_waits_for_recovery(monkeypatch, resolved):
+    from custom_components.ha_energy_planner import battery_runtime
+
+    coordinator = FakeCoordinator(None, FakeEntry(), FakeStore(None))
+    coordinator._command_lock = asyncio.Lock()
+    coordinator.store.data["battery_schedule"] = {"owned": "id"}
+    entry = FakeEntry(runtime_data=coordinator)
+
+    async def stop(owner, release):
+        assert release
+        if resolved:
+            owner.store.data["battery_schedule"] = {}
+
+    monkeypatch.setattr(battery_runtime, "run", stop)
+    assert asyncio.run(async_unload_entry(FakeHass(FakeConfigEntries()), entry)) is resolved

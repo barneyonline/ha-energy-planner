@@ -107,6 +107,10 @@ CONF_BATTERY_USABLE_CAPACITY_KWH = "battery_usable_capacity_kwh"
 CONF_BATTERY_ROUND_TRIP_EFFICIENCY_PERCENT = "battery_round_trip_efficiency_percent"
 CONF_BATTERY_MAX_CHARGE_KW = "battery_max_charge_kw"
 BATTERY_DISPATCH_TERMINAL = ("completed", "cancelled", "failed", "superseded")
+CONF_ENPHASE_BATTERY_IMPORT_CONTROL_ENABLED = "enphase_battery_import_control_enabled"
+CONF_BATTERY_CHARGE = "battery_charge_enabled"
+CONF_BATTERY_PRESERVE = "battery_preserve_enabled"
+CONF_GRID_HEADROOM = "grid_import_headroom_percent"
 CONF_BATTERY_DISCHARGE = "battery_discharge_enabled"
 CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED = "enphase_battery_export_control_enabled"
 CONF_BATTERY_WEAR_COST = "battery_wear_cost"
@@ -201,7 +205,11 @@ CONF_MIN_ENPHASE_CONFIDENCE = "minimum_enphase_confidence"
 CONF_BYPASS_SAFETY_GATES = "bypass_safety_gates"
 
 DEFAULT_OPTIONS = {
-    CONF_PLANNING_HORIZON_HOURS: 12,
+    CONF_PLANNING_HORIZON_HOURS: 24,
+    CONF_ENPHASE_BATTERY_IMPORT_CONTROL_ENABLED: False,
+    CONF_BATTERY_CHARGE: False,
+    CONF_BATTERY_PRESERVE: False,
+    CONF_GRID_HEADROOM: 10.0,
     CONF_PLANNING_INTERVAL_MINUTES: 5,
     CONF_UPDATE_INTERVAL_MINUTES: 0,
     CONF_DEFAULT_READY_BY: "07:00",

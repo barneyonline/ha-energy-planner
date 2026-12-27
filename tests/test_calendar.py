@@ -1081,3 +1081,20 @@ def test_away_off_calendar_is_a_discrete_policy_action():
     event = calendar_module._calendar_event(action, _coordinator(_plan([action])))
     assert event.summary == 'Climate: Keep off while away (planned)'
     assert event.end == start + timedelta(seconds=1)
+
+
+def test_battery_calendar_currency():
+    owner = SimpleNamespace(hass=SimpleNamespace(config=SimpleNamespace(currency="EUR")),
+                            entry=SimpleNamespace(entry_id="home"), store=SimpleNamespace(data={}),
+                            options={"enphase_battery_import_control_enabled": True})
+    timing = {"start": "2026-12-24T00:00:00+00:00", "end": "2026-12-24T00:05:00+00:00"}
+    proposed = {**timing, "operation": "cfg", "target_soc_percent": 60, "bill_delta": -.75, "reason": "Charge"}
+    plan = SimpleNamespace(decision_audit={"battery_export": {
+        "windows": [proposed], "execution_blocker": "", "net_benefit": .5}})
+    now = datetime.fromisoformat(timing["start"])
+    event = calendar_module._battery_windows(owner, plan, now, False)[0][0]
+    assert "0.50 EUR" in event.description and "-0.75 EUR" in event.description
+    owner.store.data["battery_schedule"] = {
+        "status": "confirmed", "operation": {**timing, "schedule_type": "cfg", "limit": 60, "gain": .5}}
+    event = calendar_module._battery_windows(owner, plan, now, False)[0][0]
+    assert "0.50 EUR" in event.description

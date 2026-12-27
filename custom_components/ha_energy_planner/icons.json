@@ -33,6 +33,12 @@
       },
       "recovery": {
         "default": "mdi:restore"
+      },
+      "battery_optimisation": {
+        "default": "mdi:home-battery"
+      },
+      "battery_forecast_benefit": {
+        "default": "mdi:cash-plus"
       }
     },
     "binary_sensor": {
@@ -87,6 +93,9 @@
       },
       "enphase_export_limit_control": {
         "default": "mdi:transmission-tower-export"
+      },
+      "enphase_battery_import_control": {
+        "default": "mdi:battery-arrow-down"
       }
     },
     "calendar": {

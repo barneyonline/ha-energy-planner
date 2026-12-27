@@ -5,18 +5,22 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
+from . import battery_policy
 from .battery_export import recommendation
+from .battery_schedules import blocker as schedule_conflict
+from .battery_schedules import same_target
+from .battery_schedules import window as schedule_window
 from .climate_models import ClimateSetting, ClimateTrajectory
 from .climate_optimizer import baseline_mode, revalidate_schedule, simulate
 from .climate_runtime import economic_actions, release_action
 from .const import (
     CONF_BATTERY_MIN_SOC_PERCENT,
+    CONF_COMMAND_RATE_LIMIT_SECONDS,
     CONF_DEFAULT_READY_BY,
     CONF_DRY_RUN,
-    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_MIN_SAVINGS,
     CONF_EV_CHARGE_RATE_KW,
@@ -121,7 +125,7 @@ class DryRunPlanner:
                 slot.project_load(ev_kw=float(self.options[CONF_EV_CHARGE_RATE_KW]), reserve_only=True)
         mode = self._mode(context)
         actions = self._actions(context, mode)
-        if self.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) and not any(
+        if battery_policy.enabled(self.options) and not any(
             action.asset == ActionAsset.EV and action.desired_state.get("allocated_slots") for action in actions
         ):
             # Rejected plans and keep-on requests reserve headroom. They cannot
@@ -190,7 +194,7 @@ class DryRunPlanner:
             device_plans.setdefault("climate", {}).update({"economics": context.climate_decision})
         confidence_breakdown = _confidence_breakdown(context, actions)
         decision_audit = _decision_audit(context, actions, self.options)
-        if mode != PlannerMode.DISABLED and self.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is True:
+        if mode != PlannerMode.DISABLED and battery_policy.enabled(self.options):
             comparison = context
             if (not climate_projected and context.climate_inputs.get("load_excludes_hvac")
                     and not any(slot.expected_hvac_load_kw for slot in context.slots)):
@@ -198,7 +202,23 @@ class DryRunPlanner:
                 # Keep this extra forecast isolated from control and validation.
                 comparison = deepcopy(context)
                 self.project_existing_climate(comparison, {})
-            decision_audit["battery_export"] = recommendation(comparison, self.options, actions)
+            if (battery_policy.joint_planning(self.options, comparison.battery_export_evidence)
+                    and comparison.enphase_self_consumption_profile
+                    and comparison.current_enphase_profile != comparison.enphase_self_consumption_profile):
+                comparison = deepcopy(comparison)
+                comparison.current_enphase_profile = comparison.enphase_self_consumption_profile
+            advice = recommendation(comparison, self.options, actions)
+            decision_audit["battery_export"] = advice
+            evidence = context.battery_export_evidence
+            if evidence.get("schedule_ready") and mode == PlannerMode.ACTIVE_HEALTHY:
+                if advice["status"] != "withheld":
+                    advice["execution_blocker"] = _schedule_blocker(context, advice["windows"], self.options)
+                if advice["windows"] and not advice["execution_blocker"]:
+                    decision_audit["normal_household_cost"] = advice["normal_grid_bill"]
+                    estimated_cost = round(advice["planned_grid_bill"], 4)
+                    estimated_cost_horizon = round(advice["coverage_hours"], 4)
+            elif evidence.get("schedule_blocker"):
+                advice["execution_blocker"] = evidence["schedule_blocker"]
         climate_rejection = _rejected_climate_decision(context, self.options)
         preconditioning = planning_status(context, actions, mode, climate_rejection["reason"], self.options)
         if HVAC_DRY_ZONE_TARGETS_ABSENT in context.input_issues:
@@ -834,6 +854,8 @@ class DryRunPlanner:
         execute_not_before: Any,
         execute_not_after: Any,
     ) -> PlanAction | None:
+        if context.battery_export_evidence.get("schedule_ready"):
+            return None
         arbitrage = _arbitrage_value(context, int(self.options[CONF_PLANNING_INTERVAL_MINUTES]), self.options)
         value = arbitrage["value"]
         min_savings = float(self.options[CONF_ENPHASE_MIN_SAVINGS])
@@ -1256,3 +1278,22 @@ def _comfort_valid(context: DecisionContext, tolerance_percent: float) -> bool:
     low = context.occupied_temperature_low_c * (1 - tolerance)
     high = context.occupied_temperature_high_c * (1 + tolerance)
     return low <= context.current_hvac_temperature_c <= high
+
+
+def _schedule_blocker(context: DecisionContext, windows: list[Any], options: Mapping[str, Any]) -> str:
+    """Do not book a trade if a dependent leg cannot be issued in time."""
+    zone = context.battery_export_evidence.get("schedule_zone", context.local_timezone)
+    gap = timedelta(seconds=150 + options[CONF_COMMAND_RATE_LIMIT_SECONDS])
+    earliest = context.battery_export_evidence.get("earliest_schedule", context.created_at)
+    for row in windows:
+        start = datetime.fromisoformat(row["start"])
+        owned = context.battery_export_evidence.get("incumbent", {})
+        continuing = same_target(owned, row) and start == context.created_at
+        desired = owned if continuing else schedule_window(row, start, zone, 0, 0)
+        if start < earliest or not desired:
+            return "Schedule timing, local clock or SOC limit prevents automatic execution."
+        if inventory := context.battery_export_evidence.get("schedule_inventory"):
+            if reason := schedule_conflict(inventory, row["operation"], desired):
+                return reason
+        earliest = datetime.fromisoformat(row["end"]) + gap
+    return ""

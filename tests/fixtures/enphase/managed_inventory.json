@@ -1,0 +1,27 @@
+{
+  "authoritative": true,
+  "refreshed_at": "2026-12-27T01:15:00+00:00",
+  "any_schedule_pending": false,
+  "families": {
+    "cfg": {
+      "enabled": true, "status": "active", "count": 1,
+      "schedules": [{
+        "schedule_id": "53", "schedule_type": "cfg",
+        "start_time": "12:15", "end_time": "12:45", "days": [7],
+        "limit": 80, "timezone": "Australia/Sydney", "enabled": true, "status": "active",
+        "ownership": {
+          "owner": "ha_energy_planner", "external_id": "operation-1",
+          "created_at": "2026-12-27T01:14:00+00:00", "externally_modified": false,
+          "ownership_verified": true, "settings_write_completed": true
+        }
+      }]
+    },
+    "dtg": {"enabled": false, "status": "active", "count": 0, "schedules": []},
+    "rbd": {"enabled": false, "status": "active", "count": 0, "schedules": []}
+  },
+  "supports_schedule_refresh": true,
+  "supports_schedule_create_response": true,
+  "supports_schedule_ownership": true,
+  "supports_individual_schedule_toggle": false,
+  "supports_native_schedule_expiry": false
+}

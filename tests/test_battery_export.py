@@ -762,3 +762,18 @@ def test_forecast_reuse_matches_independent_balances(monkeypatch, price, diverge
     assert result == advice(context, options)
     assert shared_calls > 0
     assert calls == shared_calls * (1 if diverges else 2)
+
+
+def test_export_advice_uses_only_continuous_forecast_before_gap():
+    context = home(1, .1, 5)
+    context.slots.pop(1)
+    result = advice(context)
+    assert result["coverage_hours"] == pytest.approx(.5)
+    assert result["coverage_shortfall_hours"] == pytest.approx(23.5)
+    assert result["windows"][-1]["end"] == context.slots[0].end_at.isoformat()
+    context.local_timezone = "UTC"
+    context.ev_ready_by = "16:15"
+    context.ev_target_soc_percent = 80
+    assert "departure" in advice(context)["reason"]
+    context.current_ev_soc_percent = 80
+    assert advice(context)["status"] == "planned"

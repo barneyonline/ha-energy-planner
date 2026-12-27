@@ -18,6 +18,7 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
 
+from . import battery_policy
 from .climate_inputs import hvac_feedback_is_observed, read_climate_inputs
 from .const import (
     CONF_AMBER_EXPORT_PRICE,
@@ -32,7 +33,6 @@ from .const import (
     CONF_DAIKIN_POWER,
     CONF_DEFAULT_READY_BY,
     CONF_ENPHASE_AI_PROFILE,
-    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
     CONF_ENPHASE_FULL_BACKUP_PROFILE,
@@ -856,7 +856,7 @@ class InputManager:
 
     def battery_export_evidence(self, now: datetime) -> BatteryExportEvidence:
         """Read only for recommendations. Leave tariff authority and other models untouched."""
-        if self.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is not True:
+        if not battery_policy.enabled(self.options):
             return {}
         from .enphase_export_limit import feedback
 

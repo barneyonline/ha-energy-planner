@@ -14,6 +14,8 @@ from homeassistant.core import HomeAssistant
 
 from .action_limits import budget_history, reanchor_export_attempts, recent_attempts
 from .adapter_helpers import preserve_cancellation
+from .battery_policy import LABEL
+from .battery_schedules import FIELDS, fields, inventory
 from .calendar_history import confirm_calendar_action, normalize_calendar_history, update_calendar_history
 from .climate_inputs import climate_storage_value, instant
 from .const import AI_END, AI_ESTIMATED_PRECONDITIONING, BATTERY_DISPATCH_TERMINAL, STORE_KEY, STORE_VERSION
@@ -58,7 +60,7 @@ _LEGACY_MIGRATION_MARKER = "_entry_store_migrated_to"
 _PENDING_PLAN_PUBLICATION = "_pending_plan_publication"
 _PENDING_EV_RELEASE = "_pending_ev_release"
 _PENDING_EV_RELEASE_RECOVERY = "_pending_ev_release_recovery"
-_CONTROL_RECOVERY_FIELDS = ("battery_dispatch", "action_attempts",
+_CONTROL_RECOVERY_FIELDS = ("battery_schedule", "battery_dispatch", "action_attempts",
                       "ownership", "ev_grid_reservation", "command_rate_limits", "ev_telemetry")
 _PUBLICATION_HISTORIES = ("forecast_snapshots", "dry_run_comparisons", "ai_decisions")
 AI_DECISION_HISTORY_LIMIT = 100
@@ -184,7 +186,8 @@ class PlannerStore:
         if loaded is not None:
             loaded = _retained_ev_release_data(loaded)
             dispatch = _recover_dispatch(loaded.get("battery_dispatch", {}))
-            if dispatch.get("request") or dispatch.get("status") == "unresolved":
+            if (loaded.get("battery_schedule", {}) != {} or dispatch.get("request")
+                    or dispatch.get("status") == "unresolved"):
                 return False
             ownership = loaded.get("ownership", {})
             reservation = loaded.get("ev_grid_reservation", {})
@@ -382,6 +385,11 @@ class PlannerStore:
             hours=24 * 7,
             hard_cap=_DRY_RUN_COMPARISON_HARD_CAP,
         )
+
+    async def async_save_schedule(self, record: dict[str, Any]) -> None:
+        """Flush even inside a batched publication before a schedule mutation."""
+        await self._async_set_if_changed("battery_schedule", record)
+        await self.async_flush()
 
     async def async_save_battery_dispatch(self, record: dict[str, Any]) -> None:
         """Keep the current command and bounded readback log across reloads."""
@@ -843,10 +851,160 @@ def _recover_dispatch(raw: Any) -> dict[str, Any]:
     return {"status": "unresolved", "reason": "invalid_recovery_record", "retained": raw}
 
 
+def _recover_schedule(raw: Any) -> dict[str, Any]:
+    """Preserve malformed ownership evidence without exposing it to entities or treating it as idle."""
+    if isinstance(raw, dict):
+        if not raw:
+            return {}
+        if "retained" in raw:
+            raw = raw["retained"]
+        elif (isinstance(raw.get("original"), dict) and isinstance(raw.get("expected"), dict)
+              and isinstance(raw.get("settings"), dict) and isinstance(raw.get("status"), str)
+              and _valid_schedule_snapshot(raw) and _valid_schedule_operation(raw)):
+            return raw
+    return {"status": "recovering", "reason": "Invalid battery schedule recovery record",
+            "rollback": True, "retained": raw}
+
+
+def _valid_schedule_snapshot(journal: dict[str, Any]) -> bool:
+    """Require canonical service fields before using an original record as a restore payload."""
+    original = journal["original"]
+    records = original.get("records")
+    if not isinstance(records, dict) or not all(
+        isinstance(original.get(k), str) and original[k].strip() for k in ("site", "zone")
+    ):
+        return False
+    managed = "cfg" in journal["settings"]
+    keys_required = {"grid", "profile", *LABEL} if managed else {"grid", "profile"}
+    for settings in (original.get("settings"), journal["settings"]):
+        if (not isinstance(settings, dict) or settings.keys() != keys_required
+                or (managed and any(type(settings[key]) is not bool for key in LABEL))
+                or not isinstance(settings["grid"], bool) or not isinstance(settings["profile"], str)
+                or settings["profile"].strip().lower() in ("", "unknown", "unavailable")):
+            return False
+    site, zone = original["site"], original["zone"]
+    try:
+        rows = [{"enabled": True, **record, "schedule_id": ident, "timezone": zone, "schedule_status": "active"}
+                for ident, record in records.items()]
+        if inventory(site, zone, rows, original["settings"]) != original:
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    removed = journal.get("removed", [])
+    restored = journal.get("restored", [])
+    for keys, allowed in ((removed, records), (restored, removed),
+                          (journal.get("superseded_settings", []), original["settings"]),
+                          (journal.get("superseded_families", []), ("cfg", "rbd", "dtg"))):
+        if (not isinstance(keys, list) or any(not isinstance(k, str) or k not in allowed for k in keys)
+                or len(keys) != len(set(keys))):
+            return False
+    # Account for each expected ID exactly once. A service can reuse a
+    # deleted ID, but a still-present original can never be planner-owned.
+    remaining = dict(journal["expected"])
+    owned = journal.get("owned")
+    if isinstance(owned, str):
+        if owned in records and owned not in removed:
+            return False
+        remaining.pop(owned, None)
+    if managed and removed:
+        return False
+    if "borrowed" in journal:
+        borrowed = journal["borrowed"]
+        if (not managed or "owned" in journal or not isinstance(borrowed, str)
+                or borrowed not in records or not isinstance(remaining.get(borrowed), dict)
+                or records[borrowed].get("read_only") or (records[borrowed]["limit"] or 0) < 5
+                or remaining[borrowed].get("enabled") is not records[borrowed]["enabled"]
+                or remaining[borrowed].get("schedule_type") != records[borrowed]["schedule_type"]):
+            return False
+        remaining.pop(borrowed)
+    superseded = journal.get("superseded_families", [])
+    if superseded and not journal.get("manual"):
+        return False
+    for ident, row in records.items():
+        if (ident != journal.get("borrowed") and row["schedule_type"] not in superseded
+                and ident not in removed and remaining.pop(ident, None) != row):
+            return False
+    # Replacement IDs are assigned by Enphase. Match by value, preserving
+    # multiplicity even if two original windows had identical fields.
+    replacements = [row for row in remaining.values()
+                    if not isinstance(row, dict) or row.get("schedule_type") not in superseded]
+    for ident in restored:
+        row = records[ident]
+        if row["schedule_type"] in superseded:
+            continue
+        if row not in replacements:
+            return False
+        replacements.remove(row)
+    return not replacements
+
+
+def _valid_schedule_operation(journal: dict[str, Any]) -> bool:
+    """Check current ownership and any pending writes that could establish it on readback."""
+    owned = journal.get("owned")
+    expected = journal["expected"]
+    borrowed = journal.get("borrowed")
+    managed = "cfg" in journal["settings"]
+    active = borrowed or owned
+    if "operation" in journal or "owned" in journal or borrowed:
+        if (not isinstance(active, str) or not active
+                or not _matches_schedule(journal.get("operation"), expected.get(active))):
+            return False
+    if "pending" not in journal:
+        return True
+    command = journal["pending"]
+    if not isinstance(command, dict) or not _dispatch_time(journal.get("sent")):
+        return False
+    service = command.get("service")
+    ident = command.get("schedule_id")
+    if "restore" in command:
+        restore = command["restore"]
+        if managed:
+            return bool(borrowed and borrowed == ident == restore and command == {
+                "service": "update_schedule", "restore": ident, "schedule_id": ident,
+                **fields(journal["original"]["records"][ident])})
+        return bool(service == "add_schedule" and owned is None and isinstance(restore, str)
+                    and restore in journal.get("removed", []) and restore not in journal.get("restored", [])
+                    and command == {"service": service, "restore": restore, **journal["original"]["records"][restore]})
+    if service == "delete_schedule":
+        return bool(isinstance(ident, str) and ident in expected and (
+            ident == owned or (not managed and owned is None and ident not in journal.get("removed", [])
+                               and ident in journal["original"]["records"]
+                               and expected[ident] == journal["original"]["records"][ident])))
+    if service == "update_schedule":
+        if managed:
+            records = journal["original"]["records"]
+            return bool(active is None and command.get("borrow") is True and isinstance(ident, str)
+                        and ident in records and expected.get(ident) == records[ident]
+                        and not records[ident].get("read_only") and (records[ident]["limit"] or 0) >= 5
+                        and records[ident]["schedule_type"] == command.get("schedule_type")
+                        and not journal["settings"][command["schedule_type"]]
+                        and _matches_schedule(command.get("operation"), command))
+        return bool(owned and ident == owned and _matches_schedule(command.get("operation"), command))
+    if service == "add_schedule":
+        return bool(active is None and not command.get("borrow") and (managed or not expected)
+                    and _matches_schedule(command.get("operation"), command))
+    if managed and isinstance(service, str) and service in LABEL:
+        return type(command.get("value")) is bool
+    return service in ("profile", "grid")
+
+
+def _matches_schedule(operation: Any, record: Any) -> bool:
+    """The owned operation must describe the exact weekly record eligible for removal."""
+    if not isinstance(operation, dict) or not isinstance(record, dict):
+        return False
+    start, end = _dispatch_time(operation.get("start")), _dispatch_time(operation.get("end"))
+    return bool(start and end and start < end and operation.get("schedule_type") in ("cfg", "dtg", "rbd")
+                and type(operation.get("limit")) is int and isinstance(operation.get("gain"), (int, float))
+                and operation.keys() >= set(FIELDS) and record.keys() >= set(FIELDS)
+                and fields(operation) == fields(record))
+
+
 def _normalize_loaded_data(loaded: dict[str, Any]) -> dict[str, Any]:
     data = _default_data()
     loaded = _retained_ev_release_data(loaded)
     data.update(loaded)
+    if "battery_schedule" in data:
+        data["battery_schedule"] = _recover_schedule(data["battery_schedule"])
     if "battery_dispatch" in data:
         data["battery_dispatch"] = _recover_dispatch(data["battery_dispatch"])
     data.pop(_PENDING_PLAN_PUBLICATION, None)

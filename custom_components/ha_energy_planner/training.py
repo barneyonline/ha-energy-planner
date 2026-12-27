@@ -110,7 +110,7 @@ def training_request(
         if VEHICLES in entry_data else dict(store_data.get("ev_charge_calibration", {})),
         dict(store_data.get("built_in_load_forecast", {})),
         climate_state,
-        int(options.get(CONF_PLANNING_HORIZON_HOURS, 12)) * 60,
+        int(options.get(CONF_PLANNING_HORIZON_HOURS, 24)) * 60,
     )
 
 

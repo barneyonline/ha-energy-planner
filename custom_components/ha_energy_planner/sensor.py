@@ -17,6 +17,7 @@ from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
+from . import battery_policy, battery_runtime
 from .ai_advisor import ai_rejection_detail, ai_target_detail
 from .climate_inputs import climate_storage_value
 from .const import (
@@ -25,7 +26,6 @@ from .const import (
     CONF_CLIMATE_CONTROL_ENABLED,
     CONF_CLIMATE_ZONES,
     CONF_DAIKIN_CLIMATE,
-    CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
     CONF_ENPHASE_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED,
     CONF_ENPHASE_EXPORT_LIMIT_ENTITY,
@@ -143,6 +143,8 @@ class PlannerSensor(PlannerStatusEntity, SensorEntity):
         """Initialize sensor."""
         super().__init__(coordinator, description.key)
         self.entity_description = description
+        if description.key == "battery_forecast_benefit":
+            self._attr_native_unit_of_measurement = getattr(getattr(coordinator.hass, "config", None), "currency", None)
 
     _status_for_write: tuple[Any, dict[str, Any]] | None = None
 
@@ -348,8 +350,41 @@ class PlanningDurationSensor(PlannerSensor):
     _unrecorded_attributes = frozenset({MATCH_ALL})
 
 
-# Home Assistant reads Recorder exclusions from each entity class.
+def _optimisation(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
+    """Keep schedule recovery visible even after the user disables planning."""
+    journal = battery_runtime.journal(coordinator)
+    advice = _battery_advice(coordinator).get("battery_export", {})
+    windows = advice.get("windows", [])
+    status = journal.get("status")
+    if not status or (status == "confirmed" and not journal.get("operation")):
+        if not battery_policy.enabled(coordinator.options):
+            return {"status": "disabled"}
+        if windows:
+            status = battery_policy.PLANNED[windows[0].get("operation", "dtg")]
+        else:
+            status = "self_consumption" if advice.get("status") == "retain" else "blocked"
+    operation = journal.get("operation")
+    return {**advice, **getattr(coordinator, "_battery_capabilities", {}), "status": status,
+            "schedule": {k: v for k, v in operation.items() if k != "external_id"} if operation else None,
+            "recovery": journal.get("reason"), "last_outcome": journal.get("last_outcome")}
+
+
 SENSORS: tuple[PlannerSensorDescription, ...] = (
+    PlannerSensorDescription(
+        key="battery_optimisation", translation_key="battery_optimisation",
+        device_class=SensorDeviceClass.ENUM,
+        options=["disabled", "self_consumption", "blocked", *battery_policy.PLANNED.values(),
+                 "requested", "pending", "confirmed", *battery_policy.OBSERVED.values(),
+                 "suspended", "recovering", "completed", "cancelled", "failed"],
+        value_fn=lambda c: _optimisation(c)["status"], attrs_fn=_optimisation,
+    ),
+    PlannerSensorDescription(
+        key="battery_forecast_benefit", translation_key="battery_forecast_benefit",
+        device_class=SensorDeviceClass.MONETARY,
+        value_fn=lambda c: _optimisation(c).get("net_benefit"),
+        attrs_fn=lambda c: {k: v for k, v in _optimisation(c).items()
+                            if k in ("coverage_hours", "execution_blocker", "baseline_cost", "status", "scope")},
+    ),
     RecoverySensor.description("recovery", lambda coordinator: recovery_details(coordinator, dt_util.utcnow())),
     EVChargingStatusSensor.description("ev_charging_status", lambda coordinator: _ev_charging_status(coordinator)),
     PlannerSensorDescription(
@@ -437,10 +472,22 @@ def _battery_advice(coordinator: EnergyPlannerCoordinator) -> dict[str, Any]:
 
     dispatch = presentation(coordinator)
     advice = getattr(coordinator.data, "decision_audit", {}).get("battery_export")
-    if not advice or coordinator.options.get(CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED) is not True:
+    if not advice or not battery_policy.enabled(coordinator.options):
         return dispatch
+    preview = []
+    for window in advice["windows"][:6]:
+        if "intervals" in window:
+            intervals = window["intervals"][:3]
+            window = dict(window)
+            window["intervals"] = [
+                {key: value for key, value in interval.items()
+                 if key in {"start", "end", "feed_in", "import_price", "net_grid_kwh", "net_benefit"}}
+                for interval in intervals
+            ]
+        preview.append(window)
     return {**dispatch, "battery_export": {
-        "window_count": len(advice["windows"]), **advice, "windows": advice["windows"][:6],
+        **advice, "window_count": len(advice["windows"]), "windows": preview,
+        "scope": "executable" if advice.get("execution_blocker") == "" else "advisory",
     }}
 
 

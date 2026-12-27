@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import Any
 
+from .battery_policy import planning_limit
 from .climate_inputs import finite
 from .command_models import ev_action_wants_power
 from .const import (
@@ -17,7 +18,6 @@ from .const import (
     CONF_ENPHASE_MIN_SAVINGS,
     CONF_ENPHASE_PROFILE_MIN_HOLD_MINUTES,
     CONF_GRID_EXPORT_LIMIT_KW,
-    CONF_GRID_IMPORT_LIMIT_KW,
     CONF_HVAC_MIN_CYCLE_MINUTES,
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
     CONF_OCCUPIED_TEMP_TOLERANCE_PERCENT,
@@ -83,7 +83,7 @@ class ConstraintValidator:
 
     def _evaluate_grid_limits(self, context: DecisionContext) -> list[ConstraintViolation]:
         violations: list[ConstraintViolation] = []
-        import_limit_kw = float(self.options[CONF_GRID_IMPORT_LIMIT_KW])
+        import_limit_kw = planning_limit(self.options)
         ev_evidence = getattr(context, "ev_evidence", {})
         import_limit_kw = min(import_limit_kw, float(ev_evidence.get("ai_grid_limit_kw", import_limit_kw)))
         other_ev_kw = float(ev_evidence.get("ai_other_ev_kw", 0))
