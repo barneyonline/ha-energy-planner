@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def fake_docker(tmp_path: Path) -> dict[str, str]:
     """Model image/container state without a daemon, network or credentials."""
     docker = tmp_path / "docker"
-    docker.write_text('''#!/usr/bin/env python3
+    docker.write_text("""#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 state_path = Path(os.environ['DEV_STATE'])
@@ -51,7 +51,7 @@ elif args[0] == 'exec' and 'pytest' in args:
 elif args[0] == 'exec' and args[-1] == 'scripts/verify-dev-environment.py':
     sys.exit(int(os.environ.get('DEV_VERIFY_EXIT', '0')))
 state_path.write_text(json.dumps(state))
-''')
+""")
     docker.chmod(0o755)
     ca = tmp_path / "ca.pem"
     ca.write_text("test CA path; never used for a real connection")
@@ -70,8 +70,11 @@ state_path.write_text(json.dumps(state))
 def run(env: dict[str, str], *args: str, fast: bool = False, root: Path = ROOT) -> subprocess.CompletedProcess[str]:
     script = "docker-pytest-fast.sh" if fast else "ha-dev.sh"
     return subprocess.run(
-        ["bash", str(root / "scripts" / script), *args], env=env,
-        capture_output=True, text=True, check=False,
+        ["bash", str(root / "scripts" / script), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -102,19 +105,22 @@ def test_new_session_recreates_but_commands_reuse_container(fake_docker: dict[st
     node = "tests/test_planner.py::test_example[argument with spaces]"
     result = run({**fake_docker, "DEV_TEST_EXIT": "139"}, node, fast=True)
     assert result.returncode == 139
-    added = calls(fake_docker)[len(before):]
+    added = calls(fake_docker)[len(before) :]
     assert not any(call[0] in ("build", "run", "rm") for call in added)
     assert added[-1][-1] == node
 
 
 def test_optional_ca_and_interactive_arguments_are_independent(
-    fake_docker: dict[str, str], tmp_path: Path,
+    fake_docker: dict[str, str],
+    tmp_path: Path,
 ) -> None:
     # Exercise a host without the default bundle even on Linux CI.
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     for relative in ("Dockerfile.dev", ".dockerignore", "pyproject.toml", "tests", "scripts/support_policy.py"):
         (tmp_path / relative).symlink_to(ROOT / relative)
+    hacs = tmp_path / "hacs.json"
+    hacs.write_bytes((ROOT / "hacs.json").read_bytes())
     source = (ROOT / "scripts/ha-dev.sh").read_text()
     (scripts / "ha-dev.sh").write_text(source.replace("/etc/ssl/certs/ca-certificates.crt", "absent.crt"))
     env = dict(fake_docker)
@@ -129,6 +135,8 @@ def test_optional_ca_and_interactive_arguments_are_independent(
     assert not any("cloud-ca-certificates" in arg for arg in launch)
     assert ["exec", "-it", "test-ha-dev", "/bin/sh"] in recorded
     assert recorded[-1] == ["exec", "test-ha-dev", "echo", "two words"]
+    hacs.write_text(json.dumps({"homeassistant": "2027.1.0"}))
+    assert "dependencies changed" in run(env, "exec", "true", root=tmp_path).stderr
 
 
 def test_stale_image_fails_before_replacing_container(fake_docker: dict[str, str]) -> None:
@@ -142,7 +150,7 @@ def test_stale_image_fails_before_replacing_container(fake_docker: dict[str, str
     result = run(fake_docker, "start")
     assert result.returncode != 0
     assert "dependencies changed" in result.stderr
-    assert not any(call[0] in ("rm", "run") for call in calls(fake_docker)[len(before):])
+    assert not any(call[0] in ("rm", "run") for call in calls(fake_docker)[len(before) :])
 
 
 @pytest.mark.parametrize("command", ["start", "stop", "remove"])
@@ -157,7 +165,7 @@ def test_another_checkouts_container_is_never_modified(fake_docker: dict[str, st
     result = run(fake_docker, command)
     assert result.returncode != 0
     assert "another checkout" in result.stderr
-    assert not any(call[0] in ("rm", "run", "stop") for call in calls(fake_docker)[len(before):])
+    assert not any(call[0] in ("rm", "run", "stop") for call in calls(fake_docker)[len(before) :])
 
 
 def test_removal_preserves_image_for_next_session(fake_docker: dict[str, str]) -> None:

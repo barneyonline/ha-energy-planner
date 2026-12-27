@@ -120,7 +120,7 @@ def test_tests_workflow_and_unclassified_paths_fail_safe() -> None:
 
 def test_test_tool_bootstrap_changes_run_all_dependent_checks() -> None:
     module = _module()
-    for path in ("scripts/install-test-dependencies.sh", "tests/requirements.txt"):
+    for path in ("hacs.json", "scripts/install-test-dependencies.sh", "tests/requirements.txt"):
         assert module.select_checks([path]) == module.CheckSelection(True, True, True)
 
 
@@ -160,3 +160,10 @@ def test_pr_outputs(monkeypatch, tmp_path, capsys, paths, full):
     output = capsys.readouterr().out.splitlines()
     assert f"pytest={str(full).lower()}" in output
     assert f"locales={str(len(paths) == 1).lower()}" in output
+
+
+def test_version_bump_with_boolean_to_number_change_requires_full_checks(monkeypatch):
+    module = _module()
+    replies = iter(["base", '{"version":"1","config_flow":true}', '{"version":"2","config_flow":1}'])
+    monkeypatch.setattr(module.subprocess, "check_output", lambda *a, **kw: next(replies))
+    assert not module.only_version([module.MANIFEST], "base", "head")
