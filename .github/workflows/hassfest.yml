@@ -4,27 +4,13 @@ permissions:
   contents: read
 
 on:
-  pull_request:
-    paths:
-      - "custom_components/ha_energy_planner/**"
-      - "quality_scale.yaml"
-      - "README.md"
-      - ".github/workflows/hassfest.yml"
-  push:
-    branches:
-      - main
-      - "release/**"
-    paths:
-      - "custom_components/ha_energy_planner/**"
-      - "quality_scale.yaml"
-      - "README.md"
-      - ".github/workflows/hassfest.yml"
+  workflow_call:
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: hassfest.yml-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

@@ -2901,3 +2901,11 @@ all owned windows. Tests in `tests/test_coordinator.py` and
 `tests/test_ai_schedule.py` exercise simultaneous export and climate windows.
 `tests/test_ai_execution_edges.py` checks rollback across a price boundary.
 `tests/test_diagnostics.py` checks execution attribution.
+
+### Repository checks
+
+Tests combines reusable metadata/HACS, hassfest, spelling and quality workflows
+with applicable Docker and package jobs. Isolated locale changes exercise their
+consumers. A manifest version-only diff may include the changelog and still
+requires packaging. Mixed implementation changes retain full validation.
+See tests/scripts/test_select_ci_checks.py and tests/scripts/test_repository_checks.py.

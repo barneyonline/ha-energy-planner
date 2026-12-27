@@ -1,33 +1,13 @@
 name: Validate
 
 on:
-  push:
-    branches:
-      - main
-      - "release/**"
-    paths:
-      - "custom_components/ha_energy_planner/manifest.json"
-      - "custom_components/ha_energy_planner/strings.json"
-      - "custom_components/ha_energy_planner/translations/**"
-      - "README.md"
-      - "hacs.json"
-      - "pyproject.toml"
-      - ".github/workflows/validate.yaml"
-  pull_request:
-    paths:
-      - "custom_components/ha_energy_planner/manifest.json"
-      - "custom_components/ha_energy_planner/strings.json"
-      - "custom_components/ha_energy_planner/translations/**"
-      - "README.md"
-      - "hacs.json"
-      - "pyproject.toml"
-      - ".github/workflows/validate.yaml"
+  workflow_call:
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: validate.yaml-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -86,3 +66,31 @@ jobs:
           ]:
               json.loads(path.read_text(encoding="utf-8"))
           PY
+
+  validate-hacs:
+    runs-on: "ubuntu-latest"
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build pinned HACS validator
+        run: docker build --file .github/Dockerfile.hacs --tag planner-hacs-validator .
+      - name: Verify HACS Home Assistant version
+        run: >-
+          docker run --rm --entrypoint python3
+          --volume "$GITHUB_WORKSPACE:/github/workspace:ro"
+          planner-hacs-validator /github/workspace/scripts/check_ha_version.py
+      - name: HACS validation
+        env:
+          INPUT_GITHUB_TOKEN: ${{ github.token }}
+          INPUT_CATEGORY: integration
+        run: >-
+          docker run --rm
+          --env INPUT_GITHUB_TOKEN --env INPUT_CATEGORY
+          --env GITHUB_REPOSITORY --env GITHUB_ACTOR
+          --env GITHUB_EVENT_PATH=/github/workflow/event.json
+          --env GITHUB_WORKSPACE=/github/workspace
+          --volume "$GITHUB_EVENT_PATH:/github/workflow/event.json:ro"
+          --volume "$GITHUB_WORKSPACE:/github/workspace:ro"
+          planner-hacs-validator
