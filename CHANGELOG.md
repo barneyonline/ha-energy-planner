@@ -12,9 +12,7 @@
 
 ### 🐛 Bug fixes
 
-- Planner can withdraw a schedule after a later refresh verifies its ownership
-  when creation returned no confirmed ID. Short-interval meters now get the
-  same one-minute window for final readings as longer-interval meters.
+- None
 
 ### 🔧 Improvements
 
@@ -51,6 +49,14 @@
 
 ### 🐛 Bug fixes
 
+- If Enphase returns no schedule ID, Planner can now withdraw the temporary
+  schedule once a refresh confirms that it owns the only new schedule.
+- Planner now gives short-interval meters up to one minute to report the
+  final energy reading when it has a matching battery reading from the
+  end of the scheduled window.
+- When a tariff forecast omits interval lengths, repeated timestamps now
+  form one boundary. Planning and climate decisions use the last valid
+  price for that instant, even across different UTC offsets.
 - Household load forecasts can recover when the first cached day is incomplete
   or recent validation data is sparse. Planner can use nine complete days
   or draw on up to 14 days of cached history to reach 144 comparisons.
@@ -65,6 +71,11 @@
 ### 🔄 Other changes
 
 - Release packaging now uses the integration manifest version independently of `pyproject.toml`.
+- Updated contributor and release guidance. CI now checks changed files,
+  tests the minimum supported Home Assistant version, verifies coverage
+  uploads and records import and shutdown diagnostics.
+- Improved issue labelling and pull request assignment recovery. Updated
+  the checkout, Python setup and Codecov actions.
 
 ## 1.9.10 - 2026-12-27
 
