@@ -2909,3 +2909,5 @@ with applicable Docker and package jobs. Isolated locale changes exercise their
 consumers. A manifest version-only diff may include the changelog and still
 requires packaging. Mixed implementation changes retain full validation.
 See tests/scripts/test_select_ci_checks.py and tests/scripts/test_repository_checks.py.
+
+Shutdown resource checks in tests/test_shutdown_resources.py complement the existing in-flight execution tests. See docs/validation-warnings.md for CI evidence.

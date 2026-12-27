@@ -1217,3 +1217,4 @@ rules:
 
 # tests/test_export_limit.py verifies the Recovery sensor retains the latest AI wait across retries.
 # Repository validation: .github/workflows/tests.yml aggregates the reusable checks tested in tests/scripts/test_repository_checks.py.
+# Shutdown resource evidence: tests/test_shutdown_resources.py observes timer and task cancellation before loop teardown.
