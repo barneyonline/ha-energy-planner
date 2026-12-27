@@ -81,7 +81,7 @@ jobs:
             core.setOutput('pr', prNumber);
       - name: Check out trusted reporting revision
         if: ${{ steps.source.outputs.artifact_id != '' }}
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false

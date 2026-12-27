@@ -17,5 +17,5 @@ jobs:
   validate:
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: docker://ghcr.io/home-assistant/hassfest:latest
