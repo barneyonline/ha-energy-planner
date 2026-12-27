@@ -50,18 +50,39 @@ _SCIENTIFIC_NUMBER = re.compile(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))[eE][+-]?\d+")
 _MIN_FORECAST_INTERVAL_MINUTES = timedelta.resolution.total_seconds() / 60
 TARIFF_VALUE_KEYS = ("import_price", "general_price", "export_price", "feed_in_price", "per_kwh", "price", "value")
 TARIFF_END_KEYS = ("end_time", "period_end", "valid_until", "to")
-_TARIFF_NESTED_KEYS = frozenset({
-    *_FORECAST_CONTAINER_KEYS, *FORECAST_ROW_CONTAINER_KEYS, *_TIME_KEYS, *TARIFF_END_KEYS, *TARIFF_VALUE_KEYS,
-    "duration", "unit", "units", "unit_of_measurement",
-})
-_TARIFF_SOURCE_ATTRIBUTE_KEYS = frozenset({
-    *_FORECAST_CONTAINER_KEYS,
-    *_FORECAST_CADENCE_KEYS,
-    *TARIFF_VALUE_KEYS,
-    "unit_of_measurement", "unit", "temperature_unit",
-    "confidence", "confidence_percent", "forecast_confidence", "forecast_confidence_percent",
-    "issued_at", "last_updated", "forecast_issued_at", "generated_at", "generated_time", "forecast_generated_at",
-})
+_TARIFF_NESTED_KEYS = frozenset(
+    {
+        *_FORECAST_CONTAINER_KEYS,
+        *FORECAST_ROW_CONTAINER_KEYS,
+        *_TIME_KEYS,
+        *TARIFF_END_KEYS,
+        *TARIFF_VALUE_KEYS,
+        "duration",
+        "unit",
+        "units",
+        "unit_of_measurement",
+    }
+)
+_TARIFF_SOURCE_ATTRIBUTE_KEYS = frozenset(
+    {
+        *_FORECAST_CONTAINER_KEYS,
+        *_FORECAST_CADENCE_KEYS,
+        *TARIFF_VALUE_KEYS,
+        "unit_of_measurement",
+        "unit",
+        "temperature_unit",
+        "confidence",
+        "confidence_percent",
+        "forecast_confidence",
+        "forecast_confidence_percent",
+        "issued_at",
+        "last_updated",
+        "forecast_issued_at",
+        "generated_at",
+        "generated_time",
+        "forecast_generated_at",
+    }
+)
 _LATEST_FORECAST_END = datetime.max.replace(tzinfo=UTC)
 _MAX_FORECAST_INTERVAL_MINUTES = (_LATEST_FORECAST_END - datetime.min.replace(tzinfo=UTC)).total_seconds() / 60
 
@@ -135,23 +156,42 @@ class TariffForecast:
     """Extract tariff rows and resolve timestamps before selecting a price column."""
 
     def __init__(
-        self, raw_attributes: dict[str, Any], *, container_value_keys: tuple[str, ...] | None = None,
+        self,
+        raw_attributes: dict[str, Any],
+        *,
+        container_value_keys: tuple[str, ...] | None = None,
     ) -> None:
         self.attributes = _with_canonical_keys(raw_attributes)
         self.explicit_intervals = _representable_cadences(raw_attributes)
-        self.rows = _prepare_tariff_rows(_container_forecast_items(
-            self.attributes, ("value",) if container_value_keys is None else container_value_keys,
-            tariff=container_value_keys is None or _prefer_native_tariffs(container_value_keys),
-        ))
+        self.rows = _prepare_tariff_rows(
+            _container_forecast_items(
+                self.attributes,
+                ("value",) if container_value_keys is None else container_value_keys,
+                tariff=container_value_keys is None or _prefer_native_tariffs(container_value_keys),
+            )
+        )
 
     def source(
-        self, interval_minutes: int, value_keys: tuple[str, ...], *, boundaries: bool = False,
+        self,
+        interval_minutes: int,
+        value_keys: tuple[str, ...],
+        *,
+        boundaries: bool = False,
     ) -> ForecastSource:
         rows = self.rows or _prepare_tariff_rows(_keyed_forecast_items(self.attributes, value_keys))
         default_unit = _forecast_default_unit(self.attributes, unit_key_only=boundaries)
-        if rows and (declared := _declared_tariff_intervals(
-            rows, value_keys, default_unit, explicit_intervals=self.explicit_intervals,
-        )) is not None:
+        if (
+            rows
+            and (
+                declared := _declared_tariff_intervals(
+                    rows,
+                    value_keys,
+                    default_unit,
+                    explicit_intervals=self.explicit_intervals,
+                )
+            )
+            is not None
+        ):
             return ForecastSource(declared, [], [], timedelta(), float(interval_minutes))
         parsed: list[tuple[datetime | None, float | None] | None] = [
             _parse_item(item, value_keys=value_keys, value_kind="price", default_unit=default_unit) for item in rows
@@ -162,8 +202,12 @@ class TariffForecast:
                 # A reported time with no usable price ends the preceding
                 # bucket. A valid duplicate still supplies that time's price.
                 for index, (row, point) in enumerate(zip(rows, parsed, strict=True)):
-                    if (point is None and isinstance(row, _TariffRow)
-                            and row.timestamp is not None and row.timestamp not in known_times):
+                    if (
+                        point is None
+                        and isinstance(row, _TariffRow)
+                        and row.timestamp is not None
+                        and row.timestamp not in known_times
+                    ):
                         parsed[index] = (row.timestamp, None)
         return _assemble_forecast_source(parsed, self.explicit_intervals, interval_minutes)
 
@@ -174,7 +218,8 @@ class TariffForecast:
 def tariff_source_attributes(attributes: Mapping[str, Any]) -> dict[str, Any]:
     """Select tariff inputs without rewriting aliases or truncating source rows."""
     return {
-        key: value for key, value in attributes.items()
+        key: value
+        for key, value in attributes.items()
         if key in _TARIFF_SOURCE_ATTRIBUTE_KEYS or _canonical_key(key) in _TARIFF_SOURCE_ATTRIBUTE_KEYS
     }
 
@@ -208,8 +253,10 @@ def tariff_snapshot_has_native_values(value: Any) -> bool:
     """Require tariff evidence whose effective values can be compared independently."""
     value_type = type(value)
     if value_type is dict:
-        return all(tariff_snapshot_has_native_values(key) and tariff_snapshot_has_native_values(item)
-                   for key, item in value.items())
+        return all(
+            tariff_snapshot_has_native_values(key) and tariff_snapshot_has_native_values(item)
+            for key, item in value.items()
+        )
     if value_type in (list, tuple):
         return all(tariff_snapshot_has_native_values(item) for item in value)
     if value_type is datetime:
@@ -239,9 +286,7 @@ def _capture_tariff_value(value: Any, depth: int) -> Any:
     if depth == MAX_TARIFF_FIELD_DEPTH and value_type in (dict, list, tuple):
         return value_type()
     if value_type is dict:
-        return {
-            key: _capture_tariff_value(item, depth + 1) for key, item in tariff_mapping_items(value, nested=True)
-        }
+        return {key: _capture_tariff_value(item, depth + 1) for key, item in tariff_mapping_items(value, nested=True)}
     if value_type is list:
         return [_capture_tariff_value(item, depth + 1) for item in value]
     if value_type is tuple:
@@ -302,28 +347,44 @@ def _copy_tariff_value(value: Any, depth: int, budget: TariffSnapshotBudget) -> 
 
 
 def tariff_snapshot_matches(
-    attributes: Mapping[str, Any], snapshot: dict[str, Any], *, acyclic_snapshot: bool = False,
+    attributes: Mapping[str, Any],
+    snapshot: dict[str, Any],
+    *,
+    acyclic_snapshot: bool = False,
     match: TariffSnapshotMatch = TariffSnapshotMatch.INPUT,
 ) -> bool:
     """Compare a detached tariff payload without conflating types or alias order."""
     # Bounded cache snapshots cannot contain cycles. Comparing against one
     # needs no tracking set even when the current input contains a cycle.
     return _tariff_mappings_match(
-        attributes, snapshot, None if acyclic_snapshot else set(), 1, match,
+        attributes,
+        snapshot,
+        None if acyclic_snapshot else set(),
+        1,
+        match,
     )
 
 
 def _tariff_mappings_match(
-    current: Mapping[str, Any], captured: Mapping[str, Any], compared: set[tuple[int, int]] | None, depth: int,
+    current: Mapping[str, Any],
+    captured: Mapping[str, Any],
+    compared: set[tuple[int, int]] | None,
+    depth: int,
     match: TariffSnapshotMatch,
 ) -> bool:
     # Ordinary tariff reports often have independently allocated, identical
     # rows. Verify ordered scalar equality before filtering aliases and metadata.
-    if (depth > 1 and match is TariffSnapshotMatch.INPUT and type(current) is dict and type(captured) is dict
-            and _ordered_tariff_scalars_match(current, captured)):
+    if (
+        depth > 1
+        and match is TariffSnapshotMatch.INPUT
+        and type(current) is dict
+        and type(captured) is dict
+        and _ordered_tariff_scalars_match(current, captured)
+    ):
         return True
     for field, captured_field in zip_longest(
-        tariff_mapping_items(current, nested=depth > 1), tariff_mapping_items(captured, nested=depth > 1),
+        tariff_mapping_items(current, nested=depth > 1),
+        tariff_mapping_items(captured, nested=depth > 1),
     ):
         if field is None or captured_field is None:
             return False
@@ -344,7 +405,8 @@ def _ordered_tariff_scalars_match(current: dict[str, Any], captured: dict[str, A
         if type(key) is not str or type(captured_key) is not str or key != captured_key:
             return False
         if value is not captured_value and (
-            type(value) not in (str, bool, int, float) or type(value) is not type(captured_value)
+            type(value) not in (str, bool, int, float)
+            or type(value) is not type(captured_value)
             or value != captured_value
         ):
             return False
@@ -352,7 +414,10 @@ def _ordered_tariff_scalars_match(current: dict[str, Any], captured: dict[str, A
 
 
 def _tariff_values_match(
-    current: Any, captured: Any, compared: set[tuple[int, int]] | None, depth: int,
+    current: Any,
+    captured: Any,
+    compared: set[tuple[int, int]] | None,
+    depth: int,
     match: TariffSnapshotMatch = TariffSnapshotMatch.INPUT,
 ) -> bool:
     if current is captured:
@@ -401,19 +466,27 @@ def _tariff_values_match(
 
 
 def _forecast_default_unit(attributes: dict[str, Any], *, unit_key_only: bool = False) -> str:
-    return str(attributes.get("unit_of_measurement", "" if unit_key_only else
-                              attributes.get("unit", attributes.get("temperature_unit", ""))))
+    return str(
+        attributes.get(
+            "unit_of_measurement",
+            "" if unit_key_only else attributes.get("unit", attributes.get("temperature_unit", "")),
+        )
+    )
 
 
 def _representable_cadences(attributes: dict[str, Any]) -> tuple[float, ...]:
     return tuple(
-        float(minutes) for minutes in _declared_interval_minutes(attributes)
+        float(minutes)
+        for minutes in _declared_interval_minutes(attributes)
         if minutes is not None and _MIN_FORECAST_INTERVAL_MINUTES <= minutes < _MAX_FORECAST_INTERVAL_MINUTES
     )
 
 
 def parse_forecast_source(
-    state: Any, interval_minutes: int, value_keys: tuple[str, ...], value_kind: str,
+    state: Any,
+    interval_minutes: int,
+    value_keys: tuple[str, ...],
+    value_kind: str,
 ) -> ForecastSource:
     """Normalize once before sampling on one or more grids."""
     raw_attributes = getattr(state, "attributes", {}) or {}
@@ -426,17 +499,26 @@ def parse_forecast_source(
     timing = _EnergyTiming()
     if value_kind == "power":
         raw_items = _energy_items_as_average_power(
-            raw_items, value_keys, default_unit, intervals=intervals, timing=timing,
+            raw_items,
+            value_keys,
+            default_unit,
+            intervals=intervals,
+            timing=timing,
         )
-    parsed = [_parse_item(item, value_keys=value_keys, value_kind=value_kind, default_unit=default_unit)
-              for item in raw_items]
+    parsed = [
+        _parse_item(item, value_keys=value_keys, value_kind=value_kind, default_unit=default_unit) for item in raw_items
+    ]
     source = _assemble_forecast_source(parsed, intervals, interval_minutes)
     if timing.durations:
         source.energy_intervals = []
         # Even if only one measurement is usable, an unavailable neighbouring
         # row still gives us a bucket boundary independent of the planning grid.
-        if (timing.declared_minutes is None and timing.inferred_cadence and source.points
-                and source.points[0][0] == source.points[-1][0]):
+        if (
+            timing.declared_minutes is None
+            and timing.inferred_cadence
+            and source.points
+            and source.points[0][0] == source.points[-1][0]
+        ):
             source.cadence = timing.inferred_cadence
         for at, kw in source.points:
             duration = timing.durations.get(at, source.cadence)
@@ -467,7 +549,9 @@ def _assemble_forecast_source(
         explicit_interval = _forecast_cadence_before_datetime_end(explicit_intervals, points[-1][0])
         explicit_cadence = timedelta(minutes=explicit_interval) if explicit_interval is not None else None
         cadence = _conservative_cadence(
-            points, explicit_cadence or timedelta(minutes=interval_minutes), maximum=explicit_cadence,
+            points,
+            explicit_cadence or timedelta(minutes=interval_minutes),
+            maximum=explicit_cadence,
         )
     ordered = [item[1] if item is not None else None for item in parsed] if not points and any(parsed) else []
     return ForecastSource(None, points, ordered, cadence, next(iter(explicit_intervals), float(interval_minutes)))
@@ -505,38 +589,53 @@ def constant_forecast(
 
 
 def tariff_source_intervals(
-    state: Any, interval_minutes: int, *, details: dict[str, Any] | None = None,
+    state: Any,
+    interval_minutes: int,
+    *,
+    details: dict[str, Any] | None = None,
     slot_starts: list[datetime] | None = None,
 ) -> list[dict[str, Any]]:
     """Expose sanitized source boundaries used to identify tariff lifecycles."""
-    return tariff_intervals_from_source(parse_tariff_source(state, interval_minutes), details=details,
-                                        slot_starts=slot_starts)
+    return tariff_intervals_from_source(
+        parse_tariff_source(state, interval_minutes), details=details, slot_starts=slot_starts
+    )
 
 
 def tariff_intervals_from_source(
-    source: ForecastSource, *, details: dict[str, Any] | None = None, slot_starts: list[datetime] | None = None,
+    source: ForecastSource,
+    *,
+    details: dict[str, Any] | None = None,
+    slot_starts: list[datetime] | None = None,
 ) -> list[dict[str, Any]]:
     """Expose boundaries from a source already normalized for tariff intervals."""
     declared = source.declared
     if declared is not None:
         intervals, normalized = declared
         if details is not None:
-            details.update(source_validity="declared_intervals" if intervals else "invalid_intervals",
-                           normalized_intervals=normalized)
-        return [{"start": start.isoformat(), "end": end.isoformat(), "price": price}
-                for start, end, price in _tariff_window(intervals, slot_starts)]
+            details.update(
+                source_validity="declared_intervals" if intervals else "invalid_intervals",
+                normalized_intervals=normalized,
+            )
+        return [
+            {"start": start.isoformat(), "end": end.isoformat(), "price": price}
+            for start, end, price in _tariff_window(intervals, slot_starts)
+        ]
     if details is not None:
         details.update(source_validity="inferred_intervals", normalized_intervals=0)
     # Points are stably sorted by time. Match _value_for_slot's last price at each instant.
     priced_points = {at: price for at, price in source.points if price is not None}
-    intervals = [(at, at + min(source.cadence, _LATEST_FORECAST_END - at), price)
-                 for at, price in priced_points.items()]
-    return [{"start": start.isoformat(), "end": end.isoformat(), "price": price}
-            for start, end, price in _tariff_window(intervals, slot_starts)]
+    intervals = [
+        (at, at + min(source.cadence, _LATEST_FORECAST_END - at), price) for at, price in priced_points.items()
+    ]
+    return [
+        {"start": start.isoformat(), "end": end.isoformat(), "price": price}
+        for start, end, price in _tariff_window(intervals, slot_starts)
+    ]
 
 
 def _tariff_window(
-    intervals: list[tuple[datetime, datetime, float]], starts: list[datetime] | None,
+    intervals: list[tuple[datetime, datetime, float]],
+    starts: list[datetime] | None,
 ) -> list[tuple[datetime, datetime, float]]:
     """Bound published boundaries after validating the complete source evidence."""
     if starts and len(intervals) > 576:
@@ -568,22 +667,33 @@ def forecast_series_from_state(
     """
     source = parse_forecast_source(state, interval_minutes, value_keys, value_kind)
     return forecast_series_from_source(
-        source, issued_at=issued_at, horizon_hours=horizon_hours, interval_minutes=interval_minutes,
-        require_timestamped=require_timestamped, slot_starts=slot_starts,
+        source,
+        issued_at=issued_at,
+        horizon_hours=horizon_hours,
+        interval_minutes=interval_minutes,
+        require_timestamped=require_timestamped,
+        slot_starts=slot_starts,
     )
 
 
 def forecast_series_from_source(
-    source: ForecastSource, *, issued_at: datetime, horizon_hours: int, interval_minutes: int,
-    require_timestamped: bool = False, slot_starts: list[datetime] | None = None,
+    source: ForecastSource,
+    *,
+    issued_at: datetime,
+    horizon_hours: int,
+    interval_minutes: int,
+    require_timestamped: bool = False,
+    slot_starts: list[datetime] | None = None,
 ) -> list[float | None] | None:
     """Sample a parsed forecast on an implicit or explicit planning grid."""
     if source.declared is None and not source.points and not source.ordered:
         return None
     issued_at = _as_aware_utc(issued_at)
-    starts = slot_starts if slot_starts is not None else [
-        issued_at + timedelta(minutes=offset) for offset in range(0, horizon_hours * 60, interval_minutes)
-    ]
+    starts = (
+        slot_starts
+        if slot_starts is not None
+        else [issued_at + timedelta(minutes=offset) for offset in range(0, horizon_hours * 60, interval_minutes)]
+    )
     if source.declared is not None:
         intervals, _normalized = source.declared
         return [interval_value_at(at, intervals) for at in starts]
@@ -617,8 +727,10 @@ def forecast_series_from_source(
             slot_count = (horizon_hours * 60) // interval_minutes
             return _align_ordered_values(source.ordered, slot_count, interval_minutes, source_interval)
         return [
-            source.ordered[index] if 0 <= (index := int((at - issued_at).total_seconds() / 60 / source_interval))
-            < len(source.ordered) else None for at in starts
+            source.ordered[index]
+            if 0 <= (index := int((at - issued_at).total_seconds() / 60 / source_interval)) < len(source.ordered)
+            else None
+            for at in starts
         ]
     return [_value_for_slot(at, source.points, final_cadence=source.cadence) for at in starts]
 
@@ -645,7 +757,11 @@ def _forecast_cadence_before_datetime_end(aliases: tuple[float, ...], latest_sta
 
 
 def _declared_tariff_intervals(
-    items: list[Any], value_keys: tuple[str, ...], default_unit: str, *, explicit_intervals: tuple[float, ...],
+    items: list[Any],
+    value_keys: tuple[str, ...],
+    default_unit: str,
+    *,
+    explicit_intervals: tuple[float, ...],
 ) -> tuple[list[tuple[datetime, datetime, float]], int] | None:
     """Honor Amber interval metadata; reject broken native evidence without fallback.
 
@@ -667,10 +783,14 @@ def _declared_tariff_intervals(
             return [], 0
         parsed = _parse_item(item, value_keys=value_keys, value_kind="price", default_unit=default_unit)
         if (
-            start is None or end is None or not item.timestamp_has_offset
-            or type(duration) not in (int, float) or duration not in (5, 15, 30)
+            start is None
+            or end is None
+            or not item.timestamp_has_offset
+            or type(duration) not in (int, float)
+            or duration not in (5, 15, 30)
             or any(type(declared) not in (int, float) or declared != duration for declared in item.durations)
-            or parsed is None or parsed[0] != start
+            or parsed is None
+            or parsed[0] != start
         ):
             return [], 0
         canonical_start = _amber_half_hour_start(start, end, item.values)
@@ -690,7 +810,9 @@ def _declared_tariff_intervals(
 
 
 def _average_power(
-    buckets: list[tuple[datetime, datetime, float]], start: datetime, end: datetime,
+    buckets: list[tuple[datetime, datetime, float]],
+    start: datetime,
+    end: datetime,
 ) -> float | None:
     """Time-weight energy buckets only when they cover the entire planning slot."""
     position = bisect_right(buckets, start, key=itemgetter(0)) - 1
@@ -756,12 +878,14 @@ def forecast_coverage_details(
         if value is None:
             break
         continuous_slots += 1
-    starts = slot_starts if slot_starts is not None else [
-        starts_at + timedelta(minutes=i * interval_minutes) for i in range(slot_count)
-    ]
+    starts = (
+        slot_starts
+        if slot_starts is not None
+        else [starts_at + timedelta(minutes=i * interval_minutes) for i in range(slot_count)]
+    )
     durations = [
-        ((starts[i + 1] if i + 1 < slot_count else horizon_end or at + timedelta(minutes=interval_minutes))
-         - at) for i, at in enumerate(starts)
+        ((starts[i + 1] if i + 1 < slot_count else horizon_end or at + timedelta(minutes=interval_minutes)) - at)
+        for i, at in enumerate(starts)
     ]
     longest_duration = current_duration = timedelta()
     for i, value in enumerate(values):
@@ -784,12 +908,8 @@ def forecast_coverage_details(
     starts_at = _as_aware_utc(starts_at)
     return {
         "classification": classification,
-        "first_timestamp": None
-        if first_index is None
-        else starts[first_index].isoformat(),
-        "last_timestamp": None
-        if last_index is None
-        else starts[last_index].isoformat(),
+        "first_timestamp": None if first_index is None else starts[first_index].isoformat(),
+        "last_timestamp": None if last_index is None else starts[last_index].isoformat(),
         "covered_hours": round(covered_hours, 4),
         "coverage_ratio": covered_hours / requested_hours if requested_hours > 0 else 0.0,
         "continuous_hours": round(continuous_hours, 4),
@@ -910,7 +1030,9 @@ def _forecast_items(attributes: dict[str, Any], value_keys: tuple[str, ...]) -> 
 
 def _forecast_items_from_canonical(attributes: dict[str, Any], value_keys: tuple[str, ...]) -> list[Any]:
     return _container_forecast_items(
-        attributes, value_keys, tariff=_prefer_native_tariffs(value_keys),
+        attributes,
+        value_keys,
+        tariff=_prefer_native_tariffs(value_keys),
     ) or _keyed_forecast_items(attributes, value_keys)
 
 
@@ -919,7 +1041,10 @@ def _prefer_native_tariffs(value_keys: tuple[str, ...]) -> bool:
 
 
 def _container_forecast_items(
-    attributes: dict[str, Any], value_keys: tuple[str, ...], *, tariff: bool,
+    attributes: dict[str, Any],
+    value_keys: tuple[str, ...],
+    *,
+    tariff: bool,
 ) -> list[Any]:
     containers: tuple[str, ...] = _FORECAST_CONTAINER_KEYS
     if tariff:
@@ -957,13 +1082,17 @@ def live_import_interval(attributes: Mapping[str, Any], price: Any) -> dict[str,
             bounds[name] = value.isoformat() if value is not None and not values else None
     if bounds and (amount := finite_float(price)) is not None:
         bounds["price"] = normalize_scalar_value(
-            amount, value_kind="price", unit=str(attributes.get("unit_of_measurement", "")),
+            amount,
+            value_kind="price",
+            unit=str(attributes.get("unit_of_measurement", "")),
         )
     return bounds
 
 
 def import_interval_status(
-    bounds: Mapping[str, Any], now: datetime, projected: float | None,
+    bounds: Mapping[str, Any],
+    now: datetime,
+    projected: float | None,
 ) -> tuple[bool, datetime | None]:
     """Return current validity and the exclusive end of a well-formed live period."""
     start = _absolute_tariff_time(bounds.get("start_time"))
@@ -971,8 +1100,12 @@ def import_interval_status(
     if start is None or end is None or start >= end:
         return not bounds, None
     value = bounds.get("price")
-    valid = (start <= now < end and value is not None and projected is not None
-             and abs(Decimal(str(value)) - Decimal(str(projected))) <= Decimal("0.00005"))
+    valid = (
+        start <= now < end
+        and value is not None
+        and projected is not None
+        and abs(Decimal(str(value)) - Decimal(str(projected))) <= Decimal("0.00005")
+    )
     return valid, end
 
 
@@ -985,8 +1118,7 @@ def _absolute_tariff_time(value: Any) -> datetime | None:
 
 def _tariff_row_durations(row: dict[str, Any]) -> Iterator[Any]:
     """Read each duration declaration before spelling and nesting are flattened."""
-    row_mappings = (row, *(value for key, value in row.items()
-                           if _canonical_key(key) in FORECAST_ROW_CONTAINER_KEYS))
+    row_mappings = (row, *(value for key, value in row.items() if _canonical_key(key) in FORECAST_ROW_CONTAINER_KEYS))
     for fields in row_mappings:
         if isinstance(fields, dict):
             for name, duration in fields.items():
@@ -1005,10 +1137,17 @@ def _prepare_tariff_rows(raw_items: list[Any]) -> list[Any]:
         timestamp = _utc_forecast_time(source_time) if source_time is not None else None
         start = _absolute_tariff_time(fields.get("start_time"))
         end = _absolute_tariff_time(fields.get("end_time"))
-        rows.append(_TariffRow(
-            fields, tuple(_tariff_row_durations(item)), timestamp, source_time is not None and timestamp is None,
-            source_time is not None and source_time.utcoffset() is not None, start, end,
-        ))
+        rows.append(
+            _TariffRow(
+                fields,
+                tuple(_tariff_row_durations(item)),
+                timestamp,
+                source_time is not None and timestamp is None,
+                source_time is not None and source_time.utcoffset() is not None,
+                start,
+                end,
+            )
+        )
     return rows
 
 
@@ -1104,10 +1243,7 @@ def _forecast_item_unit(item: dict[str, Any], value_key: str | None, default_uni
     # Solcast's daily sensor is kWh, but its interval estimates are average kW.
     # Explicit item units still take precedence for other forecast producers.
     field_unit = (
-        "kW"
-        if value_key in _SOLCAST_POWER_FIELDS
-        and _normalize_unit(default_unit) in _ENERGY_UNITS
-        else default_unit
+        "kW" if value_key in _SOLCAST_POWER_FIELDS and _normalize_unit(default_unit) in _ENERGY_UNITS else default_unit
     )
     return str(item.get("unit", item.get("units", item.get("unit_of_measurement", field_unit))))
 
@@ -1134,8 +1270,9 @@ def _energy_items_as_average_power(
 
     timestamps = [valid_at for _item, _flattened, valid_at in prepared if valid_at is not None]
     latest = max(timestamps, default=None)
-    minutes = (_forecast_cadence_before_datetime_end(intervals, latest) if latest is not None
-               else next(iter(intervals), None))
+    minutes = (
+        _forecast_cadence_before_datetime_end(intervals, latest) if latest is not None else next(iter(intervals), None)
+    )
     timing.declared_minutes = minutes
     declared_hours = minutes / 60 if minutes is not None else None
     inferred_hours = _infer_bucket_hours(timestamps)
@@ -1160,8 +1297,9 @@ def _energy_items_as_average_power(
             continue
         bucket_hours = inferred_hours.get(valid_at, 1.0)
         if declared_hours is not None:
-            bucket_hours = (declared_hours if valid_at is None or valid_at == latest
-                            else min(bucket_hours, declared_hours))
+            bucket_hours = (
+                declared_hours if valid_at is None or valid_at == latest else min(bucket_hours, declared_hours)
+            )
         if bucket_hours <= 0:
             converted.append(item)
             continue
