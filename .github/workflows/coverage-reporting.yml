@@ -16,7 +16,9 @@ concurrency:
 
 jobs:
   upload:
-    if: ${{ github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push' }}
+    if: >-
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -44,7 +46,8 @@ jobs:
                 ...context.repo, commit_sha: run.head_sha, per_page: 100,
               });
               const matches = associated.filter(pr => pr.base.repo.id === run.repository.id &&
-                pr.head.sha === run.head_sha &&
+                pr.head.sha === run.head_sha && pr.head.repo?.id === run.head_repository.id &&
+                pr.head.ref === run.head_branch &&
                 pr.state === 'open');
               if (matches.length !== 1) {
                 core.notice('No unique current pull request for this producer commit; skipping reports');
@@ -133,6 +136,23 @@ jobs:
           if total > 33554432:
               raise SystemExit('Report aggregate budget exceeded')
           PYTHON
+      - name: Recheck the producer attempt and current PR
+        if: ${{ steps.source.outputs.artifact_id != '' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          PR: ${{ steps.source.outputs.pr }}
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const current = (await github.rest.actions.getWorkflowRun({...context.repo, run_id: run.id})).data;
+            if (current.run_attempt !== run.run_attempt || current.head_sha !== run.head_sha ||
+                current.path !== run.path) throw new Error('Producer changed');
+            if (process.env.PR) {
+              const pr = (await github.rest.pulls.get({...context.repo, pull_number: Number(process.env.PR)})).data;
+              if (pr.state !== 'open' || pr.head.sha !== run.head_sha ||
+                  pr.base.repo.id !== run.repository.id || pr.head.repo?.id !== run.head_repository.id ||
+                  pr.head.ref !== run.head_branch) throw new Error('PR changed');
+            }
       - name: Upload coverage to Codecov
         if: ${{ steps.source.outputs.artifact_id != '' }}
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6
@@ -171,3 +191,9 @@ jobs:
           override_build_url: ${{ github.event.workflow_run.html_url }}
           slug: ${{ github.repository }}
           fail_ci_if_error: true
+      - name: Verify processed project coverage and test results
+        if: ${{ steps.source.outputs.artifact_id != '' }}
+        env:
+          SHA: ${{ steps.source.outputs.sha }}
+          BUILD: ${{ github.event.workflow_run.id }}.${{ github.event.workflow_run.run_attempt }}
+        run: python3 -I -B scripts/codecov_reporting.py --repository "$GITHUB_REPOSITORY" --sha "$SHA" --build "$BUILD"

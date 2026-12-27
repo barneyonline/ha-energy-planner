@@ -82,6 +82,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
       - name: Run tests with coverage in Home Assistant Docker
         id: pytest
         continue-on-error: true
@@ -95,7 +97,7 @@ jobs:
               sh scripts/install-test-dependencies.sh || exit "$?"
               test_status=0
               python3 -m coverage run --branch -m pytest -q \
-                --durations=15 --junitxml=junit.xml \
+                --log-file=pytest-warnings.log --log-file-level=WARNING --durations=15 --junitxml=junit.xml \
                 -o junit_family=legacy || test_status=$?
               report_status=0
               python3 -m coverage json --fail-under=0 -o coverage.json || report_status=$?
@@ -107,6 +109,22 @@ jobs:
               fi
               exit "$report_status"
             '
+      - name: Report changed module coverage
+        if: github.event_name == 'pull_request' && steps.pytest.outcome == 'success'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -o pipefail
+          git diff --no-renames --name-only --diff-filter=ACMT "$BASE"...HEAD |
+            python3 scripts/coverage_summary.py
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pytest-runtime-warnings
+          path: |
+            pytest-warnings.log
+            junit.xml
+          retention-days: 7
       - name: Check report file budgets
         id: report_budget
         if: ${{ always() && (steps.pytest.outcome == 'success' || steps.pytest.outcome == 'failure') }}
@@ -187,6 +205,29 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Preserve full merge coverage when the PR tree differs
+        if: github.event_name == 'pull_request' && needs.changes.outputs.pytest == 'true'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$(git rev-parse HEAD^{tree})" != "$(git rev-parse "$HEAD_SHA^{tree}")" ]]; then
+            docker run --rm -v "$PWD:/work" -w /work "$(python3 scripts/support_policy.py image)" \
+              sh -ec 'sh scripts/install-test-dependencies.sh
+                      python3 -m coverage run --branch -m pytest -q
+                      python3 -m coverage json --fail-under=0
+                      python3 scripts/check_coverage.py coverage.json'
+          fi
+      - name: Profile integration imports and fail on integration deprecations
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -w /work "$(python3 scripts/support_policy.py image)" \
+            python3 -X importtime \
+            -c 'import warnings; warnings.filterwarnings("error", category=DeprecationWarning, module=r"^custom_components[.]ha_energy_planner([.]|$)"); import custom_components.ha_energy_planner.coordinator' 2> import-profile.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: import-profile
+          path: import-profile.log
       - name: Run lint, fixture, and Home Assistant config validation
         env:
           HEP_SKIP_HA_SMOKE: "1"

@@ -123,3 +123,9 @@ removal criterion. Do not allowlist slow state writes, missing mapped inputs,
 new integration warnings, tracebacks, or service failures. Reproduce timing
 warnings without competing heavy jobs and profile the relevant state-building
 path before changing its behavior.
+
+Tests retains the import profile and pytest WARNING logs separately from the
+coverage reports. Inspect both for new deprecations. Coverage is attributed to
+the PR head. A different merge tree receives a second coverage run during full
+validation. Coverage Reporting uses the trusted default branch to verify the
+producer again and check public Codecov processing for the same attempt.
