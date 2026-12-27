@@ -4,21 +4,11 @@
 
 ### 🚧 Breaking changes
 
-- The shared planning horizon now defaults to 24 hours. Saved 12-hour values
-  migrate to 24. Existing automatic discharge opt-ins carry over and may now
-  allow Planner to suspend all three Enphase schedule families and temporarily
-  edit an existing schedule. Weekly records can recur after failed cleanup.
-  Review permissions before upgrading.
+- None
 
 ### ✨ New features
 
-- [Battery optimisation](docs/battery-optimisation.md) compares grid charging,
-  preservation, self-consumption and export. Adds an Import Control switch,
-  two sensors and separate permissions for weekly Enphase schedules. With
-  compatible Energy Manager actions, Planner verifies new schedules by
-  ownership, can reuse a single disabled schedule and explains blockers by
-  operation. It accounts for delayed readings and reduced power when
-  checking delivery and updating forecasts.
+- None
 
 ### 🐛 Bug fixes
 
@@ -31,6 +21,48 @@
 ### 🔄 Other changes
 
 - None
+
+## 2.0.0 - 2026-12-27
+
+### 🚧 Breaking changes
+
+- The shared planning horizon now defaults to 24 hours. Saved 12-hour values
+  migrate to 24. Existing automatic discharge opt-ins carry over and may now
+  allow Planner to suspend all three Enphase schedule families and temporarily
+  edit an existing schedule. Weekly records can recur after failed cleanup.
+  Review permissions before upgrading. If cleanup fails, check the
+  Enphase app for temporary windows and suspended schedules before the
+  same weekday returns.
+
+### ✨ New features
+
+- [Battery optimisation](docs/battery-optimisation.md) compares grid charging,
+  preservation, self-consumption and export. Adds an Import Control switch,
+  Battery Optimisation and Forecast Benefit sensors, and separate permissions for weekly Enphase schedules. With
+  compatible Energy Manager actions, Planner verifies new schedules by
+  ownership, can reuse a single disabled schedule and explains blockers by
+  operation. It accounts for delayed readings and reduced power when
+  checking delivery and updating forecasts. Grid charging can enable Enphase
+  grid charging and record acknowledgement of its disclaimer.
+- You can reserve a percentage of the grid import limit for other loads and
+  set how old the latest consumption sample can be during load recovery.
+
+### 🐛 Bug fixes
+
+- Household load forecasts can recover when the first cached day is incomplete
+  or recent validation data is sparse. Planner can use nine complete days
+  or draw on up to 14 days of cached history to reach 144 comparisons.
+  Both recent validation days must contribute and accuracy checks still apply.
+
+### 🔧 Improvements
+
+- Battery decisions now account for backup reserve, shutdown level, device
+  power limits and schedule locks. With Profile Control permission, Planner
+  can switch to Self-Consumption and recheck access before scheduling.
+
+### 🔄 Other changes
+
+- Release packaging now uses the integration manifest version independently of `pyproject.toml`.
 
 ## 1.9.10 - 2026-12-27
 
