@@ -165,11 +165,10 @@ def _delivery(saved: Record, info: Record, now: datetime) -> Record:
         interval = at - sampled
         # Remember an in-window snapshot when the energy counter lags the
         # live sensors. Never use a post-window SOC to certify a past trade.
-        delayed = interval > timedelta(seconds=_MAX_AGE)
-        if delayed and max(began, end - timedelta(seconds=60)) <= info["soc_at"] <= end:
+        if max(began, end - timedelta(seconds=60)) <= info["soc_at"] <= end:
             saved = {**saved, "aligned": {"soc": info["soc"], "soc_at": info["soc_at"].isoformat(),
                                           "grid": info["grid"], "grid_at": info["grid_at"].isoformat()}}
-        if delayed and (sample := saved.get("aligned")) and info["soc_at"] > end:
+        if (sample := saved.get("aligned")) and info["soc_at"] > end:
             info = {**info, **sample, "grid_at": datetime.fromisoformat(sample["grid_at"]),
                     "soc_at": datetime.fromisoformat(sample["soc_at"])}
         delta = info["soc"] - op["initial_soc"]
@@ -194,7 +193,7 @@ def _delivery(saved: Record, info: Record, now: datetime) -> Record:
                 full = op.get("expected_full_kw", op["expected_kw"])
                 saved["observed_power_kw"] = full - op["expected_kw"] + power / 1000
             last = until
-        if delayed and saved.get("aligned") and at < end <= now < end + timedelta(seconds=60):
+        if saved.get("aligned") and at < end <= now < end + timedelta(seconds=60):
             return {**saved, "awaiting_direction": True}
     if now - last > grace or (now >= end and last < end):
         return {**saved, "delivery_failed": True}
