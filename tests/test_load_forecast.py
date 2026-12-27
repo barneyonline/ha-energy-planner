@@ -795,7 +795,7 @@ def test_validation_skips_unaligned_origins_and_reports_quality_failures() -> No
     ]
     days[2] = _HistoricalDay(date(2026, 6, 3), "weekday", {0: 1.0})
 
-    validation = _rolling_validation(days)
+    validation = _rolling_validation(days).metrics
     gapped_origin = _rolling_validation(
         [
             _HistoricalDay(date(2026, 6, day), "weekday", {0: 1.0})
@@ -816,7 +816,7 @@ def test_validation_skips_unaligned_origins_and_reports_quality_failures() -> No
     )
 
     assert validation["sample_count"] == 0
-    assert gapped_origin["origin_count"] == 0
+    assert gapped_origin.metrics["origin_count"] == 0
     assert "forecast_accuracy_below_persistence_gate" in failures
     assert "conservative_bound_coverage_below_gate" in failures
 
@@ -836,7 +836,7 @@ def test_validation_uses_partial_previous_days_without_training_on_them() -> Non
         complete[2],
     ]
 
-    validation = _rolling_validation(complete, comparison_days=all_days)
+    validation = _rolling_validation(complete, comparison_days=all_days).metrics
 
     assert validation["origin_count"] == 2
     assert validation["sample_count"] == 160
@@ -1023,3 +1023,127 @@ def test_outage_recovery_scores_extended_history_only_with_fresh_evidence() -> N
     partial = train(184, first_slot=48)
     assert partial["history_days"] == 13
     assert partial["last_training_history"]["usable_intervals"] == 13 * BUCKETS_PER_DAY - 184 - 48
+
+
+def test_partial_retention_and_sparse_recent_comparisons() -> None:
+    """A partial leading day cannot strand nine complete Recorder days."""
+    now = datetime(2026, 12, 27, tzinfo=UTC)
+    start = now - timedelta(days=10)
+    first = start + timedelta(hours=12)
+    key = {"load": "sensor.load"}
+    counts = [19, 93, 96, 96, 96, 76, 88, 60, 16, 95]
+
+    def train(last: float) -> dict[str, Any]:
+        return build_load_forecast_model_from_buckets(
+            [
+                (start + timedelta(days=d, minutes=15 * (i + (48 if d == 0 else 0))), last if d == 9 else 1.0)
+                for d, count in enumerate(counts) for i in range(count)
+            ],
+            now=now, timezone="UTC", source_entity_id="sensor.load", history_start=first,
+            cleaning=LoadCleaning(first_observation=first), cache_key=key,
+            cache={"key": key, "days": {start.date().isoformat(): [1.0] * 10 + [None] * 86}},
+        )
+
+    model = train(1.0)
+    assert model["status"] == "ready"
+    assert model["history_days"] == 9
+    assert model["last_training_history"]["usable_intervals"] == 716
+    assert model["last_training_history"]["cached_days"] == 0
+    assert model["validation"]["origin_count"] == 3
+    assert model["validation"]["sample_count"] == 188
+    assert model["safety_gates_bypassed"] is False
+    assert "conservative_bound_coverage_below_gate" in train(5.0)["quality_failures"]
+    counts[-2] = 0
+    assert "insufficient_holdout_samples" in train(1.0)["quality_failures"]
+
+
+def _train_utc_days(
+    days: list[list[float]], *, prior_days: tuple[list[float], ...] = (),
+) -> dict[str, Any]:
+    """Build a Recorder window with optional cached days, newest cached day first."""
+    now = datetime(2026, 12, 27, tzinfo=UTC)
+    start = now - timedelta(days=len(days))
+    key = {"load": "sensor.load"}
+    cache = {
+        "key": key,
+        "days": {
+            (start - timedelta(days=offset)).date().isoformat(): values
+            for offset, values in enumerate(prior_days, 1)
+        },
+    }
+    return build_load_forecast_model_from_buckets(
+        [
+            (start + timedelta(days=day, minutes=15 * slot), value)
+            for day, values in enumerate(days) for slot, value in enumerate(values)
+        ],
+        now=now, timezone="UTC", source_entity_id="sensor.load", history_start=start,
+        cleaning=LoadCleaning(first_observation=start), cache_key=key, cache=cache,
+    )
+
+
+@pytest.mark.parametrize(
+    ("counts", "samples"),
+    [
+        ([96, 76, 76, 76, 76, 76, 54, 96, 54, 96], 204),
+        ([76] * 7 + [96, 76, 96], 152),
+    ],
+)
+def test_cached_day_supplies_missing_validation_samples(counts: list[int], samples: int) -> None:
+    model = _train_utc_days([[1.0] * count for count in counts], prior_days=([1.0] * 96,))
+    assert model["history_days"] == 11
+    assert model["validation"]["sample_count"] == samples
+    assert model["status"] == "ready"
+
+
+def test_rounded_mae_cannot_unlock_older_comparisons() -> None:
+    # Recent persistence is exact. A tiny forecast error rounds to zero.
+    days = [
+        _HistoricalDay(date(2026, 6, day), "weekday", {0: value})
+        for day, value in enumerate([1.0, 1.0, 0.9999998, 0.9999998, 0.9999998], 1)
+    ]
+    validation = _rolling_validation(days)
+    assert validation.metrics["mae_kw"] is not None
+    assert 0 < validation.metrics["mae_kw"] < 0.0000005
+    assert validation.metrics["persistence_mae_kw"] == 0
+    assert validation.metrics["sample_count"] == 2
+    assert validation.can_supplement is False
+
+
+def test_supplemented_mae_uses_full_precision() -> None:
+    model = _train_utc_days([
+        [0.9999998 if day in (5, 6) else 1.0] * (40 if day == 7 else 96)
+        for day in range(10)
+    ])
+    assert model["validation"]["sample_count"] == 232
+    assert model["validation"]["persistence_mae_kw"] == 0
+    assert "forecast_accuracy_below_persistence_gate" in model["quality_failures"]
+
+
+def test_partial_retention_counts_calendar_days_across_dst() -> None:
+    zone = ZoneInfo("Australia/Sydney")
+    now = datetime(2026, 10, 10, tzinfo=zone)
+    start = now - timedelta(days=10)
+    first = start + timedelta(hours=12)
+    key = {"load": "sensor.load"}
+    model = build_load_forecast_model_from_buckets(
+        [(first, 1.0)] + [
+            (start + timedelta(days=d, minutes=15 * i), 1.0)
+            for d in range(1, 10) if d not in (4, 6) for i in range(96)
+        ],
+        now=now, timezone=zone.key, source_entity_id="sensor.load", history_start=first,
+        cleaning=LoadCleaning(first_observation=first), cache_key=key,
+        cache={"key": key, "days": {start.date().isoformat(): [1.0] + [None] * 95}},
+    )
+    assert model["status"] == "ready"
+    assert model["last_training_history"]["expected_intervals"] == 768
+    assert model["last_training_history"]["usable_intervals"] == 672
+
+
+def test_failed_first_cached_comparison_stops_extension() -> None:
+    model = _train_utc_days(
+        [[1.0] * 76 for _ in range(9)] + [[1.0] * 96],
+        prior_days=([2.0] * 10 + [1.0] * 86, [0.0] * 10 + [1.0] * 86),
+    )
+    assert model["history_days"] == 11
+    assert model["validation"]["origin_count"] == 1
+    assert "forecast_accuracy_below_persistence_gate" in model["quality_failures"]
