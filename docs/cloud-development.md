@@ -106,3 +106,13 @@ Development startup does not start, modify or delete this runtime or its data.
 Repository scripts make the setup reproducible after checkout. Saving these
 commands into the cloud environment and rebuilding its saved template requires
 the environment configuration UI; editing a running machine does not update it.
+
+### Matching CI
+
+The primary image follows the HACS minimum. Retain the baseline, previous
+releases and stable in the compatibility matrix. To add a beta, dispatch Tests
+with an exact compatibility_version such as 2026.12.0b2. Update the Ruff hook
+revision with the pyproject pin. Run changed-file hooks from a Git checkout
+with Python 3.14 and pre-commit 4.3.0 using
+`pre-commit run --from-ref origin/main --to-ref HEAD`. Hooks can fix whitespace.
+Review any edits before staging. The full Docker gate remains mandatory.

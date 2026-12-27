@@ -16,7 +16,7 @@ def expected_versions(root: Path) -> dict[str, str]:
     """Read development pins from the repository's version contracts."""
     policy = support_policy(root)
     expected = {name: str(policy[name]) for name in ("mypy", "ruff")}
-    expected["homeassistant"] = str(policy["baseline"])
+    expected["homeassistant"] = str(policy["minimum"])
     for line in (root / "tests/requirements.txt").read_text().splitlines():
         if line.strip() and not line.lstrip().startswith("#"):
             name, separator, pinned = line.strip().partition("==")

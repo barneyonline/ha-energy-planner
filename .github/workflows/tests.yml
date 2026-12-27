@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: "0 3 * * 1"
   workflow_dispatch:
+    inputs:
+      compatibility_version:
+        description: Additional Core version to exercise (including beta)
+        type: string
+        required: false
   workflow_call:
 
 permissions:
@@ -34,6 +39,7 @@ jobs:
         id: select
         shell: bash
         env:
+          EXTRA_VERSION: ${{ inputs.compatibility_version }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -43,7 +49,24 @@ jobs:
           else
             python3 scripts/select_ci_checks.py --all >> "$GITHUB_OUTPUT"
           fi
-          echo "ha_matrix=$(python3 scripts/support_policy.py matrix)" >> "$GITHUB_OUTPUT"
+          echo "ha_matrix=$(python3 scripts/support_policy.py matrix --extra "$EXTRA_VERSION")" >> "$GITHUB_OUTPUT"
+
+  hooks:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: python -m pip install pre-commit==4.3.0
+      - name: Check changed files without rewriting the checkout
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: pre-commit run --from-ref "$BASE" --to-ref HEAD
 
   pytest-coverage:
     timeout-minutes: 15
@@ -64,7 +87,7 @@ jobs:
             -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/work" \
             -w /work \
-            ghcr.io/home-assistant/home-assistant:stable \
+            "$(python3 scripts/support_policy.py image)" \
             sh -c '
               sh scripts/install-test-dependencies.sh || exit "$?"
               test_status=0
@@ -136,14 +159,14 @@ jobs:
           docker run --rm
           -v "$PWD:/work"
           -w /work
-          ghcr.io/home-assistant/home-assistant:stable
+          "$(python3 scripts/support_policy.py image)"
           python3 scripts/validate_quality_scale.py
       - name: Test quality scale and manifest contracts in Home Assistant Docker
         run: >
           docker run --rm
           -v "$PWD:/work"
           -w /work
-          ghcr.io/home-assistant/home-assistant:stable
+          "$(python3 scripts/support_policy.py image)"
           sh -c 'sh scripts/install-test-dependencies.sh && python3 -m pytest -q
           tests/scripts/test_validate_quality_scale.py
           tests/test_manifest.py'
@@ -225,7 +248,7 @@ jobs:
   repository-checks:
     name: Repository checks
     if: ${{ always() }}
-    needs: [changes, pytest-coverage, quality-scale, validation-extras, runtime-compatibility, release-package]
+    needs: [changes, hooks, pytest-coverage, quality-scale, validation-extras, runtime-compatibility, release-package]
     runs-on: ubuntu-26.04
     permissions: {}
     steps:
