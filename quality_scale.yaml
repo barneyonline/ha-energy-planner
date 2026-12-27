@@ -1,3 +1,7 @@
+# test_partial_retention_and_sparse_recent_comparisons and
+# test_cached_day_supplies_missing_validation_samples cover sparse validation.
+# test_failed_first_cached_comparison_stops_extension and
+# test_supplemented_mae_uses_full_precision protect the accuracy gates.
 # Household load training queries 10 completed local days and can score up to
 # 14 with matching cached history after outages. load_forecast.py and
 # recorder_import.py recover cleaned intervals before the first Recorder observation.

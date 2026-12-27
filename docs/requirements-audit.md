@@ -1323,9 +1323,15 @@ use throughout; the Docker and pull-request gates enforce that result.
   up to 1,344 cleaned 15-minute kW averages locally with the model. When
   the normal window has less than 80% usable history, training selects
   the shortest extension of up to four preceding cached days that reaches
-  80%. If none qualifies, the normal window remains in effect. The longer window counts
-  missing intervals and must pass the same history and accuracy gates.
-  Window selection precedes holdout scoring. No additional Recorder query
+  80%. If the cache adds a partial first day and no extension meets 80%,
+  the nine complete calendar days can qualify independently under the same
+  gates. DST transition days remain unscored. Internal outages still count. Both newest eligible validation days
+  must contribute comparisons. When their combined sample count falls short
+  of 144, include whole earlier validation days in reverse order. Extend
+  into matching cached history up to 14 days if still short, including when
+  the first validation day needs more prior training. A missing previous-day
+  comparison cannot be replaced with an older date. Check unrounded errors
+  and conservative coverage before supplementing a qualifying window and on the final model. No additional Recorder query
   is needed. See `test_outage_recovery_scores_extended_history_only_with_fresh_evidence`.
   When Recorder purges the start of the window, only intervals wholly
   before the earliest load, EV or HVAC observation can be restored.

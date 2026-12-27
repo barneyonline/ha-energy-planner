@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from math import ceil, isfinite, sqrt
 from statistics import median
-from typing import Any
+from typing import Any, TypedDict
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .planner_values import as_utc as _as_utc
@@ -245,21 +246,71 @@ class _HistoryCoverage:
         return cls(sum(len(day.values) for day in days), len(days) * BUCKETS_PER_DAY)
 
 
+class _ValidationMetrics(TypedDict):
+    origin_count: int
+    sample_count: int
+    mae_kw: float | None
+    rmse_kw: float | None
+    persistence_mae_kw: float | None
+    upper_coverage: float | None
+    positive_residual_p90_kw: float
+    calibration_buffer_kw: float
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidationResult:
+    metrics: _ValidationMetrics
+    can_supplement: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _TrainingWindow:
+    days: list[_HistoricalDay]
+    eligible: list[_HistoricalDay]
+    validation: _ValidationResult
+
+
+def _training_evidence(days: list[_HistoricalDay]) -> _TrainingWindow:
+    eligible = [day for day in days if len(day.values) / BUCKETS_PER_DAY >= MIN_DAY_COVERAGE]
+    validation = _rolling_validation(eligible, comparison_days=days)
+    return _TrainingWindow(days, eligible, validation)
+
+
 def _recovery_window(
     recent: list[_HistoricalDay], saved: list[_HistoricalDay], cutoff: date,
-) -> list[_HistoricalDay]:
-    """Select by history coverage alone, before any holdout scoring."""
-    if _HistoryCoverage.from_days(recent).sufficient:
-        return recent
-    # Include intervening gaps. An older sparse day must never disqualify
-    # a shorter window that already has sufficient observations.
+    recorder_days: list[_HistoricalDay], *, partial_first_day: bool,
+) -> _TrainingWindow:
+    """Extend for missing evidence only. Stop on failed recent quality checks."""
+    selected = _training_evidence(recent)
     for index in reversed(range(len(saved))):
         if saved[index].local_date >= cutoff:
             continue
         candidate = saved[index:]
-        if _HistoryCoverage.from_days(candidate).sufficient:
-            return candidate
-    return recent
+        if not _HistoryCoverage.from_days(candidate).sufficient:
+            continue
+        sufficient = _HistoryCoverage.from_days(selected.days).sufficient
+        if sufficient and not selected.validation.can_supplement:
+            return selected
+        extended = _training_evidence(candidate)
+        # Keep looking for missing prior training only if the comparisons
+        # already available on this candidate passed both accuracy checks.
+        if (
+            sufficient
+            and extended.validation.metrics["origin_count"] < HOLDOUT_ORIGINS
+            and extended.validation.can_supplement
+        ):
+            continue
+        selected = extended
+    # A cache prefix can make a partial retention day count as a whole day.
+    # Fall back to the same complete Recorder window used on a cold start.
+    if (
+        len(recent) == len(recorder_days) + 1
+        and partial_first_day
+        and not _HistoryCoverage.from_days(selected.days).sufficient
+        and _HistoryCoverage.from_days(recorder_days).sufficient
+    ):
+        return _training_evidence(recorder_days)
+    return selected
 
 
 def build_load_forecast_model_from_buckets(
@@ -295,24 +346,28 @@ def build_load_forecast_model_from_buckets(
     )
     cutoff = now_utc.astimezone(zone).date() - HISTORY_LOOKBACK
     cached_dates = {at.date() for at, _ in prefix} if cache_eligible else set()
-    if not prefix:
-        recent = saved_days
-    elif any(day >= cutoff for day in cached_dates):
+    recorder_days = (
+        _historical_days(bucket_values, start=recorder_start, end=now_utc, zone=zone)
+        if prefix else saved_days
+    )
+    if any(day >= cutoff for day in cached_dates):
         recent = [day for day in saved_days if day.local_date >= cutoff]
     else:
         # Omit a partial leading day until it falls inside an extended window.
-        recent = _historical_days(bucket_values, start=recorder_start, end=now_utc, zone=zone)
-    all_days = _recovery_window(recent, saved_days, cutoff) if cached_dates else recent
+        recent = recorder_days
+    window = (
+        _recovery_window(
+            recent, saved_days, cutoff, recorder_days,
+            partial_first_day=recorder_start.astimezone(zone).date() == cutoff,
+        )
+        if cached_dates else _training_evidence(recent)
+    )
+    all_days = window.days
     cached_days = sum(day.local_date in cached_dates for day in all_days)
     fully_observed_days = [day for day in all_days if len(day.values) == BUCKETS_PER_DAY]
-    training_days = [
-        day
-        for day in all_days
-        if len(day.values) / BUCKETS_PER_DAY >= MIN_DAY_COVERAGE
-    ]
+    training_days, validation = window.eligible, window.validation.metrics
     coverage = _HistoryCoverage.from_days(all_days)
     history_coverage = coverage.fraction
-    validation = _rolling_validation(training_days, comparison_days=all_days)
     uncertainty_buffer = float(validation.get("calibration_buffer_kw") or 0.0)
     profiles = {
         day_type: _profile_for_day_type(training_days, day_type, uncertainty_buffer)
@@ -711,7 +766,7 @@ def _rolling_validation(
     days: list[_HistoricalDay],
     *,
     comparison_days: list[_HistoricalDay] | None = None,
-) -> dict[str, Any]:
+) -> _ValidationResult:
     errors: list[float] = []
     squared_errors: list[float] = []
     baseline_errors: list[float] = []
@@ -724,7 +779,21 @@ def _rolling_validation(
         day.local_date: day
         for day in (comparison_days if comparison_days is not None else days)
     }
-    for holdout in days[-HOLDOUT_ORIGINS:]:
+
+    def accuracy() -> tuple[float | None, float | None, float | None]:
+        """Keep the same precision when extending and scoring the final window."""
+        if not samples:
+            return None, None, None
+        return sum(errors) / samples, sum(baseline_errors) / samples, upper_hits / samples
+
+    def can_supplement() -> bool:
+        return samples < MIN_HOLDOUT_SAMPLES and not _accuracy_failures(*accuracy())
+
+    # Both newest origins must contribute. Supplement sparse overlap with
+    # whole earlier origins, keeping every recent comparison in the score.
+    for offset, holdout in enumerate(reversed(days)):
+        if offset >= HOLDOUT_ORIGINS and (origins < HOLDOUT_ORIGINS or not can_supplement()):
+            break
         prior = [day for day in days if day.local_date < holdout.local_date]
         if len(prior) < MIN_VALIDATION_TRAINING_DAYS:
             continue
@@ -761,16 +830,15 @@ def _rolling_validation(
             origin_residual_scores.append(
                 _finite_sample_upper_quantile(origin_positive_residuals, MIN_UPPER_COVERAGE)
             )
-    mae = sum(errors) / samples if samples else None
+    mae, baseline_mae, upper_coverage = accuracy()
     rmse = sqrt(sum(squared_errors) / samples) if samples else None
-    baseline_mae = sum(baseline_errors) / samples if samples else None
-    return {
+    metrics: _ValidationMetrics = {
         "origin_count": origins,
         "sample_count": samples,
-        "mae_kw": round(mae, 6) if mae is not None else None,
+        "mae_kw": mae,
         "rmse_kw": round(rmse, 6) if rmse is not None else None,
-        "persistence_mae_kw": round(baseline_mae, 6) if baseline_mae is not None else None,
-        "upper_coverage": round(upper_hits / samples, 6) if samples else None,
+        "persistence_mae_kw": baseline_mae,
+        "upper_coverage": upper_coverage,
         "positive_residual_p90_kw": round(_percentile(positive_residuals, 0.90), 6),
         "calibration_buffer_kw": round(
             _finite_sample_upper_quantile(
@@ -780,6 +848,7 @@ def _rolling_validation(
             6,
         ),
     }
+    return _ValidationResult(metrics, can_supplement())
 
 
 def _leave_one_out_buffer(
@@ -813,11 +882,21 @@ def _leave_one_out_buffer(
     )
 
 
+def _accuracy_failures(mae: float | None, baseline_mae: float | None, coverage: float | None) -> list[str]:
+    failures: list[str] = []
+    if isinstance(mae, int | float) and isinstance(baseline_mae, int | float):
+        if mae > float(baseline_mae) * MAX_BASELINE_MAE_RATIO:
+            failures.append("forecast_accuracy_below_persistence_gate")
+    if isinstance(coverage, int | float) and coverage < MIN_UPPER_COVERAGE:
+        failures.append("conservative_bound_coverage_below_gate")
+    return failures
+
+
 def _quality_failures(
     *,
     training_days: int,
     history_coverage: float,
-    validation: dict[str, Any],
+    validation: Mapping[str, Any],
     profiles: dict[str, Any],
 ) -> list[str]:
     failures: list[str] = []
@@ -827,14 +906,9 @@ def _quality_failures(
         failures.append("insufficient_history_coverage")
     if validation.get("origin_count", 0) < HOLDOUT_ORIGINS or validation.get("sample_count", 0) < MIN_HOLDOUT_SAMPLES:
         failures.append("insufficient_holdout_samples")
-    mae = validation.get("mae_kw")
-    baseline_mae = validation.get("persistence_mae_kw")
-    if isinstance(mae, int | float) and isinstance(baseline_mae, int | float):
-        if mae > float(baseline_mae) * MAX_BASELINE_MAE_RATIO:
-            failures.append("forecast_accuracy_below_persistence_gate")
-    coverage = validation.get("upper_coverage")
-    if isinstance(coverage, int | float) and coverage < MIN_UPPER_COVERAGE:
-        failures.append("conservative_bound_coverage_below_gate")
+    failures.extend(_accuracy_failures(
+        validation.get("mae_kw"), validation.get("persistence_mae_kw"), validation.get("upper_coverage"),
+    ))
     if any(not _profile_is_forecastable(profile) for profile in profiles.values()):
         failures.append("forecast_profile_unavailable")
     return failures
