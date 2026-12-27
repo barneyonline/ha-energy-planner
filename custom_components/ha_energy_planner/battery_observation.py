@@ -165,7 +165,7 @@ def _delivery(saved: Record, info: Record, now: datetime) -> Record:
         interval = at - sampled
         # Remember an in-window snapshot when the energy counter lags the
         # live sensors. Never use a post-window SOC to certify a past trade.
-        if max(began, end - timedelta(seconds=60)) <= info["soc_at"] <= end:
+        if at < end and max(began, end - timedelta(seconds=60)) <= info["soc_at"] <= end:
             saved = {**saved, "aligned": {"soc": info["soc"], "soc_at": info["soc_at"].isoformat(),
                                           "grid": info["grid"], "grid_at": info["grid_at"].isoformat()}}
         if (sample := saved.get("aligned")) and info["soc_at"] > end:
