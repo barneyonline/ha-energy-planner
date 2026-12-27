@@ -76,6 +76,7 @@ def verify(repository: str, sha: str, build: str) -> None:
                 print(f"Codecov processed {repository}@{sha}, build {build}: coverage and JUnit")
                 return
         except HTTPError as error:
+            error.close()
             if error.code != 404:
                 raise
         if attempt < 11:

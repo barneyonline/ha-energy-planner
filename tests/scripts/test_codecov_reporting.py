@@ -161,14 +161,16 @@ def test_api_processing_delay_is_bounded_and_other_errors_fail(monkeypatch, code
     calls = []
 
     def fetch(url):
-        calls.append(url)
-        raise HTTPError(url, code, "failure", {}, None)
+        error = HTTPError(url, code, "failure", {}, None)
+        calls.append(error)
+        raise error
 
     monkeypatch.setattr(reporter, "get_json", fetch)
     monkeypatch.setattr(reporter.time, "sleep", lambda delay: None)
     with pytest.raises(TimeoutError if code == 404 else HTTPError):
         reporter.verify("owner/repo", SHA, BUILD)
     assert len(calls) == (12 if code == 404 else 1)
+    assert all(error.closed for error in calls)
 
 
 @pytest.mark.parametrize(
