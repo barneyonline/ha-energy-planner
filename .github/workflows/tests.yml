@@ -37,6 +37,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - run: node --test tests/auto_assign.test.mjs
       - name: Select checks for this change set
         id: select
         shell: bash

@@ -1,6 +1,8 @@
 name: Auto-Assign PRs
 
 on:
+  schedule:
+    - cron: '7 * * * *'
   workflow_run:
     workflows: ["PR assignment request"]
     types: [requested]
@@ -11,6 +13,7 @@ permissions:
 jobs:
   auto-assign:
     if: >-
+      github.event_name == 'schedule' ||
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.path == '.github/workflows/pr_assignment_request.yml' &&
       github.event.workflow_run.repository.id == github.event.repository.id &&
@@ -22,9 +25,29 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo;
+            const login = "barneyonline";
+
+            async function assignIfMissing(pr) {
+              if (!pr.assignees.some(user => user.login === login)) {
+                await github.rest.issues.addAssignees({
+                  owner, repo, issue_number: pr.number, assignees: [login],
+                });
+              }
+            }
+
             // Fork runs can omit pull_requests. Resolve current metadata from
             // GitHub without checking out the PR or consuming its artifacts.
             const run = context.payload.workflow_run;
+            // Recover missing assignments without repeatedly requesting completed reviews.
+            if (context.eventName === 'schedule') {
+              const open = await github.paginate(github.rest.pulls.list, {
+                owner, repo, state: 'open', per_page: 100,
+              });
+              for (const pr of open) {
+                await assignIfMissing(pr);
+              }
+              return;
+            }
             const candidates = await github.paginate(github.rest.pulls.list, {
               owner, repo, state: 'open', per_page: 100,
               head: `${run.head_repository.owner.login}:${run.head_branch}`,
@@ -39,13 +62,7 @@ jobs:
               return;
             }
             const [pr] = matches;
-            const login = "barneyonline";
-
-            if (!pr.assignees.some(user => user.login === login)) {
-              await github.rest.issues.addAssignees({
-                owner, repo, issue_number: pr.number, assignees: [login],
-              });
-            }
+            await assignIfMissing(pr);
 
             const managed = pr.labels.some(label => label.name === 'automation/hal') ||
               /^codex\/(?:issue-|bugfix-|release-|autonomous-maintenance(?:$|\/))/.test(pr.head.ref);
