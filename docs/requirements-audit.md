@@ -14,7 +14,8 @@ use throughout; the Docker and pull-request gates enforce that result.
   the Energy Manager site, checks independent operating permissions and
   exposes per-family availability and blockers through `sensor.py`.
   `tests/test_battery_import.py` simulates the site, profile transition,
-  interlocks and commands. `tests/test_lifecycle.py` checks permission and
+  interlocks, verified recovery after uncertain creation and final meter
+  readback after withdrawal at 60, 180 and 300-second intervals. `tests/test_lifecycle.py` checks permission and
   horizon migration. `scripts/benchmark_battery.py` exercises 24 and 48 hours.
 - `battery_schedule_adapter.py` uses Energy Manager's response-bearing
   refresh and tracked creation services. `tests/test_battery_schedule_adapter.py`

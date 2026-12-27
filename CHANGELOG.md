@@ -12,7 +12,9 @@
 
 ### 🐛 Bug fixes
 
-- None
+- Planner can withdraw a schedule after a later refresh verifies its ownership
+  when creation returned no confirmed ID. Short-interval meters now get the
+  same one-minute window for final readings as longer-interval meters.
 
 ### 🔧 Improvements
 

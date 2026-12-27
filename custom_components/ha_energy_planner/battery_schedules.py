@@ -184,7 +184,7 @@ def _confirmed(state: Record, live: Record, command: Record) -> bool:
         if state.get("ambiguous") or len(added) != 1:
             return False
         ident = next(iter(added))
-        if "created_id" in command and command["created_id"] != ident:
+        if command.get("created_id") not in (None, ident):
             return False
         expected[ident] = created
     elif service == "update_schedule":

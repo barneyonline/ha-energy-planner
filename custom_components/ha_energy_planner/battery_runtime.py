@@ -130,7 +130,7 @@ def _verify_identity(state: Record, device: Record) -> None:
         added = rows.keys() - state["expected"].keys()
         sid = next(iter(added), None)
         if sid and (len(added) != 1 or not actions.owned(rows[sid], pending.get("external_id", ""))
-                    or pending.get("created_id", sid) != sid):
+                    or pending.get("created_id") not in (None, sid)):
             raise ValueError("Unverified schedule creation")
     elif (sid := state.get("owned")) and sid in rows:
         # A verified external edit is marked read-only by discover. Let
