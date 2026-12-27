@@ -25,6 +25,16 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo;
+            const login = "barneyonline";
+
+            async function assignIfMissing(pr) {
+              if (!pr.assignees.some(user => user.login === login)) {
+                await github.rest.issues.addAssignees({
+                  owner, repo, issue_number: pr.number, assignees: [login],
+                });
+              }
+            }
+
             // Fork runs can omit pull_requests. Resolve current metadata from
             // GitHub without checking out the PR or consuming its artifacts.
             const run = context.payload.workflow_run;
@@ -34,11 +44,7 @@ jobs:
                 owner, repo, state: 'open', per_page: 100,
               });
               for (const pr of open) {
-                if (!pr.assignees.some(user => user.login === 'barneyonline')) {
-                  await github.rest.issues.addAssignees({
-                    owner, repo, issue_number: pr.number, assignees: ['barneyonline'],
-                  });
-                }
+                await assignIfMissing(pr);
               }
               return;
             }
@@ -56,13 +62,7 @@ jobs:
               return;
             }
             const [pr] = matches;
-            const login = "barneyonline";
-
-            if (!pr.assignees.some(user => user.login === login)) {
-              await github.rest.issues.addAssignees({
-                owner, repo, issue_number: pr.number, assignees: [login],
-              });
-            }
+            await assignIfMissing(pr);
 
             const managed = pr.labels.some(label => label.name === 'automation/hal') ||
               /^codex\/(?:issue-|bugfix-|release-|autonomous-maintenance(?:$|\/))/.test(pr.head.ref);

@@ -22,7 +22,7 @@ SOURCES = {
 }
 
 
-def fields(body):
+def fields(body: str) -> dict[str, str]:
     result = {}
     heading = None
     for raw in body.splitlines():
@@ -36,7 +36,7 @@ def fields(body):
     return result
 
 
-def changes(issue):
+def changes(issue: dict) -> dict[str, list[str]] | None:
     existing = {item if isinstance(item, str) else item["name"] for item in issue["labels"]}
     title = issue.get("title") or ""
     if "automation/hal" in existing or not title.startswith(("[Bug]:", "[Feature]:")):
