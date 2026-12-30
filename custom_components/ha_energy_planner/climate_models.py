@@ -49,7 +49,10 @@ class ClimateSetting:
 
     @classmethod
     def resolve(
-        cls, mode: str, target: float, fields: dict[str, Any],
+        cls,
+        mode: str,
+        target: float,
+        fields: dict[str, Any],
     ) -> ClimateSetting | Literal["blocked", "complete"]:
         """Resolve a proposed command or explain why it cannot run."""
         if fields.get("zone_control_blocked"):
@@ -57,20 +60,30 @@ class ClimateSetting:
         if fields.get("zone_stop"):
             return "complete"
         return cls.from_intent(
-            mode, fields.get("target_temperature", target), fields.get("zone_intent", {}), requested_target=target,
+            mode,
+            fields.get("target_temperature", target),
+            fields.get("zone_intent", {}),
+            requested_target=target,
         )
 
     @classmethod
     def from_intent(
-        cls, mode: str, target: float, intent: dict[str, Any], *, requested_target: float | None = None,
+        cls,
+        mode: str,
+        target: float,
+        intent: dict[str, Any],
+        *,
+        requested_target: float | None = None,
     ) -> ClimateSetting:
         pairs = intent.get("pairs") or {}
         power = intent.get("power") or {}
 
         def entities(state: str) -> frozenset[str]:
             return frozenset(
-                entity for actuator, thermostat in pairs.items()
-                if power.get(actuator) == state for entity in (actuator, thermostat)
+                entity
+                for actuator, thermostat in pairs.items()
+                if power.get(actuator) == state
+                for entity in (actuator, thermostat)
             )
 
         return cls(mode, target, entities("on"), entities("off"), requested_target)

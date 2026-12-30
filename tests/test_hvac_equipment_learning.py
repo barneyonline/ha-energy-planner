@@ -49,12 +49,15 @@ from custom_components.ha_energy_planner.zone_temperature import target_reached
 
 @pytest.fixture(autouse=True)
 def local_device_registry(monkeypatch):
-    monkeypatch.setattr(entity_registry, "async_get", lambda hass: SimpleNamespace(
-        async_get=lambda entity: hass.zone_registry_entries.get(entity)))
+    monkeypatch.setattr(
+        entity_registry,
+        "async_get",
+        lambda hass: SimpleNamespace(async_get=lambda entity: hass.zone_registry_entries.get(entity)),
+    )
     monkeypatch.setattr(adapter_module.dt_util, "utcnow", lambda: NOW)
-    monkeypatch.setattr(adapter_module, "_STATE_CONFIRMATION_TIMEOUT_SECONDS", .002)
-    monkeypatch.setattr(adapter_module, "_STATE_RECONCILIATION_TIMEOUT_SECONDS", .005)
-    monkeypatch.setattr(adapter_module, "_STATE_CONFIRMATION_POLL_SECONDS", .001)
+    monkeypatch.setattr(adapter_module, "_STATE_CONFIRMATION_TIMEOUT_SECONDS", 0.002)
+    monkeypatch.setattr(adapter_module, "_STATE_RECONCILIATION_TIMEOUT_SECONDS", 0.005)
+    monkeypatch.setattr(adapter_module, "_STATE_CONFIRMATION_POLL_SECONDS", 0.001)
 
 
 def compensated(main=23, bed=23):
@@ -69,7 +72,7 @@ def compensated_device(c):
     hass = device(c)
     for entity in ["climate.head", *PAIRS.values()]:
         state = hass.states.get(entity)
-        state.attributes.update(min_temp=16, max_temp=32, target_temp_step=.5, hvac_modes=["off", "cool", "heat"])
+        state.attributes.update(min_temp=16, max_temp=32, target_temp_step=0.5, hvac_modes=["off", "cool", "heat"])
         hass.states.values[entity] = state
     original = hass.services.async_call
 
@@ -93,9 +96,14 @@ def compensated_device(c):
 
 
 def desired(c):
-    return {"hvac_mode": "cool", "mode": "cool", "precondition_target": 21,
-            "target_temperature": 21, "enable_zones": True,
-            **desired_fields(c, "cool", 21, "preconditioning")}
+    return {
+        "hvac_mode": "cool",
+        "mode": "cool",
+        "precondition_target": 21,
+        "target_temperature": 21,
+        "enable_zones": True,
+        **desired_fields(c, "cool", 21, "preconditioning"),
+    }
 
 
 @pytest.mark.parametrize("policy", ["legacy", "automatic", "observe"])
@@ -234,8 +242,10 @@ def test_incompatible_live_capabilities_block_compensated_writes(change):
     if change == "head_range":
         assert result.reason == "zone_equipment_range_incompatible"
         assert not hass.services.calls
-    assert all(not (service == "set_temperature" and payload.get("temperature") == 19)
-               for _, service, payload in hass.services.calls)
+    assert all(
+        not (service == "set_temperature" and payload.get("temperature") == 19)
+        for _, service, payload in hass.services.calls
+    )
 
 
 @pytest.mark.parametrize("change", ["bounds", "manual", "sensor", "head_intent"])
@@ -263,11 +273,13 @@ def test_compensated_persist_boundary_rechecks_capabilities_and_user_authority(c
         assert live_rejection(hass, config, DEFAULT_OPTIONS, command, {}, NOW) == "zone_equipment_target_superseded"
     result = asyncio.run(adapter.async_execute(_action(command)))
     assert not result.applied
-    assert all(not (service == "set_temperature" and payload == {"entity_id": MAIN_CLIMATE, "temperature": 19})
-               for _, service, payload in hass.services.calls)
+    assert all(
+        not (service == "set_temperature" and payload == {"entity_id": MAIN_CLIMATE, "temperature": 19})
+        for _, service, payload in hass.services.calls
+    )
 
 
-@pytest.mark.parametrize("bad", [True, None, "bad", float("inf"), -2.5, .5, -.25])
+@pytest.mark.parametrize("bad", [True, None, "bad", float("inf"), -2.5, 0.5, -0.25])
 def test_offset_configuration_is_bounded_and_does_not_infer_safe_airflow(bad):
     _, config = compensated()
     config["hvac_zone_mappings"][MAIN]["cooling_equipment_offset_c"] = bad
@@ -305,7 +317,10 @@ def test_offset_options_update_both_aliases_preserving_sources_and_household_hel
     assert asyncio.run(flow.async_step_rooms(submitted))["type"] == "create_entry"
     saved = updates[-1]["data"]
     assert saved["hvac_zone_mappings"][MAIN_CLIMATE] == {
-        "temperature": "sensor.living", "humidity": "sensor.rh", "cooling_equipment_offset_c": -2}
+        "temperature": "sensor.living",
+        "humidity": "sensor.rh",
+        "cooling_equipment_offset_c": -2,
+    }
     assert saved["hvac_zone_mappings"][MAIN]["cooling_equipment_offset_c"] == -2
     assert saved["climate_target_low_entity"] == config["climate_target_low_entity"]
     entry.data = saved
@@ -320,7 +335,7 @@ def test_offset_options_update_both_aliases_preserving_sources_and_household_hel
     assert asyncio.run(flow.async_step_rooms())["reason"] == "no_climate_zones"
 
 
-def observe(c, hass, minutes, *, decrement=.1):
+def observe(c, hass, minutes, *, decrement=0.1):
     c.created_at = NOW + timedelta(minutes=minutes)
     for room in c.climate_inputs["zones"].values():
         room["temperature"] = 26 - (minutes % (24 * 60)) / 5 * decrement
@@ -355,7 +370,7 @@ def test_repeated_bedroom_cycles_keep_history_select_regime_and_reject_transitio
     assert evidence["retained_windows"]["cool"] == 12
     assert evidence["modes"]["cool"]["count"] == 0
     for i in range(14, 27):
-        model = update(model, observe(c, hass, i * 5, decrement=.2))
+        model = update(model, observe(c, hass, i * 5, decrement=0.2))
     assert rate(model, MAIN, "cool", c.created_at) == pytest.approx(2.4)
     assert summary(model, c.created_at)["sources"][MAIN]["modes"]["cool"]["count"] == 12
     for i, power in enumerate(["on", "off", "on", "off", "on"], 27):
@@ -439,10 +454,15 @@ def test_room_comfort_constraint_verifies_compensation_without_weakening_bounds(
         action.desired_state.pop("zone_intent")
     elif change == "stop":
         action.desired_state["zone_stop"] = True
-    options = {**DEFAULT_OPTIONS, "occupied_temperature_tolerance_percent": 0,
-               "planner_enabled": True, "dry_run": False}
-    owned = OwnershipState(planner_takeover_started_at=NOW-timedelta(minutes=30),
-                           hvac_control_phase='preconditioning')
+    options = {
+        **DEFAULT_OPTIONS,
+        "occupied_temperature_tolerance_percent": 0,
+        "planner_enabled": True,
+        "dry_run": False,
+    }
+    owned = OwnershipState(
+        planner_takeover_started_at=NOW - timedelta(minutes=30), hvac_control_phase="preconditioning"
+    )
     result = ConstraintValidator(options).validate_action(c, _plan(NOW, action), action, now=NOW, ownership=owned)
     if change:
         expected = "hvac_target_outside_comfort_bounds" if change == "goal" else "hvac_equipment_compensation_invalid"
@@ -472,11 +492,16 @@ def test_active_zone_waits_for_compatible_live_bounds_even_when_target_matches(a
     adapter.set_zone_control_context(DEFAULT_OPTIONS, {})
     result = asyncio.run(adapter.async_execute(_action(desired(c))))
     assert not result.applied and result.saved_main_state["target_temperature"] == 24
-    assert all(not (service == "set_temperature" and payload == {"entity_id": MAIN_CLIMATE, "temperature": 19})
-               for _, service, payload in hass.services.calls)
+    assert all(
+        not (service == "set_temperature" and payload == {"entity_id": MAIN_CLIMATE, "temperature": 19})
+        for _, service, payload in hass.services.calls
+    )
     # The executor releases failed subset acquisition through the durable baseline.
-    restored = asyncio.run(DaikinHVACAdapter(hass, config).async_restore(
-        result.saved_automation_states, result.saved_zone_states, result.saved_main_state))
+    restored = asyncio.run(
+        DaikinHVACAdapter(hass, config).async_restore(
+            result.saved_automation_states, result.saved_zone_states, result.saved_main_state
+        )
+    )
     assert restored.applied
     assert hass.states.get("climate.head").attributes["temperature"] == 24
 
@@ -521,10 +546,13 @@ def test_many_airflow_regimes_share_the_existing_96_window_bound():
     assert all(row["minutes"] >= 5 for row in rows)
 
 
-@pytest.mark.parametrize(("bed_target", "reason"), [
-    (22, "zone_equipment_target_superseded"),
-    (24, "zone_equipment_range_incompatible"),
-])
+@pytest.mark.parametrize(
+    ("bed_target", "reason"),
+    [
+        (22, "zone_equipment_target_superseded"),
+        (24, "zone_equipment_range_incompatible"),
+    ],
+)
 def test_live_intent_rechecks_shared_head_range_from_an_old_producer(bed_target, reason):
     c, config = compensated(bed=25)
     c.climate_inputs["zones"][BED].update(low=bed_target, high=26)
@@ -533,8 +561,13 @@ def test_live_intent_rechecks_shared_head_range_from_an_old_producer(bed_target,
     hass = compensated_device(c)
     hass.states.values["input_number.bed_low"] = FakeState(str(bed_target))
     hass.states.values["input_number.bed_high"] = FakeState("26")
-    old_intent = {"mode": "cool", "precondition_target": 21, "target_temperature": 19,
-                  "equipment_compensation": True, "zone_intent": evaluate(c, "cool", 21)}
+    old_intent = {
+        "mode": "cool",
+        "precondition_target": 21,
+        "target_temperature": 19,
+        "equipment_compensation": True,
+        "zone_intent": evaluate(c, "cool", 21),
+    }
     assert live_rejection(hass, config, DEFAULT_OPTIONS, old_intent, {}, NOW) == reason
 
 
@@ -597,7 +630,8 @@ def test_equipment_form_preserves_effective_offset_from_either_paired_alias(stor
 def test_equipment_form_edits_a_thermostat_offset_without_creating_an_actuator_mapping():
     config = data()
     config["hvac_zone_mappings"][MAIN_CLIMATE] = {
-        **config["hvac_zone_mappings"].pop(MAIN), "cooling_equipment_offset_c": -1,
+        **config["hvac_zone_mappings"].pop(MAIN),
+        "cooling_equipment_offset_c": -1,
     }
     updated = []
     flow = OptionsFlow(SimpleNamespace(data=config, options={}))
@@ -647,7 +681,7 @@ def test_compensation_rejects_unproven_mode_restoration_before_selecting_cooling
         if payload["entity_id"] == "climate.head" and service in {"turn_on", "set_hvac_mode", "turn_off"}:
             head = hass.states.get("climate.head")
             if head.state == "cool":
-                head.attributes.update(min_temp=16 if cooling_target_valid else 20, max_temp=32, target_temp_step=.5)
+                head.attributes.update(min_temp=16 if cooling_target_valid else 20, max_temp=32, target_temp_step=0.5)
             else:
                 head.attributes.update(min_temp=22, max_temp=30, target_temp_step=2)
             for climate in PAIRS.values():

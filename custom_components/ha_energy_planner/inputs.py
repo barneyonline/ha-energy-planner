@@ -230,7 +230,9 @@ def _tariff_age_band(age: timedelta, timeout: timedelta) -> str:
 
 
 def _prepare_tariff_sources(
-    inputs: dict[str, _TariffInput], interval: int, export_entity: str | None,
+    inputs: dict[str, _TariffInput],
+    interval: int,
+    export_entity: str | None,
     incomplete_tariff_fingerprint_entities: Collection[str] = (),
 ) -> _InputReadCache:
     """Validate full tariff sources before sampling any planning horizon."""
@@ -244,7 +246,8 @@ def _prepare_tariff_sources(
         export = inputs.get(export_entity)
         cache.export_tariffs[export_entity] = (
             parse_export_tariff(export.attributes, export.export_last_updated)
-            if export is not None and export.export_last_updated is not None else None
+            if export is not None and export.export_last_updated is not None
+            else None
         )
     for entity_id in inputs.keys() & incomplete_tariff_fingerprint_entities:
         source = inputs[entity_id]
@@ -259,9 +262,13 @@ def _prepare_tariff_sources(
                 for keys in sorted(source.price_columns)
             ],
             "export": (
-                export_tariff.rows, export_tariff.confidence, export_tariff.issue,
+                export_tariff.rows,
+                export_tariff.confidence,
+                export_tariff.issue,
                 export_tariff_issued_at(source.attributes),
-            ) if export_tariff else None,
+            )
+            if export_tariff
+            else None,
         }
         encoded = json.dumps(evidence, separators=(",", ":"), default=str).encode()
         cache.ai_tariff_digests[entity_id] = hashlib.sha256(encoded).hexdigest()
@@ -345,7 +352,9 @@ class InputManager:
                     attributes = tariff_state_attributes(state.attributes or {})
                     reusable = self._fingerprint_tariffs.get(entity_id)
                     if reusable is not None and tariff_snapshot_matches(
-                        attributes, reusable, acyclic_snapshot=True,
+                        attributes,
+                        reusable,
+                        acyclic_snapshot=True,
                         match=TariffSnapshotMatch.SHARED,
                     ):
                         captured[entity_id] = _TariffInput(reusable, shares_fingerprint=True)
@@ -360,7 +369,10 @@ class InputManager:
         cache = _InputReadCache()
         if captured or export_entity is not None:
             cache = await self.hass.async_add_executor_job(
-                _prepare_tariff_sources, captured, int(self.options[CONF_PLANNING_INTERVAL_MINUTES]), export_entity,
+                _prepare_tariff_sources,
+                captured,
+                int(self.options[CONF_PLANNING_INTERVAL_MINUTES]),
+                export_entity,
                 self._incomplete_tariff_fingerprint_entities,
             )
             if not self.tariff_inputs_current():
@@ -388,7 +400,10 @@ class InputManager:
                 return False
             attributes = tariff_state_attributes(current.attributes or {})
             if snapshot.shares_fingerprint and tariff_snapshot_matches(
-                attributes, snapshot.attributes, acyclic_snapshot=True, match=TariffSnapshotMatch.SHARED,
+                attributes,
+                snapshot.attributes,
+                acyclic_snapshot=True,
+                match=TariffSnapshotMatch.SHARED,
             ):
                 matched_ids.add(entity_id)
             elif not tariff_snapshot_matches(attributes, snapshot.attributes, acyclic_snapshot=True):
@@ -396,7 +411,10 @@ class InputManager:
                 # State or emitting a state change event.
                 return False
             if not self._tariff_update_times_agree(
-                snapshot, state.last_updated, current.last_updated, now=now,
+                snapshot,
+                state.last_updated,
+                current.last_updated,
+                now=now,
             ):
                 return False
         if matched_fingerprint_entity_ids is not None:
@@ -421,7 +439,8 @@ class InputManager:
                 "point_price": self._read_cache.point_tariff_prices.get(entity_id),
                 "freshness": _tariff_age_band(sampled_at - state.last_updated, timeout),
                 "export_fresh": export_tariff_is_fresh(export_tariff.updated_at, sampled_at, self.options)
-                if export_tariff is not None else None,
+                if export_tariff is not None
+                else None,
             }
         return identity
 
@@ -465,13 +484,14 @@ class InputManager:
                     # Source timestamps still belong to the captured reading.
                     meter_until = load_sample_deadline(load, now, self.options, observed_at=dt_util.utcnow()) or now
         if {"heat", "cool"} & targets.keys():
-            if (expires := context.weather_evidence.get("grace_expires_at")):
+            if expires := context.weather_evidence.get("grace_expires_at"):
                 if (weather_deadline := dt_util.parse_datetime(str(expires))) is not None and weather_deadline.tzinfo:
                     deadlines.append(weather_deadline)
         return AIEvidence(min(deadlines, default=None), meter_until)
 
     def ai_power_snapshot(self, now: datetime) -> dict[str, float | None]:
         """Read optional telemetry without changing input health or dispatch evidence."""
+
         def power(key: str, *, signed: bool = False) -> float | None:
             state = self._state(self.entry_data.get(key))
             if not self._valid_state(state):
@@ -487,8 +507,10 @@ class InputManager:
             return -magnitude if magnitude is not None and value < 0 else magnitude
 
         return {
-            "household": power(CONF_HOUSEHOLD_LOAD), "solar": power(CONF_PV_OBSERVED),
-            "grid": power(CONF_GRID_NET_POWER, signed=True), "battery": power(CONF_BATTERY_NET_POWER, signed=True),
+            "household": power(CONF_HOUSEHOLD_LOAD),
+            "solar": power(CONF_PV_OBSERVED),
+            "grid": power(CONF_GRID_NET_POWER, signed=True),
+            "battery": power(CONF_BATTERY_NET_POWER, signed=True),
             "hvac": power(CONF_DAIKIN_POWER),
         }
 
@@ -497,8 +519,11 @@ class InputManager:
         state = self._state(entity_id)
         # Enphase publishes one live status snapshot as separate HA states.
         # Their HA publication times differ even for a single physical sample.
-        if (state is not None and "sampled_at_utc" not in state.attributes
-                and "live_status_received_at_utc" in state.attributes):
+        if (
+            state is not None
+            and "sampled_at_utc" not in state.attributes
+            and "live_status_received_at_utc" in state.attributes
+        ):
             return timestamp(state.attributes["live_status_received_at_utc"])
         return load_sample_timestamp(state) if state is not None else None
 
@@ -517,7 +542,12 @@ class InputManager:
         return normalize_power_kw(state.state, str(unit or ""))
 
     def _tariff_update_times_agree(
-        self, snapshot: _TariffInput, previous: datetime, current: datetime, *, now: datetime,
+        self,
+        snapshot: _TariffInput,
+        previous: datetime,
+        current: datetime,
+        *,
+        now: datetime,
     ) -> bool:
         """Check that tariff freshness still agrees with the sampled context."""
         sampled_at = self._tariff_context_at or now
@@ -528,7 +558,9 @@ class InputManager:
             if previous != current and issued_at != export_tariff_issued_at(snapshot.attributes, current):
                 return False
             if export_tariff_is_fresh(issued_at, sampled_at, self.options) != export_tariff_is_fresh(
-                issued_at, now, self.options,
+                issued_at,
+                now,
+                self.options,
             ):
                 return False
         timeout = timedelta(minutes=int(self.options[CONF_PRICE_FRESHNESS_MINUTES]))
@@ -538,7 +570,10 @@ class InputManager:
         return _tariff_age_band(before, timeout) == _tariff_age_band(after, timeout)
 
     def _build_context_with_extension(
-        self, overrides: list[Override] | None, cache: _InputReadCache, now: datetime,
+        self,
+        overrides: list[Override] | None,
+        cache: _InputReadCache,
+        now: datetime,
     ) -> DecisionContext:
         """Extend EV forecasts without weakening the configured control-health horizon."""
         from math import ceil
@@ -547,24 +582,32 @@ class InputManager:
 
         self._read_cache = cache
         context = self._build_context(overrides, now=now)
-        if (not self.entry_data.get(CONF_EV_SOC) or context.ev_target_soc_percent is None
-                or context.ev_connected is False):
+        if (
+            not self.entry_data.get(CONF_EV_SOC)
+            or context.ev_target_soc_percent is None
+            or context.ev_connected is False
+        ):
             return context
         ready = _next_ready_by(context.created_at, context.ev_ready_by or "07:00", context.local_timezone)
         configured = int(self.options[CONF_PLANNING_HORIZON_HOURS])
-        horizon = min(48, max(configured, ceil((ready-context.created_at).total_seconds()/3600)))
+        horizon = min(48, max(configured, ceil((ready - context.created_at).total_seconds() / 3600)))
         if horizon <= configured:
             return context
         extended_manager = InputManager(
-            self.hass, self.entry_data, {**self.options, CONF_PLANNING_HORIZON_HOURS: horizon},
-            forecast_calibration=self.forecast_calibration, load_forecast_model=self.load_forecast_model,
-            load_forecast_update_reason=self.load_forecast_update_reason, load_source_outage=self.load_source_outage,
-            weather_forecast=self.weather_forecast, weather_forecast_details=self.weather_forecast_details,
+            self.hass,
+            self.entry_data,
+            {**self.options, CONF_PLANNING_HORIZON_HOURS: horizon},
+            forecast_calibration=self.forecast_calibration,
+            load_forecast_model=self.load_forecast_model,
+            load_forecast_update_reason=self.load_forecast_update_reason,
+            load_source_outage=self.load_source_outage,
+            weather_forecast=self.weather_forecast,
+            weather_forecast_details=self.weather_forecast_details,
             read_cache=self._read_cache,
         )
         extended = extended_manager._build_context(overrides, now=context.created_at, ev_extension=True)
         context.slots[-1] = extended.slots[len(context.slots) - 1]
-        context.slots.extend(extended.slots[len(context.slots):])
+        context.slots.extend(extended.slots[len(context.slots) :])
         context.daylight_windows = extended.daylight_windows
         context.ev_evidence["requested_horizon_hours"] = horizon
         context.ev_evidence["extended_forecast_issues"] = extended.input_issues[:12]
@@ -574,7 +617,11 @@ class InputManager:
         return context
 
     def _build_context(
-        self, overrides: list[Override] | None = None, *, now: datetime | None = None, ev_extension: bool = False,
+        self,
+        overrides: list[Override] | None = None,
+        *,
+        now: datetime | None = None,
+        ev_extension: bool = False,
     ) -> DecisionContext:
         """Build one detached context at an explicit shared forecast origin."""
         now = now or dt_util.utcnow()
@@ -594,11 +641,13 @@ class InputManager:
                 source_key = str(entity)
                 if (source := self._read_cache.tariff_sources.get(source_key)) is None:
                     source = self._read_cache.tariff_sources[source_key] = self._tariff_forecast(
-                        source_key, state,
+                        source_key,
+                        state,
                     ).boundary_source(interval)
                 details: dict[str, Any] = {}
                 intervals = tariff_intervals_from_source(
-                    source, details=details,
+                    source,
+                    details=details,
                     slot_starts=[now, now + timedelta(hours=horizon)],
                 )
                 if key == CONF_AMBER_IMPORT_PRICE:
@@ -608,12 +657,19 @@ class InputManager:
                 details.update(source_freshness="fresh" if fresh else "stale", next_retry_at=None)
                 # Retry only a known, imminent validity boundary, never poll for
                 # missing data. Coverage remains unsafe until that instant.
-                if fresh and intervals and not any(
-                    datetime.fromisoformat(row["start"]) <= now < datetime.fromisoformat(row["end"])
-                    for row in intervals
+                if (
+                    fresh
+                    and intervals
+                    and not any(
+                        datetime.fromisoformat(row["start"]) <= now < datetime.fromisoformat(row["end"])
+                        for row in intervals
+                    )
                 ):
-                    upcoming = [datetime.fromisoformat(row["start"]) for row in intervals
-                                if now < datetime.fromisoformat(row["start"]) <= now + timedelta(seconds=2)]
+                    upcoming = [
+                        datetime.fromisoformat(row["start"])
+                        for row in intervals
+                        if now < datetime.fromisoformat(row["start"]) <= now + timedelta(seconds=2)
+                    ]
                     if upcoming:
                         details["next_retry_at"] = min(upcoming).isoformat()
                 self._tariff_source_details[key] = details
@@ -717,8 +773,11 @@ class InputManager:
             slots.append(
                 DecisionSlot(
                     valid_at=at,
-                    end_at=(self._slot_starts[index + 1] if index + 1 < len(self._slot_starts)
-                            else now + timedelta(hours=horizon)),
+                    end_at=(
+                        self._slot_starts[index + 1]
+                        if index + 1 < len(self._slot_starts)
+                        else now + timedelta(hours=horizon)
+                    ),
                     import_price=_series_value(import_prices, index),
                     export_price=_series_value(export_prices, index),
                     pv_forecast_kw=_series_value(pv_forecasts, index),
@@ -845,10 +904,18 @@ class InputManager:
             local_timezone=str(getattr(getattr(self.hass, "config", None), "time_zone", None) or "UTC"),
             daylight_windows=daylight_windows,
             weather_evidence=dict(self.weather_forecast_details),
-            climate_inputs={} if ev_extension else read_climate_inputs(
-                self.hass, dict(self.entry_data), dict(self.options), now, now + timedelta(hours=horizon),
-                {**self.load_forecast_details,
-                 "hvac_power_subtracted": self.load_forecast_model.get("cleaning", {}).get("hvac_power_subtracted")},
+            climate_inputs={}
+            if ev_extension
+            else read_climate_inputs(
+                self.hass,
+                dict(self.entry_data),
+                dict(self.options),
+                now,
+                now + timedelta(hours=horizon),
+                {
+                    **self.load_forecast_details,
+                    "hvac_power_subtracted": self.load_forecast_model.get("cleaning", {}).get("hvac_power_subtracted"),
+                },
                 tariff_intervals=import_intervals if import_intervals is not None else [],
                 read_state=self._state,
             ),
@@ -865,7 +932,8 @@ class InputManager:
             return current_sample_reported_at(state, now, max_age_seconds=15 * 60) is None
 
         result: BatteryExportEvidence = {
-            "soc_stale": stale(CONF_BATTERY_SOC), "profile_stale": stale(CONF_ENPHASE_PROFILE),
+            "soc_stale": stale(CONF_BATTERY_SOC),
+            "profile_stale": stale(CONF_ENPHASE_PROFILE),
         }
         profile = self._state(self.entry_data.get(CONF_ENPHASE_PROFILE))
         status = (getattr(profile, "attributes", {}) or {}).get("control_update_status")
@@ -920,8 +988,11 @@ class InputManager:
                 return []
         except (TypeError, ValueError):
             return []
-        if (context.climate_inputs.get("tariff_intervals") and context.slots
-                and all(slot.end_at is not None for slot in context.slots)):
+        if (
+            context.climate_inputs.get("tariff_intervals")
+            and context.slots
+            and all(slot.end_at is not None for slot in context.slots)
+        ):
             # Native boundaries already remain stable between refreshes. Keep
             # every provider boundary, including short price intervals.
             return list(context.slots)
@@ -937,9 +1008,11 @@ class InputManager:
         if source is None:
             source = parse_forecast_source(state, interval_minutes, value_keys, "price")
         prices = forecast_series_from_source(
-            source, issued_at=origin,
+            source,
+            issued_at=origin,
             horizon_hours=int(self.options[CONF_PLANNING_HORIZON_HOURS]) + 1,
-            interval_minutes=interval_minutes, require_timestamped=True,
+            interval_minutes=interval_minutes,
+            require_timestamped=True,
         )
         if not prices:
             return []
@@ -948,10 +1021,7 @@ class InputManager:
         # current-time input parser has already evaluated. Never fill future gaps.
         if prices[0] is None and origin < context.created_at and context.slots:
             prices[0] = context.slots[0].import_price
-        return [
-            DecisionSlot(origin + index * interval, price, None, None, None)
-            for index, price in enumerate(prices)
-        ]
+        return [DecisionSlot(origin + index * interval, price, None, None, None) for index, price in enumerate(prices)]
 
     def _required_series(
         self,
@@ -977,7 +1047,11 @@ class InputManager:
         secondary_state = self._state(secondary_entity_id) if secondary_entity_id else None
         if secondary_config_key and secondary_entity_id:
             secondary_status = self._secondary_forecast_status(
-                str(secondary_entity_id), secondary_state, now, value_keys, interval,
+                str(secondary_entity_id),
+                secondary_state,
+                now,
+                value_keys,
+                interval,
             )
             if secondary_status == "usable":
                 assert secondary_state is not None
@@ -1004,26 +1078,32 @@ class InputManager:
         source_forecasts = []
         for source_config, source_entity, source_state in source_states:
             source = self._parsed_forecast_source(source_entity, source_state, interval, value_keys, value_kind)
-            source_forecasts.append(forecast_series_from_source(
-                source,
-                issued_at=now,
-                horizon_hours=horizon,
-                interval_minutes=interval,
-                require_timestamped=source_config != config_key,
-                slot_starts=getattr(self, "_slot_starts", None),
-            ))
+            source_forecasts.append(
+                forecast_series_from_source(
+                    source,
+                    issued_at=now,
+                    horizon_hours=horizon,
+                    interval_minutes=interval,
+                    require_timestamped=source_config != config_key,
+                    slot_starts=getattr(self, "_slot_starts", None),
+                )
+            )
         forecasts = [item for item in source_forecasts if item]
         forecast = _stitch_forecast_series(forecasts, slot_count) if forecasts else None
         if forecast:
             primary_forecast = source_forecasts[0]
             raw_forecast = list(primary_forecast or [None] * slot_count)
-            coverage_details = forecast_coverage_details(forecast, starts_at=now, interval_minutes=interval,
-                slot_starts=getattr(self, "_slot_starts", None), horizon_end=now + timedelta(hours=horizon))
+            coverage_details = forecast_coverage_details(
+                forecast,
+                starts_at=now,
+                interval_minutes=interval,
+                slot_starts=getattr(self, "_slot_starts", None),
+                horizon_end=now + timedelta(hours=horizon),
+            )
             coverage_details.update(getattr(self, "_tariff_source_details", {}).get(config_key, {}))
             coverage = float(coverage_details["coverage_ratio"])
             self._record_forecast_confidence(
-                min(_state_confidence(source_state, default=1.0) for _, _, source_state in source_states)
-                * coverage,
+                min(_state_confidence(source_state, default=1.0) for _, _, source_state in source_states) * coverage,
                 config_key=config_key,
                 entity_id=",".join(item[1] for item in source_states),
                 source=(
@@ -1043,8 +1123,9 @@ class InputManager:
                 self._raw_forecast_series[calibration_field] = list(raw_forecast[:slot_count])
                 lead_offset_minutes = (now - source_issued_at).total_seconds() / 60
                 if lead_offset_minutes >= 0:
-                    starts = getattr(self, "_slot_starts", [
-                        now + timedelta(minutes=i * interval) for i in range(len(padded))])
+                    starts = getattr(
+                        self, "_slot_starts", [now + timedelta(minutes=i * interval) for i in range(len(padded))]
+                    )
                     slot_leads = [(at - source_issued_at).total_seconds() / 60 for at in starts]
                     uncertainty_mode = "lower" if calibration_field == "pv_forecast_kw" else "upper"
                     conservative = apply_forecast_calibration(
@@ -1096,8 +1177,13 @@ class InputManager:
             self._read_cache.point_tariff_prices[str(entity_id)] = value
         if config_key in _REQUIRED_FORECAST_CONFIGS:
             point_series = [value, *([None] * max(slot_count - 1, 0))]
-            coverage_details = forecast_coverage_details(point_series, starts_at=now, interval_minutes=interval,
-                slot_starts=getattr(self, "_slot_starts", None), horizon_end=now + timedelta(hours=horizon))
+            coverage_details = forecast_coverage_details(
+                point_series,
+                starts_at=now,
+                interval_minutes=interval,
+                slot_starts=getattr(self, "_slot_starts", None),
+                horizon_end=now + timedelta(hours=horizon),
+            )
             self._record_forecast_confidence(
                 _POINT_SENSOR_CONFIDENCE * float(coverage_details["coverage_ratio"]),
                 config_key=config_key,
@@ -1154,16 +1240,10 @@ class InputManager:
             if self._valid_state(hvac_state)
             else None
         )
-        recent_load_is_clean = not (
-            self.entry_data.get(CONF_EV_CHARGING) and current_ev_charging is None
-        ) and not (
+        recent_load_is_clean = not (self.entry_data.get(CONF_EV_CHARGING) and current_ev_charging is None) and not (
             self.entry_data.get(CONF_DAIKIN_POWER) and current_hvac_power is None
         )
-        clean_current_load = (
-            max(current_load - (current_hvac_power or 0.0), 0.0)
-            if current_load is not None
-            else None
-        )
+        clean_current_load = max(current_load - (current_hvac_power or 0.0), 0.0) if current_load is not None else None
         if self.load_source_outage.get("recovering"):
             clean_current_load = None
         result = load_forecast_from_model(
@@ -1192,8 +1272,7 @@ class InputManager:
         from .ev_resilience import LOAD_UNCERTAINTY_KW
 
         conservative_load = [
-            value + LOAD_UNCERTAINTY_KW if fallback_active and value is not None else value
-            for value in result.upper_kw
+            value + LOAD_UNCERTAINTY_KW if fallback_active and value is not None else value for value in result.upper_kw
         ]
         grace_seconds = max(int(self.options.get(CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES, 360)), 0) * 60
         fallback_details = {
@@ -1218,16 +1297,14 @@ class InputManager:
             **fallback_details,
             "update_reason": self.load_forecast_update_reason,
             "live_source_status": (
-                "model_fallback"
-                if fallback_active
-                else "unavailable"
-                if source_issue
-                else "available"
+                "model_fallback" if fallback_active else "unavailable" if source_issue else "available"
             ),
             "live_source_outage_seconds": outage_seconds,
             "outage_grace_minutes": int(self.options.get(CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES, 360)),
             "current_correction_applied": (
-                current_load is not None and recent_load_is_clean and current_ev_charging is not True
+                current_load is not None
+                and recent_load_is_clean
+                and current_ev_charging is not True
                 and not self.load_source_outage.get("recovering")
             ),
             "fallback_applied": fallback_active,
@@ -1240,19 +1317,20 @@ class InputManager:
             else {"ready": 1.0, "degraded": 0.65}.get(result.status, 0.0)
         )
         temporal_coverage = forecast_coverage_details(
-            result.expected_kw, starts_at=now, interval_minutes=interval,
-            slot_starts=getattr(self, "_slot_starts", None), horizon_end=now + timedelta(hours=horizon),
+            result.expected_kw,
+            starts_at=now,
+            interval_minutes=interval,
+            slot_starts=getattr(self, "_slot_starts", None),
+            horizon_end=now + timedelta(hours=horizon),
         )
         coverage_details = {
             **result.details,
             **fallback_details,
-            "classification": "degraded" if fallback_active else source_issue or (
-                "healthy" if result.status == "ready" else result.status
-            ),
+            "classification": "degraded"
+            if fallback_active
+            else source_issue or ("healthy" if result.status == "ready" else result.status),
             "live_source_outage_seconds": outage_seconds,
-            "outage_grace_minutes": int(
-                self.options.get(CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES, 360)
-            ),
+            "outage_grace_minutes": int(self.options.get(CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES, 360)),
             "current_correction_applied": (
                 current_load is not None
                 and recent_load_is_clean
@@ -1321,24 +1399,26 @@ class InputManager:
             return False, None, "live_source_available"
         if source_issue not in {f"{CONF_HOUSEHOLD_LOAD}_unavailable", f"{CONF_HOUSEHOLD_LOAD}_stale"}:
             return False, None, "source_non_numeric"
-        if (not self.load_source_outage.get("recovering")
-                and str(getattr(state, "state", "")).lower() not in {"unknown", "unavailable"}
-                and source_issue != f"{CONF_HOUSEHOLD_LOAD}_stale"):
+        if (
+            not self.load_source_outage.get("recovering")
+            and str(getattr(state, "state", "")).lower() not in {"unknown", "unavailable"}
+            and source_issue != f"{CONF_HOUSEHOLD_LOAD}_stale"
+        ):
             return False, None, "source_non_numeric"
         entity_id = str(self.entry_data.get(CONF_HOUSEHOLD_LOAD, "") or "").strip()
         changed_at: Any = None
         if self.load_source_outage.get("entity_id") == entity_id:
             if self.load_source_outage.get("fallback_eligible") not in (None, True):
                 return False, None, "outage_ineligible"
-            changed_at = dt_util.parse_datetime(
-                str(self.load_source_outage.get("started_at") or "")
-            )
+            changed_at = dt_util.parse_datetime(str(self.load_source_outage.get("started_at") or ""))
             if changed_at is None:
                 return False, None, "outage_start_unknown"
         else:
-            changed_at = (stale_load_source_since(state, now, self.options)
-                          if source_issue == f"{CONF_HOUSEHOLD_LOAD}_stale"
-                          else getattr(state, "last_changed", None))
+            changed_at = (
+                stale_load_source_since(state, now, self.options)
+                if source_issue == f"{CONF_HOUSEHOLD_LOAD}_stale"
+                else getattr(state, "last_changed", None)
+            )
         if not isinstance(changed_at, datetime):
             return False, None, "outage_start_unknown"
         if changed_at.tzinfo is None:
@@ -1355,8 +1435,8 @@ class InputManager:
             return False, outage_seconds, "grace_expired"
         if model_status != "ready":
             return False, outage_seconds, "model_not_ready"
-        complete = bool(expected) and len(expected) == len(upper) and all(
-            value is not None for value in (*expected, *upper)
+        complete = (
+            bool(expected) and len(expected) == len(upper) and all(value is not None for value in (*expected, *upper))
         )
         if not complete:
             return False, outage_seconds, "forecast_incomplete"
@@ -1520,9 +1600,12 @@ class InputManager:
                 details["availability"] = "cached"
             # A successful poll can return old provider evidence. Check its age
             # again after waiting for the planner, independently of outage grace.
-            if (details.get("entity_id") != entity_id or good_at > now
-                    or now - good_at > freshness
-                    or (details.get("availability") == "cached" and now >= expires)):
+            if (
+                details.get("entity_id") != entity_id
+                or good_at > now
+                or now - good_at > freshness
+                or (details.get("availability") == "cached" and now >= expires)
+            ):
                 self.weather_forecast = {}
                 details["availability"] = "unavailable"
         legacy_forecast = None
@@ -1535,26 +1618,36 @@ class InputManager:
                 legacy_at = None
             if legacy_at is not None and timedelta(0) <= now - legacy_at <= freshness:
                 candidate = forecast_series_from_state(
-                    state, issued_at=legacy_at, horizon_hours=horizon, interval_minutes=interval,
-                    value_keys=WEATHER_TEMPERATURE_KEYS, value_kind="temperature",
-                    slot_starts=getattr(self, "_slot_starts", None) or [
-                        now + timedelta(minutes=i * interval) for i in range(slot_count)],
+                    state,
+                    issued_at=legacy_at,
+                    horizon_hours=horizon,
+                    interval_minutes=interval,
+                    value_keys=WEATHER_TEMPERATURE_KEYS,
+                    value_kind="temperature",
+                    slot_starts=getattr(self, "_slot_starts", None)
+                    or [now + timedelta(minutes=i * interval) for i in range(slot_count)],
                 )
                 if candidate and any(value is not None for value in candidate):
                     legacy_forecast = candidate
                     self.weather_forecast = {}
                     details.update(
-                        availability="live", last_good_at=legacy_at.isoformat(),
+                        availability="live",
+                        last_good_at=legacy_at.isoformat(),
                         observation_at=getattr(state, "last_updated", legacy_at).isoformat(),
                         provider_issued_at=provider_issued.isoformat() if provider_issued is not None else None,
-                        original_fetched_at=None, last_successful_fetch_at=None,
+                        original_fetched_at=None,
+                        last_successful_fetch_at=None,
                         cache_age_seconds=max((now - legacy_at).total_seconds(), 0.0),
-                        grace_expires_at=None, grace_remaining_seconds=None,
+                        grace_expires_at=None,
+                        grace_remaining_seconds=None,
                     )
         cached_weather = details.get("availability") == "cached"
         service_forecast = self.weather_forecast.get("forecast")
-        if (not self._valid_state(state) and not (cached_weather and service_forecast)
-                or details.get("availability") == "unavailable"):
+        if (
+            not self._valid_state(state)
+            and not (cached_weather and service_forecast)
+            or details.get("availability") == "unavailable"
+        ):
             self.weather_forecast_details = {
                 **self.weather_forecast_details,
                 "source_type": "unavailable_state",
@@ -1574,8 +1667,11 @@ class InputManager:
                 details=self.weather_forecast_details,
             )
             return None, [None] * slot_count, f"{config_key}_unavailable"
-        attributes = (self.weather_forecast_details.get("forecast_attributes", {}) if cached_weather else
-                      getattr(state, "attributes", {}) or {})
+        attributes = (
+            self.weather_forecast_details.get("forecast_attributes", {})
+            if cached_weather
+            else getattr(state, "attributes", {}) or {}
+        )
         value = _attribute_value(attributes, "temperature", "native_temperature", "current_temperature", "temp")
         if value is None:
             value = state.state if state is not None and not cached_weather else None
@@ -1590,26 +1686,32 @@ class InputManager:
             forecast_state = SimpleNamespace(
                 attributes={**attributes, "forecast_interval_minutes": 60, "forecast": service_forecast},
             )
-        forecast = legacy_forecast if legacy_forecast is not None else forecast_series_from_state(
-            forecast_state,
-            issued_at=now,
-            horizon_hours=horizon,
-            interval_minutes=interval,
-            value_keys=WEATHER_TEMPERATURE_KEYS,
-            value_kind="temperature",
-            slot_starts=getattr(self, "_slot_starts", None),
+        forecast = (
+            legacy_forecast
+            if legacy_forecast is not None
+            else forecast_series_from_state(
+                forecast_state,
+                issued_at=now,
+                horizon_hours=horizon,
+                interval_minutes=interval,
+                value_keys=WEATHER_TEMPERATURE_KEYS,
+                value_kind="temperature",
+                slot_starts=getattr(self, "_slot_starts", None),
+            )
         )
         if forecast:
             coverage_details = forecast_coverage_details(
                 forecast,
                 starts_at=now,
                 interval_minutes=interval,
-                slot_starts=getattr(self, "_slot_starts", None), horizon_end=now + timedelta(hours=horizon),
+                slot_starts=getattr(self, "_slot_starts", None),
+                horizon_end=now + timedelta(hours=horizon),
             )
             coverage = float(coverage_details["coverage_ratio"])
             source = (
-                "weather_service_hourly_cache" if cached_weather else
-                "weather_service_hourly"
+                "weather_service_hourly_cache"
+                if cached_weather
+                else "weather_service_hourly"
                 if forecast_state is not state and coverage == 1.0
                 else "weather_service_hourly_partial"
                 if forecast_state is not state
@@ -1649,12 +1751,19 @@ class InputManager:
             self.weather_forecast_details["values_start_at"] = now.isoformat()
             continuous_slots = next((i for i, value in enumerate(padded) if value is None), len(padded))
             starts = getattr(self, "_slot_starts", [])
-            continuous_until = (starts[continuous_slots] if starts and continuous_slots < len(starts) else
-                                min(now + timedelta(minutes=continuous_slots * interval),
-                                    now + timedelta(hours=horizon)))
+            continuous_until = (
+                starts[continuous_slots]
+                if starts and continuous_slots < len(starts)
+                else min(now + timedelta(minutes=continuous_slots * interval), now + timedelta(hours=horizon))
+            )
             self.weather_forecast_details["continuous_until"] = continuous_until.isoformat()
-            issue = (f"{config_key}_cached_outage" if cached_weather else
-                     None if coverage == 1.0 else f"{config_key}_incomplete_horizon")
+            issue = (
+                f"{config_key}_cached_outage"
+                if cached_weather
+                else None
+                if coverage == 1.0
+                else f"{config_key}_incomplete_horizon"
+            )
             return current_temperature, padded, issue
         if current_temperature is not None:
             self.weather_forecast_details = {
@@ -1721,8 +1830,14 @@ class InputManager:
                     _FORECAST_VALUE_KEYS_BY_CONFIG[key],
                     interval_minutes=interval,
                     source=self._parsed_forecast_source(
-                        str(entity_id), state, interval, _FORECAST_VALUE_KEYS_BY_CONFIG[key], "power",
-                    ) if key == CONF_PV_FORECAST else None,
+                        str(entity_id),
+                        state,
+                        interval,
+                        _FORECAST_VALUE_KEYS_BY_CONFIG[key],
+                        "power",
+                    )
+                    if key == CONF_PV_FORECAST
+                    else None,
                 )
                 and not (key == CONF_PV_FORECAST and self._secondary_pv_covers_now(now))
             ):
@@ -1733,19 +1848,28 @@ class InputManager:
                     issues.append(issue)
         load_entity = self.entry_data.get(CONF_HOUSEHOLD_LOAD)
         load_state = self._state(load_entity) if load_entity else None
-        if (load_state and stale_load_source_since(load_state, now, self.options) is not None
-                and not self.load_forecast_details.get("fallback_applied")):
+        if (
+            load_state
+            and stale_load_source_since(load_state, now, self.options) is not None
+            and not self.load_forecast_details.get("fallback_applied")
+        ):
             issues.append(f"{CONF_HOUSEHOLD_LOAD}_stale")
         return issues
 
     def _parsed_forecast_source(
-        self, entity_id: str, state: State, interval: int, value_keys: tuple[str, ...], value_kind: str,
+        self,
+        entity_id: str,
+        state: State,
+        interval: int,
+        value_keys: tuple[str, ...],
+        value_kind: str,
     ) -> ForecastSource:
         key = (entity_id, value_keys, value_kind)
         if (source := self._read_cache.forecast_sources.get(key)) is None:
             source = (
                 self._tariff_forecast(entity_id, state).source(interval, value_keys)
-                if value_kind == "price" else parse_forecast_source(state, interval, value_keys, value_kind)
+                if value_kind == "price"
+                else parse_forecast_source(state, interval, value_keys, value_kind)
             )
             self._read_cache.forecast_sources[key] = source
         return source
@@ -1756,7 +1880,12 @@ class InputManager:
         return tariff
 
     def _secondary_forecast_status(
-        self, entity_id: str, state: State | None, now: datetime, value_keys: tuple[str, ...], interval: int,
+        self,
+        entity_id: str,
+        state: State | None,
+        now: datetime,
+        value_keys: tuple[str, ...],
+        interval: int,
     ) -> str:
         if not self._valid_state(state):
             return "unavailable"
@@ -1786,7 +1915,10 @@ class InputManager:
             return False
         assert state is not None
         return _has_current_forecast_slot(
-            state, now, value_keys, interval_minutes=interval,
+            state,
+            now,
+            value_keys,
+            interval_minutes=interval,
             source=self._parsed_forecast_source(str(entity_id), state, interval, value_keys, "power"),
         )
 
@@ -1845,19 +1977,14 @@ class InputManager:
 
     @staticmethod
     def _valid_state(state: State | None) -> TypeGuard[State]:
-        return (state is not None and state.state not in STATE_UNKNOWN_VALUES
-                and not is_restored_state(state))
+        return state is not None and state.state not in STATE_UNKNOWN_VALUES and not is_restored_state(state)
 
     @staticmethod
     def _health_from_issues(issues: list[str]) -> InputHealth:
-        blocking_issues = [
-            issue for issue in issues if not issue.startswith("advisory_")
-        ]
+        blocking_issues = [issue for issue in issues if not issue.startswith("advisory_")]
         required_fragments = ("import_price", "export_price", "pv_forecast", "household_load", "battery_soc")
         required_issues = [
-            issue
-            for issue in blocking_issues
-            if any(fragment in issue for fragment in required_fragments)
+            issue for issue in blocking_issues if any(fragment in issue for fragment in required_fragments)
         ]
         if any(
             not issue.endswith(("_forecast_coverage_degraded", "_forecast_degraded"))
@@ -1943,7 +2070,9 @@ def _retain_uncalibrated_secondary_slots(
 
 
 def _forecast_training_indices(
-    horizon_hours: int, interval_minutes: int, slot_starts: list[datetime] | None = None,
+    horizon_hours: int,
+    interval_minutes: int,
+    slot_starts: list[datetime] | None = None,
 ) -> list[int]:
     """Sample forecast leads across the full horizon without growing snapshots."""
     slot_count = len(slot_starts) if slot_starts is not None else max(int(horizon_hours * 60 / interval_minutes), 0)
@@ -1951,11 +2080,18 @@ def _forecast_training_indices(
         return []
     target_minutes = (0, 30, 60, 120, 240, 480, 720, 1080, horizon_hours * 60 - interval_minutes)
     if slot_starts is not None:
-        return sorted(set(range(min(12, slot_count))) | {slot_count - 1} | {
-            min(range(slot_count), key=lambda i: abs(
-                (slot_starts[i] - slot_starts[0]).total_seconds() / 60 - minutes))
-            for minutes in target_minutes if minutes >= 0
-        })
+        return sorted(
+            set(range(min(12, slot_count)))
+            | {slot_count - 1}
+            | {
+                min(
+                    range(slot_count),
+                    key=lambda i: abs((slot_starts[i] - slot_starts[0]).total_seconds() / 60 - minutes),
+                )
+                for minutes in target_minutes
+                if minutes >= 0
+            }
+        )
     return sorted(
         set(range(min(12, slot_count)))
         | {min(max(round(minutes / interval_minutes), 0), slot_count - 1) for minutes in target_minutes if minutes >= 0}
@@ -2053,7 +2189,11 @@ def _combined_confidence(values: list[float]) -> float:
 
 
 def _has_current_forecast_data(
-    state: State, now: datetime, value_keys: tuple[str, ...], *, interval_minutes: int,
+    state: State,
+    now: datetime,
+    value_keys: tuple[str, ...],
+    *,
+    interval_minutes: int,
     source: ForecastSource | None = None,
 ) -> bool:
     latest_valid_at = latest_forecast_valid_at_from_state(state, value_keys=value_keys)
@@ -2064,7 +2204,11 @@ def _has_current_forecast_data(
 
 
 def _has_current_forecast_slot(
-    state: State, now: datetime, value_keys: tuple[str, ...], *, interval_minutes: int,
+    state: State,
+    now: datetime,
+    value_keys: tuple[str, ...],
+    *,
+    interval_minutes: int,
     source: ForecastSource | None = None,
 ) -> bool:
     """Respect the same final-interval cadence and exclusive end as planning."""

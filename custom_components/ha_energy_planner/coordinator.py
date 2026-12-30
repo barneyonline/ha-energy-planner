@@ -361,7 +361,8 @@ _LOGGER = logging.getLogger(__name__)
 _EXPORT_OPERATOR_ARM_REVALIDATE = "export_operator_arm_revalidate"
 _EXPORT_OPERATOR_ARM_COMPLETED = "completed"
 _EXPORT_PREFLIGHT_REFRESH: ContextVar[tuple[EnergyPlannerCoordinator, asyncio.Task[Any] | None] | None] = ContextVar(
-    "export_preflight_refresh", default=None,
+    "export_preflight_refresh",
+    default=None,
 )
 
 
@@ -414,9 +415,13 @@ _MATERIAL_STATE_ATTRIBUTE_KEYS = frozenset(
 
 
 _ROOM_SETTING_KEYS = (CONF_HVAC_ZONE_MAPPINGS, CONF_HVAC_ZONE_CONTROL)
-_SETTINGS_METADATA = frozenset({
-    CONF_UPDATE_INTERVAL_MINUTES, CONF_AI_PLANNING_PROVIDER_INHERITED, CONF_PRECONDITION_RESUME_LEAD_MINUTES,
-})
+_SETTINGS_METADATA = frozenset(
+    {
+        CONF_UPDATE_INTERVAL_MINUTES,
+        CONF_AI_PLANNING_PROVIDER_INHERITED,
+        CONF_PRECONDITION_RESUME_LEAD_MINUTES,
+    }
+)
 
 
 def _room_settings_snapshot(data: dict[str, Any]) -> dict[str, Any]:
@@ -460,9 +465,7 @@ _HVAC_CONTROL_ATTRIBUTE_KEYS = frozenset(
         "aux_heat",
     }
 )
-_ACTIVE_HVAC_MODES = frozenset(
-    {"auto", "cool", "dry", "fan_only", "heat", "heat_cool"}
-)
+_ACTIVE_HVAC_MODES = frozenset({"auto", "cool", "dry", "fan_only", "heat", "heat_cool"})
 
 # Only state that is consumed as a decision input may request a replan. The EV
 # charging-feedback entity is also observed so an unsolicited plug-in start can
@@ -602,11 +605,15 @@ class _ExportReconciliationInputs:
 
 
 def _export_feedback_settled(
-    feedback: dict[str, Any], issue: str | None, ownership: dict[str, Any],
+    feedback: dict[str, Any],
+    issue: str | None,
+    ownership: dict[str, Any],
 ) -> bool:
     return (
-        issue is None and feedback.get("pending") is False
-        and not ownership.get("pending") and not ownership.get("restoring")
+        issue is None
+        and feedback.get("pending") is False
+        and not ownership.get("pending")
+        and not ownership.get("restoring")
     )
 
 
@@ -642,9 +649,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._vehicle_ownership_key: tuple[Any, ...] | None = None
         now = dt_util.utcnow()
         self.overrides: list[Override] = _overrides_from_store(store.data, now)
-        helper_override_expiry = now + timedelta(
-            minutes=int(self.options[CONF_MANUAL_HVAC_OVERRIDE_MINUTES])
-        )
+        helper_override_expiry = now + timedelta(minutes=int(self.options[CONF_MANUAL_HVAC_OVERRIDE_MINUTES]))
         self.overrides = [
             Override(
                 kind=override.kind,
@@ -852,17 +857,18 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         data = combined_entry_data(self.entry)
         if VEHICLES not in data:
             return False
-        if (self.vehicle_session.was_plugged
+        if (
+            self.vehicle_session.was_plugged
             and connection(state_value(self.hass, data.get(CONF_EV_CONNECTED))) is False
         ):
             self._ev_unplug_generation = getattr(self, "_ev_unplug_generation", 0) + 1
-            self._ev_last_unplug_at = (
-                reported_at(self.hass.states.get(data[CONF_EV_CONNECTED])) or dt_util.utcnow()
-            )
+            self._ev_last_unplug_at = reported_at(self.hass.states.get(data[CONF_EV_CONNECTED])) or dt_util.utcnow()
         old_signature = self.vehicle_session.signature
         changed = self.vehicle_session.update(self.hass, data)
-        if changed and self.vehicle_session.signature is not None and (
-            old_signature is None or self.vehicle_session.signature.ownership != old_signature.ownership
+        if (
+            changed
+            and self.vehicle_session.signature is not None
+            and (old_signature is None or self.vehicle_session.signature.ownership != old_signature.ownership)
         ):
             self.vehicle_calibration.pending = None
             # Reset before InputManager builds the new vehicle's context. Waiting
@@ -904,10 +910,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         unplugged = unplug_generation != getattr(self, "_ev_reconciled_unplug_generation", 0)
         if key != self._vehicle_ownership_key or unplugged:
             await self.executor.async_release_ev_policy(
-                unplugged=unplugged, unplugged_at=getattr(self, "_ev_last_unplug_at", None) if unplugged else None,
-                retained_vehicle=(self.vehicle_session.profile["id"]
-                                  if not unplugged and self._vehicle_ownership_key is None
-                                  and self.vehicle_session.profile and self.vehicle_session.allowed else None),
+                unplugged=unplugged,
+                unplugged_at=getattr(self, "_ev_last_unplug_at", None) if unplugged else None,
+                retained_vehicle=(
+                    self.vehicle_session.profile["id"]
+                    if not unplugged
+                    and self._vehicle_ownership_key is None
+                    and self.vehicle_session.profile
+                    and self.vehicle_session.allowed
+                    else None
+                ),
             )
             self.overrides = [o for o in self.overrides if o.kind != "manual_ev_charging"]
             await self.store.async_save_overrides(self.overrides)
@@ -1004,9 +1016,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     def observe_initial_ev_feedback(self, observations: ExitStack) -> bool:
         """Track retained charger feedback until the normal listeners attach."""
-        return self.executor.observe_ev_setup(observations, lambda increased: self._schedule_ev_capacity_feedback(
-            invalidate=increased, refresh=False,
-        ))
+        return self.executor.observe_ev_setup(
+            observations,
+            lambda increased: self._schedule_ev_capacity_feedback(
+                invalidate=increased,
+                refresh=False,
+            ),
+        )
 
     def _retain_native_ev_signal(self, entity_id: str, state: State | None, previous: State | None) -> None:
         if (increased := self.executor.note_native_ev_signal_report(entity_id, state, previous)) is not None:
@@ -1022,7 +1038,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         control = ownership.get("hvac_control", {})
         control_data = owned_control_data(entry_data, control)
         entities = {
-            entity for data in (entry_data, control_data) for key in (CONF_EV_CHARGING, CONF_DAIKIN_CLIMATE)
+            entity
+            for data in (entry_data, control_data)
+            for key in (CONF_EV_CHARGING, CONF_DAIKIN_CLIMATE)
             if (entity := data.get(key))
         }
         for data in (entry_data, control_data):
@@ -1046,19 +1064,29 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             now = dt_util.utcnow()
             if is_main:
                 self.executor.hvac_mode_feedback.mode_feedback_at(
-                    entity_id, event.data.get("new_state"), previous=event.data.get("old_state"),
+                    entity_id,
+                    event.data.get("new_state"),
+                    previous=event.data.get("old_state"),
                 )
-            if (is_main or entity_id in _climate_zone_ids(current)
-                    or entity_id in current_control.get("zone_states", {})):
-                can_supersede = (self.executor.pending_hvac_desired_state is not None
-                                 or has_hvac_ownership(current_ownership))
+            if (
+                is_main
+                or entity_id in _climate_zone_ids(current)
+                or entity_id in current_control.get("zone_states", {})
+            ):
+                can_supersede = self.executor.pending_hvac_desired_state is not None or has_hvac_ownership(
+                    current_ownership
+                )
                 outage = _track_hvac_outage(event, entity_id, outages, can_supersede=can_supersede)
                 if outage.manual_stage is not None:
                     self._record_hvac_outage_feedback(event, entity_id, outage, now)
                 direct_edit = can_supersede and (
                     _is_first_refresh_hvac_edit(event, outage.excluded_context_ids)
                     or self._manual_edit_before_first_hvac_observation(
-                        event, entity_id, outage, outages, is_main=is_main,
+                        event,
+                        entity_id,
+                        outage,
+                        outages,
+                        is_main=is_main,
                     )
                 )
                 if outage.manual_stage is not None or direct_edit:
@@ -1165,26 +1193,35 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     @callback
     def _record_hvac_outage_feedback(
-        self, event: Any, entity_id: str, outage: _HvacOutageFeedback, now: datetime,
+        self,
+        event: Any,
+        entity_id: str,
+        outage: _HvacOutageFeedback,
+        now: datetime,
     ) -> None:
         """Audit availability transitions and attributed controls during an outage."""
         audit = getattr(self.store, "record_climate_event", None)
         if callable(audit):
             new = event.data.get("new_state")
-            audit({
-                "stage": outage.manual_stage or "availability_feedback",
-                "entity_id": entity_id,
-                "override_source": "user" if outage.manual_stage else None,
-                "user_attributed": outage.manual_stage is not None,
-                "context_id": getattr(getattr(event, "context", None), "id", None),
-                "expected": {"mode": getattr(outage.baseline, "state", None)}
-                if outage.manual_stage == "manual_recovery" else None,
-                "observed": {
-                    "mode": getattr(new, "state", None),
-                    **{key: (getattr(new, "attributes", {}) or {}).get(key)
-                       for key in _HVAC_CONTROL_ATTRIBUTE_KEYS},
+            audit(
+                {
+                    "stage": outage.manual_stage or "availability_feedback",
+                    "entity_id": entity_id,
+                    "override_source": "user" if outage.manual_stage else None,
+                    "user_attributed": outage.manual_stage is not None,
+                    "context_id": getattr(getattr(event, "context", None), "id", None),
+                    "expected": {"mode": getattr(outage.baseline, "state", None)}
+                    if outage.manual_stage == "manual_recovery"
+                    else None,
+                    "observed": {
+                        "mode": getattr(new, "state", None),
+                        **{
+                            key: (getattr(new, "attributes", {}) or {}).get(key) for key in _HVAC_CONTROL_ATTRIBUTE_KEYS
+                        },
+                    },
                 },
-            }, now=now)
+                now=now,
+            )
 
     @callback
     def _mark_explicit_hvac_change(self, entity_id: str, *, is_main: bool) -> None:
@@ -1198,7 +1235,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 executor.mark_pending_hvac_zone_manual_override(entity_id)
 
     def _manual_edit_before_first_hvac_observation(
-        self, event: Any, entity_id: str, outage: _HvacOutageFeedback, outages: _HvacOutages, *, is_main: bool = False,
+        self,
+        event: Any,
+        entity_id: str,
+        outage: _HvacOutageFeedback,
+        outages: _HvacOutages,
+        *,
+        is_main: bool = False,
     ) -> bool:
         """Protect explicit controls on the first report from an unavailable owned actuator."""
         if outage.baseline is not None:
@@ -1211,10 +1254,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             outages.unavailable_attributed_contexts.get(entity_id, ()),
             (old_context,) if old_context else (),
         )
-        if (
-            not _fresh_hvac_user_context_ids(event, excluded)
-            or not startup_recovery._failed_startup_has_restore_targets(self)
-        ):
+        if not _fresh_hvac_user_context_ids(
+            event, excluded
+        ) or not startup_recovery._failed_startup_has_restore_targets(self):
             return False
         control = self.store.data.get("ownership", {}).get("hvac_control", {})
         target = control.get("main_state") if is_main else control.get("zone_states", {}).get(entity_id)
@@ -1237,7 +1279,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     @callback
     def _queue_manual_hvac_change(
-        self, event: Any, entity_id: str, outages: _HvacOutages, *, is_main: bool,
+        self,
+        event: Any,
+        entity_id: str,
+        outages: _HvacOutages,
+        *,
+        is_main: bool,
     ) -> None:
         """Track accepted intent, restore targets and the queued handoff together."""
         _remember_hvac_manual_context(event, entity_id, outages)
@@ -1245,7 +1292,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._remember_runtime_hvac_supersession(main=is_main, zone=zone)
         command = (
             self._async_handle_manual_hvac_change("daikin_state_changed", preserve_main_state=True)
-            if is_main else self._async_handle_manual_hvac_change("climate_zone_changed", preserve_zone_entity_id=zone)
+            if is_main
+            else self._async_handle_manual_hvac_change("climate_zone_changed", preserve_zone_entity_id=zone)
         )
         task = self._async_create_listener_task(command)
         if task is not None and not task.done():
@@ -1263,16 +1311,20 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     def _automatic_hvac_command_allowed(self) -> bool:
         """Gate automatic work until explicit manual handoffs have completed."""
-        return not (getattr(self, "_initial_hvac_manual_pending", False)
-                    or getattr(self, "_manual_hvac_handoff_tasks", ())
-                    or self.hvac_handoff_unresolved)
+        return not (
+            getattr(self, "_initial_hvac_manual_pending", False)
+            or getattr(self, "_manual_hvac_handoff_tasks", ())
+            or self.hvac_handoff_unresolved
+        )
 
     @property
     def hvac_handoff_unresolved(self) -> bool:
         """Return whether restoration targets superseded by a user are still outstanding."""
         return getattr(self, "_hvac_handoff_failed", False) is True or any(
-            handoff is not None and bool(handoff.main or handoff.zones) for handoff in (
-                getattr(self, "_initial_hvac_handoff", None), getattr(self, "_runtime_hvac_handoff", None),
+            handoff is not None and bool(handoff.main or handoff.zones)
+            for handoff in (
+                getattr(self, "_initial_hvac_handoff", None),
+                getattr(self, "_runtime_hvac_handoff", None),
             )
         )
 
@@ -1290,7 +1342,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     @callback
     def _record_calendar_feedback(
-        self, event: Any, entry_data: dict[str, Any], now: datetime,
+        self,
+        event: Any,
+        entry_data: dict[str, Any],
+        now: datetime,
         unchanged_calendar_feedback: dict[ActionAsset, _UnchangedCalendarFeedback],
     ) -> None:
         """Record confirmed activity from one device without scheduling control."""
@@ -1310,11 +1365,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         # Capture the event's state now: queued start/stop events can be
         # delivered after hass.states already exposes a later value.
-        asset = (
-            ActionAsset.EV
-            if entity_id == entry_data.get(CONF_EV_CHARGING)
-            else ActionAsset.DAIKIN
-        )
+        asset = ActionAsset.EV if entity_id == entry_data.get(CONF_EV_CHARGING) else ActionAsset.DAIKIN
         # A phase may become committed during a persistence await and
         # stop before execution returns. Its old state is independent
         # positive evidence; record it before closing on the new state.
@@ -1326,13 +1377,15 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             else getattr(old, "last_changed", None) == getattr(new, "last_changed", None)
         )
         previous_records = None
-        for state in ((new,) if equivalent_states else (old, new)):
+        for state in (new,) if equivalent_states else (old, new):
             records: list[dict[str, str]] = []
             # A proposal can supply a missing window for actual feedback
             # while its save is pending. Prefer confirmed accepted windows.
             for calendar_plan in calendar_plans:
                 observed = calendar_event_records(
-                    self, calendar_plan, feedback_asset=asset,
+                    self,
+                    calendar_plan,
+                    feedback_asset=asset,
                     state_overrides={entity_id: state},
                 )
                 records = [record for record in observed if record.get("location") == location]
@@ -1343,8 +1396,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             previous_records = records
             history = self.store.data.get("calendar_history")
             unchanged = unchanged_calendar_feedback.get(asset) if equivalent_states else None
-            if (unchanged is not None and unchanged.history is history and unchanged.records == records
-                    and timedelta(0) <= now - unchanged.observed_at < unchanged.recheck_delay):
+            if (
+                unchanged is not None
+                and unchanged.history is history
+                and unchanged.records == records
+                and timedelta(0) <= now - unchanged.observed_at < unchanged.recheck_delay
+            ):
                 continue
             if self.store.record_calendar_events(records, now=now, location=location):
                 self._calendar_feedback_flush_needed = True
@@ -1353,7 +1410,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 # No change means the saved history matched the normalized result.
                 normalized_history = cast(dict[str, list[dict[str, str]]], history)
                 unchanged_calendar_feedback[asset] = _UnchangedCalendarFeedback(
-                    normalized_history, records, now,
+                    normalized_history,
+                    records,
+                    now,
                     calendar_feedback_recheck_delay(normalized_history, records, now),
                 )
         if self._calendar_feedback_flush_needed and not self._calendar_feedback_flush_pending:
@@ -1382,6 +1441,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         entry_data = self.entry_data
         self._start_load_forecast_source_listener(entry_data)
         from .daikin_memory import owned_control_data
+
         hvac_control = getattr(getattr(self, "store", None), "data", {}).get("ownership", {}).get("hvac_control", {})
         entity_ids, retained_zones = _state_listener_targets(entry_data, hvac_control)
         watching_services = False
@@ -1391,8 +1451,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             domain, service = event.data.get("domain"), event.data.get("service")
             options = self.options
             ai = (domain, service) == ("ai_task", "generate_data") and options.get(CONF_DECISION_SOURCE) == "ai"
-            export = (domain == "enphase_ev" and service in EXPORT_SERVICES
-                      and options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED))
+            export = (
+                domain == "enphase_ev"
+                and service in EXPORT_SERVICES
+                and options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED)
+            )
             if self._tearing_down or not (ai or export):
                 return
             if self._startup_auto_recovery_authorized:
@@ -1440,7 +1503,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         external_ev_stop_pending = False
         unsubscribe_ev_reports: list[Callable[[], None]] = []
         watched_ev_inputs: tuple[str | None, str | None, str | None, str | None, str | None] = (
-            None, None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         watched_ev_reports: tuple[str, ...] = ()
 
@@ -1465,9 +1532,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 current = combined_entry_data(self.entry)
                 power_id, limit_id = remapped_ev(current) if callable(remapped_ev) else (None, None)
                 control, charging, connected = native_signal_ids
-                inputs = (control if control not in entity_ids else None,
-                          charging if charging not in entity_ids else None, power_id, limit_id,
-                          connected if connected not in entity_ids else None)
+                inputs = (
+                    control if control not in entity_ids else None,
+                    charging if charging not in entity_ids else None,
+                    power_id,
+                    limit_id,
+                    connected if connected not in entity_ids else None,
+                )
                 report_ids = tuple(dict.fromkeys(entity for entity in (*native_signal_ids, power_id) if entity))
             for signal_id in native_signal_ids:
                 if signal_id and signal_id not in previous_signal_ids:
@@ -1483,9 +1554,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 state_changes = tuple(entity for entity in inputs if entity)
                 # A newer sample can corroborate a stop even when its value is unchanged.
                 if report_ids:
-                    unsubscribe_ev_reports.append(async_track_state_report_event(
-                        self.hass, report_ids, _handle_retained_ev_report,
-                    ))
+                    unsubscribe_ev_reports.append(
+                        async_track_state_report_event(
+                            self.hass,
+                            report_ids,
+                            _handle_retained_ev_report,
+                        )
+                    )
                 if state_changes:
                     unsubscribe_ev_reports.append(
                         async_track_state_change_event(self.hass, state_changes, _handle_retained_ev_state_change),
@@ -1519,7 +1594,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         @callback
         def _handle_ev_power_report(event: Any) -> None:
             if self.executor.note_ev_grid_power_report(
-                event.data["new_state"], on_evidence_changed=record_ev_evidence,
+                event.data["new_state"],
+                on_evidence_changed=record_ev_evidence,
                 received_at=event.data["last_reported"],
             ):
                 self._schedule_ev_capacity_feedback()
@@ -1527,8 +1603,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         @callback
         def _handle_managed_ev_power_report(event: Any) -> None:
             current = combined_entry_data(self.entry)
-            power_id, _limit_id = managed_ev(current) if callable(managed_ev) else (
-                current.get("ev_power_entity"), current.get("ev_power_limit_entity"),
+            power_id, _limit_id = (
+                managed_ev(current)
+                if callable(managed_ev)
+                else (
+                    current.get("ev_power_entity"),
+                    current.get("ev_power_limit_entity"),
+                )
             )
             # Retained watches receive their own reports. A queued callback
             # for a released or replaced source no longer has authority.
@@ -1558,8 +1639,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if entity_id in native_signal_ids and entity_id not in entity_ids:
                 self._retain_native_ev_signal(entity_id, new_state, event.data["old_state"])
             current = combined_entry_data(self.entry)
-            regular_power, regular_limit = managed_ev(current) if callable(managed_ev) else (
-                current.get("ev_power_entity"), current.get("ev_power_limit_entity"),
+            regular_power, regular_limit = (
+                managed_ev(current)
+                if callable(managed_ev)
+                else (
+                    current.get("ev_power_entity"),
+                    current.get("ev_power_limit_entity"),
+                )
             )
             handled_by_regular_watch = entity_id in entity_ids and entity_id in (regular_power, regular_limit)
             power_state = new_state if entity_id == power_id and not handled_by_regular_watch else None
@@ -1570,18 +1656,25 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if external and entity_id in (control_id, charging_id, connected_id):
                 receipt = new_state.last_updated if new_state is not None else None
                 activity_changed = self.executor.note_external_ev_signal_clock(
-                    entity_id, new_state, event.data["old_state"], receipt,
+                    entity_id,
+                    new_state,
+                    event.data["old_state"],
+                    receipt,
                 )
             cap_may_become_active = ev_cap_may_become_active(
-                entity_id, getattr(event.data["old_state"], "state", None), feedback,
-                control_ids=(control_id, connected_id if external else None), charging_id=charging_id,
+                entity_id,
+                getattr(event.data["old_state"], "state", None),
+                feedback,
+                control_ids=(control_id, connected_id if external else None),
+                charging_id=charging_id,
             )
             # A cap first reported while idle can become usable without changing its setpoint.
             if (
-                (power_state is not None or limit_state is not None or cap_may_become_active)
-                and self.executor.sync_ev_grid_reservation(
-                    power_state=power_state, limit_state=limit_state, on_evidence_changed=record_ev_evidence,
-                )
+                power_state is not None or limit_state is not None or cap_may_become_active
+            ) and self.executor.sync_ev_grid_reservation(
+                power_state=power_state,
+                limit_state=limit_state,
+                on_evidence_changed=record_ev_evidence,
             ):
                 self._schedule_ev_capacity_feedback()
             elif activity_changed:
@@ -1592,8 +1685,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if getattr(self, "_startup_auto_recovery_authorized", False):
                 self._wake_startup_auto_recovery()
             entity_id = str(event.data.get("entity_id") or "")
-            if (self.options.get(CONF_DECISION_SOURCE) == "ai"
-                    and entity_id == self.options.get(CONF_AI_PLANNING_PROVIDER)):
+            if self.options.get(CONF_DECISION_SOURCE) == "ai" and entity_id == self.options.get(
+                CONF_AI_PLANNING_PROVIDER
+            ):
                 was_available = getattr(event.data.get("old_state"), "state", "unavailable") != "unavailable"
                 is_available = getattr(event.data.get("new_state"), "state", "unavailable") != "unavailable"
                 if was_available == is_available:
@@ -1606,9 +1700,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 zone_states = self.store.data.get("ownership", {}).get("hvac_control", {}).get("zone_states", {})
                 if entity_id in zone_states:
                     outage = _track_hvac_outage(event, entity_id, outages, can_supersede=True)
-                    if (outage.manual_stage is not None
-                            or _is_first_refresh_hvac_edit(event, outage.excluded_context_ids)
-                            or self._manual_edit_before_first_hvac_observation(event, entity_id, outage, outages)):
+                    if (
+                        outage.manual_stage is not None
+                        or _is_first_refresh_hvac_edit(event, outage.excluded_context_ids)
+                        or self._manual_edit_before_first_hvac_observation(event, entity_id, outage, outages)
+                    ):
                         self._mark_explicit_hvac_change(entity_id, is_main=False)
                         self._queue_manual_hvac_change(event, entity_id, outages, is_main=False)
                 else:
@@ -1638,8 +1734,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if VEHICLES in raw_data:
                 self.vehicle_session.note_vehicle_report(raw_data, entity_id, event.data.get("new_state"))
             session_changed = self._update_vehicle_session()
-            session_dirty = (
-                VEHICLES in raw_data and self.vehicle_session.snapshot() != self.store.data.get("ev_vehicle_session")
+            session_dirty = VEHICLES in raw_data and self.vehicle_session.snapshot() != self.store.data.get(
+                "ev_vehicle_session"
             )
             if session_dirty:
                 # Port-disconnect evidence can change without changing the
@@ -1649,44 +1745,62 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 self.async_update_listeners()
             # A source timestamp can advance with unchanged watts. Only identity
             # changes should replan, never routine fluctuations in vehicle power.
-            if (VEHICLES in raw_data and entity_id in vehicle_inputs(raw_data).power
-                    and entity_id not in _decision_input_groups(raw_data).all_ids):
+            if (
+                VEHICLES in raw_data
+                and entity_id in vehicle_inputs(raw_data).power
+                and entity_id not in _decision_input_groups(raw_data).all_ids
+            ):
                 if session_changed or session_dirty:
                     self._schedule_debounced_refresh("state_change")
                 return
             entry_data = owned_control_data(
-                self.entry_data, getattr(getattr(self, "store", None), "data", {}).get(
-                    "ownership", {}).get("hvac_control", {}),
+                self.entry_data,
+                getattr(getattr(self, "store", None), "data", {}).get("ownership", {}).get("hvac_control", {}),
             )
             now = dt_util.utcnow()
             self._record_calendar_feedback(event, entry_data, now, unchanged_calendar_feedback)
             executor = getattr(self, "executor", None)
             if entity_id in native_signal_ids:
                 self._retain_native_ev_signal(entity_id, event.data.get("new_state"), event.data.get("old_state"))
-            power_entity, limit_entity = managed_ev(entry_data) if callable(managed_ev) else (
-                entry_data.get("ev_power_entity"), entry_data.get("ev_power_limit_entity"),
+            power_entity, limit_entity = (
+                managed_ev(entry_data)
+                if callable(managed_ev)
+                else (
+                    entry_data.get("ev_power_entity"),
+                    entry_data.get("ev_power_limit_entity"),
+                )
             )
             if entity_id in (power_entity, limit_entity) and executor is not None:
                 expected_feedback = getattr(executor, "ev_start_limit_feedback", None)
                 old, new = event.data.get("old_state"), event.data.get("new_state")
                 if event.data.get("entity_id") == limit_entity and expected_feedback is not None:
-                    if (old is not None and new is not None
-                            and all(old.attributes.get(key) == new.attributes.get(key)
-                                    for key in ("min", "max", "step", "unit_of_measurement", "restored"))
-                            and not new.attributes.get("restored")
-                            and new.context.user_id is None
-                            and new.context.parent_id in (None, expected_feedback[0])
-                            and (reported_limit := finite(new.state)) is not None
-                            and (native_limit_value_matches(new, expected_feedback[1])
-                                 or native_limit_value_matches(old, reported_limit))):
+                    if (
+                        old is not None
+                        and new is not None
+                        and all(
+                            old.attributes.get(key) == new.attributes.get(key)
+                            for key in ("min", "max", "step", "unit_of_measurement", "restored")
+                        )
+                        and not new.attributes.get("restored")
+                        and new.context.user_id is None
+                        and new.context.parent_id in (None, expected_feedback[0])
+                        and (reported_limit := finite(new.state)) is not None
+                        and (
+                            native_limit_value_matches(new, expected_feedback[1])
+                            or native_limit_value_matches(old, reported_limit)
+                        )
+                    ):
                         # A poll can repeat the previous value while a write is pending.
                         # The adapter still requires the requested amps before starting.
                         return
                     # A charger limit change invalidates the pending start even when
                     # generic replanning thresholds would ignore a small change.
                     self._mark_replan_requested()
-                if (entity_id == power_entity and expected_feedback is not None
-                        and _idle_ev_meter_refresh(self.hass, entry_data, old, new, now)):
+                if (
+                    entity_id == power_entity
+                    and expected_feedback is not None
+                    and _idle_ev_meter_refresh(self.hass, entry_data, old, new, now)
+                ):
                     # A full sync can inflate the provisional reservation to the
                     # original charger rating and cancel the pending lower cap.
                     increased = executor.note_ev_grid_power_report(new, on_evidence_changed=record_ev_evidence)
@@ -1705,7 +1819,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 new_value = getattr(new_state, "state", None)
                 if VEHICLES in raw_data:
                     self.vehicle_calibration.note_charging_change(
-                        getattr(event.data.get("old_state"), "state", None), new_value,
+                        getattr(event.data.get("old_state"), "state", None),
+                        new_value,
                     )
                 if (
                     new_value is not None
@@ -1726,7 +1841,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             ]
             if entity_id in {entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY), export_feedback_entity}:
                 if entity_id != export_feedback_entity or not self._only_export_readback_advanced(
-                    event.data.get("old_state"), event.data.get("new_state"), now,
+                    event.data.get("old_state"),
+                    event.data.get("new_state"),
+                    now,
                 ):
                     self._schedule_debounced_refresh("export_limit_feedback", debounce_seconds=0, force=True)
                 return
@@ -1738,17 +1855,26 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 if is_main_climate:
                     self.executor.hvac_mode_feedback.mode_feedback_at(entity_id, new, previous=old)
                 can_supersede = bool(
-                    is_main_climate or startup or pending_hvac_desired_state is not None
+                    is_main_climate
+                    or startup
+                    or pending_hvac_desired_state is not None
                     or has_hvac_ownership(self.store.data.get("ownership", {}))
                 )
                 outage = _track_hvac_outage(event, entity_id, outages, can_supersede=can_supersede)
                 if outage.manual_stage is None and self._manual_edit_before_first_hvac_observation(
-                    event, entity_id, outage, outages, is_main=is_main_climate,
+                    event,
+                    entity_id,
+                    outage,
+                    outages,
+                    is_main=is_main_climate,
                 ):
                     outage = replace(outage, manual_stage="manual_recovery")
-                if (hvac_feedback_is_observed(old) and hvac_feedback_is_observed(new)
-                        and (attributed := _hvac_attributed_context_ids(event))
-                        and attributed <= outage.excluded_context_ids):
+                if (
+                    hvac_feedback_is_observed(old)
+                    and hvac_feedback_is_observed(new)
+                    and (attributed := _hvac_attributed_context_ids(event))
+                    and attributed <= outage.excluded_context_ids
+                ):
                     # This is still observed telemetry. Suppress a repeated
                     # override and use the ordinary material refresh filter.
                     if _is_material_state_change(event, self.options):
@@ -1759,7 +1885,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     # or provide new physical evidence for planning.
                     return
                 if outage.manual_stage is not None or _is_hvac_availability_feedback(
-                    event, inherited_context_ids=outage.excluded_context_ids,
+                    event,
+                    inherited_context_ids=outage.excluded_context_ids,
                 ):
                     self._record_hvac_outage_feedback(event, entity_id, outage, now)
                     if outage.manual_stage is None:
@@ -1844,16 +1971,23 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         },
                         now=now,
                     )
-            if (entity_id == ev_charger_control_entity(entry_data) and entity_id != entry_data.get(CONF_EV_CHARGING)
-                    and getattr(event.data.get("new_state"), "state", None) == "on"
-                    and _ev_start_feedback_is_expected(executor, now)):
+            if (
+                entity_id == ev_charger_control_entity(entry_data)
+                and entity_id != entry_data.get(CONF_EV_CHARGING)
+                and getattr(event.data.get("new_state"), "state", None) == "on"
+                and _ev_start_feedback_is_expected(executor, now)
+            ):
                 # The control may acknowledge an issued start before the
                 # separate charging sensor confirms it.
                 return
             if _event_reports_ev_charging_started(entry_data, event):
-                if self._ev_command_guard()() and self.active_control and strict_bool(
-                    self.options.get(CONF_EV_CONTROL_ENABLED),
-                    default=False,
+                if (
+                    self._ev_command_guard()()
+                    and self.active_control
+                    and strict_bool(
+                        self.options.get(CONF_EV_CONTROL_ENABLED),
+                        default=False,
+                    )
                 ):
                     if _consume_expected_ev_start_feedback(executor, now):
                         self._clear_ev_auto_start_compensation()
@@ -1923,12 +2057,15 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 self._schedule_debounced_refresh("enphase_profile_options_changed", force=True)
                 return
             options = self.options
-            ai_inputs = _decision_input_groups(entry_data, include_load=True) if (
-                options.get(CONF_DECISION_SOURCE) == "ai"
-            ) else None
+            ai_inputs = (
+                _decision_input_groups(entry_data, include_load=True)
+                if (options.get(CONF_DECISION_SOURCE) == "ai")
+                else None
+            )
             tariff = entity_id in (ai_inputs.tariff_ids if ai_inputs else _mapped_entity_ids(entry_data, *_TARIFF_KEYS))
             irradiance_forecast_changed = (
-                ai_inputs is not None and entity_id == ai_inputs.irradiance_forecast
+                ai_inputs is not None
+                and entity_id == ai_inputs.irradiance_forecast
                 and _irradiance_forecast_digest(event.data.get("old_state"))
                 != _irradiance_forecast_digest(event.data.get("new_state"))
             )
@@ -1936,49 +2073,77 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             anchor = anchors.get(entity_id)
             kind = ai_inputs.measurements.get(entity_id) if ai_inputs is not None else None
             boundary_changed = kind and _measurement_boundary_changed(
-                kind, entity_id, event, entry_data, options, self.hass,
+                kind,
+                entity_id,
+                event,
+                entry_data,
+                options,
+                self.hass,
             )
-            state_changed = (
-                getattr(event.data.get("old_state"), "state", None)
-                != getattr(event.data.get("new_state"), "state", None)
+            state_changed = getattr(event.data.get("old_state"), "state", None) != getattr(
+                event.data.get("new_state"), "state", None
             )
             # Even a fraction of a degree can invalidate an admitted start.
             # Fence queued writes immediately, before the debounced refresh.
             exact_state_changed = state_changed and (
                 (ai_inputs is not None and entity_id in ai_inputs.exact_states)
-                or (options.get(CONF_CLIMATE_CONTROL_ENABLED)
-                    and _climate_demand_inputs(entry_data).includes(entity_id))
+                or (
+                    options.get(CONF_CLIMATE_CONTROL_ENABLED) and _climate_demand_inputs(entry_data).includes(entity_id)
+                )
             )
             bypass_threshold = exact_state_changed or boundary_changed or irradiance_forecast_changed
             if not bypass_threshold and not _is_material_state_change(
-                event, options, tariff=tariff, measurement_anchor=anchor if kind else None,
+                event,
+                options,
+                tariff=tariff,
+                measurement_anchor=anchor if kind else None,
             ):
                 # A selected vehicle's SOC can fence pending commands before this
                 # event arrives. Recheck even subthreshold reports without moving
                 # the material reading anchor or invalidating unrelated work again.
-                if (ai_inputs is not None and state_changed and VEHICLES in raw_data
-                        and entity_id == entry_data.get(CONF_EV_SOC)):
+                if (
+                    ai_inputs is not None
+                    and state_changed
+                    and VEHICLES in raw_data
+                    and entity_id == entry_data.get(CONF_EV_SOC)
+                ):
                     self._schedule_debounced_refresh("state_change", invalidate=False)
                     return
                 # A small change can refresh a stale source timestamp. Recheck
                 # just the blocked source without superseding unrelated work.
-                if self.pending_areas and self.data and any(
-                    entity_id == entry_data.get(key) and f"{key}_stale" in self.data.input_issues
-                    for key in (CONF_AMBER_IMPORT_PRICE, CONF_AMBER_EXPORT_PRICE, CONF_PV_FORECAST)
+                if (
+                    self.pending_areas
+                    and self.data
+                    and any(
+                        entity_id == entry_data.get(key) and f"{key}_stale" in self.data.input_issues
+                        for key in (CONF_AMBER_IMPORT_PRICE, CONF_AMBER_EXPORT_PRICE, CONF_PV_FORECAST)
+                    )
                 ):
                     self._schedule_debounced_refresh(
-                        "source_freshness", mode=_RefreshMode.IMMEDIATE, force=True, invalidate=False,
+                        "source_freshness",
+                        mode=_RefreshMode.IMMEDIATE,
+                        force=True,
+                        invalidate=False,
                     )
                     return
                 current = finite(getattr(event.data.get("new_state"), "state", None))
-                if (entity_id not in _ai_load_entity_ids(entry_data) or anchor is None or current is None
-                        or not _material_numeric_change(anchor, current, options)):
+                if (
+                    entity_id not in _ai_load_entity_ids(entry_data)
+                    or anchor is None
+                    or current is None
+                    or not _material_numeric_change(anchor, current, options)
+                ):
                     return
             anchors.pop(entity_id, None)
-            if (ai_inputs is not None and not irradiance_forecast_changed
-                    and entity_id in ai_inputs.ev_telemetry
-                    and all(finite(getattr(state, "state", None)) is not None and not is_restored_state(state)
-                            for state in (event.data.get("old_state"), event.data.get("new_state")))):
+            if (
+                ai_inputs is not None
+                and not irradiance_forecast_changed
+                and entity_id in ai_inputs.ev_telemetry
+                and all(
+                    finite(getattr(state, "state", None)) is not None and not is_restored_state(state)
+                    for state in (event.data.get("old_state"), event.data.get("new_state"))
+                )
+            ):
                 # Numeric telemetry is checked locally and does not change AI
                 # identity. Keep the published lease through a provider outage.
                 self._schedule_debounced_refresh("ev_meter_telemetry", invalidate=False)
@@ -2001,6 +2166,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         self._unsub_listeners.append(_unsubscribe_states)
         if load_entity := entry_data.get(CONF_HOUSEHOLD_LOAD):
+
             @callback
             def _handle_load_meter_report(_event: Any) -> None:
                 # An unchanged HA report can advance the sample clock. Ignore
@@ -2018,11 +2184,17 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     deadline = load_sample_deadline(self.hass.states.get(load_entity), now, self.options)
                     if runtime.needs_meter_check(now, deadline) and provider_available(self.hass, runtime.provider):
                         self._schedule_debounced_refresh(
-                            "meter_renewal", mode=_RefreshMode.IMMEDIATE, invalidate=False,
+                            "meter_renewal",
+                            mode=_RefreshMode.IMMEDIATE,
+                            invalidate=False,
                         )
                     return
                 if _updated_load_source_outage(
-                    self.hass, entry_data, outage, now=dt_util.utcnow(), options=self.options,
+                    self.hass,
+                    entry_data,
+                    outage,
+                    now=dt_util.utcnow(),
+                    options=self.options,
                 ):
                     return
                 if self._startup_auto_recovery_authorized:
@@ -2038,12 +2210,22 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             )
         if (ev_power_entity := entry_data.get("ev_power_entity")) and entry_data.get("ev_power_limit_entity"):
             # A command can be confirmed by a new sample with an unchanged value.
-            self._unsub_listeners.append(async_track_state_report_event(
-                self.hass, (ev_power_entity,), _handle_managed_ev_power_report,
-            ))
-        if (external_ev or any(owned_ev) or any(initial_signal_ids)
-                or any(entry_data.get(key) for key in (CONF_EV_CHARGER, CONF_EV_SMART_CHARGING,
-                                                        CONF_EV_CHARGING, "ev_power_entity"))):
+            self._unsub_listeners.append(
+                async_track_state_report_event(
+                    self.hass,
+                    (ev_power_entity,),
+                    _handle_managed_ev_power_report,
+                )
+            )
+        if (
+            external_ev
+            or any(owned_ev)
+            or any(initial_signal_ids)
+            or any(
+                entry_data.get(key)
+                for key in (CONF_EV_CHARGER, CONF_EV_SMART_CHARGING, CONF_EV_CHARGING, "ev_power_entity")
+            )
+        ):
             self.executor.ev_grid_reservation_persisted = _sync_retained_ev_watch
             self.executor.ev_grid_draw_observed = persist_ev_evidence
             if add_ownership_listener := getattr(self.store, "async_add_ownership_listener", None):
@@ -2078,6 +2260,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         export_entity = entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY)
         if export_entity and export_entity.startswith("select."):
+
             @callback
             def _handle_export_registry_change(_event: Any) -> None:
                 nonlocal export_feedback_entity
@@ -2090,9 +2273,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 _refresh_input_subscription()
                 self._schedule_debounced_refresh("export_limit_feedback", debounce_seconds=0, force=True)
 
-            self._unsub_listeners.append(self.hass.bus.async_listen(
-                EVENT_ENTITY_REGISTRY_UPDATED, _handle_export_registry_change,
-            ))
+            self._unsub_listeners.append(
+                self.hass.bus.async_listen(
+                    EVENT_ENTITY_REGISTRY_UPDATED,
+                    _handle_export_registry_change,
+                )
+            )
         charging_entity = entry_data.get(CONF_EV_CHARGING)
         charging_state = self.hass.states.get(charging_entity) if charging_entity else None
         if (
@@ -2131,8 +2317,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._async_create_listener_task(self._async_handle_manual_override_helper(False))
         if resuming:
             # A retained charger can report while listeners are detached for unload.
-            if (not external_ev and (entry_data.get("ev_power_entity") or entry_data.get("ev_power_limit_entity"))
-                    and self.executor.sync_ev_grid_reservation(on_evidence_changed=record_ev_evidence)):
+            if (
+                not external_ev
+                and (entry_data.get("ev_power_entity") or entry_data.get("ev_power_limit_entity"))
+                and self.executor.sync_ev_grid_reservation(on_evidence_changed=record_ev_evidence)
+            ):
                 self._schedule_ev_capacity_feedback()
             self._resume_ev_capacity_feedback()
         if self.__dict__.pop("_refresh_after_initial_hvac_handoff", False):
@@ -2189,7 +2378,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     @callback
     def _schedule_ev_capacity_feedback(
-        self, *, invalidate: bool = True, refresh: bool = True, retain_during_shutdown: bool = False,
+        self,
+        *,
+        invalidate: bool = True,
+        refresh: bool = True,
+        retain_during_shutdown: bool = False,
     ) -> None:
         """Invalidate pending plans and coalesce durable reservation feedback."""
         if self._tearing_down and not retain_during_shutdown:
@@ -2221,7 +2414,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         await self._async_flush_ev_capacity_feedback()
                     except Exception as error:
                         _LOGGER.warning(
-                            "EV capacity persistence failed (%s)", type(error).__name__,
+                            "EV capacity persistence failed (%s)",
+                            type(error).__name__,
                         )
                 if refresh:
                     self._queue_ev_capacity_refresh(work)
@@ -2323,38 +2517,55 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         runtime = self.__dict__.get("ai_planning")
         # A routine state refresh fences old commands below. Let the refresh
         # compare the decision evidence before retiring a still-valid schedule.
-        if runtime is not None and trigger in {
-            "export_limit_feedback", "hvac_availability", "load_forecast_source_available",
-            "history_training", "execution_inputs_changed",
-        } and self.options.get(CONF_DECISION_SOURCE) == "ai":
+        if (
+            runtime is not None
+            and trigger
+            in {
+                "export_limit_feedback",
+                "hvac_availability",
+                "load_forecast_source_available",
+                "history_training",
+                "execution_inputs_changed",
+            }
+            and self.options.get(CONF_DECISION_SOURCE) == "ai"
+        ):
             runtime.reset("ai_inputs_changed", preserve_request_cadence=True)
         if invalidate:
             self._mark_replan_requested(force=force)
         elif force:
             self._force_next_refresh = True
         if self.pending_areas and trigger in {
-            "ai_provider_availability", "export_limit_feedback", "hvac_availability",
-            "state_change", "enphase_profile_options_changed",
+            "ai_provider_availability",
+            "export_limit_feedback",
+            "hvac_availability",
+            "state_change",
+            "enphase_profile_options_changed",
         }:
             mode = _RefreshMode.IMMEDIATE
             self._force_next_refresh = True
         if mode is _RefreshMode.IMMEDIATE and getattr(self, "_queued_direct_refresh", None) is not None:
             self._increment_refresh_counter("coalesced")
             return
-        delay = (0.0 if mode is not _RefreshMode.DEBOUNCED
-                 else max(float(debounce_seconds), self._non_manual_refresh_delay()))
+        delay = (
+            0.0
+            if mode is not _RefreshMode.DEBOUNCED
+            else max(float(debounce_seconds), self._non_manual_refresh_delay())
+        )
         deadline = monotonic() + delay
         priority = mode is not _RefreshMode.DEBOUNCED or debounce_seconds == 0
         previous_request = getattr(self, "_debounce_requested_at", None)
-        requested_at = (previous_request if self._debounce_cancel is not None and previous_request is not None
-                        else perf_counter())
+        requested_at = (
+            previous_request if self._debounce_cancel is not None and previous_request is not None else perf_counter()
+        )
         self._debounce_requested_at = requested_at
         if self._debounce_cancel is not None:
             self._increment_refresh_counter("coalesced")
             previous = getattr(self, "_debounce_request", None)
             if previous is not None:
-                if previous.priority and (not priority or previous.deadline <= deadline) and (
-                    previous.mode is _RefreshMode.IMMEDIATE or mode is not _RefreshMode.IMMEDIATE
+                if (
+                    previous.priority
+                    and (not priority or previous.deadline <= deadline)
+                    and (previous.mode is _RefreshMode.IMMEDIATE or mode is not _RefreshMode.IMMEDIATE)
                 ):
                     return
                 if deadline >= previous.deadline:
@@ -2384,8 +2595,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._increment_refresh_counter("requested")
 
             direct = (
-                _QueuedDirectRefresh(request.trigger, requested_at)
-                if request.mode is _RefreshMode.IMMEDIATE else None
+                _QueuedDirectRefresh(request.trigger, requested_at) if request.mode is _RefreshMode.IMMEDIATE else None
             )
             if direct is not None:
                 self._queued_direct_refresh = direct
@@ -2430,7 +2640,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._async_create_listener_task(expire())
 
         self._ev_allocation_cancel = async_call_later(
-            self.hass, max((deadline-dt_util.utcnow()).total_seconds(), 0), due)
+            self.hass, max((deadline - dt_util.utcnow()).total_seconds(), 0), due
+        )
 
     @callback
     def _schedule_export_boundary(self, evidence: dict[str, Any], *, earlier_only: bool = False) -> None:
@@ -2461,8 +2672,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             previous_fire_at = getattr(self, "_export_boundary_fire_at", None)
             # Keep the timer for unchanged evidence. A wall-clock correction
             # changes the monotonic fire time even when the UTC deadline is the same.
-            if (deadline is not None and previous_fire_at is not None and deadline == self._export_boundary_at
-                    and abs(fire_at - previous_fire_at) <= 0.001):
+            if (
+                deadline is not None
+                and previous_fire_at is not None
+                and deadline == self._export_boundary_at
+                and abs(fire_at - previous_fire_at) <= 0.001
+            ):
                 return
             self._export_boundary_cancel()
             self._export_boundary_cancel = None
@@ -2520,16 +2735,22 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._schedule_debounced_refresh("interval_boundary", debounce_seconds=0)
         if planning_due:
             # Publish clock-dependent health while refreshing is still queued.
-            if any(end <= deadline for end in ai_active_ends(
-                getattr(getattr(self, "store", None), "data", {}).get("ownership", {}),
-            ).values()):
+            if any(
+                end <= deadline
+                for end in ai_active_ends(
+                    getattr(getattr(self, "store", None), "data", {}).get("ownership", {}),
+                ).values()
+            ):
                 self._async_create_listener_task(self._async_close_due_ai_controls())
             self.async_update_listeners()
             self._schedule_next_boundary_refresh(after=deadline)
 
     @callback
     def _schedule_tariff_validity_retry(
-        self, details: list[dict[str, Any]], *, observed_at: datetime | None = None,
+        self,
+        details: list[dict[str, Any]],
+        *,
+        observed_at: datetime | None = None,
     ) -> None:
         """Request once at a known brief tariff gap's end, with no polling loop."""
         now = dt_util.utcnow()
@@ -2537,8 +2758,14 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         deadlines = [_parse_datetime_or_none(item.get("next_retry_at")) for item in details]
         # One retry must cover both import and export. Validate imminence at
         # collection time: context building can outlive an advertised boundary.
-        deadline = max((at for at in deadlines if at is not None and at.utcoffset() is not None
-                        and abs((at - observed_at).total_seconds()) <= 2), default=None)
+        deadline = max(
+            (
+                at
+                for at in deadlines
+                if at is not None and at.utcoffset() is not None and abs((at - observed_at).total_seconds()) <= 2
+            ),
+            default=None,
+        )
         cancel = getattr(self, "_tariff_retry_cancel", None)
         if deadline is None or getattr(self, "_tearing_down", False):
             if cancel is not None:
@@ -2577,13 +2804,18 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._async_create_listener_task(self.async_refresh())
 
         scheduled_cancel = async_call_later(
-            self.hass, max((deadline - now).total_seconds(), 0), due,
+            self.hass,
+            max((deadline - now).total_seconds(), 0),
+            due,
         )
         self._tariff_retry_cancel = scheduled_cancel
 
     @callback
     def _schedule_next_boundary_refresh(
-        self, *, after: datetime | None = None, plan: EnergyPlan | None = None,
+        self,
+        *,
+        after: datetime | None = None,
+        plan: EnergyPlan | None = None,
     ) -> None:
         """Schedule the next planning-interval boundary refresh."""
         if self._boundary_cancel is not None:
@@ -2592,10 +2824,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         # A timer can fire at the preceding wall-clock tick. Skip that tick
         # after delivery while still basing a clock correction on current UTC.
         reference = after if after is not None and now < after <= now + datetime.resolution else now
-        deadline = reference + timedelta(seconds=_seconds_until_next_interval_boundary(
-            reference,
-            _update_minutes(self.options),
-        ))
+        deadline = reference + timedelta(
+            seconds=_seconds_until_next_interval_boundary(
+                reference,
+                _update_minutes(self.options),
+            )
+        )
         selected = plan or getattr(self, "data", None)
         # Catch up once if initial planning or publication crossed a deadline.
         # Rearming after delivery or a weather recheck must not replay it.
@@ -2612,7 +2846,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # Confirmation can finish after the price used for acquisition expired.
             # Catch up once on publication, then rearm from the delivered clock.
             check_at = next_local_tariff_check(
-                context, plan.created_at if plan is not None else reference,
+                context,
+                plan.created_at if plan is not None else reference,
                 int(self.options.get(CONF_PLANNING_INTERVAL_MINUTES, 5)),
             )
             if check_at is not None:
@@ -2625,15 +2860,29 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if (wake := runtime.wake_at(reference, catch_up=after is None)) is not None:
                 deadline = min(deadline, wake)
             if selected is not None and selected.decision_audit.get("source") == "ai":
-                deadline = min([deadline, *(action.execute_not_before for action in selected.actions
-                                            if action.execute_not_before > reference)])
+                deadline = min(
+                    [
+                        deadline,
+                        *(
+                            action.execute_not_before
+                            for action in selected.actions
+                            if action.execute_not_before > reference
+                        ),
+                    ]
+                )
 
         self._action_boundary_at = None
         if selected is not None and self.options.get(CONF_DECISION_SOURCE) != "ai":
-            boundary = min((
-                at for action in selected.actions if action.asset in (ActionAsset.EV, ActionAsset.DAIKIN)
-                for at in (action.execute_not_before, action.execute_not_after) if at > lower
-            ), default=None)
+            boundary = min(
+                (
+                    at
+                    for action in selected.actions
+                    if action.asset in (ActionAsset.EV, ActionAsset.DAIKIN)
+                    for at in (action.execute_not_before, action.execute_not_after)
+                    if at > lower
+                ),
+                default=None,
+            )
             if boundary is not None and boundary <= deadline:
                 self._action_boundary_at = deadline = max(reference, boundary)
 
@@ -2664,9 +2913,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             trigger = direct.trigger
             request_timing = (trigger, direct.requested_at, direct.owner)
             self._queued_direct_refresh = None
-        request_age = (max((timing.started - request_timing[1]) * 1000, 0)
-                       if request_timing is not None and request_timing[0] == trigger
-                       and request_timing[2] is asyncio.current_task() else None)
+        request_age = (
+            max((timing.started - request_timing[1]) * 1000, 0)
+            if request_timing is not None
+            and request_timing[0] == trigger
+            and request_timing[2] is asyncio.current_task()
+            else None
+        )
         trigger_counts = getattr(self, "_refresh_trigger_counts", {})
         trigger_counts[trigger] = int(trigger_counts.get(trigger, 0)) + 1
         self._refresh_trigger_counts = trigger_counts
@@ -2709,18 +2962,26 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         self._increment_refresh_counter("teardown_skipped")
                         return self.data
                     if prepared_weather is not None and (
-                        prepared_weather[0] != _weather_input_identity(
-                            self.entry_data, self.planner_options,
-                            str(getattr(getattr(self.hass, "config", None), "time_zone", "UTC")))
+                        prepared_weather[0]
+                        != _weather_input_identity(
+                            self.entry_data,
+                            self.planner_options,
+                            str(getattr(getattr(self.hass, "config", None), "time_zone", "UTC")),
+                        )
                         or (getattr(self, "_force_next_refresh", False) and not prepared_weather[1])
                     ):
                         continue
-                    if prepared_weather is None and getattr(self, "entry", None) is not None and self.entry_data.get(
-                        CONF_WEATHER
+                    if (
+                        prepared_weather is None
+                        and getattr(self, "entry", None) is not None
+                        and self.entry_data.get(CONF_WEATHER)
                     ):
                         continue
-                    if (preflight_export is not None or getattr(self, "_export_reconciled_for", None) is not None
-                            or getattr(self, "_settled_export_reconciliation", None) is not None):
+                    if (
+                        preflight_export is not None
+                        or getattr(self, "_export_reconciled_for", None) is not None
+                        or getattr(self, "_settled_export_reconciliation", None) is not None
+                    ):
                         # Planner-lock waits may outlive even the evidence just
                         # checked by preflight. Give that refresh one retry.
                         retry_preflight = wait_for_export and not retried_export_preflight
@@ -2747,7 +3008,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                                 self._prepared_weather_for_refresh = prepared_weather
                                 try:
                                     result = await self._async_update_data_locked(
-                                        defer_execution=True, defer_publication=True,
+                                        defer_execution=True,
+                                        defer_publication=True,
                                     )
                                 finally:
                                     del self._prepared_weather_for_refresh
@@ -2763,8 +3025,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                             # The candidate write already included the operational
                             # batch. Promote the accepted fields off the refresh path.
                             self._async_create_listener_task(self.store.async_flush_deferred())
-                        if (timing.superseded or generation_before_flush != self._refresh_generation
-                                or getattr(self, "_tearing_down", False)):
+                        if (
+                            timing.superseded
+                            or generation_before_flush != self._refresh_generation
+                            or getattr(self, "_tearing_down", False)
+                        ):
                             timing.superseded = True
                         # Capture and clear under the planner lock: another refresh
                         # must never consume this refresh's execution request.
@@ -2778,10 +3043,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 # Do not notify listeners with the retired plan between two
                 # readings. Bound the inline retry so continuous changes still
                 # report recovery and yield to the normal follow-up refresh.
-                if (timing.superseded and not retried_ai_revalidation
-                        and not getattr(self, "_tearing_down", False)
-                        and (runtime := self.__dict__.get("ai_planning")) is not None
-                        and runtime.revalidation_pending):
+                if (
+                    timing.superseded
+                    and not retried_ai_revalidation
+                    and not getattr(self, "_tearing_down", False)
+                    and (runtime := self.__dict__.get("ai_planning")) is not None
+                    and runtime.revalidation_pending
+                ):
                     retried_ai_revalidation = True
                     timing.superseded = False
                     continue
@@ -2834,20 +3102,30 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         now = dt_util.utcnow()
         force = bool(getattr(self, "_force_next_refresh", False))
         identity = _weather_input_identity(
-            entry_data, options, str(getattr(getattr(self.hass, "config", None), "time_zone", "UTC")))
+            entry_data, options, str(getattr(getattr(self.hass, "config", None), "time_zone", "UTC"))
+        )
         forecast, details = await self._async_weather_forecast(
-            entry_data, options, now=now, force=force,
+            entry_data,
+            options,
+            now=now,
+            force=force,
         )
         return identity, force, forecast, details
 
     async def _async_weather_for_refresh(
-        self, entry_data: dict[str, Any], options: dict[str, Any], *, now: datetime, force: bool,
+        self,
+        entry_data: dict[str, Any],
+        options: dict[str, Any],
+        *,
+        now: datetime,
+        force: bool,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Consume prefetched weather, with a direct-call fallback for tests and recovery."""
         prepared = getattr(self, "_prepared_weather_for_refresh", None)
         if prepared is not None:
             identity, prepared_force, forecast, details = cast(
-                tuple[tuple[Any, ...], bool, dict[str, Any], dict[str, Any]], prepared,
+                tuple[tuple[Any, ...], bool, dict[str, Any], dict[str, Any]],
+                prepared,
             )
             if identity == _weather_input_identity(
                 entry_data, options, str(getattr(getattr(self.hass, "config", None), "time_zone", "UTC"))
@@ -2885,7 +3163,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         reconciled_for = getattr(self, "_export_reconciled_for", None)
         settled = getattr(self, "_settled_export_reconciliation", None)
         if (reconciled_for is not None or settled is not None) and not has_future_export_attempt(
-            budget_history(self.store.data), dt_util.utcnow(),
+            budget_history(self.store.data),
+            dt_util.utcnow(),
         ):
             current = self._export_reconciliation_inputs()
             if settled is not None:
@@ -2912,7 +3191,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         # One entry-owned job queues fairly behind the current transaction.
         # It re-reads configuration/feedback only after acquiring command authority.
         task = self.entry.async_create_background_task(
-            self.hass, self._async_deferred_export_reconciliation(schedule_followup=schedule_followup),
+            self.hass,
+            self._async_deferred_export_reconciliation(schedule_followup=schedule_followup),
             f"{DOMAIN} export reconciliation",
             eager_start=False,
         )
@@ -2943,7 +3223,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         if needs_followup:
                             trigger = "export_reconciled" if settled else "export_reconciliation_changed"
                             self._schedule_debounced_refresh(
-                                trigger, debounce_seconds=0, force=True,
+                                trigger,
+                                debounce_seconds=0,
+                                force=True,
                                 mode=_RefreshMode.IMMEDIATE if boundary_due else _RefreshMode.DEBOUNCED,
                             )
                         else:
@@ -2977,9 +3259,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         ownership = self.store.data.get("ownership", {}).get(EXPORT_ASSET, {})
         issue = owned_feedback_issue(ownership, observed, issue)
         confirm_by = confirmation_deadline(ownership.get("pending"), now)
-        restore_deferred = bool(ownership.get("restoring")) and cooldown_status(
-            self.store.data, observed.get("identity"), options, now,
-        ).get("deferred") is True
+        restore_deferred = (
+            bool(ownership.get("restoring"))
+            and cooldown_status(
+                self.store.data,
+                observed.get("identity"),
+                options,
+                now,
+            ).get("deferred")
+            is True
+        )
         reusable = False
         if _export_feedback_settled(observed, issue, ownership) and not (
             ownership.get("retry") or ownership.get("pause")
@@ -2989,13 +3278,23 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             reusable = (
                 (not ownership or ownership.get("identity") == identity)
                 and expected_setting_matches(ownership, observed)
-                and limits.get(control_key(identity)) == normalized_record(
-                    limits, identity, ownership, now, configured_interval=export_change_interval(options),
+                and limits.get(control_key(identity))
+                == normalized_record(
+                    limits,
+                    identity,
+                    ownership,
+                    now,
+                    configured_interval=export_change_interval(options),
                 )
             )
         return _ExportReconciliationInputs(
-            entity, observed, issue, observed.pop("last_readback", None), self.active_control,
-            options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True, export_change_interval(options),
+            entity,
+            observed,
+            issue,
+            observed.pop("last_readback", None),
+            self.active_control,
+            options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True,
+            export_change_interval(options),
             getattr(self, "_startup_auto_recovery_validation_active", False),
             restore_deferred,
             confirm_by is not None and now >= confirm_by,
@@ -3004,7 +3303,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         )
 
     def _export_reconciliation_matches(
-        self, settled: _ExportReconciliationInputs | None, current: _ExportReconciliationInputs | None,
+        self,
+        settled: _ExportReconciliationInputs | None,
+        current: _ExportReconciliationInputs | None,
     ) -> bool:
         """Allow a newer poll to corroborate unchanged, fully settled settings."""
         if current is None:
@@ -3018,8 +3319,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if settled is None:
             return False
         return (
-            settled.issue is None and feedback_settled
-            and settled.last_readback is not None and current.last_readback is not None
+            settled.issue is None
+            and feedback_settled
+            and settled.last_readback is not None
+            and current.last_readback is not None
             and current.last_readback >= settled.last_readback
             and settled == replace(current, last_readback=settled.last_readback)
         )
@@ -3036,7 +3339,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         return current.pop("last_readback") > previous.pop("last_readback") and current == previous
 
     async def _async_reconcile_export_limit(
-        self, timing: RefreshTiming | None = None,
+        self,
+        timing: RefreshTiming | None = None,
     ) -> _ExportReconciliationInputs | None:
         """Reconcile commands without holding the planner lock."""
         if getattr(self, "_tearing_down", False):
@@ -3055,8 +3359,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 ownership = self.store.data.get("ownership", {}).get(EXPORT_ASSET, {})
                 # Preserve the phase checked before reconciliation so a deadline
                 # that elapsed while publishing can invalidate this result.
-                return replace(observed_inputs, ownership=deepcopy(ownership),
-                               confirmation_due=observed_inputs.confirmation_due and bool(ownership.get("pending")))
+                return replace(
+                    observed_inputs,
+                    ownership=deepcopy(ownership),
+                    confirmation_due=observed_inputs.confirmation_due and bool(ownership.get("pending")),
+                )
         return None
 
     async def _async_reconcile_export_limit_locked(self) -> None:
@@ -3070,9 +3377,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return
 
         def recheck_restoration() -> str | None:
-            if (
-                getattr(self, "_tearing_down", False)
-                or getattr(self, "_startup_auto_recovery_validation_active", False)
+            if getattr(self, "_tearing_down", False) or getattr(
+                self, "_startup_auto_recovery_validation_active", False
             ):
                 return "export_limit_restore_interrupted"
             if self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY) != entity:
@@ -3090,23 +3396,33 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         options = self.planner_options
         now = dt_util.utcnow()
         export_control = ExportLimitControl(
-            self.hass, self.store, entry_data, recheck_restoration, options=options,
+            self.hass,
+            self.store,
+            entry_data,
+            recheck_restoration,
+            options=options,
             read_cooldown_options=lambda: self.options,
         )
         ownership = export_control.state
         was_restoring = bool(ownership.get("restoring"))
         continue_restoration = (
-            was_restoring and bool(ownership.get("baseline"))
+            was_restoring
+            and bool(ownership.get("baseline"))
             and not getattr(self, "_startup_auto_recovery_validation_active", False)
         )
         if continue_restoration and ownership.get("pending") and not ownership["pending"].get("restore"):
             # First settle the original write. Never issue the opposite command in the same pass.
             continue_restoration = False
-        if (continue_restoration and ownership["baseline"].get("watts") != 0
-                and (can_seed_current_mapping() or (
-                    getattr(self, "_startup_auto_recovery_authorized", False) and self.automatic_control_requested
-                )) and not self._export_operator_arm_requires_preflight()
-                and not control_pause_reason(self.store.data.get("control_pause"), now, asset=EXPORT_ASSET)):
+        if (
+            continue_restoration
+            and ownership["baseline"].get("watts") != 0
+            and (
+                can_seed_current_mapping()
+                or (getattr(self, "_startup_auto_recovery_authorized", False) and self.automatic_control_requested)
+            )
+            and not self._export_operator_arm_requires_preflight()
+            and not control_pause_reason(self.store.data.get("control_pause"), now, asset=EXPORT_ASSET)
+        ):
             # A reload can leave a deferred release behind after automatic control
             # has resumed. Keep the baseline for a later explicit disarm.
             if retain_zero_export(self.hass, entry_data, options, ownership, now):
@@ -3133,8 +3449,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if export_issue == "export_limit_unsupported":
                 seed = {"identity": observed["identity"], "pause": export_issue}
             elif not export_issue and not observed["pending"]:
-                seed = {"identity": observed["identity"], "expected": {
-                    "watts": observed["watts"], "slew_rate": observed["slew_rate"]}}
+                seed = {
+                    "identity": observed["identity"],
+                    "expected": {"watts": observed["watts"], "slew_rate": observed["slew_rate"]},
+                }
             if seed is not None:
                 await export_control.save(seed)
         if was_restoring and not export_control.state.get("baseline"):
@@ -3151,18 +3469,24 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     def _export_retry_control(self) -> ExportLimitControl | None:
         """Check live control authority and the exact owned gateway."""
-        if (getattr(self, "_tearing_down", False) or getattr(self, "_export_retry_startup_blocked", False)
-                or not getattr(self.hass, "is_running", True) or not self.automatic_control_requested
-                or not (self.active_control or getattr(self, "_startup_auto_recovery_authorized", False))):
+        if (
+            getattr(self, "_tearing_down", False)
+            or getattr(self, "_export_retry_startup_blocked", False)
+            or not getattr(self.hass, "is_running", True)
+            or not self.automatic_control_requested
+            or not (self.active_control or getattr(self, "_startup_auto_recovery_authorized", False))
+        ):
             return None
         options = self.planner_options
         if options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is not True:
             return None
         entry_data = self.entry_data
         control = ExportLimitControl(self.hass, self.store, entry_data, options=options)
-        if (control.state.get("retry", {}).get("state") == "ready"
-                and (not self.active_control or getattr(self, "_startup_auto_recovery_authorized", False)
-                     or self._export_write_blocked())):
+        if control.state.get("retry", {}).get("state") == "ready" and (
+            not self.active_control
+            or getattr(self, "_startup_auto_recovery_authorized", False)
+            or self._export_write_blocked()
+        ):
             return None
         identity = export_target_identity(self.hass, entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY, ""))
         owned = control.state.get("identity")
@@ -3179,19 +3503,24 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     def _export_activation_pending(self) -> bool:
         """Distinguish a provisional arm from a completed arm awaiting export preflight."""
         production = self.store.data.get("production")
-        return (bool(getattr(self, "_export_startup_activation_pending", False))
-                or getattr(self, "_export_operator_arm", None) is not None
-                or isinstance(production, dict) and (
-                    production.get("startup_activation_pending") is True
-                    or production.get(_EXPORT_OPERATOR_ARM_REVALIDATE) is True
-                ))
+        return (
+            bool(getattr(self, "_export_startup_activation_pending", False))
+            or getattr(self, "_export_operator_arm", None) is not None
+            or isinstance(production, dict)
+            and (
+                production.get("startup_activation_pending") is True
+                or production.get(_EXPORT_OPERATOR_ARM_REVALIDATE) is True
+            )
+        )
 
     def _export_operator_arm_requires_preflight(self) -> bool:
         """Require fresh Export Limit evidence before admitting this area."""
         production = self.store.data.get("production")
-        return (isinstance(production, dict)
-                and production.get(_EXPORT_OPERATOR_ARM_REVALIDATE) == _EXPORT_OPERATOR_ARM_COMPLETED
-                and not getattr(self, "_export_operator_arm_admitted", False))
+        return (
+            isinstance(production, dict)
+            and production.get(_EXPORT_OPERATOR_ARM_REVALIDATE) == _EXPORT_OPERATOR_ARM_COMPLETED
+            and not getattr(self, "_export_operator_arm_admitted", False)
+        )
 
     @callback
     def _schedule_export_retry(self) -> None:
@@ -3286,7 +3615,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if live is None:
                 target = export_target_identity(self.hass, self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY, ""))
                 interruption = (
-                    TARGET_CHANGED if target is None or not same_control(target, identity)
+                    TARGET_CHANGED
+                    if target is None or not same_control(target, identity)
                     else "export_limit_retry_interrupted"
                 )
                 await control.finish_retry(claim, interruption)
@@ -3297,8 +3627,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if control_pause_reason(self.store.data.get("control_pause"), now, asset=EXPORT_ASSET):
                 await control.finish_retry(claim, "export_limit_retry_interrupted")
                 return
-            if (installer_runtime(self.hass, identity) is not upstream
-                    or (upstream is None and installer_entry_transitioning(self.hass, identity))):
+            if installer_runtime(self.hass, identity) is not upstream or (
+                upstream is None and installer_entry_transitioning(self.hass, identity)
+            ):
                 await control.finish_retry(claim, TARGET_CHANGED)
                 return
             gateway = control.state.get("gateway_identity")
@@ -3312,7 +3643,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     return
             if issue is not None:
                 observed, feedback_issue = export_limit_feedback(
-                    self.hass, control.data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY), now,
+                    self.hass,
+                    control.data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY),
+                    now,
                 )
                 gateway_issue = owned_feedback_issue(control.state, observed, feedback_issue)
                 if gateway_issue in GATEWAY_ISSUES:
@@ -3323,7 +3656,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 await control.finish_retry(claim, issue, terminal=terminal, refund=issue == COMPANION_UPGRADE_REQUIRED)
                 return
             _, feedback_issue = export_limit_feedback(
-                self.hass, control.data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY), now,
+                self.hass,
+                control.data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY),
+                now,
             )
             if feedback_issue == "export_limit_entity_unavailable":
                 await control.finish_retry(claim, feedback_issue)
@@ -3349,21 +3684,28 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 return
 
             def retry_authority() -> str | None:
-                if (getattr(self, "_tearing_down", False)
-                        or not getattr(self.hass, "is_running", True)
-                        or getattr(self, "_export_retry_startup_blocked", False)
-                        or not (self.active_control or getattr(self, "_startup_auto_recovery_authorized", False))
-                        or control_pause_reason(
-                            self.store.data.get("control_pause"), dt_util.utcnow(), asset=EXPORT_ASSET,
-                        )
-                        or _decision_mapping(self.entry_data) != _decision_mapping(control.data)
-                        or _decision_options(self.planner_options) != _decision_options(control.options)):
+                if (
+                    getattr(self, "_tearing_down", False)
+                    or not getattr(self.hass, "is_running", True)
+                    or getattr(self, "_export_retry_startup_blocked", False)
+                    or not (self.active_control or getattr(self, "_startup_auto_recovery_authorized", False))
+                    or control_pause_reason(
+                        self.store.data.get("control_pause"),
+                        dt_util.utcnow(),
+                        asset=EXPORT_ASSET,
+                    )
+                    or _decision_mapping(self.entry_data) != _decision_mapping(control.data)
+                    or _decision_options(self.planner_options) != _decision_options(control.options)
+                ):
                     return "export_limit_retry_interrupted"
                 target = control.data[CONF_ENPHASE_EXPORT_LIMIT_ENTITY]
                 live_identity = export_target_identity(self.hass, target)
-                if (live_identity is None or not same_control(live_identity, identity)
-                        or installer_runtime(self.hass, identity) is not upstream
-                        or getattr(upstream, "stopped", False) is True):
+                if (
+                    live_identity is None
+                    or not same_control(live_identity, identity)
+                    or installer_runtime(self.hass, identity) is not upstream
+                    or getattr(upstream, "stopped", False) is True
+                ):
                     return TARGET_CHANGED
                 if upstream.enabled is not True:
                     return UPSTREAM_CONTROLS_DISABLED
@@ -3374,8 +3716,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     return issue
                 if not issue and (mismatch := gateway_identity_issue(gateway, live.get("gateway_identity"))):
                     return mismatch
-                if (issue or live["last_readback"] < started.timestamp()
-                        or (live["watts"], live["slew_rate"]) != setting):
+                if (
+                    issue
+                    or live["last_readback"] < started.timestamp()
+                    or (live["watts"], live["slew_rate"]) != setting
+                ):
                     return "export_limit_retry_readback_changed"
                 return None
 
@@ -3397,15 +3742,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             block = current["blocks"][0]
             # Only independent zero-export protection may proceed until
             # the discharge provider has fenced the original command.
-            if observed["watts"] == block["watts"] or (
-                block["watts"] != 0 and battery_discharge.unresolved(self)
-            ):
+            if observed["watts"] == block["watts"] or (block["watts"] != 0 and battery_discharge.unresolved(self)):
                 await control.finish_retry(claim, None)
                 return
+
             def startup_pending() -> bool:
-                return (getattr(self, "_startup_auto_recovery_authorized", False)
-                        or getattr(self, "_startup_auto_recovery_validation_active", False)
-                        or self._export_write_blocked())
+                return (
+                    getattr(self, "_startup_auto_recovery_authorized", False)
+                    or getattr(self, "_startup_auto_recovery_validation_active", False)
+                    or self._export_write_blocked()
+                )
 
             if not self.active_control or startup_pending():
                 # Let startup validate and arm production before the guarded
@@ -3447,7 +3793,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 if cooldown_deadline is not None and now < cooldown_deadline:
                     raise RetryWriteDeferred("export_limit_change_rate_limited")
                 live, feedback_issue = export_limit_feedback(
-                    self.hass, control.data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY), now,
+                    self.hass,
+                    control.data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY),
+                    now,
                 )
                 if feedback_issue == "export_limit_entity_unavailable":
                     raise RetryWriteDeferred(feedback_issue)
@@ -3462,13 +3810,18 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 if (reason := acquisition_rejection(action, now, control.options)) is not None:
                     raise RetryWriteDeferred(reason)
                 blocks, _ = current_tariff_blocks(
-                    self.hass, control.data[CONF_AMBER_EXPORT_PRICE], control.options, now,
+                    self.hass,
+                    control.data[CONF_AMBER_EXPORT_PRICE],
+                    control.options,
+                    now,
                 )
                 if not blocks or blocks[0] != block:
                     raise RetryWriteDeferred("export_tariff_changed")
 
             async def apply(
-                watts: int | None, mark_dispatched: Callable[[], None], cooldown_deadline: datetime | None,
+                watts: int | None,
+                mark_dispatched: Callable[[], None],
+                cooldown_deadline: datetime | None,
             ) -> object:
                 denial: RetryWriteDeferred | None = None
                 authorized = False
@@ -3496,13 +3849,20 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     raise
 
             _, reason, sent = await self.executor.async_execute_export_limit(
-                action, now, retry=claim, dispatch_guard=dispatch_guard, retry_apply=apply,
+                action,
+                now,
+                retry=claim,
+                dispatch_guard=dispatch_guard,
+                retry_apply=apply,
             )
             if not sent:
                 await control.finish_unsent_retry(claim, reason, started.timestamp())
 
     async def _async_update_data_locked(
-        self, *, defer_execution: bool = False, defer_publication: bool = False,
+        self,
+        *,
+        defer_execution: bool = False,
+        defer_publication: bool = False,
     ) -> EnergyPlan | None:
         """Refresh planner data while holding the planner lock."""
         preparation_started = perf_counter()
@@ -3518,11 +3878,17 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         def is_current() -> bool:
             return self._plan_inputs_current(
-                started_generation, mapped_entry_data, tariffs_current, entry_options=entry_options,
+                started_generation,
+                mapped_entry_data,
+                tariffs_current,
+                entry_options=entry_options,
             )
 
         weather_forecast, weather_forecast_details = await self._async_weather_for_refresh(
-            entry_data, options, now=now, force=bool(getattr(self, "_force_next_refresh", False)),
+            entry_data,
+            options,
+            now=now,
+            force=bool(getattr(self, "_force_next_refresh", False)),
         )
         if not is_current():
             self._discard_superseded_refresh()
@@ -3548,7 +3914,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             profile = self.vehicle_session.profile
             model = self.store.data.get("ev_vehicle_calibrations", {}).get(profile["id"], {}) if profile else {}
             updated_model = self.vehicle_calibration.observe(
-                self.hass, self.vehicle_session, entry_data, model, now,
+                self.hass,
+                self.vehicle_session,
+                entry_data,
+                model,
+                now,
                 charge_rate_kw=float(options["ev_charge_rate_kw"]),
             )
             if updated_model is not None and profile is not None:
@@ -3580,8 +3950,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         # Off start and clear its provisional snapshot during a later await.
         dry_control = _hvac_control_from_ownership(self.store.data.get("ownership", {})) if dry_hvac is not None else {}
         dry_during_provisional_off_start = bool(
-            dry_hvac is not None and dry_hvac.issues == [HVAC_DRY_ZONE_TARGETS_ABSENT]
-            and dry_control.get("attempt_snapshot") and not dry_control.get("main_state_committed")
+            dry_hvac is not None
+            and dry_hvac.issues == [HVAC_DRY_ZONE_TARGETS_ABSENT]
+            and dry_control.get("attempt_snapshot")
+            and not dry_control.get("main_state_committed")
             and not dry_control.get("required_evidence_lost")
         )
         self._log_dry_takeover_transition(dry_hvac is not None and HVAC_DRY_ZONE_TARGETS_ABSENT in dry_hvac.issues)
@@ -3688,7 +4060,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if local_export:
             context.battery_export_evidence.update(self._battery_export_reservations())
         if ai_mode and not _tariff_fingerprints_current(
-            self.hass, tariff_fingerprints, now=context.created_at, options=options,
+            self.hass,
+            tariff_fingerprints,
+            now=context.created_at,
+            options=options,
             export_entity=entry_data.get(CONF_AMBER_EXPORT_PRICE),
         ):
             # An early fingerprint must describe the same tariffs as the detached context.
@@ -3702,7 +4077,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         context.active_overrides = _unexpired_overrides(context.active_overrides, context.created_at)
         self._schedule_tariff_validity_retry(
-            getattr(manager, "forecast_coverage_details", []), observed_at=context.created_at,
+            getattr(manager, "forecast_coverage_details", []),
+            observed_at=context.created_at,
         )
         runtime = dict(self.store.data.get("ownership", {}).get(EXPORT_ASSET, {}))
         if runtime and not getattr(context, "export_limit", None):
@@ -3714,61 +4090,85 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 context.export_limit.update(ready=False, reason="export_limit_control_disabled")
             if getattr(self, "_export_reconcile_pending", False):
                 context.export_limit.update(
-                    ready=False, reason="export_reconciliation_pending", reconciliation_pending=True,
+                    ready=False,
+                    reason="export_reconciliation_pending",
+                    reconciliation_pending=True,
                 )
             if runtime.get("pause") or runtime.get("pending") or runtime.get("restoring"):
-                context.export_limit.update(ready=False, reason=runtime.get("pause") or (
-                    "export_limit_pending" if runtime.get("pending") else "export_limit_restoration_pending"))
+                context.export_limit.update(
+                    ready=False,
+                    reason=runtime.get("pause")
+                    or ("export_limit_pending" if runtime.get("pending") else "export_limit_restoration_pending"),
+                )
             identity_issue = owned_feedback_issue(
-                runtime, context.export_limit.get("feedback", {}),
+                runtime,
+                context.export_limit.get("feedback", {}),
                 context.export_limit.get("feedback_issue"),
             )
             if identity_issue in EXPORT_IDENTITY_ISSUES:
                 context.export_limit.update(ready=False, feedback_ready=False, reason=identity_issue)
-            timing = cooldown_status(self.store.data, export_target_identity(
-                self.hass, entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY, "")), options, context.created_at)
+            timing = cooldown_status(
+                self.store.data,
+                export_target_identity(self.hass, entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY, "")),
+                options,
+                context.created_at,
+            )
             context.export_limit.update(timing)
             if timing.get("deferred"):
-                context.export_limit.update(ready=False, reason=(timing["cooldown_reason"]
-                    if context.export_limit.get("reason") in {None, "export_limit_restoration_pending"}
-                    else context.export_limit["reason"]))
-            self._schedule_export_boundary(context.export_limit
-                if options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True or runtime.get("restoring") else {})
+                context.export_limit.update(
+                    ready=False,
+                    reason=(
+                        timing["cooldown_reason"]
+                        if context.export_limit.get("reason") in {None, "export_limit_restoration_pending"}
+                        else context.export_limit["reason"]
+                    ),
+                )
+            self._schedule_export_boundary(
+                context.export_limit
+                if options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True or runtime.get("restoring")
+                else {}
+            )
         elif getattr(self, "_export_boundary_cancel", None) is not None:
             self._schedule_export_boundary({})
         context.ev_evidence["load_recovery_completed"] = getattr(self, "_load_recovery_pending", False)
         ev_sample = sample_ev(self.hass, entry_data, options, context)
         reservation = self.store.data.get("ev_grid_reservation", {})
         telemetry = update_ev_telemetry(
-            self.store.data.get("ev_telemetry", {}), ev_sample,
+            self.store.data.get("ev_telemetry", {}),
+            ev_sample,
             reserved_kw=float(reservation.get("load_kw", 0) or 0),
         )
-        if (any(entry_data.get(key) for key in ("ev_power_entity", "ev_energy_entity", "ev_power_limit_entity"))
-                or options.get("ev_price_limit_enabled") or telemetry.get("vehicle_suspended")
-                or self.store.data.get("ev_telemetry")):
+        if (
+            any(entry_data.get(key) for key in ("ev_power_entity", "ev_energy_entity", "ev_power_limit_entity"))
+            or options.get("ev_price_limit_enabled")
+            or telemetry.get("vehicle_suspended")
+            or self.store.data.get("ev_telemetry")
+        ):
             await self.store.async_save_ev_telemetry(telemetry)
         context.ev_evidence["load_fallback"] = dict(getattr(manager, "load_forecast_details", {}))
         from .ev_resilience import retain_outage_power_ceiling
 
         context.ev_evidence["commanded_kw"] = retain_outage_power_ceiling(
-            load_source_outage, ev_sample["commanded_kw"],
+            load_source_outage,
+            ev_sample["commanded_kw"],
         )
         if load_source_outage:
             await self._async_save_load_source_outage(load_source_outage)
-        context.ev_evidence.update({
-            "vehicle_suspended": telemetry.get("vehicle_suspended", False),
-            "performance": telemetry.get("performance", {}),
-            "emergency_spend": telemetry.get("emergency_spend", 0),
-            "budget_uncertain": telemetry.get("budget_uncertain", False),
-            "delivery_status": telemetry.get("delivery_status"),
-            "power_capability": ev_sample["power_capability"],
-            "power_limit_mapped": ev_sample["power_limit_mapped"],
-        })
+        context.ev_evidence.update(
+            {
+                "vehicle_suspended": telemetry.get("vehicle_suspended", False),
+                "performance": telemetry.get("performance", {}),
+                "emergency_spend": telemetry.get("emergency_spend", 0),
+                "budget_uncertain": telemetry.get("budget_uncertain", False),
+                "delivery_status": telemetry.get("delivery_status"),
+                "power_capability": ev_sample["power_capability"],
+                "power_limit_mapped": ev_sample["power_limit_mapped"],
+            }
+        )
         if ev_sample["power_limit_mapped"] and ev_sample["power_kw"] is None:
             context.ev_evidence["power_capability"] = None
             context.input_issues.append("ev_power_feedback_unavailable")
-        context.ev_evidence.update(audit_evidence(
-            budget_history(self.store.data), options, context.created_at))
+        context.ev_evidence.update(audit_evidence(budget_history(self.store.data), options, context.created_at))
         from .vehicle_runtime import capture_vehicle_mode
 
         await capture_vehicle_mode(self, context, manager, entry_data)
@@ -3776,11 +4176,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         for previous_action in previous_plan.get("actions", []) if isinstance(previous_plan, dict) else []:
             if previous_action.get("asset") == "ev":
                 context.ev_evidence["retained_schedule"] = previous_action.get("desired_state", {}).get(
-                    "allocated_slots", [])
+                    "allocated_slots", []
+                )
 
-        self.weather_forecast_diagnostics = dict(
-            getattr(manager, "weather_forecast_details", weather_forecast_details)
-        )
+        self.weather_forecast_diagnostics = dict(getattr(manager, "weather_forecast_details", weather_forecast_details))
         climate_discovery = getattr(
             discovery,
             "hvac",
@@ -3804,20 +4203,34 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             required_issues = climate_issues
             if (
                 "climate_zone_unavailable" in climate_issues
-                and control.get("phase") == "away_off" and control.get("main_state_committed") is True
+                and control.get("phase") == "away_off"
+                and control.get("main_state_committed") is True
                 and not (control.get("zone_states") or control.get("attempt_snapshot"))
             ):
                 # A completed head-only stop never acquired these zones. Use
                 # the same capability rules as the original shutdown action.
-                required_issues = CapabilityDiscovery(
-                    self.hass, entry_data, options, hvac_desired_state={"hvac_mode": "off"},
-                ).inspect().hvac.issues
+                required_issues = (
+                    CapabilityDiscovery(
+                        self.hass,
+                        entry_data,
+                        options,
+                        hvac_desired_state={"hvac_mode": "off"},
+                    )
+                    .inspect()
+                    .hvac.issues
+                )
             if required_issues:
                 control["required_evidence_lost"] = ",".join(required_issues)
         stored_thermal = dict(self.store.data.get("thermal_model", {}))
-        thermal_model = update_zone_thermal_model(stored_thermal, thermal_sample(
-            context, options, self.hass.states, entry_data.get(CONF_DAIKIN_CLIMATE, ""),
-        ))
+        thermal_model = update_zone_thermal_model(
+            stored_thermal,
+            thermal_sample(
+                context,
+                options,
+                self.hass.states,
+                entry_data.get(CONF_DAIKIN_CLIMATE, ""),
+            ),
+        )
         if thermal_model != stored_thermal:
             await self.store.async_save_thermal_model(thermal_model)
         context.climate_inputs["thermal_model"] = thermal_model
@@ -3825,7 +4238,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         identity = context.climate_inputs.get("identity")
         if isinstance(identity, str) and climate_state.get("identity") not in (None, identity):
             climate_state = rebind_climate_timing_identity(
-                climate_state, identity, climate_identity(entry_data, options, include_deterministic_timing=True),
+                climate_state,
+                identity,
+                climate_identity(entry_data, options, include_deterministic_timing=True),
             )
         climate_state = observe(climate_state, context, int(options.get("hvac_min_cycle_minutes", 20)))
         context.climate_engine = update_readiness(climate_state, climate_state.get("model", {}), context, options)
@@ -3878,15 +4293,20 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             targets = _ai_request_targets(context, options) if options[CONF_PLANNER_ENABLED] else {}
             if "vehicle" in targets.values():
                 context.ev_evidence["ai_soc_per_kwh"], _ = effective_ev_soc_per_kwh(
-                    ev_charge_calibration, float(options[CONF_EV_SOC_PER_KWH]),
-                    charging_entity_id=entry_data.get(CONF_EV_CHARGING), soc_entity_id=entry_data.get(CONF_EV_SOC),
+                    ev_charge_calibration,
+                    float(options[CONF_EV_SOC_PER_KWH]),
+                    charging_entity_id=entry_data.get(CONF_EV_CHARGING),
+                    soc_entity_id=entry_data.get(CONF_EV_SOC),
                     charge_rate_kw=ev_power_kw(context, options),
                 )
             planning_provider = str(options[CONF_AI_PLANNING_PROVIDER])
             interval_minutes = int(options[CONF_PLANNING_INTERVAL_MINUTES])
             coverage = [slot_end(context.slots[-1], interval_minutes)] if context.slots else []
-            coverage.extend(end for block in context.export_limit.get("blocks", ())
-                            if (end := _parse_datetime_or_none(block.get("end"))) is not None)
+            coverage.extend(
+                end
+                for block in context.export_limit.get("blocks", ())
+                if (end := _parse_datetime_or_none(block.get("end"))) is not None
+            )
             horizon = max(coverage, default=context.created_at)
             parsed_tariffs = manager.ai_tariff_identity() if tariff_fingerprint_issues else {}
             # A confirmed unchanged export setting has no discretionary change to make.
@@ -3895,47 +4315,77 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             strict_input_digest = decision_fingerprint
             if _confirmed_export_hold(context, targets, active_windows):
                 refreshable_readings["observations"] = decision_fingerprint
-                strict_input_digest = _digest_decision_inputs({
-                    "options": _decision_options(options, ai_identity=True), "overrides": self.overrides,
-                })
+                strict_input_digest = _digest_decision_inputs(
+                    {
+                        "options": _decision_options(options, ai_identity=True),
+                        "overrides": self.overrides,
+                    }
+                )
             projection_identity = (
-                _digest_decision_inputs({
-                    "inputs": strict_input_digest, "parsed_tariffs": parsed_tariffs,
-                    "export_policy": [(block["start"], block["end"], block["watts"])
-                                      for block in context.export_limit.get("blocks", ())],
-                    "vehicle": context.ev_vehicle_id,
-                    "session": (self.vehicle_session.projection_generation if VEHICLES in mapped_entry_data
-                                else context.ev_session_generation),
-                    "mapping": _decision_mapping(mapped_entry_data),
-                    "climate": context.climate_inputs.get("identity"),
-                    "export_setting": {
-                        key: context.export_limit.get("feedback", {}).get(key)
-                        for key in ("watts", "slew_rate", "gateway_identity")
-                    },
-                    "reserved_ev": reservation_identity,
-                    "vehicle_mode": context.ev_evidence.get("vehicle_mode"),
-                    "forecast_training": load_forecast_model.get("trained_at"),
-                    "battery_above_reserve": context.current_battery_soc_percent is not None
-                    and context.current_battery_soc_percent >= float(options[CONF_BATTERY_MIN_SOC_PERCENT]),
-                }) if decision_fingerprint is not None and parsed_tariffs is not None else None
+                _digest_decision_inputs(
+                    {
+                        "inputs": strict_input_digest,
+                        "parsed_tariffs": parsed_tariffs,
+                        "export_policy": [
+                            (block["start"], block["end"], block["watts"])
+                            for block in context.export_limit.get("blocks", ())
+                        ],
+                        "vehicle": context.ev_vehicle_id,
+                        "session": (
+                            self.vehicle_session.projection_generation
+                            if VEHICLES in mapped_entry_data
+                            else context.ev_session_generation
+                        ),
+                        "mapping": _decision_mapping(mapped_entry_data),
+                        "climate": context.climate_inputs.get("identity"),
+                        "export_setting": {
+                            key: context.export_limit.get("feedback", {}).get(key)
+                            for key in ("watts", "slew_rate", "gateway_identity")
+                        },
+                        "reserved_ev": reservation_identity,
+                        "vehicle_mode": context.ev_evidence.get("vehicle_mode"),
+                        "forecast_training": load_forecast_model.get("trained_at"),
+                        "battery_above_reserve": context.current_battery_soc_percent is not None
+                        and context.current_battery_soc_percent >= float(options[CONF_BATTERY_MIN_SOC_PERCENT]),
+                    }
+                )
+                if decision_fingerprint is not None and parsed_tariffs is not None
+                else None
             )
-            ai_input_identity = _digest_decision_inputs({
-                "projection": projection_identity, "refreshable_readings": refreshable_readings,
-                "command_generation": context.ev_session_generation,
-            }) if projection_identity is not None else None
+            ai_input_identity = (
+                _digest_decision_inputs(
+                    {
+                        "projection": projection_identity,
+                        "refreshable_readings": refreshable_readings,
+                        "command_generation": context.ev_session_generation,
+                    }
+                )
+                if projection_identity is not None
+                else None
+            )
             ai_change = self.ai_planning.publication_change(ai_input_identity, targets, context.input_health)
             evidence = manager.ai_evidence(context, targets)
             if not options[CONF_PLANNER_ENABLED]:
                 self.ai_planning.reset("ai_disabled")
             elif targets and not provider_available(self.hass, planning_provider):
                 decision = self.ai_planning.offline_decision(
-                    ai_input_identity, planning_provider, targets, context.input_health, dt_util.utcnow(), evidence,
+                    ai_input_identity,
+                    planning_provider,
+                    targets,
+                    context.input_health,
+                    dt_util.utcnow(),
+                    evidence,
                 )
                 if decision is None:
                     self.ai_planning.reset("ai_provider_unavailable")
             else:
                 decision = self.ai_planning.consider(
-                    ai_input_identity, context, options, targets, horizon, dt_util.utcnow(),
+                    ai_input_identity,
+                    context,
+                    options,
+                    targets,
+                    horizon,
+                    dt_util.utcnow(),
                     projection_identity=projection_identity,
                     evidence=evidence,
                     request_allowed=not (
@@ -3944,9 +4394,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     ),
                 )
                 new_ai_response = self.ai_planning.status == "ai_response_ready"
-            ai_status = ("ai_accepted" if decision is not None else
-                         "ai_pending" if self.ai_planning.pending and self.ai_planning.status == "ai_waiting" else
-                         self.ai_planning.status)
+            ai_status = (
+                "ai_accepted"
+                if decision is not None
+                else "ai_pending"
+                if self.ai_planning.pending and self.ai_planning.status == "ai_waiting"
+                else self.ai_planning.status
+            )
         elif (decision_runtime := self.__dict__.get("ai_planning")) is not None:
             decision_runtime.reset("ai_disabled")
         ownership = self.executor._ownership_from_store() if ai_mode else None
@@ -3957,9 +4411,14 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             try:
                 if ai_mode:
                     return project_ai_schedule(
-                        planner, planning_context, decision.schedule if decision is not None else None,
-                        status=ai_status, revision=decision.revision if decision is not None else None,
-                        ownership=ownership, active_ends=active_ends, new_response=new_ai_response,
+                        planner,
+                        planning_context,
+                        decision.schedule if decision is not None else None,
+                        status=ai_status,
+                        revision=decision.revision if decision is not None else None,
+                        ownership=ownership,
+                        active_ends=active_ends,
+                        new_response=new_ai_response,
                         active_windows=active_windows,
                     )
                 return planner.create_plan(planning_context), planning_context
@@ -3979,12 +4438,21 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 return self.data
             reason = str(error) if locally_rejected else "ai_projection_failed"
             self.ai_planning.reject_projection(
-                decision, reason,
+                decision,
+                reason,
                 clear_provider_backoff=locally_rejected,
             )
             plan, context = await self.hass.async_add_executor_job(
-                partial(project_ai_schedule, planner, planning_context, None, status=reason,
-                        ownership=ownership, active_ends=active_ends, active_windows=active_windows)
+                partial(
+                    project_ai_schedule,
+                    planner,
+                    planning_context,
+                    None,
+                    status=reason,
+                    ownership=ownership,
+                    active_ends=active_ends,
+                    active_windows=active_windows,
+                )
             )
         finally:
             stage("post_plan_ms")
@@ -4018,7 +4486,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if plan.mode == PlannerMode.ACTIVE_HEALTHY:
                 plan.mode = PlannerMode.ACTIVE_DEGRADED
         self._log_availability_transition(
-            plan.input_issues, hvac_details=discovery_report.get("hvac", {}).get("details"),
+            plan.input_issues,
+            hvac_details=discovery_report.get("hvac", {}).get("details"),
         )
         self._record_startup_auto_recovery_validation_candidate(plan, violations)
         await self.executor.async_notify_plan_fallback(plan, violations)
@@ -4069,33 +4538,52 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         def record_evidence() -> None:
             self.store.record_forecast_snapshot(forecast_snapshot)
-            self.store.record_production(self._production_evidence_for_plan(
-                plan, violations, entry_data, evidence_options,
-            ))
+            self.store.record_production(
+                self._production_evidence_for_plan(
+                    plan,
+                    violations,
+                    entry_data,
+                    evidence_options,
+                )
+            )
             if plan.mode == PlannerMode.DRY_RUN:
                 self.store.record_dry_run_comparison(self._dry_run_comparison(plan))
 
         async def commit_plan() -> EnergyPlan | None:
             result = await self._async_commit_plan_if_current(
-                started_generation, plan, context, options, execute=not defer_execution,
-                mapped_entry_data=mapped_entry_data, tariffs_current=tariffs_current,
-                entry_options=entry_options, record_evidence=record_evidence,
+                started_generation,
+                plan,
+                context,
+                options,
+                execute=not defer_execution,
+                mapped_entry_data=mapped_entry_data,
+                tariffs_current=tariffs_current,
+                entry_options=entry_options,
+                record_evidence=record_evidence,
             )
             # Deferred execution returns directly from Store admission. The
             # inline path may have awaited device work after that check.
             if result is plan and self._plan_inputs_current(
-                started_generation, mapped_entry_data, None if defer_execution else tariffs_current,
+                started_generation,
+                mapped_entry_data,
+                None if defer_execution else tariffs_current,
                 entry_options=entry_options,
             ):
                 # The early digest can precede the tariff snapshot used to
                 # build this plan. Leave the shortcut unset if they differ.
                 self._last_decision_fingerprint = (
-                    decision_fingerprint if decision_fingerprint is not None and not tariff_fingerprint_issues
+                    decision_fingerprint
+                    if decision_fingerprint is not None
+                    and not tariff_fingerprint_issues
                     and _tariff_fingerprints_current(
-                        self.hass, tariff_fingerprints, now=context.created_at, options=options,
+                        self.hass,
+                        tariff_fingerprints,
+                        now=context.created_at,
+                        options=options,
                         export_entity=entry_data.get(CONF_AMBER_EXPORT_PRICE),
                         matched_fingerprint_entity_ids=matched_fingerprint_entity_ids,
-                    ) else None
+                    )
+                    else None
                 )
                 self._sync_ai_request_to_plan(plan)
             return result
@@ -4129,7 +4617,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         """Log each input transition with bounded details and recovery duration."""
         entry_data = self.entry_data
         if "ev_power_feedback_unavailable" in issues and stale_power_while_disconnected(
-            self.hass, entry_data, dt_util.utcnow(),
+            self.hass,
+            entry_data,
+            dt_util.utcnow(),
         ):
             # Preserve the plan's evidence and power-control safety gate.
             issues = [issue for issue in issues if issue != "ev_power_feedback_unavailable"]
@@ -4147,7 +4637,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 continue
             warned.add(identity)
             _LOGGER.warning(
-                "Planner required input or service unavailable: required_evidence_missing %s", active[identity],
+                "Planner required input or service unavailable: required_evidence_missing %s",
+                active[identity],
             )
         for identity in sorted(active.keys() & previous.keys()):
             if active[identity] != previous[identity][1]:
@@ -4156,7 +4647,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             log = _LOGGER.info if identity in warned else _LOGGER.debug
             log(
                 "Planner required inputs and services recovered: required_evidence_restored %s outage_seconds=%.1f",
-                previous[identity][1], max(now - previous[identity][0], 0),
+                previous[identity][1],
+                max(now - previous[identity][0], 0),
             )
         self._availability_warned = warned & active.keys()
         self._availability_outages = {
@@ -4199,13 +4691,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     def _training_request(self) -> TrainingRequest:
         return training_request(
-            self.entry_data, self.planner_options, self.store.data,
+            self.entry_data,
+            self.planner_options,
+            self.store.data,
             str(getattr(getattr(self.hass, "config", None), "time_zone", None) or "UTC"),
         )
 
-    async def _async_publish_training(
-        self, generation: int, request: TrainingRequest, result: TrainingResult
-    ) -> None:
+    async def _async_publish_training(self, generation: int, request: TrainingRequest, result: TrainingResult) -> None:
         """Publish only current source/lifetime results under the planner lock."""
         async with self._planner_lock:
             if (
@@ -4254,7 +4746,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return False
         prior = getattr(self._last_decision_context, "battery_export_evidence", {})
         current = InputManager(
-            self.hass, data, options, load_forecast_model=self.store.data.get("built_in_load_forecast"),
+            self.hass,
+            data,
+            options,
+            load_forecast_model=self.store.data.get("built_in_load_forecast"),
             observe_export_limit=bool(self.store.data.get("ownership", {}).get(EXPORT_ASSET)),
         ).battery_export_evidence(now)
         current.update(self._battery_export_reservations())
@@ -4264,8 +4759,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         """Refresh explicitly even while Core's request cooldown is active."""
         # A refresh alone does not withdraw an in-flight start. Actual input,
         # tariff, authority and session changes retain their generation fences.
-        if (self.options.get(CONF_DECISION_SOURCE) == "ai"
-                or getattr(self.executor, "green_start_in_progress", False)):
+        if self.options.get(CONF_DECISION_SOURCE) == "ai" or getattr(self.executor, "green_start_in_progress", False):
             self._attribute_forced_refresh("manual_replan")
         else:
             self._mark_forced_refresh("manual_replan")
@@ -4283,14 +4777,19 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if not self._tearing_down and not getattr(self, "_startup_auto_recovery_validation_active", False):
             # The runtime already retires rejected authority. Refresh immediately
             # without invalidating input capture or forcing the weather cache.
-            if (getattr(self, "_startup_auto_recovery_authorized", False)
-                    and self.ai_planning.status == "ai_response_ready" and not self.active_control):
+            if (
+                getattr(self, "_startup_auto_recovery_authorized", False)
+                and self.ai_planning.status == "ai_response_ready"
+                and not self.active_control
+            ):
                 # The disarmed loop owns validation and activation. Wake it
                 # directly instead of starting a competing normal refresh.
                 self._wake_startup_auto_recovery()
                 return
             self._schedule_debounced_refresh(
-                "ai_schedule_response", mode=_RefreshMode.IMMEDIATE, invalidate=False,
+                "ai_schedule_response",
+                mode=_RefreshMode.IMMEDIATE,
+                invalidate=False,
             )
 
     def _ai_plan_current(self, plan: EnergyPlan, *, allow_candidate: bool = False) -> bool:
@@ -4301,19 +4800,30 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             from .ev_modes import GREEN, NOW, OFF
 
             modes = self.store.data.get("vehicle_modes", {})
-            return source == "ai" and bool(plan.actions) and all(
-                a.asset == ActionAsset.EV
-                and (mode := modes.get(a.desired_state.get("vehicle_key"))) == a.desired_state.get("vehicle_mode")
-                and (mode in {NOW, OFF} or mode == GREEN and self.ai_planning.status == plan.decision_audit["ai_status"]
-                     and self.ai_planning.decision is None)
-                for a in plan.actions
+            return (
+                source == "ai"
+                and bool(plan.actions)
+                and all(
+                    a.asset == ActionAsset.EV
+                    and (mode := modes.get(a.desired_state.get("vehicle_key"))) == a.desired_state.get("vehicle_mode")
+                    and (
+                        mode in {NOW, OFF}
+                        or mode == GREEN
+                        and self.ai_planning.status == plan.decision_audit["ai_status"]
+                        and self.ai_planning.decision is None
+                    )
+                    for a in plan.actions
+                )
             )
         if plan.decision_audit.get("source") != "ai":
             return bool(source == "deterministic")
         return (
-            source == "ai" and options.get(CONF_AI_PLANNING_PROVIDER) == self.ai_planning.provider
+            source == "ai"
+            and options.get(CONF_AI_PLANNING_PROVIDER) == self.ai_planning.provider
             and self.ai_planning.valid(
-                plan.decision_audit.get("ai_revision"), dt_util.utcnow(), published_only=not allow_candidate,
+                plan.decision_audit.get("ai_revision"),
+                dt_util.utcnow(),
+                published_only=not allow_candidate,
             )
         )
 
@@ -4324,17 +4834,23 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._last_decision_generation == admission.generation == self._refresh_generation
             and self._ai_plan_current(admission.plan)
             and self._plan_input_snapshot_matches(
-                admission.mapped_entry_data, admission.tariffs_current, entry_options=admission.entry_options,
+                admission.mapped_entry_data,
+                admission.tariffs_current,
+                entry_options=admission.entry_options,
             )
         ):
             return None
-        return next((
-            action for action in admission.plan.actions
-            if action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT
-            and AI_CONTINUATION not in action.desired_state
-            and action.desired_state.get("tariff_block") == block
-            and action.execute_not_before <= now < action.execute_not_after
-        ), None)
+        return next(
+            (
+                action
+                for action in admission.plan.actions
+                if action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT
+                and AI_CONTINUATION not in action.desired_state
+                and action.desired_state.get("tariff_block") == block
+                and action.execute_not_before <= now < action.execute_not_after
+            ),
+            None,
+        )
 
     async def _async_close_due_ai_controls(self) -> None:
         """Keep owned end conditions independent of refresh and provider work."""
@@ -4359,13 +4875,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             required_control_areas,
         )
         pause_blocks_all_control = bool(
-            control_pause_reason(pause, now) is not None
-            and (not required_control_areas or not unpaused_control_areas)
+            control_pause_reason(pause, now) is not None and (not required_control_areas or not unpaused_control_areas)
         )
         recovery = production.raw.get("startup_auto_recovery")
         recovery_status = str(recovery.get("status", "")) if isinstance(recovery, dict) else ""
-        if (not production.armed and recovery_status == "failed" and isinstance(recovery, dict)
-                and recovery.get("last_reason") == "startup_recovery_save_failed"):
+        if (
+            not production.armed
+            and recovery_status == "failed"
+            and isinstance(recovery, dict)
+            and recovery.get("last_reason") == "startup_recovery_save_failed"
+        ):
             if getattr(self, "_refresh_input_subscription", None) is not None:
                 await self._async_restore_failed_startup()
             else:
@@ -4397,7 +4916,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 # Commit the disarm and resumable disposition together, even
                 # if a second restart interrupts startup reconciliation.
                 await self._async_update_startup_auto_recovery(
-                    "waiting_for_home_assistant", successful_runs=0, reason="startup_safe_recovery_pending",
+                    "waiting_for_home_assistant",
+                    successful_runs=0,
+                    reason="startup_safe_recovery_pending",
                     disarm_reason="startup_activation_interrupted",
                 )
             else:
@@ -4409,9 +4930,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self.automatic_control_requested
             and not production.armed
             and isinstance(recovery, dict)
-            and (recovery_status in {"waiting_for_safe", "validating", "restoring"}
-                 or (recovery_status == "waiting_for_home_assistant"
-                     and recovery.get("last_reason") == "startup_safe_recovery_pending"))
+            and (
+                recovery_status in {"waiting_for_safe", "validating", "restoring"}
+                or (
+                    recovery_status == "waiting_for_home_assistant"
+                    and recovery.get("last_reason") == "startup_safe_recovery_pending"
+                )
+            )
         )
         expected_fingerprint = production_evidence_fingerprint(self.entry_data, self.options)
 
@@ -4429,7 +4954,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._startup_auto_recovery_authorized = True
             self._export_retry_startup_blocked = True
             await self._async_update_startup_auto_recovery(
-                "waiting_for_safe", successful_runs=0, reason=recovery_reason, disarm_reason=recovery_reason,
+                "waiting_for_safe",
+                successful_runs=0,
+                reason=recovery_reason,
+                disarm_reason=recovery_reason,
             )
             if self._startup_auto_recovery_authorized:
                 await self.async_restore_safe_state(recovery_reason, refresh=False)
@@ -4454,9 +4982,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._startup_auto_recovery_authorized = True
             self._export_retry_startup_blocked = True
             reason = recovery.get("last_reason") if isinstance(recovery, dict) else None
-            if (
-                recovery_status == "waiting_for_safe"
-                and reason in ("startup_control_paused", "production_evidence_contract_changed")
+            if recovery_status == "waiting_for_safe" and reason in (
+                "startup_control_paused",
+                "production_evidence_contract_changed",
             ):
                 # A failed or interrupted disarm save can leave restoration outstanding.
                 await self.store.async_flush()
@@ -4483,9 +5011,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 completed=True,
             )
             store_data = getattr(getattr(self, "store", None), "data", {})
-            production = parse_production_state(
-                store_data.get("production") if isinstance(store_data, dict) else None
-            )
+            production = parse_production_state(store_data.get("production") if isinstance(store_data, dict) else None)
 
         if not production.armed or production.dry_run_evidence_fingerprint == expected_fingerprint:
             return interrupted_recovery
@@ -4534,10 +5060,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 old_options = getattr(self, "_last_handled_options", None) or {}
                 evidence_options = merged_entry_options(old_options)
                 if production.get("dry_run_evidence_fingerprint") == production_evidence_fingerprint(
-                    old_data, evidence_options,
+                    old_data,
+                    evidence_options,
                 ):
                     production["dry_run_evidence_fingerprint"] = production_evidence_fingerprint(
-                        mapped_data, evidence_options,
+                        mapped_data,
+                        evidence_options,
                     )
                     await self._async_save_production(production)
                 self.executor.entry_data = entry_data
@@ -4558,9 +5086,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         )
         if selection_changed:
             self._mark_replan_requested(force=True)
-        if runtime is not None and (
-            source != "ai" or selected.get(CONF_AI_PLANNING_PROVIDER) != runtime.provider
-        ):
+        if runtime is not None and (source != "ai" or selected.get(CONF_AI_PLANNING_PROVIDER) != runtime.provider):
             runtime.reset("ai_selection_changed", preserve_request_cadence=True)
         async with self._options_update_lock:
             if getattr(self, "_tearing_down", False):
@@ -4586,9 +5112,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     await self.async_request_refresh()
                 return
             previous_options = (
-                merged_entry_options(previous_option_state)
-                if isinstance(previous_option_state, dict)
-                else None
+                merged_entry_options(previous_option_state) if isinstance(previous_option_state, dict) else None
             )
             current_options = self.options
             changed_option_keys = {
@@ -4619,17 +5143,32 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # Physical capabilities, entity mappings and safety thresholds retain
             # the full disarm/recovery path below.
             hot_policy_keys = {
-                CONF_ENPHASE_BATTERY_IMPORT_CONTROL_ENABLED, CONF_BATTERY_CHARGE, CONF_BATTERY_PRESERVE,
-                CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED, CONF_BATTERY_WEAR_COST, CONF_BATTERY_DISCHARGE,
+                CONF_ENPHASE_BATTERY_IMPORT_CONTROL_ENABLED,
+                CONF_BATTERY_CHARGE,
+                CONF_BATTERY_PRESERVE,
+                CONF_ENPHASE_BATTERY_EXPORT_CONTROL_ENABLED,
+                CONF_BATTERY_WEAR_COST,
+                CONF_BATTERY_DISCHARGE,
                 *AI_PLANNING_OPTIONS,
-                "max_daily_ev_actions", "max_daily_climate_actions", "max_daily_enphase_actions",
+                "max_daily_ev_actions",
+                "max_daily_climate_actions",
+                "max_daily_enphase_actions",
                 CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS,
-                "manual_hvac_override_minutes", "plan_fallback_notifications_enabled",
-                "ev_charging_strategy", "ev_readiness_buffer_minutes", "ev_schedule_min_saving",
-                "ev_schedule_min_saving_percent", "ev_min_dwell_minutes",
-                CONF_EV_LOW_PRICE_THRESHOLD, CONF_EV_LOW_PRICE_CHARGING_ENABLED, CONF_PRIORITY_WEIGHTS,
-                *DETERMINISTIC_HVAC_TIMING_OPTIONS, CONF_DEFAULT_READY_BY, "hvac_precondition_min_price_delta",
-                "hvac_suppression_min_price_delta", "hvac_precondition_while_away",
+                "manual_hvac_override_minutes",
+                "plan_fallback_notifications_enabled",
+                "ev_charging_strategy",
+                "ev_readiness_buffer_minutes",
+                "ev_schedule_min_saving",
+                "ev_schedule_min_saving_percent",
+                "ev_min_dwell_minutes",
+                CONF_EV_LOW_PRICE_THRESHOLD,
+                CONF_EV_LOW_PRICE_CHARGING_ENABLED,
+                CONF_PRIORITY_WEIGHTS,
+                *DETERMINISTIC_HVAC_TIMING_OPTIONS,
+                CONF_DEFAULT_READY_BY,
+                "hvac_precondition_min_price_delta",
+                "hvac_suppression_min_price_delta",
+                "hvac_precondition_while_away",
                 "hvac_precondition_configured_zones_only",
             }
             if previous_options is not None and changed_option_keys <= hot_policy_keys:
@@ -4641,16 +5180,20 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         operation = battery_runtime.journal(self).get("operation", {})
                         if operation.get("schedule_type") not in allowed:
                             await battery_runtime.run(self, release=not allowed)
-                    if (CONF_DECISION_SOURCE in changed_option_keys
-                            and current_options.get(CONF_DECISION_SOURCE) == "ai"):
+                    if (
+                        CONF_DECISION_SOURCE in changed_option_keys
+                        and current_options.get(CONF_DECISION_SOURCE) == "ai"
+                    ):
                         await async_schedule_inherited_release(self.executor, dt_util.utcnow())
                         await async_finish_ends(self.executor, dt_util.utcnow(), self._last_decision_context)
                     policy_production = dict(parse_production_state(self.store.data.get("production")).raw)
                     if policy_production.get("dry_run_evidence_fingerprint") == production_evidence_fingerprint(
-                        self.entry_data, previous_options,
+                        self.entry_data,
+                        previous_options,
                     ):
                         policy_production["dry_run_evidence_fingerprint"] = production_evidence_fingerprint(
-                            self.entry_data, current_options,
+                            self.entry_data,
+                            current_options,
                         )
                     await self._async_save_production(policy_production)
                     self._last_handled_options = option_state
@@ -4668,9 +5211,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     await self.async_request_replan()
                 return
             store_data = getattr(getattr(self, "store", None), "data", {})
-            production = parse_production_state(
-                store_data.get("production") if isinstance(store_data, dict) else None
-            )
+            production = parse_production_state(store_data.get("production") if isinstance(store_data, dict) else None)
             recovery = production.raw.get("startup_auto_recovery")
             recovery_was_pending = bool(
                 previous_options is not None
@@ -4678,10 +5219,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 and not strict_bool(previous_options.get(CONF_DRY_RUN), default=True)
                 and (
                     getattr(self, "_startup_auto_recovery_authorized", False)
-                    or (
-                        isinstance(recovery, dict)
-                        and recovery.get("status") in STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES
-                    )
+                    or (isinstance(recovery, dict) and recovery.get("status") in STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES)
                 )
             )
             was_running = bool(
@@ -4697,11 +5235,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 and not strict_bool(current_options.get(CONF_DRY_RUN), default=True)
             )
             resume_disarmed_recovery = (
-                automatic_control_still_requested and device_control_only_change
+                automatic_control_still_requested
+                and device_control_only_change
                 and ((was_running and self._export_write_blocked()) or (recovery_was_pending and not production.armed))
             )
             await self.async_cancel_startup_auto_recovery(
-                "options_changed", preserve_control=resume_disarmed_recovery,
+                "options_changed",
+                preserve_control=resume_disarmed_recovery,
                 restore_owned_state=not device_control_only_change,
             )
             if operator_disarm is not getattr(self, "_operator_disarm_request", None):
@@ -4710,7 +5250,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 # Preserve the previous recovery while cancellation drains.
                 # Save its restartable replacement before restoration or replanning.
                 await self._async_update_startup_auto_recovery(
-                    "waiting_for_home_assistant", successful_runs=0, reason="startup_safe_recovery_pending",
+                    "waiting_for_home_assistant",
+                    successful_runs=0,
+                    reason="startup_safe_recovery_pending",
                 )
             if (
                 was_running
@@ -4770,8 +5312,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # cannot replay device restore commands through the update listener.
             self._last_handled_options = option_state
             await self.async_request_replan()
-            if (automatic_lifecycle_was_active and self.automatic_control_requested
-                    and operator_disarm is getattr(self, "_operator_disarm_request", None)):
+            if (
+                automatic_lifecycle_was_active
+                and self.automatic_control_requested
+                and operator_disarm is getattr(self, "_operator_disarm_request", None)
+            ):
                 if device_control_only_change:
                     production_update: dict[str, object] = dict(
                         parse_production_state(self.store.data.get("production")).raw
@@ -4795,7 +5340,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         "waiting_for_home_assistant",
                         successful_runs=0,
                         reason=(
-                            "startup_safe_recovery_pending" if self._export_activation_pending()
+                            "startup_safe_recovery_pending"
+                            if self._export_activation_pending()
                             else "configuration_changed"
                         ),
                     )
@@ -4814,10 +5360,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 self.automatic_control_requested
                 and (
                     getattr(self, "_startup_auto_recovery_authorized", False)
-                    or (
-                        isinstance(recovery, dict)
-                        and recovery.get("status") in STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES
-                    )
+                    or (isinstance(recovery, dict) and recovery.get("status") in STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES)
                 )
             )
         )
@@ -4831,9 +5374,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             preserve_export_retry = (
                 self.automatic_control_requested
                 and self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True
-                and preserve_retry_on_reload(export_state, export_target_identity(
-                    self.hass, self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY, ""),
-                ))
+                and preserve_retry_on_reload(
+                    export_state,
+                    export_target_identity(
+                        self.hass,
+                        self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY, ""),
+                    ),
+                )
             )
             restore = await self.async_restore_safe_state(
                 "configuration_changed",
@@ -4842,19 +5389,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             )
             store_data = getattr(getattr(self, "store", None), "data", {})
             ownership = store_data.get("ownership") if isinstance(store_data, dict) else None
-            reservation = (
-                store_data.get("ev_grid_reservation")
-                if isinstance(store_data, dict)
-                else None
-            )
+            reservation = store_data.get("ev_grid_reservation") if isinstance(store_data, dict) else None
             unresolved_restore = bool(ownership) or bool(
                 isinstance(reservation, dict) and reservation.get("active") is True
             )
-            if (_action_outcome_failed(restore) and unresolved_restore
-                    and operator_disarm is getattr(self, "_operator_disarm_request", None)):
-                failure_reason = str(
-                    getattr(restore, "reason", "configuration_restore_failed")
-                )
+            if (
+                _action_outcome_failed(restore)
+                and unresolved_restore
+                and operator_disarm is getattr(self, "_operator_disarm_request", None)
+            ):
+                failure_reason = str(getattr(restore, "reason", "configuration_restore_failed"))
                 await self._async_update_startup_auto_recovery(
                     "failed",
                     successful_runs=0,
@@ -4867,8 +5411,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     translation_key="restore_safe_state_failed",
                     translation_placeholders={"reason": failure_reason},
                 )
-        if (automatic_lifecycle_was_active and self.automatic_control_requested
-                and operator_disarm is getattr(self, "_operator_disarm_request", None)):
+        if (
+            automatic_lifecycle_was_active
+            and self.automatic_control_requested
+            and operator_disarm is getattr(self, "_operator_disarm_request", None)
+        ):
             await self._async_update_startup_auto_recovery(
                 "waiting_for_safe",
                 successful_runs=0,
@@ -4906,8 +5453,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         from .vehicle_runtime import clear_green_hold, selected_mode
 
         session_valid = self._ev_command_guard()
-        interrupt = (self.entry_data.get("ev_vehicle_id", DEDICATED) == key
-                     and selected_mode(self.store.data, key) != mode)
+        interrupt = (
+            self.entry_data.get("ev_vehicle_id", DEDICATED) == key and selected_mode(self.store.data, key) != mode
+        )
         async with self._ev_request_lock(interrupt):
             if getattr(self, "_tearing_down", False):
                 raise HomeAssistantError(translation_domain=DOMAIN, translation_key="ev_mode_unavailable")
@@ -4916,15 +5464,24 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             modes = dict(self.store.data.get("vehicle_modes", {}))
             if selected_mode(self.store.data, key) == mode and not (active and mode == NOW and not self.active_control):
                 return
-            review_session = active and not self.active_control and any(
-                o.kind == "manual_ev_charging" and o.reason == "charge_now"
-                and o.expires_at is not None and o.expires_at > dt_util.utcnow()
-                for o in self.overrides
+            review_session = (
+                active
+                and not self.active_control
+                and any(
+                    o.kind == "manual_ev_charging"
+                    and o.reason == "charge_now"
+                    and o.expires_at is not None
+                    and o.expires_at > dt_util.utcnow()
+                    for o in self.overrides
+                )
             )
             if active:
                 self._mark_forced_refresh("vehicle_mode_changed")
-                self.overrides = [o for o in self.overrides if o.kind != "manual_ev_charging"
-                                  or (o.reason == "manual_stop" and mode != NOW)]
+                self.overrides = [
+                    o
+                    for o in self.overrides
+                    if o.kind != "manual_ev_charging" or (o.reason == "manual_stop" and mode != NOW)
+                ]
                 await self.store.async_save_overrides(self.overrides)
                 await clear_green_hold(self.store)
                 baseline = self.store.data.get("ev_native_mode")
@@ -4937,15 +5494,23 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             await self.store.async_save_ev_setting("vehicle_modes", {**modes, key: mode})
             if active and session_valid() and has_end(self.store.data.get("ownership", {}), ActionAsset.EV):
                 await async_release_vehicle_window(self.executor, dt_util.utcnow())
-            if (review_session and mode != NOW and session_valid() and self._ev_restore_allowed()
-                    and self.store.data.get("ownership", {}).get("ev_smart_charging_state")):
+            if (
+                review_session
+                and mode != NOW
+                and session_valid()
+                and self._ev_restore_allowed()
+                and self.store.data.get("ownership", {}).get("ev_smart_charging_state")
+            ):
                 self.executor.options = self.options
                 self.executor.entry_data = self.entry_data
                 stopped = await self.executor.async_manual_ev_charging(False, self._last_decision_context)
                 if not stopped.applied:
                     self.async_update_listeners()
-                    raise HomeAssistantError(translation_domain=DOMAIN, translation_key="ev_mode_stop_failed",
-                                             translation_placeholders={"reason": stopped.reason})
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="ev_mode_stop_failed",
+                        translation_placeholders={"reason": stopped.reason},
+                    )
         if not active:
             self.async_update_listeners()
             return
@@ -4953,12 +5518,19 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         def still_selected() -> bool:
             return session_valid() and self.store.data["vehicle_modes"].get(key) == mode
 
-        if (mode == NOW and not self.active_control and still_selected()
-                and connection(state_value(self.hass, data.get(CONF_EV_CONNECTED))) is True):
+        if (
+            mode == NOW
+            and not self.active_control
+            and still_selected()
+            and connection(state_value(self.hass, data.get(CONF_EV_CONNECTED))) is True
+        ):
             result = await self.async_charge_now(request_guard=still_selected)
             if not result.applied:
-                raise HomeAssistantError(translation_domain=DOMAIN, translation_key="ev_charge_now_blocked",
-                                         translation_placeholders={"reason": result.reason})
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="ev_charge_now_blocked",
+                    translation_placeholders={"reason": result.reason},
+                )
         else:
             await self.async_refresh()
 
@@ -4971,10 +5543,14 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 raise ValueError("Select a tracked vehicle before changing its ready-by time")
             profiles = combined_entry_data(self.entry)[VEHICLES]
             self.hass.config_entries.async_update_entry(
-                self.entry, data={**self.entry.data, VEHICLES: [
-                    {**item, CONF_DEFAULT_READY_BY: ready_by} if item["id"] == profile["id"] else item
-                    for item in profiles
-                ]},
+                self.entry,
+                data={
+                    **self.entry.data,
+                    VEHICLES: [
+                        {**item, CONF_DEFAULT_READY_BY: ready_by} if item["id"] == profile["id"] else item
+                        for item in profiles
+                    ],
+                },
             )
             await self.async_handle_vehicle_settings_update()
             return
@@ -5012,9 +5588,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 getattr(self, "_last_decision_context", None),
             )
             if result.applied:
-                self.overrides = [
-                    override for override in self.overrides if override.kind != "manual_ev_charging"
-                ]
+                self.overrides = [override for override in self.overrides if override.kind != "manual_ev_charging"]
                 self.overrides.append(
                     Override(
                         kind="manual_ev_charging",
@@ -5029,7 +5603,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         return result
 
     async def async_charge_now(
-        self, duration_minutes: int = 60, *, request_guard: Callable[[], bool] | None = None,
+        self,
+        duration_minutes: int = 60,
+        *,
+        request_guard: Callable[[], bool] | None = None,
     ) -> EVCommandResult:
         """Charge for a bounded interval, bypassing economics but never capacity checks."""
         if not 1 <= duration_minutes <= 240:
@@ -5050,17 +5627,37 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return (
                 (request_guard is None or request_guard())
                 and _ev_control_topology(live_data) == topology
-                and all(live_data.get(key) == entry_data.get(key) for key in (
-                    CONF_EV_CONNECTED, CONF_EV_SOC, CONF_EV_SMART_CHARGING_TARGET_SOC,
-                    CONF_HOUSEHOLD_LOAD, CONF_PV_FORECAST, CONF_PV_FORECAST_SECONDARY,
-                    CONF_AMBER_IMPORT_PRICE, CONF_AMBER_EXPORT_PRICE, CONF_DAIKIN_CLIMATE, CONF_DAIKIN_POWER,
-                ))
-                and all(live_options.get(key) == options.get(key) for key in (
-                    CONF_EV_CHARGE_RATE_KW, CONF_GRID_IMPORT_LIMIT_KW, CONF_PLANNING_INTERVAL_MINUTES,
-                    CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES, CONF_LOAD_RECOVERY_MAX_AGE_MINUTES,
-                    CONF_PRICE_FRESHNESS_MINUTES, CONF_FORECAST_FRESHNESS_MINUTES,
-                    "ev_limit_min", "ev_limit_max", "ev_voltage", "ev_phases",
-                ))
+                and all(
+                    live_data.get(key) == entry_data.get(key)
+                    for key in (
+                        CONF_EV_CONNECTED,
+                        CONF_EV_SOC,
+                        CONF_EV_SMART_CHARGING_TARGET_SOC,
+                        CONF_HOUSEHOLD_LOAD,
+                        CONF_PV_FORECAST,
+                        CONF_PV_FORECAST_SECONDARY,
+                        CONF_AMBER_IMPORT_PRICE,
+                        CONF_AMBER_EXPORT_PRICE,
+                        CONF_DAIKIN_CLIMATE,
+                        CONF_DAIKIN_POWER,
+                    )
+                )
+                and all(
+                    live_options.get(key) == options.get(key)
+                    for key in (
+                        CONF_EV_CHARGE_RATE_KW,
+                        CONF_GRID_IMPORT_LIMIT_KW,
+                        CONF_PLANNING_INTERVAL_MINUTES,
+                        CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES,
+                        CONF_LOAD_RECOVERY_MAX_AGE_MINUTES,
+                        CONF_PRICE_FRESHNESS_MINUTES,
+                        CONF_FORECAST_FRESHNESS_MINUTES,
+                        "ev_limit_min",
+                        "ev_limit_max",
+                        "ev_voltage",
+                        "ev_phases",
+                    )
+                )
                 and self.planner_options.get(CONF_EV_CHARGE_RATE_KW) == planner_charge_rate
             )
 
@@ -5072,7 +5669,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         def has_fresh_context() -> bool:
             return (
                 not getattr(self, "_tearing_down", False)
-                and self.last_update_success and context is not previous_context
+                and self.last_update_success
+                and context is not previous_context
                 and configuration_is_current()
                 and context is getattr(self, "_last_decision_context", None)
                 and getattr(self, "_last_decision_generation", None) == generation == self._refresh_generation
@@ -5109,14 +5707,22 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 duration = max(duration, timedelta(hours=remaining / minimum_soc_rate))
             expires = dt_util.utcnow() + duration
             result = await self.executor.async_manual_ev_charging(
-                True, context, charge_now_until=expires, charge_now_guard=charge_now_authorized,
+                True,
+                context,
+                charge_now_until=expires,
+                charge_now_guard=charge_now_authorized,
                 charge_now_prior_deadline=self._ev_allocation_deadline,
             )
             if result.applied:
                 self.overrides = [o for o in self.overrides if o.kind != "manual_ev_charging"]
-                self.overrides.append(Override(
-                    kind="manual_ev_charging", source="charge_now", expires_at=expires, reason="charge_now",
-                ))
+                self.overrides.append(
+                    Override(
+                        kind="manual_ev_charging",
+                        source="charge_now",
+                        expires_at=expires,
+                        reason="charge_now",
+                    )
+                )
                 await self.store.async_save_overrides(self.overrides)
                 self._clear_ev_auto_start_compensation()
         self._mark_forced_refresh("charge_now_result")
@@ -5194,7 +5800,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     async with self._planner_lock:
                         try:
                             await self._async_store_manual_hvac_override(
-                                duration_minutes, reason, source=source, expires=expires,
+                                duration_minutes,
+                                reason,
+                                source=source,
+                                expires=expires,
                             )
                             await self.store.async_flush()
                             await self._async_persist_runtime_hvac_supersessions()
@@ -5264,7 +5873,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         return release_outcome, helper_error
 
     async def _async_store_manual_hvac_override(
-        self, duration_minutes: int, reason: str, *, source: str, expires: bool,
+        self,
+        duration_minutes: int,
+        reason: str,
+        *,
+        source: str,
+        expires: bool,
     ) -> None:
         """Persist the operator hold under the planner lock."""
         expires_at = dt_util.utcnow() + timedelta(minutes=duration_minutes) if expires else None
@@ -5299,6 +5913,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 default=expires_at,
             )
         )
+
         async def save_override() -> None:
             await self.store.async_save_overrides(self.overrides)
             ownership = dict(self.store.data.get("ownership", {}))
@@ -5392,21 +6007,32 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         )
 
     async def async_restore_safe_state(
-        self, reason: str, *, refresh: bool = True, preserve_export_retry: bool = False,
+        self,
+        reason: str,
+        *,
+        refresh: bool = True,
+        preserve_export_retry: bool = False,
     ) -> ActionOutcome:
         """Restore safe state and refresh."""
         async with self._command_lock:
             try:
                 if reason == "production_evidence_contract_changed" and getattr(
-                    self, "_startup_auto_recovery_authorized", False,
+                    self,
+                    "_startup_auto_recovery_authorized",
+                    False,
                 ):
                     ownership = self.store.data.get("ownership", {}).get(EXPORT_ASSET, {})
                     preserve_export_retry |= retain_zero_export(
-                        self.hass, self.entry_data, self.options, ownership, dt_util.utcnow(),
+                        self.hass,
+                        self.entry_data,
+                        self.options,
+                        ownership,
+                        dt_util.utcnow(),
                     )
                 await battery_discharge.run(self)
                 outcome = await self.executor.async_restore_safe_state(
-                    reason, preserve_export_retry=preserve_export_retry,
+                    reason,
+                    preserve_export_retry=preserve_export_retry,
                 )
             finally:
                 if getattr(self, "_failed_startup_restore_watch_cancel", None) is not None:
@@ -5418,7 +6044,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         return outcome
 
     async def async_arm_production_control(
-        self, reason: str = "user_acknowledged", *, provisional: bool = False,
+        self,
+        reason: str = "user_acknowledged",
+        *,
+        provisional: bool = False,
         export_operator_arm: bool = False,
     ) -> None:
         """Arm production control after operator acknowledgement."""
@@ -5445,8 +6074,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         else:
             production.pop("startup_activation_pending", None)
             recovery = production.get("startup_auto_recovery")
-            if (isinstance(recovery, dict) and recovery.get("status") == "cancelled"
-                    and recovery.get("last_reason") == "operator_disarmed"):
+            if (
+                isinstance(recovery, dict)
+                and recovery.get("status") == "cancelled"
+                and recovery.get("last_reason") == "operator_disarmed"
+            ):
                 production.pop("startup_auto_recovery")
         await self._async_save_production(production)
         if not provisional and not export_operator_arm:
@@ -5466,7 +6098,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return
         self._require_operator_arm_ready(report, "Production control")
         if await self._async_admit_operator_arm(
-            request, reason, "Production control", recheck_export=recheck_export, take_over_startup=True,
+            request,
+            reason,
+            "Production control",
+            recheck_export=recheck_export,
+            take_over_startup=True,
         ):
             if recheck_export:
                 await self.executor.async_dismiss_startup_recovery_notification()
@@ -5537,7 +6173,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             areas = evidence.control_areas
             operational = evidence.authorized_areas
             monitored, _ = partition_control_areas_by_pause(
-                self.store.data.get("control_pause"), now, areas["required"],
+                self.store.data.get("control_pause"),
+                now,
+                areas["required"],
             )
             pending = tuple(area for area in monitored if area not in operational)
             if self.forced_areas and evidence.active_control_ready:
@@ -5545,10 +6183,14 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 if remaining != self.forced_areas:
                     self.forced_areas = remaining
                     self._schedule_debounced_refresh(
-                        "normal_protections_restored", mode=_RefreshMode.IMMEDIATE, force=True,
+                        "normal_protections_restored",
+                        mode=_RefreshMode.IMMEDIATE,
+                        force=True,
                     )
             self._observe_ai_wait(
-                now, bool(pending and evidence.current_plan.get("waiting_for_ai")), monitoring=bool(monitored),
+                now,
+                bool(pending and evidence.current_plan.get("waiting_for_ai")),
+                monitoring=bool(monitored),
             )
         else:
             self._observe_ai_wait(now, waiting=False, monitoring=False)
@@ -5566,9 +6208,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return
         if (now - self.recovery_since).total_seconds() >= startup_recovery.STARTUP_AUTO_RECOVERY_TIMEOUT_SECONDS:
             self._partial_warning = True
-            self._async_create_listener_task(self.executor.async_notify_startup_recovery_unsafe(
-                startup_recovery.dependency_reason(self)
-            ))
+            self._async_create_listener_task(
+                self.executor.async_notify_startup_recovery_unsafe(startup_recovery.dependency_reason(self))
+            )
 
         @callback
         def retry(_: datetime) -> None:
@@ -5578,7 +6220,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         if self._recovery_retry_cancel is None:
             self._recovery_retry_cancel = async_call_later(
-                self.hass, startup_recovery.STARTUP_AUTO_RECOVERY_VALIDATION_INTERVAL_SECONDS, retry,
+                self.hass,
+                startup_recovery.STARTUP_AUTO_RECOVERY_VALIDATION_INTERVAL_SECONDS,
+                retry,
             )
 
     async def async_set_active_control(self, enabled: bool) -> None:
@@ -5631,14 +6275,20 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             await self.async_handle_options_update()
             if self._production_arm_request is request and self.automatic_control_requested:
                 await self._async_update_startup_auto_recovery(
-                    "waiting_for_safe", successful_runs=0, started=True, reason="automatic_control_pending",
+                    "waiting_for_safe",
+                    successful_runs=0,
+                    started=True,
+                    reason="automatic_control_pending",
                 )
                 if self._production_arm_request is request and self.automatic_control_requested:
                     self._startup_auto_recovery_authorized = True
                     self.async_start_startup_auto_recovery()
             return
         if not await self._async_admit_operator_arm(
-            request, "automatic_control_enabled", "Automatic control", recheck_export=recheck_export,
+            request,
+            "automatic_control_enabled",
+            "Automatic control",
+            recheck_export=recheck_export,
         ):
             return
         options = self.options
@@ -5648,12 +6298,21 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         await self._async_compensate_ev_auto_start(require_unowned=False)
 
     async def _async_admit_operator_arm(
-        self, request: object, reason: str, operation: str, *, recheck_export: bool, take_over_startup: bool = False,
+        self,
+        request: object,
+        reason: str,
+        operation: str,
+        *,
+        recheck_export: bool,
+        take_over_startup: bool = False,
     ) -> bool:
         """Keep Export Limit command authority closed across the arming saves."""
         pending = getattr(self, "_export_operator_arm", None)
-        if (pending is None and not recheck_export
-                and self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is not True):
+        if (
+            pending is None
+            and not recheck_export
+            and self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is not True
+        ):
             if take_over_startup:
                 await self.async_cancel_startup_auto_recovery("operator_armed", restore_owned_state=False)
                 if self._production_arm_request is not request:
@@ -5663,16 +6322,24 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         self._require_operator_arm_ready(build_preflight_report(self.hass, self), operation)
         # Only a successor that passed preflight can take over a tentative save.
-        previous = (pending.previous_production if pending is not None
-                    else parse_production_state(self.store.data.get("production")).raw)
-        resume_startup = (pending.resume_startup_recovery if pending is not None
-                          else getattr(self, "_startup_auto_recovery_authorized", False))
+        previous = (
+            pending.previous_production
+            if pending is not None
+            else parse_production_state(self.store.data.get("production")).raw
+        )
+        resume_startup = (
+            pending.resume_startup_recovery
+            if pending is not None
+            else getattr(self, "_startup_auto_recovery_authorized", False)
+        )
         admission = self._export_operator_arm = _ExportOperatorArm(previous, resume_startup)
         admitted = False
         try:
             if take_over_startup:
                 await self.async_cancel_startup_auto_recovery(
-                    "operator_armed", preserve_control=True, restore_owned_state=False,
+                    "operator_armed",
+                    preserve_control=True,
+                    restore_owned_state=False,
                 )
                 if self._production_arm_request is not request:
                     return False
@@ -5689,12 +6356,18 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             completed[_EXPORT_OPERATOR_ARM_REVALIDATE] = _EXPORT_OPERATOR_ARM_COMPLETED
             recovery = completed.get("startup_auto_recovery")
             startup_suspended = take_over_startup or (resume_startup and not self._startup_auto_recovery_authorized)
-            if (startup_suspended and isinstance(recovery, dict)
-                    and recovery.get("status") in STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES):
+            if (
+                startup_suspended
+                and isinstance(recovery, dict)
+                and recovery.get("status") in STARTUP_AUTO_RECOVERY_ACTIVE_STATUSES
+            ):
                 now = dt_util.utcnow()
                 completed["startup_auto_recovery"] = {
-                    **recovery, "status": "cancelled", "last_reason": "operator_armed",
-                    "updated_at": now, "completed_at": now,
+                    **recovery,
+                    "status": "cancelled",
+                    "last_reason": "operator_armed",
+                    "updated_at": now,
+                    "completed_at": now,
                 }
             await self._async_save_production(completed)
             await self.store.async_flush()
@@ -5715,7 +6388,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 finally:
                     if admission.rollback_pending and self._export_operator_arm is admission:
                         self._schedule_debounced_refresh(
-                            "operator_arm_rollback", mode=_RefreshMode.IMMEDIATE, force=True,
+                            "operator_arm_rollback",
+                            mode=_RefreshMode.IMMEDIATE,
+                            force=True,
                         )
             elif self._export_operator_arm is admission:
                 self._export_operator_arm = None
@@ -5742,8 +6417,15 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     async def _async_rollback_operator_arm(self, previous: dict[str, Any]) -> None:
         """Restore the prior authorization while preserving concurrent readiness evidence."""
         production = parse_production_state(self.store.data.get("production")).raw
-        for key in ("armed", "armed_at", "armed_reason", "acknowledged_at", "startup_activation_pending",
-                    "startup_auto_recovery", _EXPORT_OPERATOR_ARM_REVALIDATE):
+        for key in (
+            "armed",
+            "armed_at",
+            "armed_reason",
+            "acknowledged_at",
+            "startup_activation_pending",
+            "startup_auto_recovery",
+            _EXPORT_OPERATOR_ARM_REVALIDATE,
+        ):
             if key in previous:
                 production[key] = previous[key]
             else:
@@ -5764,11 +6446,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
     async def _async_operator_control_preflight(self) -> dict[str, Any]:
         """Require fresh settled Export Limit evidence before operator activation."""
-        if (
-            self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True
-            and (
-                getattr(self, "data", None) is not None or getattr(self, "_export_reconcile_pending", False)
-            )
+        if self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True and (
+            getattr(self, "data", None) is not None or getattr(self, "_export_reconcile_pending", False)
         ):
             await self._async_refresh_with_export_preflight("automatic_control_preflight")
         return build_preflight_report(self.hass, self)
@@ -5808,9 +6487,14 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         if self.active_control and enabled:
             if option_key == CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED:
-                report = build_preflight_report(self.hass, self, options_override=proposed_options,
+                report = build_preflight_report(
+                    self.hass,
+                    self,
+                    options_override=proposed_options,
                     export_limit_override=export_limit_evidence(
-                        self.hass, self.entry_data, proposed_options, dt_util.utcnow()))
+                        self.hass, self.entry_data, proposed_options, dt_util.utcnow()
+                    ),
+                )
             else:
                 report = build_preflight_report(self.hass, self, options_override=proposed_options)
             raw_area_state = report.get("control_areas")
@@ -5902,8 +6586,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             charging_value = getattr(charging_state, "state", None)
             charging_active = (
                 ev_charging_state(charging_value)
-                if charging_value is not None
-                and str(charging_value).strip().lower() not in STATE_UNKNOWN_VALUES
+                if charging_value is not None and str(charging_value).strip().lower() not in STATE_UNKNOWN_VALUES
                 else None
             )
             compensation_pending = getattr(
@@ -5925,8 +6608,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 self._clear_ev_auto_start_compensation()
                 return None
             if self.store.data.get("ownership", {}).get("ev_smart_charging_state") and any(
-                o.kind == "manual_ev_charging" and o.reason == "charge_now"
-                and o.expires_at is not None and dt_util.utcnow() < o.expires_at
+                o.kind == "manual_ev_charging"
+                and o.reason == "charge_now"
+                and o.expires_at is not None
+                and dt_util.utcnow() < o.expires_at
                 for o in self.overrides
             ):
                 self._clear_ev_auto_start_compensation()
@@ -5970,8 +6655,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if control_pause_reason(self.store.data.get("control_pause"), now, asset="ev") is not None:
             return False
         due = [
-            action for action in plan.actions if action.asset == ActionAsset.EV
-            and action.execute_not_before <= now < action.execute_not_after
+            action
+            for action in plan.actions
+            if action.asset == ActionAsset.EV and action.execute_not_before <= now < action.execute_not_after
         ]
         if due:
             return any(_ev_action_wants_power(action) for action in due)
@@ -5984,11 +6670,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         soc = finite(state_value(self.hass, live.get(CONF_EV_SOC)))
         target = _percent_float_or_none(state_value(self.hass, live.get(CONF_EV_SMART_CHARGING_TARGET_SOC)))
         if not (
-            context is not None and context.plan_id == plan.plan_id and context.ev_connected is True
+            context is not None
+            and context.plan_id == plan.plan_id
+            and context.ev_connected is True
             and ownership.get("ev_smart_charging_command_entity_id") == charger_entity
             and connection(state_value(self.hass, live.get(CONF_EV_CONNECTED))) is True
-            and soc is not None and target is not None and 0 <= soc < target == context.ev_target_soc_percent
-            and context.current_ev_soc_percent is not None and context.current_ev_soc_percent < target
+            and soc is not None
+            and target is not None
+            and 0 <= soc < target == context.ev_target_soc_percent
+            and context.current_ev_soc_percent is not None
+            and context.current_ev_soc_percent < target
             and self._ev_restore_allowed()
             and getattr(self, "_ev_unplug_generation", 0) == getattr(self, "_ev_reconciled_unplug_generation", 0)
             and context.ev_session_generation == live.get("ev_session_generation")
@@ -6011,12 +6702,19 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         start = _parse_datetime_or_none(window.get("start"))
         end = _parse_datetime_or_none(window.get("end"))
         return bool(
-            self._ai_plan_current(plan) and start is not None and end is not None and start <= now < end
+            self._ai_plan_current(plan)
+            and start is not None
+            and end is not None
+            and start <= now < end
             and isinstance(intent, dict)
-            and (context.ev_charging is True or (
-                restarting and intent.get("vehicle_mode") == GREEN
-                and self._ev_green_restart_matches(context, slot, connected, now, provider=True)
-            ))
+            and (
+                context.ev_charging is True
+                or (
+                    restarting
+                    and intent.get("vehicle_mode") == GREEN
+                    and self._ev_green_restart_matches(context, slot, connected, now, provider=True)
+                )
+            )
             and getattr(connected, "last_changed", start) <= start
             and target == intent.get("target_soc_percent")
             and (reserved := context.ev_evidence.get("ai_reserved_ev_kw", 0)) > 0
@@ -6026,7 +6724,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         )
 
     def _ev_green_restart_matches(
-        self, context: DecisionContext, slot: DecisionSlot, connected: Any, now: datetime, *, provider: bool,
+        self,
+        context: DecisionContext,
+        slot: DecisionSlot,
+        connected: Any,
+        now: datetime,
+        *,
+        provider: bool,
     ) -> bool:
         """Recognise a brief interruption within the same confirmed Green hold and lease."""
         from .constraints import _projected_grid_flows_kw
@@ -6043,23 +6747,30 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         manual = bool(runtime.get("manual"))
         duration = MANUAL_CURRENT_HOLD if manual else hold_duration(self.options)
         if not (
-            context.ev_evidence.get("green_supported") and not context.ev_evidence.get("vehicle_suspended")
+            context.ev_evidence.get("green_supported")
+            and not context.ev_evidence.get("vehicle_suspended")
             and selected_mode(self.store.data, key) in ({AUTO, GREEN} if provider else {GREEN})
             and manual == context.ev_evidence.get("external_hold")
-            and runtime.get("key") == key and until and deadline and now < min(deadline, until)
+            and runtime.get("key") == key
+            and until
+            and deadline
+            and now < min(deadline, until)
             and until == timestamp(context.ev_evidence.get("green_hold_until"))
             and (changed := until - duration) <= now
             and (paused := changed if manual else timestamp(context.ev_evidence.get("green_paused_at"))) is not None
             and changed <= paused <= now <= paused + ENPHASE_RESTART
             and getattr(connected, "last_changed", now) <= changed
-            and cap and cap.unit == "A"
+            and cap
+            and cap.unit == "A"
             and cap.entity_id == runtime.get("entity") == self.entry_data.get("ev_power_limit_entity")
             and cap.current == runtime.get("amps")
             and native_limit_value_matches(available_state(self.hass, cap.entity_id), cap.current)
             and cap.minimum <= cap.current <= cap.maximum
             and slot.import_price is not None
-            and (not self.options.get("ev_price_limit_enabled")
-                 or slot.import_price <= normal_price_ceiling(self.options))
+            and (
+                not self.options.get("ev_price_limit_enabled")
+                or slot.import_price <= normal_price_ceiling(self.options)
+            )
         ):
             return False
         own, other, limit = self.executor.ai_grid_capacity()
@@ -6068,8 +6779,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if live_slot is None:
             return False
         imported, _ = _projected_grid_flows_kw(live_slot)
-        return bool(0 < cap.current * cap.kw_per_unit <= min(own, self.planner_options[CONF_EV_CHARGE_RATE_KW])
-                    and imported is not None and imported + other <= limit)
+        return bool(
+            0 < cap.current * cap.kw_per_unit <= min(own, self.planner_options[CONF_EV_CHARGE_RATE_KW])
+            and imported is not None
+            and imported + other <= limit
+        )
 
     @callback
     def _schedule_ev_auto_start_compensation_retry(self) -> None:
@@ -6088,8 +6802,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if (
                 not self._ev_auto_start_compensation_pending
                 or getattr(self, "_tearing_down", False)
-                or generation
-                != getattr(self, "_ev_auto_start_compensation_generation", 0)
+                or generation != getattr(self, "_ev_auto_start_compensation_generation", 0)
             ):
                 return
             self._async_create_listener_task(
@@ -6108,9 +6821,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     @callback
     def _clear_ev_auto_start_compensation(self) -> None:
         """Clear a completed or no-longer-authorized compensation retry."""
-        self._ev_auto_start_compensation_generation = (
-            getattr(self, "_ev_auto_start_compensation_generation", 0) + 1
-        )
+        self._ev_auto_start_compensation_generation = getattr(self, "_ev_auto_start_compensation_generation", 0) + 1
         self._ev_auto_start_compensation_pending = False
         cancel = getattr(self, "_ev_auto_start_retry_cancel", None)
         if cancel is not None:
@@ -6118,7 +6829,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._ev_auto_start_retry_cancel = None
 
     async def async_disarm_production_control(
-        self, reason: str = "user_requested", *, recovery_state: dict[str, Any] | None = None,
+        self,
+        reason: str = "user_requested",
+        *,
+        recovery_state: dict[str, Any] | None = None,
         preserve_arm_request: bool = False,
     ) -> None:
         """Disarm production control."""
@@ -6152,8 +6866,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         await battery_discharge.run(self)
                         await battery_runtime.run(self, release=True)
                         ownership = self.store.data.get("ownership", {})
-                        if (not self.hvac_handoff_unresolved
-                            and isinstance(ownership, dict) and (
+                        if (
+                            not self.hvac_handoff_unresolved
+                            and isinstance(ownership, dict)
+                            and (
                                 ownership.get("hvac_control")
                                 or ownership.get("climate_automations")
                                 or ownership.get("planner_takeover_started_at")
@@ -6174,24 +6890,31 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self.forced_areas = ()
         try:
             await self.async_cancel_startup_auto_recovery(
-                "operator_disarmed", restore_owned_state=False, disarm_reason=reason,
+                "operator_disarmed",
+                restore_owned_state=False,
+                disarm_reason=reason,
             )
         finally:
             async with self._command_lock:
-                if (not self.active_control
-                        and self.store.data.get("ownership", {}).get(EXPORT_ASSET, {}).get("baseline")):
+                if not self.active_control and self.store.data.get("ownership", {}).get(EXPORT_ASSET, {}).get(
+                    "baseline"
+                ):
                     await self.executor.async_restore_device_control(EXPORT_ASSET, "production_control_disarmed")
 
     async def async_pause_control(self, duration_minutes: int, reason: str, asset: str = "all") -> None:
         """Pause planner-owned active control for all devices or one asset."""
         normalized_asset = asset if asset in {"all", "ev", "daikin", "enphase", EXPORT_ASSET} else "all"
         now = dt_util.utcnow()
-        pause = update_control_pause(self.store.data.get("control_pause"), now, add={
-            "active": True,
-            "assets": [normalized_asset],
-            "until": now + timedelta(minutes=duration_minutes),
-            "reason": reason,
-        })
+        pause = update_control_pause(
+            self.store.data.get("control_pause"),
+            now,
+            add={
+                "active": True,
+                "assets": [normalized_asset],
+                "until": now + timedelta(minutes=duration_minutes),
+                "reason": reason,
+            },
+        )
         await self._async_save_control_pause(pause)
         self._schedule_export_retry()
         self._mark_forced_refresh("control_paused")
@@ -6200,9 +6923,14 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     async def async_resume_control(self, reason: str = "user_requested", *, asset: str = "all") -> None:
         """Resume the selected area without clearing other areas' pauses."""
         now = dt_util.utcnow()
-        await self._async_save_control_pause(update_control_pause(
-            self.store.data.get("control_pause"), now, resume=asset, reason=reason,
-        ))
+        await self._async_save_control_pause(
+            update_control_pause(
+                self.store.data.get("control_pause"),
+                now,
+                resume=asset,
+                reason=reason,
+            )
+        )
         if asset in {"all", EXPORT_ASSET}:
             async with self._command_lock:
                 await ExportLimitControl(self.hass, self.store, self.entry_data).resume()
@@ -6214,7 +6942,9 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         await self.async_request_refresh()
 
     async def _async_update_production_evidence(
-        self, plan: EnergyPlan, violations: list[str],
+        self,
+        plan: EnergyPlan,
+        violations: list[str],
         configuration: tuple[dict[str, Any], dict[str, Any]] | None = None,
     ) -> None:
         """Track dry-run readiness evidence for the production gate."""
@@ -6222,7 +6952,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         await self._async_save_production(self._production_evidence_for_plan(plan, violations, entry_data, options))
 
     def _production_evidence_for_plan(
-        self, plan: EnergyPlan, violations: list[str], entry_data: dict[str, Any], options: dict[str, Any],
+        self,
+        plan: EnergyPlan,
+        violations: list[str],
+        entry_data: dict[str, Any],
+        options: dict[str, Any],
     ) -> dict[str, Any]:
         """Build the readiness record for the active plan transaction."""
         production_state = parse_production_state(self.store.data.get("production"))
@@ -6282,7 +7016,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             try:
                 self._manual_override_helper_guard = ("off", dt_util.utcnow() + timedelta(minutes=2))
                 await async_call_device_service(
-                        self.hass,
+                    self.hass,
                     "input_boolean",
                     "turn_off",
                     {"entity_id": manual_override_entity},
@@ -6350,8 +7084,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._async_create_listener_task(self.async_refresh())
 
     def _plan_inputs_current(
-        self, generation: int, mapped_entry_data: dict[str, Any] | None, tariffs_current: Callable[[], bool] | None,
-        *, entry_options: dict[str, Any] | None = None,
+        self,
+        generation: int,
+        mapped_entry_data: dict[str, Any] | None,
+        tariffs_current: Callable[[], bool] | None,
+        *,
+        entry_options: dict[str, Any] | None = None,
     ) -> bool:
         """Check authority before admitting a plan computed from captured inputs."""
         if generation != self._refresh_generation or getattr(self, "_tearing_down", False):
@@ -6362,25 +7100,25 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         return True
 
     def _plan_input_snapshot_matches(
-        self, mapped_entry_data: dict[str, Any] | None, tariffs_current: Callable[[], bool] | None,
-        *, entry_options: dict[str, Any] | None = None,
+        self,
+        mapped_entry_data: dict[str, Any] | None,
+        tariffs_current: Callable[[], bool] | None,
+        *,
+        entry_options: dict[str, Any] | None = None,
     ) -> bool:
         """Recheck inputs that can change before an event advances the generation."""
         # Core may replace entry options or a subentry before its listener runs.
         # A producer can mutate nested tariff attributes without a state event.
         if entry_options is not None:
             current_options = self.entry.options
-            if (
-                entry_options != current_options
-                and _decision_options(merged_entry_options(entry_options))
-                != _decision_options(merged_entry_options(current_options))
-            ):
+            if entry_options != current_options and _decision_options(
+                merged_entry_options(entry_options)
+            ) != _decision_options(merged_entry_options(current_options)):
                 return False
         if mapped_entry_data is not None:
             current_mapping = combined_entry_data(self.entry)
-            if (
-                mapped_entry_data != current_mapping
-                and _decision_mapping(mapped_entry_data) != _decision_mapping(current_mapping)
+            if mapped_entry_data != current_mapping and _decision_mapping(mapped_entry_data) != _decision_mapping(
+                current_mapping
             ):
                 return False
         return tariffs_current is None or tariffs_current()
@@ -6399,12 +7137,15 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         record_evidence: Callable[[], None] | None = None,
     ) -> EnergyPlan | None:
         """Persist only the newest planner result and optionally execute it."""
+
         def is_current() -> bool:
             return (
-                (plan.decision_audit.get("ai_revision") is None or self._ai_plan_current(plan, allow_candidate=True))
-                and self._plan_inputs_current(
-                    started_generation, mapped_entry_data, tariffs_current, entry_options=entry_options,
-                )
+                plan.decision_audit.get("ai_revision") is None or self._ai_plan_current(plan, allow_candidate=True)
+            ) and self._plan_inputs_current(
+                started_generation,
+                mapped_entry_data,
+                tariffs_current,
+                entry_options=entry_options,
             )
 
         def stage_plan() -> EnergyPlan | None:
@@ -6417,7 +7158,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             # The Store rechecks the complete tariff snapshot after staging,
             # before any write can occur.
             if not self._plan_inputs_current(
-                started_generation, mapped_entry_data, None, entry_options=entry_options,
+                started_generation,
+                mapped_entry_data,
+                None,
+                entry_options=entry_options,
             ):
                 return None
             self.store.record_plan(plan, calendar_events=calendar_events)
@@ -6441,7 +7185,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 self.ai_planning.accepted(revision)
                 if any(action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT for action in plan.actions):
                     self._ai_export_admission = _PlanExecution(
-                        started_generation, plan, context, dict(options), mapped_entry_data, tariffs_current,
+                        started_generation,
+                        plan,
+                        context,
+                        dict(options),
+                        mapped_entry_data,
+                        tariffs_current,
                         entry_options=entry_options,
                     )
         if plan.decision_audit.get("source") == "ai" or getattr(self, "_boundary_cancel", None) is not None:
@@ -6452,13 +7201,23 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             return plan
         if not execute:
             self._deferred_plan_execution = _PlanExecution(
-                started_generation, plan, context, dict(options), mapped_entry_data, tariffs_current,
+                started_generation,
+                plan,
+                context,
+                dict(options),
+                mapped_entry_data,
+                tariffs_current,
                 entry_options=entry_options,
             )
             return plan
         await self._async_execute_plan_if_current(
-            started_generation, plan, context, options,
-            mapped_entry_data=mapped_entry_data, tariffs_current=tariffs_current, entry_options=entry_options,
+            started_generation,
+            plan,
+            context,
+            options,
+            mapped_entry_data=mapped_entry_data,
+            tariffs_current=tariffs_current,
+            entry_options=entry_options,
         )
         return plan
 
@@ -6466,9 +7225,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         """Expose only the acknowledged plan to freshness and recovery readers."""
         self._last_decision_context = context
         self._last_decision_generation = generation
-        if (getattr(context, "ev_evidence", {}).get("load_recovery_completed")
-                and plan.health == InputHealth.HEALTHY
-                and (event := getattr(self, "_startup_recovery_wakeup", None)) is not None):
+        if (
+            getattr(context, "ev_evidence", {}).get("load_recovery_completed")
+            and plan.health == InputHealth.HEALTHY
+            and (event := getattr(self, "_startup_recovery_wakeup", None)) is not None
+        ):
             event.set()
             self._load_recovery_pending = False
         if getattr(self, "_startup_auto_recovery_validation_active", False):
@@ -6517,9 +7278,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                         # An economic idle start uses the export projection.
                         # Even an empty action list lets the executor check for
                         # a planner-owned EV safety stop using current evidence.
-                        plan = replace(plan, actions=[
-                            action for action in plan.actions if not _action_depends_on_export_projection(action)
-                        ])
+                        plan = replace(
+                            plan,
+                            actions=[
+                                action for action in plan.actions if not _action_depends_on_export_projection(action)
+                            ],
+                        )
                     try:
                         evaluated_current_plan = await self._async_execute_plan_if_current(
                             started_generation,
@@ -6553,9 +7317,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         """Admit Export after a restart or a mixed arm with Export still blocked."""
         if getattr(self, "data", None) is not plan:
             return
-        if (not self._export_operator_arm_requires_preflight()
-                or getattr(self, "_export_operator_arm", None) is not None
-                or not getattr(self.hass, "is_running", True) or not self.active_control):
+        if (
+            not self._export_operator_arm_requires_preflight()
+            or getattr(self, "_export_operator_arm", None) is not None
+            or not getattr(self.hass, "is_running", True)
+            or not self.active_control
+        ):
             return
         report = build_preflight_report(self.hass, self)
         if report["safe_to_activate_now"] and report["current_plan"]["export_limit_safe"]:
@@ -6611,8 +7378,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
 
         def plan_is_current() -> bool:
             nonlocal invalidated
-            current = (not getattr(self, "_tearing_down", False) and is_current() and inputs_current()
-                       and self._ai_plan_current(plan))
+            current = (
+                not getattr(self, "_tearing_down", False)
+                and is_current()
+                and inputs_current()
+                and self._ai_plan_current(plan)
+            )
             invalidated = invalidated or not current
             return current
 
@@ -6626,12 +7397,19 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if self.forced_areas or self.pending_areas:
             evidence = evaluate_preflight(self.hass, self)
             allowed = evidence.authorized_areas
-            plan = replace(plan, actions=[
-                action for action in plan.actions
-                if control_area(action.asset) in allowed
-                or (action.asset == ActionAsset.DAIKIN and action.kind == ActionKind.RELEASE_HVAC
-                    and has_hvac_ownership(self.store.data.get("ownership", {})))
-            ])
+            plan = replace(
+                plan,
+                actions=[
+                    action
+                    for action in plan.actions
+                    if control_area(action.asset) in allowed
+                    or (
+                        action.asset == ActionAsset.DAIKIN
+                        and action.kind == ActionKind.RELEASE_HVAC
+                        and has_hvac_ownership(self.store.data.get("ownership", {}))
+                    )
+                ],
+            )
         if not self._automatic_hvac_command_allowed():
             # Evaluate other devices and implicit EV safety work while the
             # first-refresh plan's Daikin actions await the manual handoff.
@@ -6641,7 +7419,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if ai_active_ends(getattr(getattr(self, "store", None), "data", {}).get("ownership", {})):
             current_context = (
                 replace(context, active_overrides=list(self.overrides))
-                if isinstance(context, DecisionContext) else None
+                if isinstance(context, DecisionContext)
+                else None
             )
             await async_finish_ends(self.executor, dt_util.utcnow(), current_context)
         self.executor.hvac_command_guard = self._automatic_hvac_command_allowed
@@ -6670,8 +7449,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 observed = calendar_event_records(self, plan, confirmed_only=True)
                 history = self.store.data.get("calendar_history")
                 now = dt_util.utcnow()
-                if observed and (observed != last_observed or history is not last_history
-                                 or (observed_until is not None and now >= observed_until)):
+                if observed and (
+                    observed != last_observed
+                    or history is not last_history
+                    or (observed_until is not None and now >= observed_until)
+                ):
                     last_history = await self.store.async_save_calendar_events(observed, now=now)
                     last_observed = observed
                     observed_until = min(
@@ -6690,12 +7472,19 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         if pending_discharge:
             await battery_discharge.run(self, plan, discharge_current)
             if battery_discharge.unresolved(self):
-                plan = replace(plan, actions=[
-                    action for action in plan.actions
-                    if action.asset not in (ActionAsset.ENPHASE, ActionAsset.ENPHASE_EXPORT_LIMIT)
-                    or (action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT
-                        and action.kind == ActionKind.SET_EXPORT_LIMIT and action.desired_state.get("watts") == 0)
-                ])
+                plan = replace(
+                    plan,
+                    actions=[
+                        action
+                        for action in plan.actions
+                        if action.asset not in (ActionAsset.ENPHASE, ActionAsset.ENPHASE_EXPORT_LIMIT)
+                        or (
+                            action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT
+                            and action.kind == ActionKind.SET_EXPORT_LIMIT
+                            and action.desired_state.get("watts") == 0
+                        )
+                    ],
+                )
         consumed_action = await evaluate(plan)
         evaluated_action = consumed_action if consumed_action in plan.actions else plan.next_action
         for action in plan.actions:
@@ -6709,8 +7498,7 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 return False
             if not is_current():
                 _LOGGER.debug(
-                    "Stopping coordinated execution for obsolete plan %s from generation %s; "
-                    "current generation is %s",
+                    "Stopping coordinated execution for obsolete plan %s from generation %s; current generation is %s",
                     plan.plan_id,
                     started_generation,
                     self._refresh_generation,
@@ -6726,8 +7514,12 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         advice = plan.decision_audit.get("battery_export", {})
         if battery_runtime.journal(self) or advice.get("execution_blocker") == "":
             await battery_runtime.run(self, plan, discharge_current)
-        elif (not pending_discharge and options.get(CONF_BATTERY_DISCHARGE) is True and not invalidated
-              and not battery_policy.strategies(options, execute=True)):
+        elif (
+            not pending_discharge
+            and options.get(CONF_BATTERY_DISCHARGE) is True
+            and not invalidated
+            and not battery_policy.strategies(options, execute=True)
+        ):
             await battery_discharge.run(self, plan, discharge_current)
         return not invalidated and (not verify_ev_capacity_completion or plan_is_current())
 
@@ -6791,9 +7583,7 @@ def _updated_load_source_outage(
 
     prior = dict(previous) if isinstance(previous, dict) else {}
     prior_matches = prior.get("entity_id") == entity_id
-    prior_started_at = (
-        _parse_datetime_or_none(prior.get("started_at")) if prior_matches else None
-    )
+    prior_started_at = _parse_datetime_or_none(prior.get("started_at")) if prior_matches else None
     if prior_matches and prior_started_at is None:
         return {
             "entity_id": entity_id,
@@ -6808,11 +7598,7 @@ def _updated_load_source_outage(
         invalid_reason = prior.get("invalid_reason")
         if not sentinel_state:
             fallback_eligible = False
-            invalid_reason = (
-                "household_load_entity_missing"
-                if state is None
-                else "household_load_non_numeric"
-            )
+            invalid_reason = "household_load_entity_missing" if state is None else "household_load_non_numeric"
         result = {
             **({"ev_power_ceiling_kw": prior["ev_power_ceiling_kw"]} if "ev_power_ceiling_kw" in prior else {}),
             "entity_id": entity_id,
@@ -6842,9 +7628,7 @@ def _updated_load_source_outage(
             ),
         }
     started_at = (
-        state_changed_at.replace(tzinfo=UTC)
-        if state_changed_at.tzinfo is None
-        else state_changed_at.astimezone(UTC)
+        state_changed_at.replace(tzinfo=UTC) if state_changed_at.tzinfo is None else state_changed_at.astimezone(UTC)
     )
     return {
         "entity_id": entity_id,
@@ -6893,7 +7677,9 @@ class _DecisionInputGroups(NamedTuple):
 
 
 def _decision_input_groups(
-    entry_data: dict[str, Any], *, include_load: bool = False,
+    entry_data: dict[str, Any],
+    *,
+    include_load: bool = False,
 ) -> _DecisionInputGroups:
     """Separate control inputs from measurements that allow local revalidation."""
     control_and_context_ids = _mapped_entity_ids(entry_data, *_DECISION_INPUT_ENTITY_KEYS)
@@ -6913,7 +7699,8 @@ def _decision_input_groups(
         if isinstance(mapping, dict):
             roles["humidity"].update(_mapped_entity_ids(mapping, "humidity"))
             control_and_context_ids.update(
-                value for key, value in mapping.items()
+                value
+                for key, value in mapping.items()
                 if key not in ("temperature", "humidity") and isinstance(value, str) and "." in value
             )
     control_and_context_ids.update(exact_targets)
@@ -6930,7 +7717,8 @@ def _decision_input_groups(
     excluded_from_generic_refresh = control_and_context_ids | numeric_ids
     strict_state_ids = excluded_from_generic_refresh | tariff_ids
     measurements = {
-        entity: kind for kind, ids in roles.items()
+        entity: kind
+        for kind, ids in roles.items()
         for entity in ids - control_and_context_ids - tariff_ids - measurement_ids - meters
         if sum(entity in group for group in roles.values()) == 1
     }
@@ -6961,28 +7749,43 @@ def _valid_measurement(kind: _MeasurementKind, state: Any) -> bool:
 
 
 _ROUTINE_WEATHER = (
-    "clear-night", "cloudy", "fog", "partlycloudy", "rainy", "snowy", "snowy-rainy",
-    "sunny", "windy", "windy-variant",
+    "clear-night",
+    "cloudy",
+    "fog",
+    "partlycloudy",
+    "rainy",
+    "snowy",
+    "snowy-rainy",
+    "sunny",
+    "windy",
+    "windy-variant",
 )
 
 
 def _ai_load_entity_ids(entry_data: dict[str, Any]) -> tuple[str, ...]:
     """Watch forecast-driving meters for material changes while AI is selected."""
-    return tuple(value for key in (CONF_HOUSEHOLD_LOAD, CONF_DAIKIN_POWER)
-                 if isinstance(value := entry_data.get(key), str) and value)
+    return tuple(
+        value
+        for key in (CONF_HOUSEHOLD_LOAD, CONF_DAIKIN_POWER)
+        if isinstance(value := entry_data.get(key), str) and value
+    )
 
 
 def _state_listener_targets(
-    entry_data: dict[str, Any], hvac_control: dict[str, Any],
+    entry_data: dict[str, Any],
+    hvac_control: dict[str, Any],
 ) -> tuple[list[str], frozenset[str]]:
     """Include owned zone actuators that still need manual supersession tracking."""
     from .daikin_memory import owned_control_data
 
     control_data = owned_control_data(entry_data, hvac_control)
-    configured = dict.fromkeys([
-        *sorted(vehicle_inputs(entry_data).power),
-        *_decision_input_groups(entry_data).all_ids, *_decision_input_groups(control_data).all_ids,
-    ])
+    configured = dict.fromkeys(
+        [
+            *sorted(vehicle_inputs(entry_data).power),
+            *_decision_input_groups(entry_data).all_ids,
+            *_decision_input_groups(control_data).all_ids,
+        ]
+    )
     retained_zones = frozenset(hvac_control.get("zone_states", {})).difference(configured)
     return [*configured, *sorted(retained_zones)], retained_zones
 
@@ -6990,15 +7793,20 @@ def _state_listener_targets(
 def _irradiance_forecast_digest(state: Any) -> str:
     """Distinguish numeric sunlight readings from invalid booleans in state events."""
     attributes = getattr(state, "attributes", None) or {}
-    return _digest_decision_inputs({
-        "unit": _bounded_material_value(attributes.get("unit_of_measurement")),
-        "issued_at": _bounded_material_value(attributes.get("issued_at")),
-        "rows": _bounded_material_value(irradiance_forecast_rows(state)),
-    })
+    return _digest_decision_inputs(
+        {
+            "unit": _bounded_material_value(attributes.get("unit_of_measurement")),
+            "issued_at": _bounded_material_value(attributes.get("issued_at")),
+            "rows": _bounded_material_value(irradiance_forecast_rows(state)),
+        }
+    )
 
 
 def _move_measurement_and_mark_present(
-    readings: dict[str, Any], entity_id: str, evidence: dict[str, Any], field: Literal["state", "current_temperature"],
+    readings: dict[str, Any],
+    entity_id: str,
+    evidence: dict[str, Any],
+    field: Literal["state", "current_temperature"],
 ) -> None:
     """Keep the observed value in the request and its availability in the strict comparison."""
     readings.setdefault(entity_id, {})[field] = evidence[field]
@@ -7043,7 +7851,9 @@ def _decision_input_fingerprint(
                 }
             try:
                 fingerprint = _tariff_state_fingerprint(
-                    state, now=now, price_timeout=price_timeout,
+                    state,
+                    now=now,
+                    price_timeout=price_timeout,
                     export_options=options if entity_id == export_entity else None,
                     previous=(previous_tariff_fingerprints or {}).get(entity_id),
                     include_update_time=include_time_bucket,
@@ -7102,9 +7912,11 @@ def _decision_input_fingerprint(
         for source in inputs.refreshable_sources:
             weather = source == entry_data.get(CONF_WEATHER)
             sample = states.get(source)
-            if (not isinstance(sample, dict)
-                    or (source == entry_data.get(CONF_DAIKIN_POWER) and finite(sample["state"]) is None)
-                    or sample["state"] in (None, "unknown", "unavailable")):
+            if (
+                not isinstance(sample, dict)
+                or (source == entry_data.get(CONF_DAIKIN_POWER) and finite(sample["state"]) is None)
+                or sample["state"] in (None, "unknown", "unavailable")
+            ):
                 continue
             refreshable_readings[source] = sample
             condition = sample["state"] if weather else "available"
@@ -7112,9 +7924,12 @@ def _decision_input_fingerprint(
                 condition = {"measured": True}
             states[source] = {
                 "state": condition,
-                "attributes": {k: v for k, v in sample["attributes"].items()
-                               if k not in {"temperature", "native_temperature", "current_temperature"}
-                               and (weather or "unit" in k or "confidence" in k or "interval" in k)},
+                "attributes": {
+                    k: v
+                    for k, v in sample["attributes"].items()
+                    if k not in {"temperature", "native_temperature", "current_temperature"}
+                    and (weather or "unit" in k or "confidence" in k or "interval" in k)
+                },
             }
     payload = {
         "interval_bucket": int(now.timestamp()) // interval_seconds if include_time_bucket else None,
@@ -7131,7 +7946,9 @@ def _decision_input_fingerprint(
 
 
 def _confirmed_export_hold(
-    context: DecisionContext, targets: dict[str, str], windows: dict[str, dict[str, Any]],
+    context: DecisionContext,
+    targets: dict[str, str],
+    windows: dict[str, dict[str, Any]],
 ) -> bool:
     """Local tariff preparation retains its own deadline and independent checks."""
     if targets != {"export_limit": "export"}:
@@ -7140,20 +7957,23 @@ def _confirmed_export_hold(
         return False
     blocks = context.export_limit.get("blocks")
     setting = confirmed_export_setting(context)
-    return bool(blocks and (
-        (setting == "zero" and all(block["watts"] == 0 and block["price"] < 0 for block in blocks))
-        or (setting == "disabled" and all(map(allows_uncapped_export, blocks)))
-    ))
+    return bool(
+        blocks
+        and (
+            (setting == "zero" and all(block["watts"] == 0 and block["price"] < 0 for block in blocks))
+            or (setting == "disabled" and all(map(allows_uncapped_export, blocks)))
+        )
+    )
 
 
 def _ai_request_targets(context: DecisionContext, options: dict[str, Any]) -> dict[str, str]:
     """Offer only validated climate directions without blocking other assets."""
     modes = context.climate_engine.get("modes", {})
     return {
-        operation: target for operation, target in permitted_targets(context, options).items()
-        if target != "climate" or (
-            modes.get(operation, {}).get("ready") is True and not modes[operation].get("blockers")
-        )
+        operation: target
+        for operation, target in permitted_targets(context, options).items()
+        if target != "climate"
+        or (modes.get(operation, {}).get("ready") is True and not modes[operation].get("blockers"))
     }
 
 
@@ -7197,15 +8017,23 @@ class _TariffFingerprint:
 
     def matches(self, evidence: dict[str, Any] | None, attributes: dict[str, Any]) -> bool:
         return (
-            self.evidence == evidence and self.attributes is not None
+            self.evidence == evidence
+            and self.attributes is not None
             and tariff_snapshot_matches(
-                attributes, self.attributes, acyclic_snapshot=True, match=TariffSnapshotMatch.FINGERPRINT,
+                attributes,
+                self.attributes,
+                acyclic_snapshot=True,
+                match=TariffSnapshotMatch.FINGERPRINT,
             )
         )
 
 
 def _tariff_fingerprint_evidence(
-    state: Any, *, now: datetime, price_timeout: timedelta, export_options: dict[str, Any] | None,
+    state: Any,
+    *,
+    now: datetime,
+    price_timeout: timedelta,
+    export_options: dict[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     if state is None:
         return None, {}
@@ -7221,12 +8049,19 @@ def _tariff_fingerprint_evidence(
 
 
 def _tariff_state_fingerprint(
-    state: Any, *, now: datetime, price_timeout: timedelta, export_options: dict[str, Any] | None,
+    state: Any,
+    *,
+    now: datetime,
+    price_timeout: timedelta,
+    export_options: dict[str, Any] | None,
     previous: _TariffFingerprint | None = None,
     include_update_time: bool = True,
 ) -> _TariffFingerprint:
     evidence, attributes = _tariff_fingerprint_evidence(
-        state, now=now, price_timeout=price_timeout, export_options=export_options,
+        state,
+        now=now,
+        price_timeout=price_timeout,
+        export_options=export_options,
     )
     if evidence is not None and not include_update_time:
         evidence.pop("last_updated", None)
@@ -7243,21 +8078,31 @@ def _digest_tariff_evidence(evidence: dict[str, Any] | None, attributes: dict[st
     ordered_attributes = []
     for key, value in attributes.items():
         field = tariff_fingerprint_field(key)
-        ordered_attributes.append([
-            _bounded_tariff_value(key, budget, field), _bounded_tariff_value(value, budget, field),
-        ])
+        ordered_attributes.append(
+            [
+                _bounded_tariff_value(key, budget, field),
+                _bounded_tariff_value(value, budget, field),
+            ]
+        )
     return _digest_decision_inputs({**evidence, "attributes": ordered_attributes})
 
 
 def _tariff_fingerprints_current(
-    hass: HomeAssistant, tariff_fingerprints: dict[str, _TariffFingerprint], *, now: datetime, options: dict[str, Any],
-    export_entity: str | None, matched_fingerprint_entity_ids: Collection[str] = (),
+    hass: HomeAssistant,
+    tariff_fingerprints: dict[str, _TariffFingerprint],
+    *,
+    now: datetime,
+    options: dict[str, Any],
+    export_entity: str | None,
+    matched_fingerprint_entity_ids: Collection[str] = (),
 ) -> bool:
     """Match the early digest to the tariff evidence just confirmed for publication."""
     price_timeout = _fingerprint_price_timeout(options)
     for entity_id, fingerprint in tariff_fingerprints.items():
         evidence, attributes = _tariff_fingerprint_evidence(
-            hass.states.get(entity_id), now=now, price_timeout=price_timeout,
+            hass.states.get(entity_id),
+            now=now,
+            price_timeout=price_timeout,
             export_options=options if entity_id == export_entity else None,
         )
         if evidence is not None and options.get(CONF_DECISION_SOURCE) == "ai":
@@ -7380,7 +8225,11 @@ def _has_concrete_hvac_attribute_change(old: Any, new: Any, *, fallback: State |
 
 
 def _track_hvac_outage(
-    event: Any, entity_id: str, outages: _HvacOutages, *, can_supersede: bool,
+    event: Any,
+    entity_id: str,
+    outages: _HvacOutages,
+    *,
+    can_supersede: bool,
 ) -> _HvacOutageFeedback:
     """Keep the last observed controls and attribution through an outage."""
     old, new = event.data.get("old_state"), event.data.get("new_state")
@@ -7430,7 +8279,8 @@ def _track_hvac_outage(
         if previous_mode in STATE_UNKNOWN_VALUES and baseline is not None:
             previous_mode = baseline.state
         concrete_mode_change = (
-            previous_mode not in STATE_UNKNOWN_VALUES and new.state not in STATE_UNKNOWN_VALUES
+            previous_mode not in STATE_UNKNOWN_VALUES
+            and new.state not in STATE_UNKNOWN_VALUES
             and previous_mode != new.state
         )
         if (concrete_mode_change or _has_concrete_hvac_attribute_change(old, new, fallback=baseline)) and (
@@ -7461,9 +8311,11 @@ def _fresh_hvac_user_context_ids(event: Any, excluded_ids: Collection[str]) -> s
     return {
         context_id
         for context in (
-            getattr(event, "context", None), getattr(event.data.get("new_state"), "context", None),
+            getattr(event, "context", None),
+            getattr(event.data.get("new_state"), "context", None),
         )
-        if (context_id := getattr(context, "id", None)) and context_id not in excluded_ids
+        if (context_id := getattr(context, "id", None))
+        and context_id not in excluded_ids
         and getattr(context, "user_id", None)
     }
 
@@ -7499,8 +8351,11 @@ def _hvac_attributed_context_ids(event: Any) -> set[str | None]:
 
 def _new_hvac_attributed_context_ids(event: Any, excluded_ids: Collection[str]) -> set[str]:
     """Keep concrete IDs for deduplicating user and linked commands."""
-    return {context_id for context_id in _hvac_attributed_context_ids(event)
-            if context_id and context_id not in excluded_ids}
+    return {
+        context_id
+        for context_id in _hvac_attributed_context_ids(event)
+        if context_id and context_id not in excluded_ids
+    }
 
 
 def _is_first_refresh_hvac_edit(event: Any, excluded_context_ids: set[str]) -> bool:
@@ -7633,8 +8488,7 @@ def _is_manual_hvac_zone_change(
         old_attributes = getattr(old_state, "attributes", {}) or {}
         new_attributes = getattr(new_state, "attributes", {}) or {}
         control_attribute_changed = any(
-            old_attributes.get(key) != new_attributes.get(key)
-            for key in _HVAC_CONTROL_ATTRIBUTE_KEYS
+            old_attributes.get(key) != new_attributes.get(key) for key in _HVAC_CONTROL_ATTRIBUTE_KEYS
         )
     if not state_changed and not control_attribute_changed:
         return False
@@ -7647,7 +8501,11 @@ def _clamp_daikin_zone_target(previous: float, head_target: float) -> float:
 
 
 def _matches_paused_cooling_zone_clamp(
-    entry_data: dict[str, Any], command: dict[str, Any], event: Any, hass: HomeAssistant, target: float,
+    entry_data: dict[str, Any],
+    command: dict[str, Any],
+    event: Any,
+    hass: HomeAssistant,
+    target: float,
 ) -> bool:
     """Match a required bounds adjustment while an independently controlled room stays off."""
     from .zone_control import topology
@@ -7663,8 +8521,9 @@ def _matches_paused_cooling_zone_clamp(
     clamped = _clamp_daikin_zone_target(previous, target)
     if clamped == previous or not _matching_hvac_target(new.attributes.get("temperature"), clamped):
         return False
-    actuator = next((switch for switch, climate in topology(entry_data).get("pairs", {}).items() if climate == entity),
-                    None)
+    actuator = next(
+        (switch for switch, climate in topology(entry_data).get("pairs", {}).items() if climate == entity), None
+    )
     if actuator is None or {entity, actuator, command["entity_id"]}.intersection(
         command.get("coupled_feedback_superseding_entities", [])
     ):
@@ -7674,27 +8533,42 @@ def _matches_paused_cooling_zone_clamp(
 
 
 def _matches_bounded_zone_feedback(
-    entry_data: dict[str, Any], command: dict[str, Any], event: Any, now: datetime,
-    hass: HomeAssistant | None, changed: set[str], *, paused_cooling: bool,
+    entry_data: dict[str, Any],
+    command: dict[str, Any],
+    event: Any,
+    now: datetime,
+    hass: HomeAssistant | None,
+    changed: set[str],
+    *,
+    paused_cooling: bool,
 ) -> bool:
     """Verify bounded zone settling against captured targets and current readback."""
     issued = _parse_datetime_or_none(command.get("issued_at"))
     confirmed = _parse_datetime_or_none(command.get("confirmed_at"))
     deadline = _parse_datetime_or_none(command.get("deadline"))
     if (
-        hass is None or issued is None or deadline is None
+        hass is None
+        or issued is None
+        or deadline is None
         or command.get("entity_id") != entry_data.get(CONF_DAIKIN_CLIMATE)
         or changed - {"temperature"}
     ):
         return False
     if confirmed is None:
         if not paused_cooling or not issued <= now < min(
-            deadline, issued + timedelta(seconds=HVAC_ZONE_DIRECT_SETTLE_SECONDS),
+            deadline,
+            issued + timedelta(seconds=HVAC_ZONE_DIRECT_SETTLE_SECONDS),
         ):
             return False
-    elif not issued <= confirmed <= now < min(
-        deadline, confirmed + timedelta(seconds=HVAC_ZONE_SETTLE_SECONDS),
-        issued + timedelta(seconds=HVAC_ZONE_SETTLE_MAX_SECONDS),
+    elif (
+        not issued
+        <= confirmed
+        <= now
+        < min(
+            deadline,
+            confirmed + timedelta(seconds=HVAC_ZONE_SETTLE_SECONDS),
+            issued + timedelta(seconds=HVAC_ZONE_SETTLE_MAX_SECONDS),
+        )
     ):
         return False
     old, new = event.data["old_state"], event.data["new_state"]
@@ -7716,15 +8590,16 @@ def _matches_bounded_zone_feedback(
             activation.get("transaction_id") != command.get("transaction_id")
             or activation.get("stage") == "service_failed"
             or activation.get("service") == "turn_off"
-            or activation.get("service") == "set_hvac_mode" and activation.get("requested", {}).get("hvac_mode") != mode
-            or activation.get("service") == "turn_on" and activation.get("confirmed_mode") not in {mode, None}
+            or activation.get("service") == "set_hvac_mode"
+            and activation.get("requested", {}).get("hvac_mode") != mode
+            or activation.get("service") == "turn_on"
+            and activation.get("confirmed_mode") not in {mode, None}
         ):
             # A later zone/alias off command also supersedes older head-on proof.
             # Cross-transaction commands may retire proof, never create it here.
             activations.clear()
         elif (
-            activation.get("confirmed_at") is not None
-            and activation["issued_at"] <= activation["confirmed_at"] <= now
+            activation.get("confirmed_at") is not None and activation["issued_at"] <= activation["confirmed_at"] <= now
         ):
             activations.append(activation)
     parents = {None, command["context_id"]}
@@ -7732,16 +8607,22 @@ def _matches_bounded_zone_feedback(
         parents.update(activation["context_id"] for activation in activations)
     # Reject queued events superseded by a newer state, or a changed head setting.
     if (
-        current is None or hvac_feedback_is_assumed(current) or current.state != new.state
-        or not hvac_feedback_is_observed(head) or target is None
+        current is None
+        or hvac_feedback_is_assumed(current)
+        or current.state != new.state
+        or not hvac_feedback_is_observed(head)
+        or target is None
         or any(current.attributes.get(key) != new.attributes.get(key) for key in _HVAC_CONTROL_ATTRIBUTE_KEYS)
-        or mode not in _ACTIVE_HVAC_MODES or head.state != mode
+        or mode not in _ACTIVE_HVAC_MODES
+        or head.state != mode
         or not _matching_hvac_target(head.attributes.get("temperature"), target)
         or any(
             getattr(context, "user_id", None) or getattr(context, "parent_id", None) not in parents
             for context in (
-                getattr(event, "context", None), getattr(new, "context", None),
-                getattr(current, "context", None), getattr(head, "context", None),
+                getattr(event, "context", None),
+                getattr(new, "context", None),
+                getattr(current, "context", None),
+                getattr(head, "context", None),
             )
         )
     ):
@@ -7767,19 +8648,29 @@ def _matches_bounded_zone_feedback(
         # for a subsequent exact recovery; never extend it on missing samples.
         return new.state in {mode, *STATE_UNKNOWN_VALUES} or mode_pending
     if new.state in STATE_UNKNOWN_VALUES:
-        return any(_matching_hvac_target(new.attributes.get("temperature"), expected) for expected in (
-            previous, _clamp_daikin_zone_target(previous, target),
-        ))
+        return any(
+            _matching_hvac_target(new.attributes.get("temperature"), expected)
+            for expected in (
+                previous,
+                _clamp_daikin_zone_target(previous, target),
+            )
+        )
     if old.state != new.state and not changed:
         return bool(new.state == mode)
     return (new.state == mode or mode_pending) and _matching_hvac_target(
-        new.attributes.get("temperature"), _clamp_daikin_zone_target(previous, target),
+        new.attributes.get("temperature"),
+        _clamp_daikin_zone_target(previous, target),
     )
 
 
 def _matches_disabled_zone_mode_recall(
-    entry_data: dict[str, Any], command: dict[str, Any], later_commands: list[dict[str, Any]],
-    event: Any, now: datetime, hass: HomeAssistant | None, changed: set[str],
+    entry_data: dict[str, Any],
+    command: dict[str, Any],
+    later_commands: list[dict[str, Any]],
+    event: Any,
+    now: datetime,
+    hass: HomeAssistant | None,
+    changed: set[str],
 ) -> bool:
     """Recognize one bounded off-zone recall caused by an owned head restoration.
 
@@ -7791,13 +8682,19 @@ def _matches_disabled_zone_mode_recall(
     mode = command.get("requested", {}).get("hvac_mode")
     previous_mode = command.get("observed", {}).get("hvac_mode")
     if (
-        hass is None or issued is None or deadline is None
+        hass is None
+        or issued is None
+        or deadline is None
         or not issued <= now < min(deadline, issued + timedelta(seconds=HVAC_ZONE_DIRECT_SETTLE_SECONDS))
         or command.get("entity_id") != entry_data.get(CONF_DAIKIN_CLIMATE)
-        or command.get("service") != "set_hvac_mode" or not command.get("transaction_id")
-        or command.get("restoration") is not True or command.get("uncertainty_compensation")
+        or command.get("service") != "set_hvac_mode"
+        or not command.get("transaction_id")
+        or command.get("restoration") is not True
+        or command.get("uncertainty_compensation")
         or command.get("stage") == "service_failed"
-        or mode not in {"heat", "cool"} or previous_mode not in {"heat", "cool"} or mode == previous_mode
+        or mode not in {"heat", "cool"}
+        or previous_mode not in {"heat", "cool"}
+        or mode == previous_mode
         or changed != {"temperature"}
     ):
         return False
@@ -7806,8 +8703,11 @@ def _matches_disabled_zone_mode_recall(
     captured = command.get("coupled_zones", {}).get(entity, {})
     previous, target = finite(captured.get("target_temperature")), finite(new.attributes.get("temperature"))
     if (
-        old.state != "off" or new.state != "off" or captured.get("mode") != "off"
-        or previous is None or target is None
+        old.state != "off"
+        or new.state != "off"
+        or captured.get("mode") != "off"
+        or previous is None
+        or target is None
         or not _matching_hvac_target(old.attributes.get("temperature"), previous)
         or any(
             later_entity in {entity, command["entity_id"]}
@@ -7822,18 +8722,28 @@ def _matches_disabled_zone_mode_recall(
     head, current = hass.states.get(command["entity_id"]), hass.states.get(entity)
     center = finite(head.attributes.get("temperature")) if hvac_feedback_is_observed(head) else None
     if (
-        head is None or center is None or head.state != mode or abs(center - target) > DAIKIN_ZONE_TARGET_DELTA_C
-        or not hvac_feedback_is_observed(current) or current.state != new.state
+        head is None
+        or center is None
+        or head.state != mode
+        or abs(center - target) > DAIKIN_ZONE_TARGET_DELTA_C
+        or not hvac_feedback_is_observed(current)
+        or current.state != new.state
         or any(current.attributes.get(key) != new.attributes.get(key) for key in _HVAC_CONTROL_ATTRIBUTE_KEYS)
-        or (command.get("confirmed_at") is not None and not _matching_hvac_target(
-            center, command.get("confirmed_observed", {}).get("target_temperature"),
-        ))
+        or (
+            command.get("confirmed_at") is not None
+            and not _matching_hvac_target(
+                center,
+                command.get("confirmed_observed", {}).get("target_temperature"),
+            )
+        )
         or any(
             getattr(context, "user_id", None)
             or getattr(context, "parent_id", None) not in {None, command.get("context_id")}
             for context in (
-                getattr(event, "context", None), getattr(new, "context", None),
-                getattr(current, "context", None), getattr(head, "context", None),
+                getattr(event, "context", None),
+                getattr(new, "context", None),
+                getattr(current, "context", None),
+                getattr(head, "context", None),
             )
         )
     ):
@@ -7848,7 +8758,10 @@ def _matches_disabled_zone_mode_recall(
 
 
 def _matches_climate_transaction(
-    entry_data: dict[str, Any], commands: list[dict[str, Any]], event: Any, now: datetime,
+    entry_data: dict[str, Any],
+    commands: list[dict[str, Any]],
+    event: Any,
+    now: datetime,
     hass: HomeAssistant | None = None,
 ) -> bool:
     """Match only issued commands and fixture-supported coupled transitions."""
@@ -7870,50 +8783,76 @@ def _matches_climate_transaction(
         same = entity == command.get("entity_id")
         activation = command.get("off_start_head_activation") or {}
         from .zone_control import topology
+
         head = hass.states.get(str(entry_data.get(CONF_DAIKIN_CLIMATE))) if hass is not None else None
         if not hvac_feedback_is_observed(head):
             head = None
         activation_valid = (
             activation.get("entity_id") == entry_data.get(CONF_DAIKIN_CLIMATE)
             and command.get("entity_id") in topology(entry_data).get("pairs", {})
-            and command.get("service") == "turn_on" and command.get("main_mode") == "off"
+            and command.get("service") == "turn_on"
+            and command.get("main_mode") == "off"
             and activation.get("hvac_mode") in {"heat", "cool", "dry"}
             and now < min(deadline, direct_until)
-            and head is not None and head.state in {"off", activation.get("hvac_mode")}
+            and head is not None
+            and head.state in {"off", activation.get("hvac_mode")}
             and _matching_hvac_target(head.attributes.get("temperature"), activation.get("target_temperature"))
-            and not any(later.get("entity_id") == entry_data.get(CONF_DAIKIN_CLIMATE)
-                        for later in commands[commands.index(command) + 1:])
+            and not any(
+                later.get("entity_id") == entry_data.get(CONF_DAIKIN_CLIMATE)
+                for later in commands[commands.index(command) + 1 :]
+            )
         )
         coupled = (
-            command.get("entity_id") == entry_data.get(CONF_DAIKIN_CLIMATE)
-            and entity in _climate_zone_ids(entry_data)
-            and str(entity).startswith("climate.")
-        ) or _unambiguous_coupled_zone_entity_ids_match(entry_data, command.get("entity_id"), entity) or (
-            activation_valid and entity in activation.get("zone_climates", []) and old.state == "off"
+            (
+                command.get("entity_id") == entry_data.get(CONF_DAIKIN_CLIMATE)
+                and entity in _climate_zone_ids(entry_data)
+                and str(entity).startswith("climate.")
+            )
+            or _unambiguous_coupled_zone_entity_ids_match(entry_data, command.get("entity_id"), entity)
+            or (activation_valid and entity in activation.get("zone_climates", []) and old.state == "off")
         )
         if not same and not coupled:
             # A declared zone can wake an Off AirBase head. Its fresh vendor
             # mode/target proof authorizes only this exact issued activation.
-            if (activation_valid and entity == activation["entity_id"]
-                    and old.state == "off" and new.state == activation["hvac_mode"]
-                    and _matching_hvac_target(new_attributes.get("temperature"), activation["target_temperature"])
-                    and all(getattr(context, "parent_id", None) in {None, command["context_id"]}
-                            for context in contexts)):
+            if (
+                activation_valid
+                and entity == activation["entity_id"]
+                and old.state == "off"
+                and new.state == activation["hvac_mode"]
+                and _matching_hvac_target(new_attributes.get("temperature"), activation["target_temperature"])
+                and all(getattr(context, "parent_id", None) in {None, command["context_id"]} for context in contexts)
+            ):
                 return True
             continue
         requested, service = command.get("requested", {}), command.get("service")
-        if (coupled and not same and entity in command.get("off_start_dry_zones", [])
-                and service == "set_hvac_mode" and requested.get("hvac_mode") == "dry"
-                and now < min(deadline, direct_until)
-                and old.state in {"off", "heat", "cool"} and new.state in {"off", "dry"}
-                and new_attributes.get("temperature") is None
-                and all(new_attributes.get(key) is None for key in changed)
-                and all(getattr(context, "parent_id", None) in {None, command["context_id"]}
-                        for context in contexts)
-                and head is not None and head.state == "dry"):
+        if (
+            coupled
+            and not same
+            and entity in command.get("off_start_dry_zones", [])
+            and service == "set_hvac_mode"
+            and requested.get("hvac_mode") == "dry"
+            and now < min(deadline, direct_until)
+            and old.state in {"off", "heat", "cool"}
+            and new.state in {"off", "dry"}
+            and new_attributes.get("temperature") is None
+            and all(new_attributes.get(key) is None for key in changed)
+            and all(getattr(context, "parent_id", None) in {None, command["context_id"]} for context in contexts)
+            and head is not None
+            and head.state == "dry"
+        ):
             return True
-        if coupled and not same and _matches_disabled_zone_mode_recall(
-            entry_data, command, commands[commands.index(command) + 1:], event, now, hass, changed,
+        if (
+            coupled
+            and not same
+            and _matches_disabled_zone_mode_recall(
+                entry_data,
+                command,
+                commands[commands.index(command) + 1 :],
+                event,
+                now,
+                hass,
+                changed,
+            )
         ):
             return True
         delayed_or_recovering = (
@@ -7933,7 +8872,13 @@ def _matches_climate_transaction(
         )
         if coupled and not same and service == "set_temperature" and (delayed_or_recovering or paused_cooling):
             if _matches_bounded_zone_feedback(
-                entry_data, command, event, now, hass, changed, paused_cooling=paused_cooling,
+                entry_data,
+                command,
+                event,
+                now,
+                hass,
+                changed,
+                paused_cooling=paused_cooling,
             ):
                 return True
             continue
@@ -7941,7 +8886,8 @@ def _matches_climate_transaction(
             continue
         direct_window = (
             HVAC_ZONE_SETTLE_MAX_SECONDS
-            if command.get("reconciling") and command.get("confirmed_at") is None else HVAC_ZONE_DIRECT_SETTLE_SECONDS
+            if command.get("reconciling") and command.get("confirmed_at") is None
+            else HVAC_ZONE_DIRECT_SETTLE_SECONDS
         )
         if now >= min(deadline, issued + timedelta(seconds=direct_window)):
             continue
@@ -7956,8 +8902,13 @@ def _matches_climate_transaction(
             mode_matches = old.state == new.state
         if service == "turn_on" and coupled and command.get("entity_id") != entry_data.get(CONF_DAIKIN_CLIMATE):
             mode = command.get("main_mode")
-            expected_active_mode = (mode if mode in _ACTIVE_HVAC_MODES else activation["hvac_mode"]
-                                    if activation_valid else command.get("requested_hvac_mode"))
+            expected_active_mode = (
+                mode
+                if mode in _ACTIVE_HVAC_MODES
+                else activation["hvac_mode"]
+                if activation_valid
+                else command.get("requested_hvac_mode")
+            )
             mode_matches = mode_matches and new.state == expected_active_mode
         if not mode_matches:
             continue
@@ -7992,12 +8943,18 @@ def _matches_climate_transaction(
                     lower, upper = None, None
             value = finite(new_attributes.get("temperature"))
             if (
-                old.state != new.state and changed == {"temperature"}
+                old.state != new.state
+                and changed == {"temperature"}
                 and now < min(deadline, issued + timedelta(seconds=HVAC_ZONE_SETTLE_MAX_SECONDS))
-                and lower is not None and upper is not None and value is not None and lower <= value <= upper
+                and lower is not None
+                and upper is not None
+                and value is not None
+                and lower <= value <= upper
                 and not any(
-                    later.get("service") == "set_temperature" and later.get("entity_id") == command.get("entity_id")
-                    and later.get("issued_at", now) >= issued for later in commands
+                    later.get("service") == "set_temperature"
+                    and later.get("entity_id") == command.get("entity_id")
+                    and later.get("issued_at", now) >= issued
+                    for later in commands
                 )
             ):
                 targets["temperature"] = value
@@ -8085,13 +9042,10 @@ def _is_planner_owned_control_feedback(
             event,
         )
     if asset == "daikin_zone" and pending_hvac_desired_state is not None:
-        if (
-            str(entity_id).split(".", 1)[0] == "climate"
-            and _matches_pending_coupled_zone_hvac_feedback(
-                entry_data,
-                pending_hvac_desired_state,
-                event,
-            )
+        if str(entity_id).split(".", 1)[0] == "climate" and _matches_pending_coupled_zone_hvac_feedback(
+            entry_data,
+            pending_hvac_desired_state,
+            event,
         ):
             return True
         restored_zones = pending_hvac_desired_state.get("restore_zones")
@@ -8107,12 +9061,11 @@ def _is_planner_owned_control_feedback(
                 )
             return str(getattr(new_state, "state", "")).lower() == str(restored_zones[entity_id]).lower()
         if str(entity_id).split(".", 1)[0] == "climate":
-            return (
-                pending_hvac_desired_state.get("configured_zones_only") is True
-                and _matches_pending_zone_hvac_feedback(
-                    pending_hvac_desired_state,
-                    event,
-                )
+            return pending_hvac_desired_state.get(
+                "configured_zones_only"
+            ) is True and _matches_pending_zone_hvac_feedback(
+                pending_hvac_desired_state,
+                event,
             )
         return bool(
             pending_hvac_desired_state.get("enable_zones") and str(getattr(new_state, "state", "")).lower() == "on"
@@ -8161,27 +9114,16 @@ def _matches_pending_main_hvac_feedback(
     if mode_changed:
         expected_transition = expected_mode is not None and new_mode == str(expected_mode)
         turn_on_transition = (
-            pending.get("turn_on_feedback_expected") is True
-            and old_mode == "off"
-            and new_mode in _ACTIVE_HVAC_MODES
+            pending.get("turn_on_feedback_expected") is True and old_mode == "off" and new_mode in _ACTIVE_HVAC_MODES
         )
         remembered_mode_transition = (
             str(expected_mode) == "off"
             and new_mode == str(expected.get("rollback_active_hvac_mode"))
             and new_mode in _ACTIVE_HVAC_MODES
-            and (
-                old_mode != "off"
-                or pending.get("turn_on_feedback_expected") is True
-            )
+            and (old_mode != "off" or pending.get("turn_on_feedback_expected") is True)
         )
-        intermediate_mode_transition = (
-            turn_on_transition or remembered_mode_transition
-        )
-        if not (
-            expected_transition
-            or turn_on_transition
-            or remembered_mode_transition
-        ):
+        intermediate_mode_transition = turn_on_transition or remembered_mode_transition
+        if not (expected_transition or turn_on_transition or remembered_mode_transition):
             return False
     old_attributes = getattr(old_state, "attributes", {}) or {}
     new_attributes = getattr(new_state, "attributes", {}) or {}
@@ -8222,10 +9164,7 @@ def _is_pending_main_hvac_manual_change(
     pending: dict[str, Any] | None,
 ) -> bool:
     """Return whether a main event conflicts with the active transaction."""
-    if (
-        pending is None
-        or event.data.get("entity_id") != entry_data.get(CONF_DAIKIN_CLIMATE)
-    ):
+    if pending is None or event.data.get("entity_id") != entry_data.get(CONF_DAIKIN_CLIMATE):
         return False
     old_state = event.data.get("old_state")
     new_state = event.data.get("new_state")
@@ -8234,8 +9173,7 @@ def _is_pending_main_hvac_manual_change(
     old_attributes = getattr(old_state, "attributes", {}) or {}
     new_attributes = getattr(new_state, "attributes", {}) or {}
     control_changed = old_state.state != new_state.state or any(
-        old_attributes.get(key) != new_attributes.get(key)
-        for key in _HVAC_CONTROL_ATTRIBUTE_KEYS
+        old_attributes.get(key) != new_attributes.get(key) for key in _HVAC_CONTROL_ATTRIBUTE_KEYS
     )
     return control_changed and not _matches_pending_main_hvac_feedback(
         pending,
@@ -8387,14 +9325,12 @@ def _matches_pending_coupled_zone_hvac_feedback(
     old_attributes = getattr(old_state, "attributes", {}) or {}
     new_attributes = getattr(new_state, "attributes", {}) or {}
     changed_attributes = {
-        attribute for attribute in _HVAC_CONTROL_ATTRIBUTE_KEYS
+        attribute
+        for attribute in _HVAC_CONTROL_ATTRIBUTE_KEYS
         if old_attributes.get(attribute) != new_attributes.get(attribute)
     }
     if (
-        (
-            context_matches
-            or (unlinked_feedback and (main_startup_matches or new_mode == pending.get("hvac_mode")))
-        )
+        (context_matches or (unlinked_feedback and (main_startup_matches or new_mode == pending.get("hvac_mode"))))
         and expected_state == "on"
         and event.data.get("entity_id") in pending.get("deferred_zone_entities", [])
         and zone_temperature_sync_deferred(old_state)
@@ -8427,9 +9363,7 @@ def _coupled_zone_entity_ids_match(actuator_entity_id: Any, climate_entity_id: A
     climate_domain, climate_object_id = climate.split(".", 1)
     if actuator_domain == "climate" or climate_domain != "climate":
         return False
-    return climate_object_id == actuator_object_id or climate_object_id.startswith(
-        f"{actuator_object_id}_"
-    )
+    return climate_object_id == actuator_object_id or climate_object_id.startswith(f"{actuator_object_id}_")
 
 
 def _unambiguous_coupled_zone_entity_ids_match(
@@ -8439,6 +9373,7 @@ def _unambiguous_coupled_zone_entity_ids_match(
 ) -> bool:
     """Return whether exactly one configured climate zone matches an actuator."""
     from .zone_control import topology
+
     explicit = topology(entry_data)
     if explicit.get("supported"):
         return bool(explicit["pairs"].get(str(actuator_entity_id)) == str(climate_entity_id))
@@ -8458,10 +9393,7 @@ def _pending_zone_hvac_manual_change_entity_id(
 ) -> str | None:
     """Return a configured zone whose event conflicts with pending control."""
     entity_id = str(event.data.get("entity_id") or "")
-    if (
-        pending is None
-        or entity_id not in _climate_zone_ids(entry_data)
-    ):
+    if pending is None or entity_id not in _climate_zone_ids(entry_data):
         return None
     old_state = event.data.get("old_state")
     new_state = event.data.get("new_state")
@@ -8472,15 +9404,13 @@ def _pending_zone_hvac_manual_change_entity_id(
     control_changed = old_state.state != new_state.state
     if entity_id.split(".", 1)[0] == "climate":
         control_changed = control_changed or any(
-            old_attributes.get(key) != new_attributes.get(key)
-            for key in _HVAC_CONTROL_ATTRIBUTE_KEYS
+            old_attributes.get(key) != new_attributes.get(key) for key in _HVAC_CONTROL_ATTRIBUTE_KEYS
         )
     if not control_changed:
         return None
     restored_zones = pending.get("restore_zones")
-    if (
-        entity_id.split(".", 1)[0] == "climate"
-        and _matches_pending_coupled_zone_hvac_feedback(entry_data, pending, event)
+    if entity_id.split(".", 1)[0] == "climate" and _matches_pending_coupled_zone_hvac_feedback(
+        entry_data, pending, event
     ):
         return None
     if isinstance(restored_zones, dict) and entity_id in restored_zones:
@@ -8498,11 +9428,7 @@ def _pending_zone_hvac_manual_change_entity_id(
             # Other subordinate climate changes remain synchronously
             # classified despite the armed scheduler guard.
             return entity_id
-        return (
-            None
-            if _matches_pending_zone_hvac_feedback(pending, event)
-            else entity_id
-        )
+        return None if _matches_pending_zone_hvac_feedback(pending, event) else entity_id
     if not pending.get("enable_zones"):
         # Likewise, a switch change is manual when this transaction did not
         # request zone enabling; the generic listener is guard-suppressed while
@@ -8556,7 +9482,12 @@ def _matches_hvac_command_feedback(
 
 
 def _measurement_boundary_changed(
-    kind: _MeasurementKind, entity: str, event: Any, data: dict[str, Any], options: dict[str, Any], hass: HomeAssistant,
+    kind: _MeasurementKind,
+    entity: str,
+    event: Any,
+    data: dict[str, Any],
+    options: dict[str, Any],
+    hass: HomeAssistant,
 ) -> bool:
     """Never debounce invalid evidence or a reserve or charge target crossing."""
     old, new = event.data.get("old_state"), event.data.get("new_state")
@@ -8577,7 +9508,11 @@ def _measurement_boundary_changed(
 
 
 def _is_material_state_change(
-    event: Any, options: dict[str, Any], *, tariff: bool = False, measurement_anchor: float | None = None,
+    event: Any,
+    options: dict[str, Any],
+    *,
+    tariff: bool = False,
+    measurement_anchor: float | None = None,
 ) -> bool:
     """Return whether a state-change event should trigger replanning."""
     old_state = event.data.get("old_state")
@@ -8592,9 +9527,7 @@ def _is_material_state_change(
         return True
     if old_value == new_value:
         return False
-    if not isinstance(old_value, str | int | float) or not isinstance(
-        new_value, str | int | float
-    ):
+    if not isinstance(old_value, str | int | float) or not isinstance(new_value, str | int | float):
         return True
     try:
         old_number = float(old_value)
@@ -8632,13 +9565,19 @@ def _event_reports_ev_charging_started(
 
 
 def _idle_ev_meter_refresh(
-    hass: HomeAssistant, entry_data: dict[str, Any], old: State | None, new: State | None, now: datetime,
+    hass: HomeAssistant,
+    entry_data: dict[str, Any],
+    old: State | None,
+    new: State | None,
+    now: datetime,
 ) -> bool:
     """Recognize consecutive fresh zero-power reports while the charger is idle."""
     return all(
-        sample is not None and not is_restored_state(sample)
+        sample is not None
+        and not is_restored_state(sample)
         and sample.attributes.get("actual_charging", False) is False
-        and current_sample_reported_at(sample, now) is not None and measured(sample, now, "power") == 0
+        and current_sample_reported_at(sample, now) is not None
+        and measured(sample, now, "power") == 0
         for sample in (old, new)
     ) and all(
         (state := available_state(hass, entity)) is not None and state.state == "off"
@@ -8651,9 +9590,7 @@ def _ev_start_feedback_is_expected(
     now: datetime,
 ) -> bool:
     """Return whether charging feedback is expected from an issued EV start."""
-    expected_until = _parse_datetime_or_none(
-        getattr(executor, "ev_start_feedback_expected_until", None)
-    )
+    expected_until = _parse_datetime_or_none(getattr(executor, "ev_start_feedback_expected_until", None))
     if expected_until is None:
         return False
     if expected_until.tzinfo is None:
@@ -8698,10 +9635,13 @@ def _bounded_tariff_value(value: Any, budget: TariffSnapshotBudget, field: str, 
     if isinstance(value, (list, tuple)):
         if len(value) > MAX_FORECAST_SOURCE_ROWS:
             raise _IncompleteTariffFingerprint(field, value, "row_count_limit")
-        return [type(value).__name__, [
-            _bounded_tariff_value(item, budget, f"{field}[{index}]", depth=depth + 1)
-            for index, item in enumerate(value)
-        ]]
+        return [
+            type(value).__name__,
+            [
+                _bounded_tariff_value(item, budget, f"{field}[{index}]", depth=depth + 1)
+                for index, item in enumerate(value)
+            ],
+        ]
     if isinstance(value, dict):
         fields = list(islice(tariff_mapping_items(value, nested=True), MAX_FORECAST_SOURCE_ROWS + 1))
         if len(fields) > MAX_FORECAST_SOURCE_ROWS:
@@ -8709,10 +9649,12 @@ def _bounded_tariff_value(value: Any, budget: TariffSnapshotBudget, field: str, 
         items = []
         for key, item in fields:
             child = f"{field}.{tariff_fingerprint_field(key)}"
-            items.append([
-                _bounded_tariff_value(key, budget, child, depth=depth + 1),
-                _bounded_tariff_value(item, budget, child, depth=depth + 1),
-            ])
+            items.append(
+                [
+                    _bounded_tariff_value(key, budget, child, depth=depth + 1),
+                    _bounded_tariff_value(item, budget, child, depth=depth + 1),
+                ]
+            )
         return ["dict", items]
     if type(value) is datetime:
         try:
@@ -8747,15 +9689,13 @@ def _forecast_input_attributes(attributes: Any, *, tariff: bool = False) -> dict
     """Track raw spellings because the parser can read both forms independently."""
     if tariff:
         return tariff_state_attributes(attributes)
-    return {
-        key: value
-        for key, value in attributes.items()
-        if _canonical_key(key) in _MATERIAL_STATE_ATTRIBUTE_KEYS
-    }
+    return {key: value for key, value in attributes.items() if _canonical_key(key) in _MATERIAL_STATE_ATTRIBUTE_KEYS}
 
 
 def _weather_input_identity(
-    entry_data: dict[str, Any], options: dict[str, Any], timezone: str = "UTC",
+    entry_data: dict[str, Any],
+    options: dict[str, Any],
+    timezone: str = "UTC",
 ) -> tuple[Any, ...]:
     """Identify the configuration and cache policy used for a weather fetch."""
     return (

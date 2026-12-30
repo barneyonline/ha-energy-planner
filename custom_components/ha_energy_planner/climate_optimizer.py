@@ -163,9 +163,7 @@ def simulate(
                 return None
             power = active_power if needs_active else 0.0
             if conservative:
-                power *= max(
-                    0.0, 1 + demand_direction * float(validation.get("energy_error", 0))
-                )
+                power *= max(0.0, 1 + demand_direction * float(validation.get("energy_error", 0)))
         elif in_coast:
             power = 0.0
         row["mode"] = active_mode if in_preconditioning or in_coast else prediction.mode
@@ -176,9 +174,8 @@ def simulate(
             row["zones"] = {
                 entity: {
                     **zone,
-                    "enabled": entity not in closed and (
-                        entity in opened or entity in context.climate_zone_entities or zone.get("enabled", False)
-                    ),
+                    "enabled": entity not in closed
+                    and (entity in opened or entity in context.climate_zone_entities or zone.get("enabled", False)),
                 }
                 for entity, zone in row["zones"].items()
             }
@@ -213,8 +210,7 @@ def simulate(
             room_model = model.get("rooms", {}).get(entity, {})
             room_power = 0.0 if entity in closed else power
             predicted_room = temperature_step(
-                room_model.get("physical", {}),
-                {**row, "temperature": room_temperature, "power_kw": room_power}, hours
+                room_model.get("physical", {}), {**row, "temperature": room_temperature, "power_kw": room_power}, hours
             )
             if predicted_room is None:
                 return None
@@ -313,7 +309,8 @@ def recovery_valid(candidate: ClimateTrajectory, baseline: ClimateTrajectory) ->
 def slot_end(context: DecisionContext, index: int, options: dict[str, Any]) -> Any:
     """Use actual boundaries when revalidation splits a planning slot."""
     return context.slots[index].end_at or (
-        context.slots[index + 1].valid_at if index + 1 < len(context.slots)
+        context.slots[index + 1].valid_at
+        if index + 1 < len(context.slots)
         else interval_end(context.slots[index], float(options[CONF_PLANNING_INTERVAL_MINUTES]))
     )
 
@@ -374,8 +371,11 @@ def _temperature_comfort_valid(
 
 
 def optimise(
-    context: DecisionContext, options: dict[str, Any], model: dict[str, Any],
-    *, missed_coast: dict[str, Any] | None = None,
+    context: DecisionContext,
+    options: dict[str, Any],
+    model: dict[str, Any],
+    *,
+    missed_coast: dict[str, Any] | None = None,
 ) -> tuple[ClimateCandidate | None, dict[str, Any]]:
     """Compare all supported schedules; normal operation always remains an option."""
     decision: dict[str, Any] = {
@@ -444,27 +444,45 @@ def optimise(
         # Search the union of their leads, then enforce each stop's own bound.
         prospective_timing = bool(context.climate_inputs.get("zone_topology", {}).get("supported"))
         timing_targets: list[float | None] = [*targets] if prospective_timing else [None]
-        timings = {(stop, target): timing(
-            context, options, mode, target=target,
-            deadline_minutes=max((context.slots[stop].valid_at - context.created_at).total_seconds() / 60, 0),
-        ) for stop in range(1, len(context.slots) - 1) for target in timing_targets}
-        thermal_timing = max(timings.values(), key=lambda row: row["effective_lead_minutes"],
-                             default=timing(context, options, mode))
+        timings = {
+            (stop, target): timing(
+                context,
+                options,
+                mode,
+                target=target,
+                deadline_minutes=max((context.slots[stop].valid_at - context.created_at).total_seconds() / 60, 0),
+            )
+            for stop in range(1, len(context.slots) - 1)
+            for target in timing_targets
+        }
+        thermal_timing = max(
+            timings.values(), key=lambda row: row["effective_lead_minutes"], default=timing(context, options, mode)
+        )
         decision.setdefault("thermal_timing", {})[mode] = thermal_timing
         lead = bounded_lead_slots(thermal_timing, options)
         if lead and any(slot.end_at is not None for slot in context.slots):
             lead_minutes = float(thermal_timing["effective_lead_minutes"])
-            lead = max(lead, max((stop - start for stop in range(1, len(context.slots) - 1)
-                       for start in range(stop)
-                       if (context.slots[stop].valid_at - context.slots[start].valid_at).total_seconds()
-                       <= lead_minutes * 60), default=0))
+            lead = max(
+                lead,
+                max(
+                    (
+                        stop - start
+                        for stop in range(1, len(context.slots) - 1)
+                        for start in range(stop)
+                        if (context.slots[stop].valid_at - context.slots[start].valid_at).total_seconds()
+                        <= lead_minutes * 60
+                    ),
+                    default=0,
+                ),
+            )
         schedules = candidate_schedules(len(context.slots), lead, targets, candidate_limit)
         if schedules is None:
             reject("search_work_limit")
             return None, decision
         decision["search"] = "bounded_deterministic_candidates"
-        earliest_start = (instant(missed_coast.get("release"))
-                          if missed_coast and missed_coast.get("mode") == mode else None)
+        earliest_start = (
+            instant(missed_coast.get("release")) if missed_coast and missed_coast.get("mode") == mode else None
+        )
         for start, stop, release, target in schedules:
             if earliest_start is not None and context.slots[start].valid_at < earliest_start:
                 reject("missed_preparation_window")
@@ -568,11 +586,13 @@ def optimise(
                 best = candidate
                 best_key = key
                 decision["thermal_timing"][mode] = timing(
-                    context, options, mode, target=target,
+                    context,
+                    options,
+                    mode,
+                    target=target,
                     delay_minutes=max((context.slots[start].valid_at - context.created_at).total_seconds() / 60, 0),
-                    available_minutes=(
-                        context.slots[stop].valid_at - context.slots[start].valid_at
-                    ).total_seconds() / 60,
+                    available_minutes=(context.slots[stop].valid_at - context.slots[start].valid_at).total_seconds()
+                    / 60,
                 )
     if best is not None:
         decision.update(candidate_summary(context, best, options))
@@ -580,7 +600,9 @@ def optimise(
 
 
 def candidate_summary(
-    context: DecisionContext, candidate: ClimateCandidate, options: dict[str, Any],
+    context: DecisionContext,
+    candidate: ClimateCandidate,
+    options: dict[str, Any],
 ) -> dict[str, Any]:
     """Compact currency-valued cycle evidence, not per-action duplicated benefits."""
     start = context.slots[candidate.start].valid_at.isoformat()
@@ -614,9 +636,12 @@ def candidate_summary(
 
 
 def revalidate_fixed_windows(
-    context: DecisionContext, options: dict[str, Any], model: dict[str, Any],
+    context: DecisionContext,
+    options: dict[str, Any],
+    model: dict[str, Any],
     windows: dict[int, ClimateSetting],
-    *, retained_windows: dict[int, ClimateSetting] | None = None,
+    *,
+    retained_windows: dict[int, ClimateSetting] | None = None,
 ) -> tuple[ClimateTrajectory, ClimateTrajectory, float] | None:
     """Simulate equipment settings, checking room requests separately from compensation."""
     targets = supported_targets(context)
@@ -629,23 +654,35 @@ def revalidate_fixed_windows(
     normal_mode = baseline_mode(context, windows, "")
     modes = {setting.mode for setting in windows.values()}
     if any(
-        not mode_allowed(options, mode)
-        or temperatures(context) and comfort_breached(context, mode, coasting=False)
+        not mode_allowed(options, mode) or temperatures(context) and comfort_breached(context, mode, coasting=False)
         for mode in modes
-    ) or any(model.get("validation", {}).get(mode, {}).get("blockers", ["model_unavailable"])
-             for mode in modes | {normal_mode}):
+    ) or any(
+        model.get("validation", {}).get(mode, {}).get("blockers", ["model_unavailable"])
+        for mode in modes | {normal_mode}
+    ):
         return None
     cache: dict[Any, Any] = {}
     baseline = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=retained_windows)
     candidate = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=windows)
     upper = simulate(context, model, options, mode=normal_mode, cache=cache, fixed_windows=windows, conservative=True)
     lower = simulate(
-        context, model, options, mode=normal_mode, cache=cache, fixed_windows=windows,
-        conservative=True, demand_direction=-1,
+        context,
+        model,
+        options,
+        mode=normal_mode,
+        cache=cache,
+        fixed_windows=windows,
+        conservative=True,
+        demand_direction=-1,
     )
-    if (baseline is None or candidate is None or upper is None or lower is None
-            or not all(comfort_valid(context, run, baseline, options) for run in (candidate, upper, lower))
-            or not recovery_valid(candidate, baseline)):
+    if (
+        baseline is None
+        or candidate is None
+        or upper is None
+        or lower is None
+        or not all(comfort_valid(context, run, baseline, options) for run in (candidate, upper, lower))
+        or not recovery_valid(candidate, baseline)
+    ):
         return None
     baseline_cost = site_cost(context, baseline.powers_kw, options)
     candidate_cost = site_cost(context, candidate.powers_kw, options)
@@ -653,15 +690,19 @@ def revalidate_fixed_windows(
     if baseline_cost is None or candidate_cost is None or bounds is None or not bounds[1]:
         return None
     saving = baseline_cost.cost - candidate_cost.cost
-    if (saving < float(options.get(CONF_HVAC_MIN_SAVING, 0.25)) or min(saving, bounds[0]) <= 0
-            or candidate_cost.terminal_battery_kwh + TERMINAL_BATTERY_TOLERANCE_KWH
-            < baseline_cost.terminal_battery_kwh):
+    if (
+        saving < float(options.get(CONF_HVAC_MIN_SAVING, 0.25))
+        or min(saving, bounds[0]) <= 0
+        or candidate_cost.terminal_battery_kwh + TERMINAL_BATTERY_TOLERANCE_KWH < baseline_cost.terminal_battery_kwh
+    ):
         return None
     return _bounded_trajectory(candidate, upper, lower), baseline, saving
 
 
 def _bounded_trajectory(
-    central: ClimateTrajectory, upper: ClimateTrajectory, lower: ClimateTrajectory,
+    central: ClimateTrajectory,
+    upper: ClimateTrajectory,
+    lower: ClimateTrajectory,
 ) -> ClimateTrajectory:
     """Retain recovery demand even when the high-power run finishes earlier."""
     powers = tuple(max(pair) for pair in zip(upper.powers_kw, lower.powers_kw, strict=True))
@@ -676,8 +717,10 @@ def schedule_timing(options: dict[str, Any]) -> dict[str, Any]:
 def timing_permits_schedule(options: dict[str, Any], scheduled: dict[str, Any]) -> bool:
     """Older schedules have no timing record and may only resume under the defaults."""
     current = schedule_timing(options)
-    return bool(current[CONF_HVAC_PRECONDITION_LEAD_MINUTES] > 0
-                and scheduled.get("timing_policy", schedule_timing({})) == current)
+    return bool(
+        current[CONF_HVAC_PRECONDITION_LEAD_MINUTES] > 0
+        and scheduled.get("timing_policy", schedule_timing({})) == current
+    )
 
 
 def revalidate_schedule(
@@ -716,9 +759,12 @@ def revalidate_schedule(
                 *(at for at in (start, stop, end) if slot.valid_at < at < slot_end(original, index, options)),
             }
         )
-        expanded.extend(replace(slot, valid_at=at, end_at=(
-            points[j + 1] if j + 1 < len(points) else slot_end(original, index, options)))
-                        for j, at in enumerate(points))
+        expanded.extend(
+            replace(
+                slot, valid_at=at, end_at=(points[j + 1] if j + 1 < len(points) else slot_end(original, index, options))
+            )
+            for j, at in enumerate(points)
+        )
     context = replace(original, slots=expanded)
     split_dates = [slot.valid_at for slot in expanded]
     split_start, split_stop, split_end = (
@@ -768,8 +814,10 @@ def revalidate_schedule(
         or candidate is None
         or lower_demand is None
         or conservative is None
-        or (not context.hvac_control.get("economic_policy_version")
-            and not baseline.has_coast_demand(mode, split_stop, split_end))
+        or (
+            not context.hvac_control.get("economic_policy_version")
+            and not baseline.has_coast_demand(mode, split_stop, split_end)
+        )
         or not comfort_valid(context, candidate, baseline, options)
         or not comfort_valid(context, conservative, baseline, options)
         or not comfort_valid(context, lower_demand, baseline, options)

@@ -268,16 +268,23 @@ class ConstraintValidator:
         desired_mode = action.desired_state.get("hvac_mode")
         if action.desired_state.get("weather_continuation"):
             from .weather_control import continuation_rejection, intent_rejection
+
             reason = continuation_rejection(context, now) or intent_rejection(
-                action.desired_state, context.hvac_control.get("weather_safe_intent", {}), now,
-                context.current_hvac_mode)
+                action.desired_state,
+                context.hvac_control.get("weather_safe_intent", {}),
+                now,
+                context.current_hvac_mode,
+            )
             if reason is not None:
                 violations.append(_action_violation(action, reason, "Weather continuation authority was lost."))
         if desired_mode in {"heat", "cool"} and not mode_allowed(self.options, desired_mode):
-            violations.append(_action_violation(
-                action, "preconditioning_mode_not_allowed",
-                "The current preconditioning mode does not permit this HVAC direction.",
-            ))
+            violations.append(
+                _action_violation(
+                    action,
+                    "preconditioning_mode_not_allowed",
+                    "The current preconditioning mode does not permit this HVAC direction.",
+                )
+            )
         if context.occupancy_state == OccupancyState.UNKNOWN:
             return [
                 _action_violation(
@@ -292,8 +299,13 @@ class ConstraintValidator:
             or action.desired_state.get("configuration_identity") != context.climate_inputs.get("identity")
             or action.desired_state.get("lifecycle_id") != context.climate_decision.get("lifecycle_id")
         ):
-            violations.append(_action_violation(action, "economic_climate_authority_missing",
-                                                "Economic climate actions require current validated authority."))
+            violations.append(
+                _action_violation(
+                    action,
+                    "economic_climate_authority_missing",
+                    "Economic climate actions require current validated authority.",
+                )
+            )
         away_preconditioning_allowed = (
             context.occupancy_state == OccupancyState.AWAY
             and strict_bool(self.options.get(CONF_HVAC_PRECONDITION_WHILE_AWAY, False), default=False)
@@ -312,33 +324,52 @@ class ConstraintValidator:
                 )
             )
         lifecycle_continuation = _is_same_hvac_lifecycle(context, action, ownership)
-        if (desired_mode in {"heat", "cool"} and not lifecycle_continuation
-                and action.desired_state.get("phase") == "preconditioning"
-                and not action.desired_state.get("economic_policy_version")):
+        if (
+            desired_mode in {"heat", "cool"}
+            and not lifecycle_continuation
+            and action.desired_state.get("phase") == "preconditioning"
+            and not action.desired_state.get("economic_policy_version")
+        ):
             deadline = action.desired_state.get("period_start")
             if not isinstance(deadline, datetime) or deadline.tzinfo is None:
                 deadline = None
             peak = next((slot for slot in context.slots if slot.valid_at == deadline), None)
             direction = fallback_direction(
-                context, self.options, context.climate_inputs.get("thermal_model", {}), peak,
+                context,
+                self.options,
+                context.climate_inputs.get("thermal_model", {}),
+                peak,
             )
             if direction != desired_mode:
                 label = "heating" if desired_mode == "heat" else "cooling"
-                violations.append(_action_violation(
-                    action, f"hvac_{label}_need_unproven",
-                    f"Current room evidence does not justify fallback {label} acquisition.",
-                ))
+                violations.append(
+                    _action_violation(
+                        action,
+                        f"hvac_{label}_need_unproven",
+                        f"Current room evidence does not justify fallback {label} acquisition.",
+                    )
+                )
         zone_coast_stop = bool(
-            lifecycle_continuation and desired_mode == "off" and action.desired_state.get("zone_stop")
+            lifecycle_continuation
+            and desired_mode == "off"
+            and action.desired_state.get("zone_stop")
             and action.desired_state.get("phase") in {"pre_peak_coast", "peak_coast"}
         )
-        if cycle_active(context.hvac_cycle, now, int(self.options[CONF_HVAC_MIN_CYCLE_MINUTES]),
-                        desired_mode, context.current_hvac_mode) or (
+        if cycle_active(
+            context.hvac_cycle,
+            now,
+            int(self.options[CONF_HVAC_MIN_CYCLE_MINUTES]),
+            desired_mode,
+            context.current_hvac_mode,
+        ) or (
             cycle_instant(context.hvac_cycle.get("changed_at")) is None
             and not isinstance(context.hvac_cycle.get("pending"), dict)
             and desired_mode not in {None, "off", context.current_hvac_mode}
-            and not lifecycle_continuation and _hvac_min_cycle_active(
-                now, ownership, timedelta(minutes=int(self.options[CONF_HVAC_MIN_CYCLE_MINUTES])),
+            and not lifecycle_continuation
+            and _hvac_min_cycle_active(
+                now,
+                ownership,
+                timedelta(minutes=int(self.options[CONF_HVAC_MIN_CYCLE_MINUTES])),
             )
         ):
             violations.append(
@@ -348,11 +379,15 @@ class ConstraintValidator:
                     "HVAC minimum cycle/rest period has not elapsed.",
                 )
             )
-        if action.desired_state.get("suppress_automations") and not zone_coast_stop and not (
-            _hvac_suppression_is_directionally_safe(
-            context,
-            desired_mode,
-            float(self.options[CONF_OCCUPIED_TEMP_TOLERANCE_PERCENT]),
+        if (
+            action.desired_state.get("suppress_automations")
+            and not zone_coast_stop
+            and not (
+                _hvac_suppression_is_directionally_safe(
+                    context,
+                    desired_mode,
+                    float(self.options[CONF_OCCUPIED_TEMP_TOLERANCE_PERCENT]),
+                )
             )
         ):
             violations.append(
@@ -365,19 +400,36 @@ class ConstraintValidator:
         target = action.desired_state.get("target_temperature")
         if action.desired_state.get("equipment_compensation"):
             from .zone_control import desired_fields
+
             room_target = finite(action.desired_state.get("precondition_target"))
-            fields = (desired_fields(context, str(desired_mode), room_target, "preconditioning")
-                      if room_target is not None else {})
-            if (desired_mode != "cool" or action.desired_state.get("phase") != "preconditioning"
-                    or fields.get("equipment_compensation") is not True
-                    or not action.desired_state.get("zone_intent")
-                    or any(action.desired_state.get(key) != fields.get(key) for key in (
-                        "target_temperature", "zone_targets", "zone_power", "configured_zones_only", "zone_stop",
-                    ))):
-                violations.append(_action_violation(
-                    action, "hvac_equipment_compensation_invalid",
-                    "Equipment compensation requires current bounded room and airflow intent.",
-                ))
+            fields = (
+                desired_fields(context, str(desired_mode), room_target, "preconditioning")
+                if room_target is not None
+                else {}
+            )
+            if (
+                desired_mode != "cool"
+                or action.desired_state.get("phase") != "preconditioning"
+                or fields.get("equipment_compensation") is not True
+                or not action.desired_state.get("zone_intent")
+                or any(
+                    action.desired_state.get(key) != fields.get(key)
+                    for key in (
+                        "target_temperature",
+                        "zone_targets",
+                        "zone_power",
+                        "configured_zones_only",
+                        "zone_stop",
+                    )
+                )
+            ):
+                violations.append(
+                    _action_violation(
+                        action,
+                        "hvac_equipment_compensation_invalid",
+                        "Equipment compensation requires current bounded room and airflow intent.",
+                    )
+                )
             else:
                 target = room_target
         if (context.occupancy_state == OccupancyState.OCCUPIED or away_preconditioning_allowed) and target is not None:
@@ -436,9 +488,7 @@ def _is_verified_away_preconditioning_action(action: PlanAction) -> bool:
         desired.get("suppression_min_price_delta"),
     )
     valid_numbers = all(
-        isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and isfinite(float(value))
+        isinstance(value, int | float) and not isinstance(value, bool) and isfinite(float(value))
         for value in lifecycle_numbers
     )
     valid_window = False
@@ -479,11 +529,15 @@ def _is_same_hvac_lifecycle(
         and persisted.get("phase") in lifecycle_phases
         and persisted.get("mode") in {"heat", "cool"}
         and desired.get("mode") == persisted.get("mode")
-        and (desired.get("hvac_mode") == persisted.get("mode") or (
-            desired.get("hvac_mode") == "off" and desired.get("zone_stop")
-            and context.climate_inputs.get("zone_topology", {}).get("supported")
-            and desired.get("zone_intent", {}).get("pairs") == context.climate_inputs["zone_topology"]["pairs"]
-        ))
+        and (
+            desired.get("hvac_mode") == persisted.get("mode")
+            or (
+                desired.get("hvac_mode") == "off"
+                and desired.get("zone_stop")
+                and context.climate_inputs.get("zone_topology", {}).get("supported")
+                and desired.get("zone_intent", {}).get("pairs") == context.climate_inputs["zone_topology"]["pairs"]
+            )
+        )
     ):
         return False
     if persisted.get("lifecycle_id") and desired.get("lifecycle_id"):
@@ -545,9 +599,12 @@ def _hvac_suppression_is_directionally_safe(
     low = context.occupied_temperature_low_c * (1 - tolerance)
     high = context.occupied_temperature_high_c * (1 + tolerance)
     from .zone_temperature import control_temperature
-    temperature = (control_temperature(context, str(desired_mode))
-                   if context.climate_inputs.get("zone_topology", {}).get("supported")
-                   else context.current_hvac_temperature_c)
+
+    temperature = (
+        control_temperature(context, str(desired_mode))
+        if context.climate_inputs.get("zone_topology", {}).get("supported")
+        else context.current_hvac_temperature_c
+    )
     if temperature is None:
         return False
     current = float(temperature)

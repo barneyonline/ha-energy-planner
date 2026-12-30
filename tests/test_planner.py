@@ -136,14 +136,25 @@ def test_daylight_preference_accepts_contiguous_split_intervals():
     original = next(s for s in context.slots if s.valid_at.hour == 12)
     index = context.slots.index(original)
     split = original.valid_at + timedelta(minutes=2)
-    context.slots[index:index + 1] = [replace(original, end_at=split),
-        replace(original, valid_at=split, end_at=original.valid_at + timedelta(minutes=5))]
-    plan = DryRunPlanner({**DEFAULT_OPTIONS, 'planner_enabled': True, 'dry_run': False,
-        CONF_EV_DAYLIGHT_LOWEST_COST_CHARGING_ENABLED: True, 'ev_earliest_start': '23:00',
-        'default_ready_by': '07:00', 'ev_charge_rate_kw': 6, 'ev_soc_per_kwh': 10}).create_plan(context)
+    context.slots[index : index + 1] = [
+        replace(original, end_at=split),
+        replace(original, valid_at=split, end_at=original.valid_at + timedelta(minutes=5)),
+    ]
+    plan = DryRunPlanner(
+        {
+            **DEFAULT_OPTIONS,
+            "planner_enabled": True,
+            "dry_run": False,
+            CONF_EV_DAYLIGHT_LOWEST_COST_CHARGING_ENABLED: True,
+            "ev_earliest_start": "23:00",
+            "default_ready_by": "07:00",
+            "ev_charge_rate_kw": 6,
+            "ev_soc_per_kwh": 10,
+        }
+    ).create_plan(context)
     action = next(a for a in plan.actions if a.asset == ActionAsset.EV)
-    assert action.desired_state['daylight_lowest_cost']['forecast_complete']
-    assert action.desired_state['daylight_lowest_cost']['selected']
+    assert action.desired_state["daylight_lowest_cost"]["forecast_complete"]
+    assert action.desired_state["daylight_lowest_cost"]["selected"]
 
 
 def test_daylight_schedule_does_not_allocate_a_slot_past_sunset() -> None:
@@ -669,9 +680,7 @@ def test_control_area_eligibility_requires_each_assets_own_confidence() -> None:
         plan, ["ev", "hvac", "unknown", "enphase"], DEFAULT_OPTIONS
     ) == ["ev", "enphase"]
     plan.confidence_breakdown["tariff"] = 0.0
-    assert confidence_module.confidence_eligible_control_areas(
-        plan, ["ev", "hvac", "enphase"], DEFAULT_OPTIONS
-    ) == []
+    assert confidence_module.confidence_eligible_control_areas(plan, ["ev", "hvac", "enphase"], DEFAULT_OPTIONS) == []
 
 
 def test_active_plan_turns_hvac_off_when_away() -> None:
@@ -3689,9 +3698,7 @@ def test_hvac_lifecycle_transitions_to_pre_peak_coast_after_selected_run() -> No
 
 @pytest.mark.parametrize("hold_offset_seconds", [-1, 0, 1])
 @pytest.mark.parametrize("temperature", [18.0, 19.0, 24.0, 25.0])
-def test_hold_only_state_expires_before_comfort_handoff(
-    hold_offset_seconds: int, temperature: float
-) -> None:
+def test_hold_only_state_expires_before_comfort_handoff(hold_offset_seconds: int, temperature: float) -> None:
     """A persisted hold is not ownership, including at either comfort boundary."""
     options = {
         **DEFAULT_OPTIONS,
@@ -3708,8 +3715,14 @@ def test_hold_only_state_expires_before_comfort_handoff(
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 24
     context.slots = [
-        DecisionSlot(context.created_at + timedelta(minutes=index * 5), price, 0.05, 1.0, 2.0,
-                     outdoor_temperature_forecast_c=10 if temperature == 19 else 32)
+        DecisionSlot(
+            context.created_at + timedelta(minutes=index * 5),
+            price,
+            0.05,
+            1.0,
+            2.0,
+            outdoor_temperature_forecast_c=10 if temperature == 19 else 32,
+        )
         for index, price in enumerate([0.10, 0.12, 0.15, 0.14, 0.13, 0.11, 0.45])
     ]
     hold = (context.created_at + timedelta(seconds=hold_offset_seconds)).isoformat()
@@ -3766,17 +3779,28 @@ def _boundary_preconditioning_context(mode: str, temperature: float) -> Decision
     return context
 
 
-@pytest.mark.parametrize(("mode", "temperature", "target"), [
-    ("heat", 18.0, 24.0), ("heat", 19.0, 24.0),
-    ("cool", 24.0, 19.0), ("cool", 25.0, 19.0),
-])
+@pytest.mark.parametrize(
+    ("mode", "temperature", "target"),
+    [
+        ("heat", 18.0, 24.0),
+        ("heat", 19.0, 24.0),
+        ("cool", 24.0, 19.0),
+        ("cool", 25.0, 19.0),
+    ],
+)
 @pytest.mark.parametrize("away", [False, True])
 def test_preconditioning_continues_toward_comfort_after_acquisition(
-    mode: str, temperature: float, target: float, away: bool,
+    mode: str,
+    temperature: float,
+    target: float,
+    away: bool,
 ) -> None:
     options = {
-        **DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-        "planning_interval_minutes": 15, "hvac_precondition_lead_minutes": 60,
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "planning_interval_minutes": 15,
+        "hvac_precondition_lead_minutes": 60,
         "hvac_precondition_while_away": away,
     }
     context = _boundary_preconditioning_context(mode, temperature)
@@ -3806,8 +3830,11 @@ def test_preconditioning_hands_off_outside_opposite_comfort_boundary(mode: str, 
     context = _boundary_preconditioning_context(mode, temperature + (0.1 if mode == "heat" else -0.1))
     period_end = context.created_at + timedelta(hours=2)
     context.hvac_control = {
-        "phase": "preconditioning", "mode": mode, "baseline_price": 0.10,
-        "period_start": context.created_at + timedelta(hours=1), "period_end": period_end,
+        "phase": "preconditioning",
+        "mode": mode,
+        "baseline_price": 0.10,
+        "period_start": context.created_at + timedelta(hours=1),
+        "period_end": period_end,
     }
     planner = DryRunPlanner({**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False})
     action = planner.create_plan(context).actions[0]
@@ -3819,14 +3846,20 @@ def test_preconditioning_hands_off_outside_opposite_comfort_boundary(mode: str, 
 @pytest.mark.parametrize("elapsed_minutes", [45, 60])
 @pytest.mark.parametrize(("mode", "temperature"), [("heat", 19.0), ("cool", 24.0)])
 def test_coasting_preserves_comfort_handoff_even_with_stale_phase(
-    phase: str, elapsed_minutes: int, mode: str, temperature: float,
+    phase: str,
+    elapsed_minutes: int,
+    mode: str,
+    temperature: float,
 ) -> None:
     context = _boundary_preconditioning_context(mode, temperature)
     period_end = context.created_at + timedelta(hours=2)
     context.hvac_control = {
-        "phase": phase, "mode": mode, "baseline_price": 0.10,
+        "phase": phase,
+        "mode": mode,
+        "baseline_price": 0.10,
         "precondition_end": context.created_at + timedelta(minutes=45),
-        "period_start": context.created_at + timedelta(hours=1), "period_end": period_end,
+        "period_start": context.created_at + timedelta(hours=1),
+        "period_end": period_end,
     }
     context.created_at += timedelta(minutes=elapsed_minutes)
     context.slots = [slot for slot in context.slots if slot.valid_at >= context.created_at]
@@ -3840,7 +3873,9 @@ def test_coasting_preserves_comfort_handoff_even_with_stale_phase(
 def test_preconditioning_boundary_exception_preserves_safety_handoffs(failure: str) -> None:
     context = _boundary_preconditioning_context("heat", 18.0)
     context.hvac_control = {
-        "phase": "preconditioning", "mode": "heat", "baseline_price": 0.10,
+        "phase": "preconditioning",
+        "mode": "heat",
+        "baseline_price": 0.10,
         "period_start": context.created_at + timedelta(hours=1),
         "period_end": context.created_at + timedelta(hours=2),
     }
@@ -3862,60 +3897,132 @@ def test_preconditioning_boundary_exception_preserves_safety_handoffs(failure: s
     )
 
 
-@pytest.mark.parametrize('owned,valid', [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("owned,valid", [(False, False), (True, False), (False, True), (True, True)])
 def test_economic_climate_rechecks_final_battery_profile(monkeypatch, owned, valid):
     from custom_components.ha_energy_planner.climate_models import ClimateCandidate, ClimateTrajectory, SiteCost
+
     context = _context()
-    context.climate_inputs = {'identity': 'test'}
+    context.climate_inputs = {"identity": "test"}
     if owned:
-        context.hvac_control = {'economic_policy_version': 1}
-    options = {**DEFAULT_OPTIONS, 'planner_enabled': True}
+        context.hvac_control = {"economic_policy_version": 1}
+    options = {**DEFAULT_OPTIONS, "planner_enabled": True}
+
     def climate(ctx, opts, legacy):
-        ctx.climate_decision = {'lifecycle_id': 'cycle', 'commands_selected': True}
+        ctx.climate_decision = {"lifecycle_id": "cycle", "commands_selected": True}
         if owned:
-            ctx.climate_decision['baseline_powers_kw'] = [.4] * len(ctx.slots)
-        ctx.climate_engine = {'scheduled': {}, 'model': {}}
+            ctx.climate_decision["baseline_powers_kw"] = [0.4] * len(ctx.slots)
+        ctx.climate_engine = {"scheduled": {}, "model": {}}
         if owned:
-            ctx.climate_engine.pop('scheduled')
-        return [PlanAction('climate', ctx.plan_id, ctx.created_at, ctx.created_at + timedelta(minutes=5),
-                           ActionAsset.DAIKIN, ActionKind.SET_HVAC, {}, [], [], 1, 1)]
+            ctx.climate_engine.pop("scheduled")
+        return [
+            PlanAction(
+                "climate",
+                ctx.plan_id,
+                ctx.created_at,
+                ctx.created_at + timedelta(minutes=5),
+                ActionAsset.DAIKIN,
+                ActionKind.SET_HVAC,
+                {},
+                [],
+                [],
+                1,
+                1,
+            )
+        ]
+
     def battery(*args):
-        return PlanAction('battery', context.plan_id, context.created_at, context.created_at + timedelta(minutes=5),
-                          ActionAsset.ENPHASE, ActionKind.SET_PROFILE, {'profile': 'new'}, [], [], 1, 1)
+        return PlanAction(
+            "battery",
+            context.plan_id,
+            context.created_at,
+            context.created_at + timedelta(minutes=5),
+            ActionAsset.ENPHASE,
+            ActionKind.SET_PROFILE,
+            {"profile": "new"},
+            [],
+            [],
+            1,
+            1,
+        )
+
     checked = []
+
     def recheck(ctx, opts, model, decision):
         checked.append(ctx.current_enphase_profile)
-        return ClimateCandidate(0, 1, 2, "heat", 22, ClimateTrajectory((), ()), .1 if owned else 1, .05,
-                                SiteCost(2, 0, 0, 0, 0), SiteCost(1, 0, 0, 0, 0)) if valid else None
-    monkeypatch.setattr(planner_module, 'economic_actions', climate)
-    monkeypatch.setattr(planner_module, 'revalidate_schedule', recheck)
+        return (
+            ClimateCandidate(
+                0,
+                1,
+                2,
+                "heat",
+                22,
+                ClimateTrajectory((), ()),
+                0.1 if owned else 1,
+                0.05,
+                SiteCost(2, 0, 0, 0, 0),
+                SiteCost(1, 0, 0, 0, 0),
+            )
+            if valid
+            else None
+        )
+
+    monkeypatch.setattr(planner_module, "economic_actions", climate)
+    monkeypatch.setattr(planner_module, "revalidate_schedule", recheck)
     planner = DryRunPlanner(options)
-    monkeypatch.setattr(planner, '_enphase_action', battery)
+    monkeypatch.setattr(planner, "_enphase_action", battery)
     plan = planner.create_plan(context)
-    assert checked == ['new']
+    assert checked == ["new"]
     assert context.current_enphase_profile is None
-    assert bool(context.climate_decision.get('rejected_final_profile')) is not valid
+    assert bool(context.climate_decision.get("rejected_final_profile")) is not valid
     if owned and not valid:
         assert any(action.kind == ActionKind.RELEASE_HVAC for action in plan.actions)
-        assert all(slot.projected_hvac_load_kw == .4 for slot in context.slots)
+        assert all(slot.projected_hvac_load_kw == 0.4 for slot in context.slots)
 
 
 def test_observation_only_comparison_does_not_discard_legacy_release(monkeypatch):
     context = _context()
-    context.climate_inputs = {'identity': 'test'}
+    context.climate_inputs = {"identity": "test"}
+
     def climate(ctx, opts, legacy):
-        ctx.climate_decision = {'lifecycle_id': 'observation', 'commands_selected': False}
-        return [PlanAction('release', ctx.plan_id, ctx.created_at, ctx.created_at + timedelta(minutes=5),
-                           ActionAsset.DAIKIN, ActionKind.RELEASE_HVAC, {}, [], [], None, 1)]
+        ctx.climate_decision = {"lifecycle_id": "observation", "commands_selected": False}
+        return [
+            PlanAction(
+                "release",
+                ctx.plan_id,
+                ctx.created_at,
+                ctx.created_at + timedelta(minutes=5),
+                ActionAsset.DAIKIN,
+                ActionKind.RELEASE_HVAC,
+                {},
+                [],
+                [],
+                None,
+                1,
+            )
+        ]
+
     def battery(*args):
-        return PlanAction('battery', context.plan_id, context.created_at, context.created_at + timedelta(minutes=5),
-                          ActionAsset.ENPHASE, ActionKind.SET_PROFILE, {'profile': 'new'}, [], [], 1, 1)
+        return PlanAction(
+            "battery",
+            context.plan_id,
+            context.created_at,
+            context.created_at + timedelta(minutes=5),
+            ActionAsset.ENPHASE,
+            ActionKind.SET_PROFILE,
+            {"profile": "new"},
+            [],
+            [],
+            1,
+            1,
+        )
+
     def recheck(*args):
-        raise AssertionError('An unselected observation cannot veto legacy recovery')
-    monkeypatch.setattr(planner_module, 'economic_actions', climate)
-    monkeypatch.setattr(planner_module, 'revalidate_schedule', recheck)
-    planner = DryRunPlanner({**DEFAULT_OPTIONS, 'planner_enabled': True})
-    monkeypatch.setattr(planner, '_enphase_action', battery)
+        raise AssertionError("An unselected observation cannot veto legacy recovery")
+
+    monkeypatch.setattr(planner_module, "economic_actions", climate)
+    monkeypatch.setattr(planner_module, "revalidate_schedule", recheck)
+    planner = DryRunPlanner({**DEFAULT_OPTIONS, "planner_enabled": True})
+    monkeypatch.setattr(planner, "_enphase_action", battery)
     assert any(action.kind == ActionKind.RELEASE_HVAC for action in planner.create_plan(context).actions)
 
 
@@ -3959,7 +4066,8 @@ def test_planner_marks_only_dry_release_during_provisional_off_start(provisional
     ids=["load-only", "dry", "dry-with-zone-faults", "dry-with-ev-fault"],
 )
 def test_outage_preserves_current_session_caps_power_and_attaches_hard_deadline(
-    charging: bool, extra_issues: tuple[str, ...],
+    charging: bool,
+    extra_issues: tuple[str, ...],
 ) -> None:
     context = _context(InputHealth.DEGRADED)
     context.ev_charging = charging
@@ -3967,14 +4075,25 @@ def test_outage_preserves_current_session_caps_power_and_attaches_hard_deadline(
     context.input_issues = ["household_load_model_fallback_active", *extra_issues]
     if HVAC_DRY_ZONE_TARGETS_ABSENT in extra_issues:
         context.current_hvac_mode = "dry"
-    context.ev_evidence = {"commanded_kw": 7.0, "load_fallback": {
-        "fallback_applied": True, "fallback_remaining_seconds": 780,
-    }}
+    context.ev_evidence = {
+        "commanded_kw": 7.0,
+        "load_fallback": {
+            "fallback_applied": True,
+            "fallback_remaining_seconds": 780,
+        },
+    }
     for slot in context.slots:
         slot.baseline_load_forecast_upper_kw = 2
-    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-               "grid_import_limit_kw": 20, "ev_charge_rate_kw": 7,
-               "minimum_ev_confidence": 90, "minimum_tariff_confidence": 90, "minimum_solar_confidence": 90}
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "grid_import_limit_kw": 20,
+        "ev_charge_rate_kw": 7,
+        "minimum_ev_confidence": 90,
+        "minimum_tariff_confidence": 90,
+        "minimum_solar_confidence": 90,
+    }
     plan = DryRunPlanner(options).create_plan(context)
     assert set(extra_issues).issubset(plan.input_issues)
     action = next((a for a in plan.actions if a.asset == ActionAsset.EV), None)
@@ -3986,12 +4105,18 @@ def test_outage_preserves_current_session_caps_power_and_attaches_hard_deadline(
     assert action.desired_state["projected_load_kw_now"] <= 7
     assert action.desired_state["optimization"]["cost_estimates_degraded"] is True
     assert datetime.fromisoformat(action.desired_state["load_fallback_until"]) == (
-        context.created_at + timedelta(seconds=780))
+        context.created_at + timedelta(seconds=780)
+    )
 
 
 def test_charge_now_bypasses_economic_window_but_stops_at_vehicle_target() -> None:
-    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-               "ev_price_limit_enabled": True, "ev_max_import_price": 0.0}
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "ev_price_limit_enabled": True,
+        "ev_max_import_price": 0.0,
+    }
     for soc, wanted in [(40, True), (80, False)]:
         context = _context()
         context.current_ev_soc_percent = soc
@@ -4007,9 +4132,13 @@ def test_outage_without_capacity_slots_never_claims_charging_authority() -> None
     context = _context(InputHealth.DEGRADED)
     context.slots = []
     context.ev_charging = True
-    context.ev_evidence = {"commanded_kw": 7, "load_fallback": {
-        "fallback_applied": True, "fallback_remaining_seconds": 60,
-    }}
+    context.ev_evidence = {
+        "commanded_kw": 7,
+        "load_fallback": {
+            "fallback_applied": True,
+            "fallback_remaining_seconds": 60,
+        },
+    }
     plan = DryRunPlanner({**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False}).create_plan(context)
     action = next(a for a in plan.actions if a.asset == ActionAsset.EV)
     assert action.desired_state["charging_required_now"] is False
@@ -4024,24 +4153,52 @@ def test_native_tariff_boundaries_and_lifecycle_do_not_drift_with_refresh(offset
     from custom_components.ha_energy_planner.planning_grid import planning_starts
 
     day = datetime(2026, 10, 19, tzinfo=UTC) + timedelta(seconds=offset_seconds)
-    source = SimpleNamespace(attributes={"forecast": [
-        {"start_time": (day + timedelta(minutes=m)).isoformat(),
-         "per_kwh": 0.4 if 16 * 60 <= m < 21 * 60 else 0.04}
-        for m in range(0, 24 * 60, 30)
-    ]})
-    options = {**DEFAULT_OPTIONS, "planning_interval_minutes": 15, "hvac_precondition_lead_minutes": 90,
-               "planner_enabled": True, "dry_run": False, "climate_control_enabled": True}
+    source = SimpleNamespace(
+        attributes={
+            "forecast": [
+                {
+                    "start_time": (day + timedelta(minutes=m)).isoformat(),
+                    "per_kwh": 0.4 if 16 * 60 <= m < 21 * 60 else 0.04,
+                }
+                for m in range(0, 24 * 60, 30)
+            ]
+        }
+    )
+    options = {
+        **DEFAULT_OPTIONS,
+        "planning_interval_minutes": 15,
+        "hvac_precondition_lead_minutes": 90,
+        "planner_enabled": True,
+        "dry_run": False,
+        "climate_control_enabled": True,
+    }
     identities = []
     for minute in (3, 8, 14):
         context = _context()
         context.created_at = day + timedelta(hours=9, minutes=minute)
         native = tariff_source_intervals(source, 15)
         starts = planning_starts(context.created_at, 12, 15, native)
-        prices = forecast_series_from_state(source, issued_at=context.created_at, horizon_hours=12,
-                    interval_minutes=15, value_keys=("per_kwh",), value_kind="price", slot_starts=starts)
-        context.slots = [DecisionSlot(at, prices[i], 0.05, 0, 1, outdoor_temperature_forecast_c=30,
-            end_at=starts[i + 1] if i + 1 < len(starts) else context.created_at + timedelta(hours=12))
-            for i, at in enumerate(starts)]
+        prices = forecast_series_from_state(
+            source,
+            issued_at=context.created_at,
+            horizon_hours=12,
+            interval_minutes=15,
+            value_keys=("per_kwh",),
+            value_kind="price",
+            slot_starts=starts,
+        )
+        context.slots = [
+            DecisionSlot(
+                at,
+                prices[i],
+                0.05,
+                0,
+                1,
+                outdoor_temperature_forecast_c=30,
+                end_at=starts[i + 1] if i + 1 < len(starts) else context.created_at + timedelta(hours=12),
+            )
+            for i, at in enumerate(starts)
+        ]
         context.current_ev_soc_percent = None
         context.current_hvac_mode = "off"
         context.current_hvac_temperature_c = 20.85
@@ -4053,11 +4210,11 @@ def test_native_tariff_boundaries_and_lifecycle_do_not_drift_with_refresh(offset
         assert actions[0].execute_not_before == day + timedelta(hours=14, minutes=30)
         assert actions[1].execute_not_before == day + timedelta(hours=16)
         assert actions[2].execute_not_before == day + timedelta(hours=21)
-        assert actions[0].desired_state['projected_precondition_end_temperature'] is None
-        identities.append(actions[0].desired_state['lifecycle_id'])
-        explanation = plan.device_plans['climate']['preconditioning']
-        assert '90-minute fallback' in explanation['summary']
-        assert explanation['thermal_timing']['finishing_temperature_known'] is False
+        assert actions[0].desired_state["projected_precondition_end_temperature"] is None
+        identities.append(actions[0].desired_state["lifecycle_id"])
+        explanation = plan.device_plans["climate"]["preconditioning"]
+        assert "90-minute fallback" in explanation["summary"]
+        assert explanation["thermal_timing"]["finishing_temperature_known"] is False
     assert len(set(identities)) == 1
 
 
@@ -4066,39 +4223,63 @@ def test_partial_intervals_do_not_overestimate_energy_or_horizon():
 
     context = _context()
     start = context.created_at
-    context.slots = [DecisionSlot(start, .2, 0, 0, 1, end_at=start + timedelta(minutes=12)),
-                     DecisionSlot(start + timedelta(minutes=12), .5, 0, 0, 1,
-                                  end_at=start + timedelta(minutes=15))]
-    planner = DryRunPlanner({**DEFAULT_OPTIONS, 'planning_interval_minutes': 15})
-    assert planner._estimate_cost(context) == .065
-    assert planner._estimated_cost_horizon_hours(context) == .25
-    timeline = _device_plan(context, 15, lambda *_: {'projected_hvac_load_kw': 1}, [])
-    assert timeline['horizon_hours'] == .25
-    assert timeline['total_estimated_energy_kwh'] == .25
+    context.slots = [
+        DecisionSlot(start, 0.2, 0, 0, 1, end_at=start + timedelta(minutes=12)),
+        DecisionSlot(start + timedelta(minutes=12), 0.5, 0, 0, 1, end_at=start + timedelta(minutes=15)),
+    ]
+    planner = DryRunPlanner({**DEFAULT_OPTIONS, "planning_interval_minutes": 15})
+    assert planner._estimate_cost(context) == 0.065
+    assert planner._estimated_cost_horizon_hours(context) == 0.25
+    timeline = _device_plan(context, 15, lambda *_: {"projected_hvac_load_kw": 1}, [])
+    assert timeline["horizon_hours"] == 0.25
+    assert timeline["total_estimated_energy_kwh"] == 0.25
 
 
 def test_tariff_opportunity_without_a_thermal_direction_is_withheld():
     context = _context()
     context.current_ev_soc_percent = None
-    context.current_hvac_mode = 'off'
+    context.current_hvac_mode = "off"
     context.current_hvac_temperature_c = 21
     context.current_outdoor_temperature_c = None
     context.occupied_temperature_low_c, context.occupied_temperature_high_c = 19, 23
-    context.slots = [DecisionSlot(context.created_at + timedelta(minutes=15 * i), p, 0, 0, 1,
-                                  outdoor_temperature_forecast_c=21) for i, p in enumerate([.05, .5, .05])]
-    plan = DryRunPlanner({**DEFAULT_OPTIONS, 'planner_enabled': True, 'dry_run': False,
-                          'planning_interval_minutes': 15, 'hvac_precondition_lead_minutes': 30}).create_plan(context)
+    context.slots = [
+        DecisionSlot(context.created_at + timedelta(minutes=15 * i), p, 0, 0, 1, outdoor_temperature_forecast_c=21)
+        for i, p in enumerate([0.05, 0.5, 0.05])
+    ]
+    plan = DryRunPlanner(
+        {
+            **DEFAULT_OPTIONS,
+            "planner_enabled": True,
+            "dry_run": False,
+            "planning_interval_minutes": 15,
+            "hvac_precondition_lead_minutes": 30,
+        }
+    ).create_plan(context)
     assert not any(a.asset == ActionAsset.DAIKIN for a in plan.actions)
-    assert context.climate_legacy_decision['rejected']['thermal_direction']['count'] == 1
+    assert context.climate_legacy_decision["rejected"]["thermal_direction"]["count"] == 1
 
 
 def test_room_coast_reserve_uses_a_qualified_passive_rate():
     context = _context()
     context.occupied_temperature_low_c, context.occupied_temperature_high_c = 19, 24
-    context.climate_inputs = {'zones': {'climate.room': {'temperature_entity': 'sensor.room', 'temperature': 23}}}
-    model = {'model_version': 3, 'learning_enabled': True, 'sources': {'climate.room': {'buckets': {'passive': {
-        'count': 12, 'minutes': 60, 'last_at': context.created_at.isoformat(), 'rate_c_per_hour': -.5}}}}}
-    assert hvac_module._room_coast_hours(context, model, 'heat', 23, 19) == 8
+    context.climate_inputs = {"zones": {"climate.room": {"temperature_entity": "sensor.room", "temperature": 23}}}
+    model = {
+        "model_version": 3,
+        "learning_enabled": True,
+        "sources": {
+            "climate.room": {
+                "buckets": {
+                    "passive": {
+                        "count": 12,
+                        "minutes": 60,
+                        "last_at": context.created_at.isoformat(),
+                        "rate_c_per_hour": -0.5,
+                    }
+                }
+            }
+        },
+    }
+    assert hvac_module._room_coast_hours(context, model, "heat", 23, 19) == 8
 
 
 @pytest.mark.parametrize("strategy", ["adaptive", "continuous", "split", "legacy"])
@@ -4112,8 +4293,10 @@ def test_vehicle_refusal_suppresses_planned_starts_even_below_target(strategy, m
     context.ev_evidence["vehicle_suspended"] = True
     if manual:
         from custom_components.ha_energy_planner.models import Override
-        context.active_overrides = [Override(
-            "manual_ev_charging", "button", context.created_at + timedelta(hours=1), "manual_start")]
+
+        context.active_overrides = [
+            Override("manual_ev_charging", "button", context.created_at + timedelta(hours=1), "manual_start")
+        ]
     options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, "ev_charging_strategy": strategy}
     plan = DryRunPlanner(options).create_plan(context)
     action = next(a for a in plan.actions if a.asset == ActionAsset.EV)
@@ -4124,18 +4307,25 @@ def test_vehicle_refusal_suppresses_planned_starts_even_below_target(strategy, m
     assert context.current_ev_soc_percent == 79
 
 
-
 def test_vehicle_refusal_stays_authoritative_after_degraded_fallback_recalculation():
     context = _context(InputHealth.DEGRADED)
     context.ev_charging = False
     context.ev_connected = True
     context.input_issues = ["household_load_model_fallback_active"]
-    context.ev_evidence = {"vehicle_suspended": True, "commanded_kw": 7.0, "load_fallback": {
-        "fallback_applied": True, "fallback_remaining_seconds": 780}}
+    context.ev_evidence = {
+        "vehicle_suspended": True,
+        "commanded_kw": 7.0,
+        "load_fallback": {"fallback_applied": True, "fallback_remaining_seconds": 780},
+    }
     for slot in context.slots:
         slot.baseline_load_forecast_upper_kw = 2
-    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-               "grid_import_limit_kw": 20, "ev_charge_rate_kw": 7}
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "grid_import_limit_kw": 20,
+        "ev_charge_rate_kw": 7,
+    }
     action = next(a for a in DryRunPlanner(options).create_plan(context).actions if a.asset == ActionAsset.EV)
     assert not action.desired_state["charging_required_now"]
     assert action.desired_state["charging_reason"] == "ev_vehicle_suspended"
@@ -4170,43 +4360,57 @@ def test_configured_base_lead_schedules_full_fallback_before_tariff_boundary(lea
     context.climate_inputs = {
         "power_source_type": "estimated",
         "thermal_model": {},
-        "zones": {zone: {"temperature_entity": f"sensor.{name}", "temperature": 25.5}
-                  for zone, name in [("climate.main", "main"), ("climate.bedrooms", "bedrooms")]},
+        "zones": {
+            zone: {"temperature_entity": f"sensor.{name}", "temperature": 25.5}
+            for zone, name in [("climate.main", "main"), ("climate.bedrooms", "bedrooms")]
+        },
     }
-    context.slots = [DecisionSlot(
-        at := context.created_at + timedelta(minutes=15 * i),
-        .5 if day + timedelta(hours=16) <= at < day + timedelta(hours=18) else .1,
-        .05, 0, 1, outdoor_temperature_forecast_c=30, end_at=at + timedelta(minutes=15),
-    ) for i in range(48)]
-    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-               "climate_control_enabled": True, "planning_interval_minutes": 15,
-               "hvac_preconditioning_mode": "cooling_only",
-               "hvac_precondition_lead_minutes": lead_minutes,
-               "hvac_precondition_max_lead_minutes": max(lead_minutes, 180),
-               "hvac_thermal_learning_enabled": learning_enabled}
+    context.slots = [
+        DecisionSlot(
+            at := context.created_at + timedelta(minutes=15 * i),
+            0.5 if day + timedelta(hours=16) <= at < day + timedelta(hours=18) else 0.1,
+            0.05,
+            0,
+            1,
+            outdoor_temperature_forecast_c=30,
+            end_at=at + timedelta(minutes=15),
+        )
+        for i in range(48)
+    ]
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "climate_control_enabled": True,
+        "planning_interval_minutes": 15,
+        "hvac_preconditioning_mode": "cooling_only",
+        "hvac_precondition_lead_minutes": lead_minutes,
+        "hvac_precondition_max_lead_minutes": max(lead_minutes, 180),
+        "hvac_thermal_learning_enabled": learning_enabled,
+    }
     plan = DryRunPlanner(options).create_plan(context)
     preparation = [a for a in plan.actions if a.desired_state.get("phase") == "preconditioning"]
     if lead_minutes == 0:
         assert preparation == []
-        assert plan.device_plans['climate']['preconditioning']['reason'] == 'lead_time_disabled'
+        assert plan.device_plans["climate"]["preconditioning"]["reason"] == "lead_time_disabled"
         return
     assert len(preparation) == 1
     action = preparation[0]
     peak = day + timedelta(hours=16)
     assert action.execute_not_before == peak - timedelta(minutes=lead_minutes)
-    assert action.desired_state['precondition_end'] == peak
-    assert action.desired_state['period_start'] == peak
-    assert action.desired_state['target_temperature'] == 21
-    assert action.desired_state['projected_precondition_end_temperature'] is None
-    explanation = plan.device_plans['climate']['preconditioning']
-    assert explanation['status'] == 'scheduled'
-    assert f'{lead_minutes}-minute fallback' in explanation['summary']
-    details = explanation['thermal_timing']
-    assert details['effective_lead_minutes'] == lead_minutes
-    assert details['rates_ready'] is False
-    assert details['finishing_temperature_known'] is False
-    assert all(row['predicted_finishing_temperature'] is None for row in details['zones'].values())
-    assert context.climate_inputs['power_source_type'] == 'estimated'
+    assert action.desired_state["precondition_end"] == peak
+    assert action.desired_state["period_start"] == peak
+    assert action.desired_state["target_temperature"] == 21
+    assert action.desired_state["projected_precondition_end_temperature"] is None
+    explanation = plan.device_plans["climate"]["preconditioning"]
+    assert explanation["status"] == "scheduled"
+    assert f"{lead_minutes}-minute fallback" in explanation["summary"]
+    details = explanation["thermal_timing"]
+    assert details["effective_lead_minutes"] == lead_minutes
+    assert details["rates_ready"] is False
+    assert details["finishing_temperature_known"] is False
+    assert all(row["predicted_finishing_temperature"] is None for row in details["zones"].values())
+    assert context.climate_inputs["power_source_type"] == "estimated"
 
 
 def test_disabling_lead_releases_older_tariff_cycle_without_configuration_identity():
@@ -4232,10 +4436,17 @@ def test_tariff_boundary_ends_hvac_eligibility_before_next_planning_interval():
     ctx = _boundary_preconditioning_context("heat", 21)
     peak = ctx.created_at + timedelta(seconds=5)
     ctx.slots = [
-        DecisionSlot(ctx.created_at, .1, .05, 0, 1, outdoor_temperature_forecast_c=5, end_at=peak),
-        DecisionSlot(peak, .8, .05, 0, 1, outdoor_temperature_forecast_c=5, end_at=peak + timedelta(minutes=5)),
-        DecisionSlot(peak + timedelta(minutes=5), .1, .05, 0, 1, outdoor_temperature_forecast_c=5,
-                     end_at=peak + timedelta(minutes=10)),
+        DecisionSlot(ctx.created_at, 0.1, 0.05, 0, 1, outdoor_temperature_forecast_c=5, end_at=peak),
+        DecisionSlot(peak, 0.8, 0.05, 0, 1, outdoor_temperature_forecast_c=5, end_at=peak + timedelta(minutes=5)),
+        DecisionSlot(
+            peak + timedelta(minutes=5),
+            0.1,
+            0.05,
+            0,
+            1,
+            outdoor_temperature_forecast_c=5,
+            end_at=peak + timedelta(minutes=10),
+        ),
     ]
     plan = DryRunPlanner(options).create_plan(ctx)
     prep, coast, release = sorted(plan.actions, key=lambda a: a.execute_not_before)
@@ -4262,12 +4473,17 @@ def test_discarded_fallback_does_not_reserve_grid_capacity(rejection):
         ctx.forecast_confidence_by_source = {CONF_WEATHER: 0}
     else:
         ctx.input_issues = ["main_climate_target_unavailable"]
-    ctx.slots[0].projected_hvac_load_kw = .25
-    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-               "planning_interval_minutes": 15, "grid_import_limit_kw": 1.5}
+    ctx.slots[0].projected_hvac_load_kw = 0.25
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "planning_interval_minutes": 15,
+        "grid_import_limit_kw": 1.5,
+    }
     plan = DryRunPlanner(options).create_plan(ctx)
     assert not any(action.kind == ActionKind.SET_HVAC for action in plan.actions)
-    assert ctx.slots[0].projected_hvac_load_kw == .25
+    assert ctx.slots[0].projected_hvac_load_kw == 0.25
     assert all(slot.projected_hvac_load_kw == 0 for slot in ctx.slots[1:])
     assert ConstraintValidator(options).validate_plan(ctx, plan) == []
 
@@ -4282,9 +4498,16 @@ def test_automatic_climate_keeps_independent_hvac_load_in_ev_capacity():
     ctx.ev_ready_by, ctx.local_timezone = "06:00", "UTC"
     for slot in ctx.slots:
         slot.projected_hvac_load_kw = 1
-    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-               "planning_interval_minutes": 15, "grid_import_limit_kw": 7.5, "ev_charge_rate_kw": 6,
-               "ev_soc_per_kwh": 10, "ev_readiness_buffer_minutes": 0}
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "planning_interval_minutes": 15,
+        "grid_import_limit_kw": 7.5,
+        "ev_charge_rate_kw": 6,
+        "ev_soc_per_kwh": 10,
+        "ev_readiness_buffer_minutes": 0,
+    }
     plan = DryRunPlanner(options).create_plan(ctx)
     assert all(s.projected_hvac_load_kw == 1 and s.projected_ev_load_kw == 0 for s in ctx.slots)
     assert "grid_import_limit_exceeded" not in ConstraintValidator(options).validate_plan(ctx, plan)
@@ -4301,9 +4524,17 @@ def test_rejected_legacy_heating_cannot_make_ev_target_infeasible():
     ctx.ev_target_soc_percent = 50
     ctx.ev_ready_by = "06:00"
     ctx.local_timezone = "UTC"
-    options = {**DEFAULT_OPTIONS, "hvac_decision_policy": "legacy", "planner_enabled": True, "dry_run": False,
-               "planning_interval_minutes": 15, "grid_import_limit_kw": 7.5, "ev_charge_rate_kw": 6,
-               "ev_soc_per_kwh": 10, "ev_readiness_buffer_minutes": 0}
+    options = {
+        **DEFAULT_OPTIONS,
+        "hvac_decision_policy": "legacy",
+        "planner_enabled": True,
+        "dry_run": False,
+        "planning_interval_minutes": 15,
+        "grid_import_limit_kw": 7.5,
+        "ev_charge_rate_kw": 6,
+        "ev_soc_per_kwh": 10,
+        "ev_readiness_buffer_minutes": 0,
+    }
     plan = DryRunPlanner(options).create_plan(ctx)
     assert not any(action.kind == ActionKind.SET_HVAC for action in plan.actions)
     ev = next(action for action in plan.actions if action.kind == ActionKind.EV_SCHEDULE)
@@ -4340,7 +4571,7 @@ def test_recovered_power_provenance_retains_fallback_restoration(ended):
     sensor.attributes.clear()
     ctx.created_at = initial.desired_state["period_end"] if ended else ctx.created_at + timedelta(minutes=15)
     ctx.slots = [slot for slot in ctx.slots if slot.valid_at >= ctx.created_at]
-    release, = refresh().actions
+    (release,) = refresh().actions
     assert release.kind == ActionKind.RELEASE_HVAC
     assert release.execute_not_before == ctx.created_at
     assert release.desired_state["release_reason"] == (
@@ -4348,12 +4579,15 @@ def test_recovered_power_provenance_retains_fallback_restoration(ended):
     )
 
 
-@pytest.mark.parametrize(("reason", "message"), [
-    (VehicleDetection.RECONNECT, "Vehicle identification pending after charger reconnection"),
-    (VehicleDetection.MULTIPLE, "Vehicle identification pending"),
-    (VehicleDetection.CONFLICT, "Conflicting charging power reports"),
-    (VehicleDetection.MANUAL, "manual mode"),
-])
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        (VehicleDetection.RECONNECT, "Vehicle identification pending after charger reconnection"),
+        (VehicleDetection.MULTIPLE, "Vehicle identification pending"),
+        (VehicleDetection.CONFLICT, "Conflicting charging power reports"),
+        (VehicleDetection.MANUAL, "manual mode"),
+    ],
+)
 def test_ev_rejection_explains_identity(reason: VehicleDetection, message: str) -> None:
     context = _context()
     context.ev_connected = True

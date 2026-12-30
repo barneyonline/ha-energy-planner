@@ -128,8 +128,7 @@ def test_fixed_window_admission_from_standby_checks_evidence_and_savings(monkeyp
     window = {0: ClimateSetting("heat", 21, requested_target=requested)}
     result = climate_optimizer.revalidate_fixed_windows(ctx, DEFAULT_OPTIONS, model, window)
     if case == "accepted":
-        assert result == (replace(candidate, upper_powers_kw=candidate.powers_kw),
-                          baseline, pytest.approx(1 / 3))
+        assert result == (replace(candidate, upper_powers_kw=candidate.powers_kw), baseline, pytest.approx(1 / 3))
     else:
         assert result is None
     assert modes == ([] if case == "unsupported_target" else ["heat"] * 4)
@@ -543,7 +542,11 @@ def test_explicit_climate_windows_resume_normal_power_at_each_exact_end():
         fit["coefficients"] = [0, 0]
     baseline = simulate(ctx, model, DEFAULT_OPTIONS, mode="heat")
     candidate = simulate(
-        ctx, model, DEFAULT_OPTIONS, mode="heat", fixed_windows=dict.fromkeys((0, 3), ClimateSetting("heat", 20)),
+        ctx,
+        model,
+        DEFAULT_OPTIONS,
+        mode="heat",
+        fixed_windows=dict.fromkeys((0, 3), ClimateSetting("heat", 20)),
     )
     assert baseline is not None and candidate is not None
     assert candidate.powers_kw[0] == candidate.powers_kw[3] == 0
@@ -600,7 +603,8 @@ def test_daily_validation_uses_the_history_index_without_changing_predictions(mo
         start = datetime(2026, 4, 4, 12, tzinfo=UTC)
         rows = [
             {**rows[i % 48], "at": (start - timedelta(days=day) + timedelta(minutes=5 * i)).isoformat()}
-            for day in range(7, -1, -1) for i in range(145)
+            for day in range(7, -1, -1)
+            for i in range(145)
         ]
         rows[10]["provenance"] = "manual"
         del rows[20]
@@ -1331,21 +1335,28 @@ def test_observation_energy_uses_forecast_timestamps(interval):
     assert not state["comparisons"][-1]["valid"]
 
 
-@pytest.mark.parametrize('invalid_end', [False, True])
+@pytest.mark.parametrize("invalid_end", [False, True])
 def test_observation_energy_uses_partial_interval_ends(invalid_end):
     from custom_components.ha_energy_planner.climate_learning import finish_observation
 
     end = NOW + timedelta(minutes=15)
-    state = {'observation_started_at': NOW.isoformat(), 'observation_until': end.isoformat(),
-        'observation_prediction': {'qualified': True, 'power_source_type': 'measured',
-            'baseline_slots': [NOW.isoformat(), (NOW + timedelta(minutes=2)).isoformat()],
-            'baseline_ends': ['invalid' if invalid_end else (NOW + timedelta(minutes=2)).isoformat(),
-                              end.isoformat()], 'baseline_powers_kw': [3, 1], 'interval_minutes': 15}}
+    state = {
+        "observation_started_at": NOW.isoformat(),
+        "observation_until": end.isoformat(),
+        "observation_prediction": {
+            "qualified": True,
+            "power_source_type": "measured",
+            "baseline_slots": [NOW.isoformat(), (NOW + timedelta(minutes=2)).isoformat()],
+            "baseline_ends": ["invalid" if invalid_end else (NOW + timedelta(minutes=2)).isoformat(), end.isoformat()],
+            "baseline_powers_kw": [3, 1],
+            "interval_minutes": 15,
+        },
+    }
     finish_observation(state, [row(NOW + timedelta(minutes=i)) for i in range(0, 16, 5)], end)
-    result = state['comparisons'][-1]
-    assert result['valid'] is (not invalid_end)
+    result = state["comparisons"][-1]
+    assert result["valid"] is (not invalid_end)
     if not invalid_end:
-        assert result['predicted_hvac_kwh'] == pytest.approx(19 / 60)
+        assert result["predicted_hvac_kwh"] == pytest.approx(19 / 60)
 
 
 def test_room_without_presence_uses_household_occupancy():
@@ -1728,9 +1739,9 @@ def test_dual_mode_twelve_hour_search_preserves_all_nine_supported_targets():
 
     ctx = context(144)
     ctx.occupied_temperature_low_c, ctx.occupied_temperature_high_c = 20, 24
-    ctx.climate_inputs["temperature_step"] = .5
+    ctx.climate_inputs["temperature_step"] = 0.5
     targets = supported_targets(ctx)
-    assert targets == [20 + .5 * index for index in range(9)]
+    assert targets == [20 + 0.5 * index for index in range(9)]
     schedules = candidate_schedules(144, 18, targets, MAX_SEARCH_SLOT_EVALUATIONS // (3 * 144 * 2))
     assert schedules is not None
     assert {(start, target) for start, _, _, target in schedules} == {
@@ -1796,8 +1807,9 @@ def test_candidate_target_uses_learned_normal_target_at_start(monkeypatch):
     assert candidate is not None and candidate.target == 23
     assert targets and min(targets) >= 23
     monkeypatch.setattr(
-        module, "simulate", lambda *a, **kw: ClimateTrajectory((21,) * 4, (2,) * 4, normal_targets=(None,) * 4,
-                                                          active_modes=("heat",) * 4)
+        module,
+        "simulate",
+        lambda *a, **kw: ClimateTrajectory((21,) * 4, (2,) * 4, normal_targets=(None,) * 4, active_modes=("heat",) * 4),
     )
     assert optimise(ctx, DEFAULT_OPTIONS, simulation_model())[1]["rejected"]["normal_target_missing"]
 
@@ -2073,15 +2085,34 @@ def test_learning_era_counter_does_not_withhold_first_validated_opportunity():
     assert ctx.climate_engine["observation_cadence_version"] == 1
 
 
-@pytest.mark.parametrize(("interval", "base", "maximum", "expected"), [
-    (5,90,180,36), (25,90,180,7), (30,90,175,5), (60,30,30,0), (5,240,240,48), (5,360,360,72),
-])
-def test_economic_candidates_use_shared_learned_lead_limit(monkeypatch,interval,base,maximum,expected):
+@pytest.mark.parametrize(
+    ("interval", "base", "maximum", "expected"),
+    [
+        (5, 90, 180, 36),
+        (25, 90, 180, 7),
+        (30, 90, 175, 5),
+        (60, 30, 30, 0),
+        (5, 240, 240, 48),
+        (5, 360, 360, 72),
+    ],
+)
+def test_economic_candidates_use_shared_learned_lead_limit(monkeypatch, interval, base, maximum, expected):
     ctx = context()
-    ctx.climate_inputs['thermal_model'] = {
-        'model_version':3, 'learning_enabled':True, 'sources':{'head':{'buckets':{'heat':{
-            'count':12, 'minutes':60, 'last_at':NOW.isoformat(), 'rate_c_per_hour':1,
-        }}}},
+    ctx.climate_inputs["thermal_model"] = {
+        "model_version": 3,
+        "learning_enabled": True,
+        "sources": {
+            "head": {
+                "buckets": {
+                    "heat": {
+                        "count": 12,
+                        "minutes": 60,
+                        "last_at": NOW.isoformat(),
+                        "rate_c_per_hour": 1,
+                    }
+                }
+            }
+        },
     }
     leads = []
 
@@ -2089,68 +2120,105 @@ def test_economic_candidates_use_shared_learned_lead_limit(monkeypatch,interval,
         leads.append(lead)
         return None  # Stop after recording the bounded search interface.
 
-    monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.candidate_schedules', capture_slots)
-    options = {**DEFAULT_OPTIONS, 'planning_interval_minutes':interval,
-               'hvac_precondition_lead_minutes':base, 'hvac_precondition_max_lead_minutes':maximum}
+    monkeypatch.setattr("custom_components.ha_energy_planner.climate_optimizer.candidate_schedules", capture_slots)
+    options = {
+        **DEFAULT_OPTIONS,
+        "planning_interval_minutes": interval,
+        "hvac_precondition_lead_minutes": base,
+        "hvac_precondition_max_lead_minutes": maximum,
+    }
     _, decision = optimise(ctx, options, simulation_model())
     assert leads == [expected]
-    assert decision['thermal_timing']['heat']['effective_lead_minutes'] == maximum
+    assert decision["thermal_timing"]["heat"]["effective_lead_minutes"] == maximum
 
 
 @pytest.mark.parametrize("mode", ["heat", "cool"])
 def test_review_economic_room_opposite_boundary_blocks_new_and_retained_candidates(monkeypatch, mode):
     ctx = context()
-    ctx.climate_inputs['zones'] = {'climate.room':{
-        'temperature_entity':'sensor.room', 'temperature':25 if mode == 'heat' else 19,
-    }}
+    ctx.climate_inputs["zones"] = {
+        "climate.room": {
+            "temperature_entity": "sensor.room",
+            "temperature": 25 if mode == "heat" else 19,
+        }
+    }
     model = simulation_model()
-    model['rooms'] = {'climate.room':{}}
-    model['validation'] = {mode:{'blockers':[]}}
+    model["rooms"] = {"climate.room": {}}
+    model["validation"] = {mode: {"blockers": []}}
 
     def unexpected_simulation(*args, **kwargs):
-        pytest.fail('Unsafe room must be rejected before simulation or acquiring control')
+        pytest.fail("Unsafe room must be rejected before simulation or acquiring control")
 
-    monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.simulate',unexpected_simulation)
-    candidate,decision = optimise(ctx,DEFAULT_OPTIONS,model)
-    assert candidate is None and decision['rejected']['zone_comfort_boundary'] == 1
-    scheduled = {'start':NOW.isoformat(),'stop':(NOW+timedelta(minutes=5)).isoformat(),
-                 'release':(NOW+timedelta(minutes=15)).isoformat(),'identity':'id','mode':mode}
-    assert revalidate_schedule(ctx,DEFAULT_OPTIONS,model,scheduled) is None
+    monkeypatch.setattr("custom_components.ha_energy_planner.climate_optimizer.simulate", unexpected_simulation)
+    candidate, decision = optimise(ctx, DEFAULT_OPTIONS, model)
+    assert candidate is None and decision["rejected"]["zone_comfort_boundary"] == 1
+    scheduled = {
+        "start": NOW.isoformat(),
+        "stop": (NOW + timedelta(minutes=5)).isoformat(),
+        "release": (NOW + timedelta(minutes=15)).isoformat(),
+        "identity": "id",
+        "mode": mode,
+    }
+    assert revalidate_schedule(ctx, DEFAULT_OPTIONS, model, scheduled) is None
 
 
 def test_second_review_economic_lead_does_not_use_a_distant_deadline(monkeypatch):
     ctx = context(145)
     ctx.current_hvac_temperature_c = 19
-    ctx.climate_inputs['thermal_model'] = {'model_version':3,'learning_enabled':True,'sources':{'head':{'buckets':{
-        name:{'count':12,'minutes':60,'last_at':NOW.isoformat(),'rate_c_per_hour':value}
-        for name,value in [('heat',2),('passive',1)]
-    }}}}
-    monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.simulate',
-                        lambda *a,**k:ClimateTrajectory((21,)*145,(1,)*145))
+    ctx.climate_inputs["thermal_model"] = {
+        "model_version": 3,
+        "learning_enabled": True,
+        "sources": {
+            "head": {
+                "buckets": {
+                    name: {"count": 12, "minutes": 60, "last_at": NOW.isoformat(), "rate_c_per_hour": value}
+                    for name, value in [("heat", 2), ("passive", 1)]
+                }
+            }
+        },
+    }
+    monkeypatch.setattr(
+        "custom_components.ha_energy_planner.climate_optimizer.simulate",
+        lambda *a, **k: ClimateTrajectory((21,) * 145, (1,) * 145),
+    )
     leads = []
-    monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.candidate_schedules',
-                        lambda count,lead,targets,limit:leads.append(lead))
-    optimise(ctx,DEFAULT_OPTIONS,simulation_model())
-    assert leads[0]*5 >= 120  # An opportunity three hours away needs 120 minutes, even with a 12-hour horizon.
+    monkeypatch.setattr(
+        "custom_components.ha_energy_planner.climate_optimizer.candidate_schedules",
+        lambda count, lead, targets, limit: leads.append(lead),
+    )
+    optimise(ctx, DEFAULT_OPTIONS, simulation_model())
+    assert leads[0] * 5 >= 120  # An opportunity three hours away needs 120 minutes, even with a 12-hour horizon.
 
 
 def test_second_review_economic_candidates_enforce_their_own_lead_and_report_actual_run(monkeypatch):
     ctx = context(145)
     ctx.current_hvac_temperature_c = 19
-    ctx.climate_inputs['thermal_model'] = {'model_version':3,'learning_enabled':True,'sources':{'head':{'buckets':{
-        name:{'count':12,'minutes':60,'last_at':NOW.isoformat(),'rate_c_per_hour':value}
-        for name,value in [('heat',2),('passive',1)]
-    }}}}
-    monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.simulate',
-                        lambda *a,**k:ClimateTrajectory((21,)*145,((1 if k.get('start',-1)<0 else 0),)*145,
-                                                       active_modes=('heat',)*145))
-    monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.candidate_schedules',
-                        lambda *a:[(7,36,100,24),(12,36,100,24)])
-    candidate,decision = optimise(ctx,DEFAULT_OPTIONS,simulation_model())
+    ctx.climate_inputs["thermal_model"] = {
+        "model_version": 3,
+        "learning_enabled": True,
+        "sources": {
+            "head": {
+                "buckets": {
+                    name: {"count": 12, "minutes": 60, "last_at": NOW.isoformat(), "rate_c_per_hour": value}
+                    for name, value in [("heat", 2), ("passive", 1)]
+                }
+            }
+        },
+    }
+    monkeypatch.setattr(
+        "custom_components.ha_energy_planner.climate_optimizer.simulate",
+        lambda *a, **k: ClimateTrajectory(
+            (21,) * 145, ((1 if k.get("start", -1) < 0 else 0),) * 145, active_modes=("heat",) * 145
+        ),
+    )
+    monkeypatch.setattr(
+        "custom_components.ha_energy_planner.climate_optimizer.candidate_schedules",
+        lambda *a: [(7, 36, 100, 24), (12, 36, 100, 24)],
+    )
+    candidate, decision = optimise(ctx, DEFAULT_OPTIONS, simulation_model())
     assert candidate is not None and candidate.start == 12
-    assert decision['rejected']['adaptive_lead_limit'] == 1
-    assert decision['thermal_timing']['heat']['available_run_minutes'] == 120
-    assert not decision['thermal_timing']['heat']['partial_preconditioning']
+    assert decision["rejected"]["adaptive_lead_limit"] == 1
+    assert decision["thermal_timing"]["heat"]["available_run_minutes"] == 120
+    assert not decision["thermal_timing"]["heat"]["partial_preconditioning"]
 
 
 def test_economic_search_counts_split_slots_by_elapsed_lead_time(monkeypatch):
@@ -2161,28 +2229,40 @@ def test_economic_search_counts_split_slots_by_elapsed_lead_time(monkeypatch):
     ctx.slots[0].valid_at = ctx.created_at
     for i, slot in enumerate(ctx.slots):
         slot.end_at = ctx.slots[i + 1].valid_at if i + 1 < len(ctx.slots) else slot.valid_at + timedelta(minutes=5)
-    monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.simulate',
-        lambda *args, **kw: ClimateTrajectory((21,) * 50, (.4,) * 50))
+    monkeypatch.setattr(
+        "custom_components.ha_energy_planner.climate_optimizer.simulate",
+        lambda *args, **kw: ClimateTrajectory((21,) * 50, (0.4,) * 50),
+    )
     captured = []
-    monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.candidate_schedules',
-        lambda count, lead, targets, limit: captured.append(lead))
-    optimise(ctx, {**DEFAULT_OPTIONS, 'planning_interval_minutes': 15}, simulation_model())
+    monkeypatch.setattr(
+        "custom_components.ha_energy_planner.climate_optimizer.candidate_schedules",
+        lambda count, lead, targets, limit: captured.append(lead),
+    )
+    optimise(ctx, {**DEFAULT_OPTIONS, "planning_interval_minutes": 15}, simulation_model())
     assert captured == [18]  # Eighteen native five-minute intervals, not six nominal slots.
 
 
 def _economic_timing_cycle():
     from custom_components.ha_energy_planner.planner import DryRunPlanner
 
-    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, "climate_control_enabled": True,
-               "hvac_minimum_saving": 0.01}
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "climate_control_enabled": True,
+        "hvac_minimum_saving": 0.01,
+    }
     ctx = context(6)
     for index, slot in enumerate(ctx.slots):
         slot.import_price = 5 if index else 0
     identity = climate_identity({}, options)
     ctx.climate_inputs["identity"] = identity
     ctx.climate_engine = {
-        "identity": identity, "status": "active", "ever_active": True,
-        "model": {**simulation_model(), "identity": identity}, "modes": {"heat": {"ready": True}},
+        "identity": identity,
+        "status": "active",
+        "ever_active": True,
+        "model": {**simulation_model(), "identity": identity},
+        "modes": {"heat": {"ready": True}},
     }
     plan = DryRunPlanner(options).create_plan(ctx)
     preparation = next(a for a in plan.actions if a.desired_state.get("phase") == "preconditioning")
@@ -2247,8 +2327,11 @@ def test_queued_economic_coast_requires_confirmed_preparation_for_same_cycle():
     store.data["ownership"] = pending
     assert executor._control_rejection_reason(coast, now) == reason
     confirmed = takeover.complete(
-        HVACCommandResult(True, "applied", {}, {}, {}, command_sent=True), pending, preparation.desired_state,
-        main_state_superseded=False, superseded_zone_entity_ids=set(),
+        HVACCommandResult(True, "applied", {}, {}, {}, command_sent=True),
+        pending,
+        preparation.desired_state,
+        main_state_superseded=False,
+        superseded_zone_entity_ids=set(),
     )
     assert confirmed is not None
     store.data["ownership"] = confirmed
@@ -2293,18 +2376,28 @@ def test_missed_coast_allows_later_or_opposite_candidates(mode):
         slot.import_price = 5 if index else 0
     count = 1 if mode == "heat" else 6
     cutoff = NOW + timedelta(minutes=count * 5)
-    candidate, decision = optimise(ctx, {**DEFAULT_OPTIONS, "hvac_minimum_saving": 0.01}, simulation_model(),
-                                   missed_coast={"release": cutoff.isoformat(), "mode": mode})
+    candidate, decision = optimise(
+        ctx,
+        {**DEFAULT_OPTIONS, "hvac_minimum_saving": 0.01},
+        simulation_model(),
+        missed_coast={"release": cutoff.isoformat(), "mode": mode},
+    )
     assert candidate is not None
     assert bool(decision["rejected"].get("missed_preparation_window")) == (mode == "heat")
     assert ctx.slots[candidate.start].valid_at >= cutoff if mode == "heat" else candidate.start < count
 
 
 def _head_rates(mode, active, drift):
-    return {"sources": {"head": {"buckets": {
-        name: {"count": 12, "minutes": 60, "last_at": NOW.isoformat(), "rate_c_per_hour": rate}
-        for name, rate in [(mode, active), ("passive", drift)]
-    }}}}
+    return {
+        "sources": {
+            "head": {
+                "buckets": {
+                    name: {"count": 12, "minutes": 60, "last_at": NOW.isoformat(), "rate_c_per_hour": rate}
+                    for name, rate in [(mode, active), ("passive", drift)]
+                }
+            }
+        }
+    }
 
 
 def _preparation_context(mode):
@@ -2324,7 +2417,6 @@ def _preparation_context(mode):
 
 @pytest.mark.parametrize("mode,deep", [("heat", 24), ("cool", 20)])
 def test_ai_preparation_compares_real_trajectories(mode, deep):
-
     from custom_components.ha_energy_planner.ai_schedule import instructions
 
     ctx = _preparation_context(mode)
@@ -2353,23 +2445,30 @@ def test_ai_preparation_compares_real_trajectories(mode, deep):
 
 @pytest.mark.parametrize("mode,initial,final,target,hit", [("cool", 24, 22, 21, False), ("heat", 20, 23, 23, True)])
 def test_ai_preparation_feedback_uses_observed_room_not_equipment(mode, initial, final, target, hit):
-
     from custom_components.ha_energy_planner.ai_schedule import instructions
 
     ctx = context()
     ctx.current_hvac_mode = mode
-    ctx.hvac_control = {"main_state_committed": True, "phase": "preconditioning",
-                         "mode": mode, "precondition_target": 20 if mode == "cool" else 24}
+    ctx.hvac_control = {
+        "main_state_committed": True,
+        "phase": "preconditioning",
+        "mode": mode,
+        "precondition_target": 20 if mode == "cool" else 24,
+    }
     entity = "climate.private"
     state = {}
     for minutes, temp in [(0, initial), (5, initial), (10, final)]:
         ctx.created_at = NOW + timedelta(minutes=minutes)
         if minutes == 10:
             ctx.hvac_control = {}
-        ctx.climate_inputs["zones"] = {entity: {
-            "temperature": temp, "low": 21, "high": 23,
-            "temperature_source": {"updated_at": ctx.created_at.isoformat()},
-        }}
+        ctx.climate_inputs["zones"] = {
+            entity: {
+                "temperature": temp,
+                "low": 21,
+                "high": 23,
+                "temperature_source": {"updated_at": ctx.created_at.isoformat()},
+            }
+        }
         state = observe(state, ctx, 20)
     ctx.climate_engine = state
     payload = instructions(ctx, DEFAULT_OPTIONS, {mode: "climate"})
@@ -2377,11 +2476,13 @@ def test_ai_preparation_feedback_uses_observed_room_not_equipment(mode, initial,
     report = request_snapshot(payload)["climate"]["last_preparation"]
     assert report["mode"] == mode
     assert report["observed_minutes"] == 10
-    assert report["zones"] == [{"start_c": initial, "end_c": final, "target_c": target,
-                                 "change_c": final - initial, "reached": hit}]
+    assert report["zones"] == [
+        {"start_c": initial, "end_c": final, "target_c": target, "change_c": final - initial, "reached": hit}
+    ]
     ctx.created_at += timedelta(days=8)
-    assert request_snapshot(instructions(ctx, DEFAULT_OPTIONS, {mode: "climate"}))[
-        "climate"]["last_preparation"] is None
+    assert (
+        request_snapshot(instructions(ctx, DEFAULT_OPTIONS, {mode: "climate"}))["climate"]["last_preparation"] is None
+    )
 
 
 def test_ai_preparation_partial_data_and_short_price_spikes():
@@ -2421,8 +2522,11 @@ def test_ai_preparation_feedback_requires_continuous_confirmed_measurements():
     from custom_components.ha_energy_planner.ai_climate import last_preparation
 
     ctx = context()
-    rows = [row(NOW - timedelta(minutes=10)), row(NOW - timedelta(minutes=5), provenance="planner",
-            preparation_target_c=23), row(NOW, temperature=22, provenance="washout")]
+    rows = [
+        row(NOW - timedelta(minutes=10)),
+        row(NOW - timedelta(minutes=5), provenance="planner", preparation_target_c=23),
+        row(NOW, temperature=22, provenance="washout"),
+    ]
     for sample in rows:
         sample["sampled_at"] = sample["head_reported_at"] = sample["at"]
     ctx.climate_engine["observations"] = rows
@@ -2441,7 +2545,6 @@ def test_ai_preparation_feedback_requires_continuous_confirmed_measurements():
 
 
 def test_ai_preparation_accounts_for_drift_to_deadline_and_device_steps() -> None:
-
     from custom_components.ha_energy_planner.ai_schedule import instructions
 
     ctx = context(40)
@@ -2475,8 +2578,12 @@ def test_ai_preparation_same_bucket_release_waits_for_next_reading() -> None:
     from custom_components.ha_energy_planner.ai_climate import last_preparation
 
     ctx = context()
-    ctx.hvac_control = {"main_state_committed": True, "phase": "preconditioning",
-                         "mode": "heat", "precondition_target": 23}
+    ctx.hvac_control = {
+        "main_state_committed": True,
+        "phase": "preconditioning",
+        "mode": "heat",
+        "precondition_target": 23,
+    }
     state = _observe_head({}, ctx)
     ctx.created_at += timedelta(minutes=5)
     ctx.current_hvac_temperature_c = 22
@@ -2501,8 +2608,14 @@ def test_ai_preparation_resolves_compensated_zones_before_comparing() -> None:
     pairs = {"switch.main": "climate.main", "switch.bed": "climate.bed"}
     ctx.climate_inputs["zone_topology"] = {"supported": True, "pairs": pairs, "safe_open_sets": [list(pairs)]}
     ctx.climate_inputs["zones"] = {
-        key: {"temperature": 23, "temperature_entity": key, "low": low, "high": 24,
-              "temperature_source": {"fresh": True}, "cooling_equipment_offset_c": offset}
+        key: {
+            "temperature": 23,
+            "temperature_entity": key,
+            "low": low,
+            "high": 24,
+            "temperature_source": {"fresh": True},
+            "cooling_equipment_offset_c": offset,
+        }
         for key, low, offset in [("switch.main", 19, -1), ("switch.bed", 21, 0)]
     }
     model["rooms"] = {key: {"physical": model["physical"]} for key in pairs}
@@ -2547,9 +2660,13 @@ def test_ai_preparation_resolves_compensated_zones_before_comparing() -> None:
     assert shallow_change["shallow_unavailable"] == "zone_setpoint_difference_unpriced"
 
 
-@pytest.mark.parametrize("mode,room,target,expected", [
-    ("cool", {"high": 22}, 23, 22), ("heat", {"low": 23}, 22, 23),
-])
+@pytest.mark.parametrize(
+    "mode,room,target,expected",
+    [
+        ("cool", {"high": 22}, 23, 22),
+        ("heat", {"low": 23}, 22, 23),
+    ],
+)
 def test_room_feedback_clamps_one_sided_limits(mode, room, target, expected):
     from custom_components.ha_energy_planner.ai_climate import target_timing
     from custom_components.ha_energy_planner.zone_temperature import room_progress
@@ -2595,20 +2712,32 @@ def test_fixed_setting_isolates_completed_room():
     model = ctx.climate_engine["model"]
     ctx.climate_zone_entities = ["switch.main", "switch.bed"]
     ctx.climate_inputs["zones"] = {
-        "switch.main": {"temperature": 23}, "climate.bed": {"temperature": 21, "enabled": True},
+        "switch.main": {"temperature": 23},
+        "climate.bed": {"temperature": 21, "enabled": True},
     }
     model["rooms"] = {key: {"physical": model["physical"]} for key in ctx.climate_inputs["zones"]}
-    setting = ClimateSetting.from_intent("cool", 20, {
-        "pairs": {"switch.main": "climate.main", "switch.bed": "climate.bed"},
-        "power": {"switch.main": "on", "switch.bed": "off"},
-    })
+    setting = ClimateSetting.from_intent(
+        "cool",
+        20,
+        {
+            "pairs": {"switch.main": "climate.main", "switch.bed": "climate.bed"},
+            "power": {"switch.main": "on", "switch.bed": "off"},
+        },
+    )
     trajectory = simulate(ctx, model, DEFAULT_OPTIONS, mode="cool", fixed_windows={0: setting})
     assert trajectory.zones["switch.main"][0] < 23
     assert trajectory.zones["climate.bed"][0] > 21
 
-    assert climate_optimizer.revalidate_fixed_windows(
-        ctx, DEFAULT_OPTIONS, model, {0: replace(setting, requested_target=20)},
-    ) is None
+    assert (
+        climate_optimizer.revalidate_fixed_windows(
+            ctx,
+            DEFAULT_OPTIONS,
+            model,
+            {0: replace(setting, requested_target=20)},
+        )
+        is None
+    )
+
 
 def test_preparation_examples_require_dispatch_margin_recovery_and_free_control():
     from custom_components.ha_energy_planner.ai_climate import compare_and_adjust_timing, price_window
@@ -2619,8 +2748,14 @@ def test_preparation_examples_require_dispatch_margin_recovery_and_free_control(
     peak = price_window(ctx, DEFAULT_OPTIONS)
 
     def compare():
-        return compare_and_adjust_timing(ctx, DEFAULT_OPTIONS, "cool", [20, 21], peak,
-                          {"head": {"required_minutes": 10, "passive_drift_c_per_hour": None}})
+        return compare_and_adjust_timing(
+            ctx,
+            DEFAULT_OPTIONS,
+            "cool",
+            [20, 21],
+            peak,
+            {"head": {"required_minutes": 10, "passive_drift_c_per_hour": None}},
+        )
 
     assert compare()["prepare_from"] == ctx.slots[1].valid_at.isoformat()
     ctx.current_hvac_mode = "heat"
@@ -2642,6 +2777,7 @@ def test_preparation_examples_require_dispatch_margin_recovery_and_free_control(
     peak = price_window(ctx, DEFAULT_OPTIONS)
     assert compare() is None
 
+
 def test_skip_short_peak_and_compare_only_supported_target():
     from custom_components.ha_energy_planner.ai_climate import compare_and_adjust_timing, price_window
 
@@ -2650,12 +2786,14 @@ def test_skip_short_peak_and_compare_only_supported_target():
         slot.import_price = 0.6 if index == 4 else 1 if index >= 7 else 0.1
     peak = price_window(ctx, DEFAULT_OPTIONS)
     assert peak.peak_start == 7
-    result = compare_and_adjust_timing(ctx, DEFAULT_OPTIONS, "cool", [20], peak,
-                        {"head": {"required_minutes": 10, "passive_drift_c_per_hour": None}})
+    result = compare_and_adjust_timing(
+        ctx, DEFAULT_OPTIONS, "cool", [20], peak, {"head": {"required_minutes": 10, "passive_drift_c_per_hour": None}}
+    )
     assert result["deep"]["target_c"] == 20
     assert result["shallow_unavailable"] == "single_supported_target"
-    limited = compare_and_adjust_timing(ctx, DEFAULT_OPTIONS, "cool", [20], peak,
-                         {"head": {"required_minutes": None, "passive_drift_c_per_hour": None}})
+    limited = compare_and_adjust_timing(
+        ctx, DEFAULT_OPTIONS, "cool", [20], peak, {"head": {"required_minutes": None, "passive_drift_c_per_hour": None}}
+    )
     assert limited["timing_limited"] is True
 
 
@@ -2674,6 +2812,7 @@ def test_future_preparation_uses_projected_room_readings():
     assert projected.climate_inputs["zones"]["room"]["temperature"] > 20
     assert ctx.climate_inputs["zones"]["room"]["temperature"] == 20
 
+
 def test_mixed_mode_baseline_follows_first_window_in_standby():
     ctx = context()
     ctx.current_hvac_mode = "off"
@@ -2685,8 +2824,12 @@ def test_cached_release_can_be_completed_by_fresh_report_in_same_bucket():
     from custom_components.ha_energy_planner.ai_climate import last_preparation
 
     ctx = context()
-    ctx.hvac_control = {"phase": "preconditioning", "mode": "heat", "precondition_target": 23,
-                        "main_state_committed": True}
+    ctx.hvac_control = {
+        "phase": "preconditioning",
+        "mode": "heat",
+        "precondition_target": 23,
+        "main_state_committed": True,
+    }
     state = _observe_head({}, ctx)
     ctx.created_at += timedelta(minutes=6)
     ctx.hvac_control = {}
@@ -2704,8 +2847,12 @@ def test_fresh_reports_complete_cached_preparation_and_coast():
     from custom_components.ha_energy_planner.ai_climate import last_preparation
 
     ctx = context()
-    ctx.hvac_control = {"phase": "preconditioning", "mode": "heat", "precondition_target": 23,
-                        "main_state_committed": True}
+    ctx.hvac_control = {
+        "phase": "preconditioning",
+        "mode": "heat",
+        "precondition_target": 23,
+        "main_state_committed": True,
+    }
     state = observe({}, ctx, 20)
     ctx.created_at += timedelta(minutes=1)
     state = _observe_head(state, ctx)
@@ -2738,13 +2885,18 @@ def test_confirmation_after_sampling_preserves_learning_and_tracks_preparation()
 
     ctx = context()
     ctx.current_hvac_mode = "off"
-    ctx.hvac_control = {"phase": "preconditioning", "mode": "heat", "precondition_target": 23,
-                        "command_confirmation": True}
+    ctx.hvac_control = {
+        "phase": "preconditioning",
+        "mode": "heat",
+        "precondition_target": 23,
+        "command_confirmation": True,
+    }
     state = _observe_head({}, ctx)
     ctx.created_at += timedelta(minutes=1)
     ctx.current_hvac_mode = "heat"
-    ctx.hvac_control.update(command_confirmation=False, main_state_committed=True,
-                            phase_started_at=ctx.created_at.isoformat())
+    ctx.hvac_control.update(
+        command_confirmation=False, main_state_committed=True, phase_started_at=ctx.created_at.isoformat()
+    )
     state = _observe_head(state, ctx)
     assert state["observations"][0]["mode"] == "off"
     ctx.created_at += timedelta(minutes=4)
@@ -2753,13 +2905,18 @@ def test_confirmation_after_sampling_preserves_learning_and_tracks_preparation()
     ctx.climate_engine = _observe_head(state, ctx)
     assert last_preparation(ctx)["observed_minutes"] == 4
 
+
 @pytest.mark.parametrize("coast", [True, False])
 def test_same_bucket_transition_keeps_first_hit_before_drift(coast):
     from custom_components.ha_energy_planner.ai_climate import last_preparation
 
     ctx = context()
-    ctx.hvac_control = {"phase": "preconditioning", "mode": "heat", "precondition_target": 23,
-                        "main_state_committed": True}
+    ctx.hvac_control = {
+        "phase": "preconditioning",
+        "mode": "heat",
+        "precondition_target": 23,
+        "main_state_committed": True,
+    }
     state = _observe_head({}, ctx)
     ctx.created_at += timedelta(minutes=1)
     if coast:
@@ -2776,11 +2933,17 @@ def test_same_bucket_transition_keeps_first_hit_before_drift(coast):
     assert last_preparation(ctx) == result
 
 
-@pytest.mark.parametrize("mode,target,active,drift,deadline,expected", [
-    ("cool", 22, 2, 1, 120, 20), ("heat", 20, 2, -1, 120, 20),
-    ("cool", 20, 1, -1, 15, 60), ("heat", 22, 1, 1, 15, 60),
-    ("cool", 20, 1, -2, 15, 60), ("heat", 22, 1, 2, 15, 60),
-])
+@pytest.mark.parametrize(
+    "mode,target,active,drift,deadline,expected",
+    [
+        ("cool", 22, 2, 1, 120, 20),
+        ("heat", 20, 2, -1, 120, 20),
+        ("cool", 20, 1, -1, 15, 60),
+        ("heat", 22, 1, 1, 15, 60),
+        ("cool", 20, 1, -2, 15, 60),
+        ("heat", 22, 1, 2, 15, 60),
+    ],
+)
 def test_candidate_passive_drift_reaches_target_without_active_runtime(mode, target, active, drift, deadline, expected):
     from custom_components.ha_energy_planner.ai_climate import target_timing
 

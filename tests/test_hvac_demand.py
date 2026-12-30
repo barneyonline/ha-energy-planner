@@ -110,8 +110,13 @@ def test_outdoor_weather_cannot_fabricate_mapped_indoor_coast(mode, outdoor):
     unknown_closed_room = {MAIN: start, BED: None}
     assert _room_coast_hours(c, model, mode, start, boundary, unknown_closed_room) is None
     HVACPlanningPolicy(options(), model)._project_hvac_coast_slots(
-        c, mode=mode, coast_started_at=c.created_at, active_until=c.slots[1].valid_at,
-        starting_temperature=start, comfort_boundary=boundary, room_temperatures=unknown_closed_room,
+        c,
+        mode=mode,
+        coast_started_at=c.created_at,
+        active_until=c.slots[1].valid_at,
+        starting_temperature=start,
+        comfort_boundary=boundary,
+        room_temperatures=unknown_closed_room,
     )
     assert c.slots[0].projected_hvac_load_kw > 0
     model["sources"][BED]["buckets"].clear()
@@ -213,8 +218,7 @@ def test_mild_noon_cannot_start_on_tariff_or_weather_alone(policy, forecast):
     c.current_hvac_temperature_c = 20
     for slot in c.slots:
         slot.outdoor_temperature_forecast_c = forecast
-    opts = options(hvac_preconditioning_mode=policy, planner_enabled=True, dry_run=False,
-                   climate_control_enabled=True)
+    opts = options(hvac_preconditioning_mode=policy, planner_enabled=True, dry_run=False, climate_control_enabled=True)
     plan = DryRunPlanner(opts).create_plan(c)
     status = plan.device_plans["climate"]["preconditioning"]
     assert status["reason"] == "room_demand_unproven"
@@ -231,14 +235,24 @@ def test_mild_noon_cannot_start_on_tariff_or_weather_alone(policy, forecast):
         action = HVACPlanningPolicy(opts, model)._hvac_lifecycle_actions(c, c.created_at, c.slots[1].valid_at)[0]
         peak.outdoor_temperature_forecast_c = 17
         assert "hvac_cooling_need_unproven" in ConstraintValidator(opts).validate_action(
-            c, _plan(c.created_at, action), action, now=c.created_at,
+            c,
+            _plan(c.created_at, action),
+            action,
+            now=c.created_at,
         )
 
 
-@pytest.mark.parametrize("outdoor,forecast,drift,expected", [
-    (31, 23, 0.6, "cool"), (31, 17, 0.6, None), (None, 23, 0.6, None),
-    (10, 21.5, -0.5, "heat"), (30, 21.5, -0.5, None), (10, 30, -0.5, None),
-])
+@pytest.mark.parametrize(
+    "outdoor,forecast,drift,expected",
+    [
+        (31, 23, 0.6, "cool"),
+        (31, 17, 0.6, None),
+        (None, 23, 0.6, None),
+        (10, 21.5, -0.5, "heat"),
+        (30, 21.5, -0.5, None),
+        (10, 30, -0.5, None),
+    ],
+)
 def test_outdoor_support_for_predicted_crossing(outdoor, forecast, drift, expected):
     c = today("off", main=22, bed=22)
     c.current_outdoor_temperature_c = outdoor
@@ -257,7 +271,10 @@ def test_equipment_only_rechecks_forecast_before_cooling():
     action = HVACPlanningPolicy(opts, {})._hvac_lifecycle_actions(c, c.created_at, c.slots[1].valid_at)[0]
     c.slots[16].outdoor_temperature_forecast_c = 18
     assert "hvac_cooling_need_unproven" in ConstraintValidator(opts).validate_action(
-        c, _plan(c.created_at, action), action, now=c.created_at,
+        c,
+        _plan(c.created_at, action),
+        action,
+        now=c.created_at,
     )
 
 
@@ -305,9 +322,15 @@ def test_equipment_above_upper_limit_cannot_catch_up_after_only_cheap_slot():
     assert "minimum_cycle" in c.climate_legacy_decision["rejected"]
 
 
-@pytest.mark.parametrize("temperature,deadline", [
-    (None, None), (23, None), (23, "invalid"), (23, datetime(2026, 12, 30)),
-])
+@pytest.mark.parametrize(
+    "temperature,deadline",
+    [
+        (None, None),
+        (23, None),
+        (23, "invalid"),
+        (23, datetime(2026, 12, 30)),
+    ],
+)
 def test_incomplete_queued_equipment_demand_cannot_borrow_current_slot(temperature, deadline):
     c = today("off")
     c.climate_inputs = {}
@@ -320,7 +343,10 @@ def test_incomplete_queued_equipment_demand_cannot_borrow_current_slot(temperatu
     action = _action(c.created_at, ActionAsset.DAIKIN, ActionKind.SET_HVAC, desired)
     validator = ConstraintValidator(options(planner_enabled=True, dry_run=False))
     assert "hvac_cooling_need_unproven" in validator.validate_action(
-        c, _plan(c.created_at, action), action, now=c.created_at,
+        c,
+        _plan(c.created_at, action),
+        action,
+        now=c.created_at,
     )
 
 

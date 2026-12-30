@@ -110,34 +110,49 @@ from custom_components.ha_energy_planner.storage import _PENDING_EV_RELEASE_RECO
 _NOW = datetime(2026, 12, 11, tzinfo=UTC)
 _TARGETS = {"charge_ev": "vehicle"}
 _OPTIONS = {
-    **DEFAULT_OPTIONS, CONF_PLANNER_ENABLED: True, CONF_DRY_RUN: True, CONF_EV_CONTROL_ENABLED: True,
+    **DEFAULT_OPTIONS,
+    CONF_PLANNER_ENABLED: True,
+    CONF_DRY_RUN: True,
+    CONF_EV_CONTROL_ENABLED: True,
     CONF_AI_PLANNING_PROVIDER: "ai_task.test",
 }
 
 
 def _context() -> DecisionContext:
     return DecisionContext(
-        created_at=_NOW, plan_id="local-plan-id", current_battery_soc_percent=60,
-        current_ev_soc_percent=40, occupancy_state=OccupancyState.OCCUPIED,
-        input_health=InputHealth.HEALTHY, ev_connected=True, ev_charging=False,
-        ev_target_soc_percent=80, ev_ready_by="07:00", ev_vehicle_id="private-vehicle-id",
+        created_at=_NOW,
+        plan_id="local-plan-id",
+        current_battery_soc_percent=60,
+        current_ev_soc_percent=40,
+        occupancy_state=OccupancyState.OCCUPIED,
+        input_health=InputHealth.HEALTHY,
+        ev_connected=True,
+        ev_charging=False,
+        ev_target_soc_percent=80,
+        ev_ready_by="07:00",
+        ev_vehicle_id="private-vehicle-id",
         slots=[DecisionSlot(_NOW + i * timedelta(minutes=5), 0.15, 0.05, 0.2, 1.1) for i in range(12)],
     )
 
 
 def _action() -> dict[str, str]:
     return {
-        "operation": "charge_ev", "target": "vehicle",
+        "operation": "charge_ev",
+        "target": "vehicle",
         "start": (_NOW + timedelta(minutes=5)).isoformat(),
         "end": (_NOW + timedelta(minutes=35)).isoformat(),
     }
 
 
 def _reply(*rows: dict[str, object]) -> dict[str, object]:
-    return {"data": {
-        "version": 1, "outcome": "schedule" if rows else "no_action",
-        "rationale": "ready_by" if rows else "no_opportunity", "actions": list(rows),
-    }}
+    return {
+        "data": {
+            "version": 1,
+            "outcome": "schedule" if rows else "no_action",
+            "rationale": "ready_by" if rows else "no_opportunity",
+            "actions": list(rows),
+        }
+    }
 
 
 def _decode(response: dict[str, object]) -> Schedule:
@@ -194,9 +209,19 @@ def test_response_envelope_is_enforced_before_interpreting_actions(response, rea
 @pytest.mark.parametrize("temperature", [None, True, float("nan"), float("inf"), 41, "22"])
 def test_climate_target_must_be_a_finite_number_in_range(temperature) -> None:
     with pytest.raises(ScheduleError, match="ai_invalid_temperature"):
-        decode_schedule(_reply({
-            **_action(), "operation": "cool", "target": "climate", "temperature_c": temperature,
-        }), targets={"cool": "climate"}, start=_NOW, end=_NOW + timedelta(hours=1))
+        decode_schedule(
+            _reply(
+                {
+                    **_action(),
+                    "operation": "cool",
+                    "target": "climate",
+                    "temperature_c": temperature,
+                }
+            ),
+            targets={"cool": "climate"},
+            start=_NOW,
+            end=_NOW + timedelta(hours=1),
+        )
 
 
 def test_request_shares_only_allowlisted_evidence() -> None:
@@ -219,9 +244,11 @@ def test_climate_and_export_request_share_only_bounded_aggregate_values(monkeypa
     context.climate_inputs = {
         "zones": {"switch.private_room": {"temperature_entity": "sensor.private", "temperature": 23}}
     }
-    context.export_limit = {"blocks": [
-        {"start": (_NOW - timedelta(minutes=5)).isoformat(), "end": _action()["end"], "watts": 0},
-    ]}
+    context.export_limit = {
+        "blocks": [
+            {"start": (_NOW - timedelta(minutes=5)).isoformat(), "end": _action()["end"], "watts": 0},
+        ]
+    }
     payload = instructions(context, _OPTIONS, {"cool": "climate", "export_limit": "export"})
     captured = request_snapshot(payload)
     assert "private" not in payload
@@ -240,13 +267,16 @@ def test_export_request_uses_the_local_minimum_remaining_window(configured_secon
     expired_start = _NOW - timedelta(minutes=15)
     short_end = _NOW + timedelta(seconds=minimum - 1)
     next_end = short_end + timedelta(minutes=30)
-    context.export_limit = {"blocks": [
-        {"start": expired_start.isoformat(), "end": short_end.isoformat(), "watts": 0},
-        {"start": short_end.isoformat(), "end": next_end.isoformat(), "watts": None},
-    ]}
+    context.export_limit = {
+        "blocks": [
+            {"start": expired_start.isoformat(), "end": short_end.isoformat(), "watts": 0},
+            {"start": short_end.isoformat(), "end": next_end.isoformat(), "watts": None},
+        ]
+    }
 
-    payload = instructions(context, {**_OPTIONS, CONF_COMMAND_RATE_LIMIT_SECONDS: configured_seconds},
-                           {"export_limit": "export"})
+    payload = instructions(
+        context, {**_OPTIONS, CONF_COMMAND_RATE_LIMIT_SECONDS: configured_seconds}, {"export_limit": "export"}
+    )
     captured = request_snapshot(payload)
     assert captured["export_min_hold_seconds"] == minimum
     assert captured["export_intervals"] == [[short_end.isoformat(), next_end.isoformat(), "disabled"]]
@@ -257,13 +287,22 @@ def test_export_request_uses_the_local_minimum_remaining_window(configured_secon
 @pytest.mark.parametrize("no_action", [False, True])
 def test_core_ai_task_schedule_round_trip(tmp_path, no_action) -> None:
     """Use Core's AI Task helper without putting the raw prompt on the event bus."""
+
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
         hass.states.async_set("ai_task.test", "ready")
-        response = _reply() if no_action else _reply(_action(), {
-            **_action(), "start": (_NOW + timedelta(minutes=40)).isoformat(),
-            "end": (_NOW + timedelta(minutes=55)).isoformat(),
-        })
+        response = (
+            _reply()
+            if no_action
+            else _reply(
+                _action(),
+                {
+                    **_action(),
+                    "start": (_NOW + timedelta(minutes=40)).isoformat(),
+                    "end": (_NOW + timedelta(minutes=55)).isoformat(),
+                },
+            )
+        )
 
         async def request(session, task, context):
             assert task.name == "Energy Planner schedule"
@@ -276,7 +315,8 @@ def test_core_ai_task_schedule_round_trip(tmp_path, no_action) -> None:
             return GenDataTaskResult("fake-session", response["data"])
 
         provider = SimpleNamespace(
-            supported_features=AITaskEntityFeature.GENERATE_DATA, internal_async_generate_data=request,
+            supported_features=AITaskEntityFeature.GENERATE_DATA,
+            internal_async_generate_data=request,
         )
         hass.data[DATA_COMPONENT] = SimpleNamespace(
             get_entity=lambda name: provider if name == "ai_task.test" else None,
@@ -286,7 +326,11 @@ def test_core_ai_task_schedule_round_trip(tmp_path, no_action) -> None:
         events = []
         hass.bus.async_listen(EVENT_CALL_SERVICE, lambda event: events.append(event.data))
         result = await async_request_schedule(
-            hass, "ai_task.test", _context(), _OPTIONS, {"cool": "climate"} if no_action else _TARGETS,
+            hass,
+            "ai_task.test",
+            _context(),
+            _OPTIONS,
+            {"cool": "climate"} if no_action else _TARGETS,
             _NOW + timedelta(hours=1),
         )
         assert len(result.actions) == (0 if no_action else 2)
@@ -321,11 +365,14 @@ def test_ai_task_calls_fail_closed(tmp_path, monkeypatch, provider_result) -> No
 
         monkeypatch.setattr(ai_task, "async_generate_data", request)
         options = {**_OPTIONS, CONF_AI_TIMEOUT_SECONDS: 1}
-        reason = {"unavailable": "ai_provider_unavailable", "exception": "ai_provider_failed",
-                  "timeout": "ai_timeout", "late": "ai_timeout"}
+        reason = {
+            "unavailable": "ai_provider_unavailable",
+            "exception": "ai_provider_failed",
+            "timeout": "ai_timeout",
+            "late": "ai_timeout",
+        }
         with pytest.raises(ScheduleError, match=reason[provider_result]):
-            await async_request_schedule(hass, "ai_task.test", _context(), options, _TARGETS,
-                                         _NOW + timedelta(hours=1))
+            await async_request_schedule(hass, "ai_task.test", _context(), options, _TARGETS, _NOW + timedelta(hours=1))
         assert entered == (provider_result != "unavailable")
         await hass.async_stop(force=True)
 
@@ -360,7 +407,11 @@ def test_compares_both_sources_on_a_single_forecast_snapshot() -> None:
     context = _context()
     deterministic = DryRunPlanner(_OPTIONS).create_plan(_context())
     ai, projected = project(
-        DryRunPlanner(_OPTIONS), context, _decode(_reply()), status="ai_accepted", revision=1,
+        DryRunPlanner(_OPTIONS),
+        context,
+        _decode(_reply()),
+        status="ai_accepted",
+        revision=1,
     )
     assert deterministic.created_at == ai.created_at == context.created_at
     assert deterministic.preview == ai.preview
@@ -431,9 +482,14 @@ def test_estimated_climate_does_not_override_local_guards_or_break_export(case) 
         context.climate_inputs["power_source_type"] = "measured"
     if case == "observe":
         options["hvac_decision_policy"] = "observe"
-    plan, _ = project(DryRunPlanner(options), context, None if case == "waiting" else _decode(_reply()),
-                      status="ai_accepted", active_ends={"climate": _NOW + timedelta(minutes=10)} if case == "owned"
-                      else {}, revision=5)
+    plan, _ = project(
+        DryRunPlanner(options),
+        context,
+        None if case == "waiting" else _decode(_reply()),
+        status="ai_accepted",
+        active_ends={"climate": _NOW + timedelta(minutes=10)} if case == "owned" else {},
+        revision=5,
+    )
     assert not plan.actions
     if case == "grid":
         assert plan.device_plans["climate"]["preconditioning"]["reason"] == "grid_import_limit_exceeded"
@@ -455,7 +511,8 @@ def _configure_rooms(context, options, *, bed: int, require_both: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "case", ["tariff", "price_rise", "no_slots", "source", "target", "room_complete", "airflow_blocked", "expired"],
+    "case",
+    ["tariff", "price_rise", "no_slots", "source", "target", "room_complete", "airflow_blocked", "expired"],
 )
 def test_estimated_climate_rechecks_owned_window(tmp_path, case) -> None:
     async def run() -> None:
@@ -478,14 +535,19 @@ def test_estimated_climate_rechecks_owned_window(tmp_path, case) -> None:
         context.current_hvac_power_kw = 0
         ownership = store.data["ownership"]
         held, retained = project(
-            planner, context, _decode(_reply()), status="ai_accepted",
-            active_ends=active_ends(ownership), active_windows=control_windows(ownership),
+            planner,
+            context,
+            _decode(_reply()),
+            status="ai_accepted",
+            active_ends=active_ends(ownership),
+            active_windows=control_windows(ownership),
         )
         assert retained.slots[0].projected_hvac_load_kw >= 4.64
         assert "remains reserved" in held.decision_audit["ai_rationale"]
         if case == "expired":
             context.climate_inputs["import_interval"] = {
-                "start_time": _NOW.isoformat(), "end_time": (_NOW + timedelta(minutes=2)).isoformat(),
+                "start_time": _NOW.isoformat(),
+                "end_time": (_NOW + timedelta(minutes=2)).isoformat(),
             }
             boundary = _NOW + timedelta(minutes=2)
             ownership["ai_control_ends"][ActionAsset.ENPHASE_EXPORT_LIMIT] = {"end": boundary.isoformat()}
@@ -497,17 +559,24 @@ def test_estimated_climate_rechecks_owned_window(tmp_path, case) -> None:
             context.slots[0].end_at = boundary
             context.slots[1].valid_at = boundary
             context.slots[1].end_at = context.slots[2].valid_at
-            context.climate_inputs["tariff_intervals"] = [{
-                "start": boundary.isoformat(), "end": (boundary + timedelta(minutes=30)).isoformat(),
-                "price": context.slots[0].import_price,
-            }]
+            context.climate_inputs["tariff_intervals"] = [
+                {
+                    "start": boundary.isoformat(),
+                    "end": (boundary + timedelta(minutes=30)).isoformat(),
+                    "price": context.slots[0].import_price,
+                }
+            ]
             context.hvac_tariff_slots = powercalc_afternoon(_NOW)[0].slots
             await async_finish_ends(executor, boundary, context)
             restore.assert_not_called()
             assert context.created_at == _NOW and context.slots[0].valid_at == _NOW
             waiting, _ = project(
-                planner, context, None, status="ai_waiting",
-                active_ends=active_ends(ownership), active_windows=control_windows(ownership),
+                planner,
+                context,
+                None,
+                status="ai_waiting",
+                active_ends=active_ends(ownership),
+                active_windows=control_windows(ownership),
             )
             assert "remains reserved" in waiting.decision_audit["ai_rationale"]
             assert "Waiting" in waiting.summary
@@ -547,13 +616,22 @@ def test_joint_preparation_retains_requested_transition_to_zero_export(blocked) 
     if blocked:
         _configure_rooms(context, options, bed=19, require_both=True)
     end = (_NOW + timedelta(minutes=30)).isoformat()
-    context.export_limit.update(feedback={"watts": None}, blocks=[{
-        "start": _NOW.isoformat(), "end": end, "watts": 0, "price": -0.017, "confidence": 1,
-    }])
-    row = {"operation": "export_limit", "target": "export", "setting": "zero",
-           "start": _NOW.isoformat(), "end": end}
-    schedule = decode_schedule(_reply(row), targets=_ai_request_targets(context, options),
-                               start=_NOW, end=_NOW + timedelta(hours=4))
+    context.export_limit.update(
+        feedback={"watts": None},
+        blocks=[
+            {
+                "start": _NOW.isoformat(),
+                "end": end,
+                "watts": 0,
+                "price": -0.017,
+                "confidence": 1,
+            }
+        ],
+    )
+    row = {"operation": "export_limit", "target": "export", "setting": "zero", "start": _NOW.isoformat(), "end": end}
+    schedule = decode_schedule(
+        _reply(row), targets=_ai_request_targets(context, options), start=_NOW, end=_NOW + timedelta(hours=4)
+    )
     plan, projected = project(DryRunPlanner(options), context, schedule, status="ai_accepted")
     expected = {ActionKind.SET_EXPORT_LIMIT}
     if blocked:
@@ -565,8 +643,9 @@ def test_joint_preparation_retains_requested_transition_to_zero_export(blocked) 
         assert "Local tariff" in plan.decision_audit["ai_rationale"]
         assert "export limit" in plan.decision_audit["ai_rationale"]
         assert "vehicle readiness" not in plan.decision_audit["ai_rationale"]
-        joint, _ = project(DryRunPlanner(options), context, replace(schedule, rationale="lower_cost"),
-                           status="ai_accepted")
+        joint, _ = project(
+            DryRunPlanner(options), context, replace(schedule, rationale="lower_cost"), status="ai_accepted"
+        )
         assert "lower energy cost" in joint.decision_audit["ai_rationale"]
         assert "Local tariff" in joint.decision_audit["ai_rationale"]
     assert {action.kind for action in plan.actions} == expected
@@ -582,7 +661,9 @@ def test_zero_export_hold_requires_settled_negative_windows_and_no_other_control
     context = _context()
     targets = {"export_limit": "export"}
     context.export_limit = {
-        "feedback_ready": True, "feedback": {"watts": 0}, "blocks": [{"watts": 0, "price": -0.03}],
+        "feedback_ready": True,
+        "feedback": {"watts": 0},
+        "blocks": [{"watts": 0, "price": -0.03}],
     }
     assert _confirmed_export_hold(context, targets, {})
     assert not _confirmed_export_hold(context, targets, {"export": {"end": _NOW}})
@@ -623,7 +704,10 @@ def test_mixed_site_replay_compares_sources_and_enforces_shared_capacity() -> No
     without_climate = replace(schedule, actions=tuple(row for row in schedule.actions if row.target != "climate"))
     with pytest.raises(ScheduleError, match="grid_import_limit_exceeded"):
         project(
-            DryRunPlanner({**options, CONF_GRID_IMPORT_LIMIT_KW: 8.5}), context, without_climate, status="ai_accepted",
+            DryRunPlanner({**options, CONF_GRID_IMPORT_LIMIT_KW: 8.5}),
+            context,
+            without_climate,
+            status="ai_accepted",
         )
 
     context.ev_evidence.update(ai_other_ev_kw=0.5, ai_grid_limit_kw=9.0)
@@ -691,7 +775,11 @@ def test_no_action_keeps_owned_ev_energy_through_its_end_only() -> None:
     context.ev_evidence["ai_reserved_ev_kw"] = 7.0
     end = _NOW + timedelta(minutes=17)
     plan, projected = project(
-        DryRunPlanner(_OPTIONS), context, _decode(_reply()), status="ai_accepted", active_ends={"vehicle": end},
+        DryRunPlanner(_OPTIONS),
+        context,
+        _decode(_reply()),
+        status="ai_accepted",
+        active_ends={"vehicle": end},
     )
     assert not plan.actions
     assert plan.device_plans["ev"]["ai_readiness"]["projected_soc_percent"] == pytest.approx(43.967)
@@ -707,7 +795,8 @@ def test_material_identity_survives_clock_tick_and_explain_activity() -> None:
     }
     hass = SimpleNamespace(states=states)
     entry_data = {
-        "ev_power_entity": "sensor.power", "ev_soc_entity": "sensor.soc",
+        "ev_power_entity": "sensor.power",
+        "ev_soc_entity": "sensor.soc",
         "ai_task_entity": "ai_task.explain",
     }
     first = _decision_input_fingerprint(hass, entry_data, _OPTIONS, [], now=_NOW, include_time_bucket=False)
@@ -722,9 +811,16 @@ def test_material_identity_survives_clock_tick_and_explain_activity() -> None:
     assert _decision_input_fingerprint(hass, entry_data, _OPTIONS, [], now=later, include_time_bucket=False) != first
 
 
-@pytest.mark.parametrize("source", [
-    CONF_HOUSEHOLD_LOAD, CONF_DAIKIN_POWER, CONF_PV_FORECAST, "weather_entity", "shared",
-])
+@pytest.mark.parametrize(
+    "source",
+    [
+        CONF_HOUSEHOLD_LOAD,
+        CONF_DAIKIN_POWER,
+        CONF_PV_FORECAST,
+        "weather_entity",
+        "shared",
+    ],
+)
 def test_measurement_changes_request_but_allows_fresh_projection(source) -> None:
     meter = SimpleNamespace(state="600", attributes={"unit_of_measurement": "W"})
     hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: meter))
@@ -735,7 +831,13 @@ def test_measurement_changes_request_but_allows_fresh_projection(source) -> None
     def identities():
         readings = {}
         projection = _decision_input_fingerprint(
-            hass, mapping, _OPTIONS, [], now=_NOW, include_time_bucket=False, refreshable_readings=readings,
+            hass,
+            mapping,
+            _OPTIONS,
+            [],
+            now=_NOW,
+            include_time_bucket=False,
+            refreshable_readings=readings,
         )
         return projection, readings
 
@@ -757,18 +859,29 @@ def test_measurement_changes_request_but_allows_fresh_projection(source) -> None
 def _make_sensor_fingerprint_probe(*roles, tariff_issues=None, track_changes=True):
     sensor = "sensor.sun"
     mapping = dict.fromkeys(roles, sensor)
-    reading = SimpleNamespace(state="210", attributes={
-        "unit_of_measurement": "W/m²", "issued_at": _NOW.isoformat(),
-        "forecast": [{"valid_at": _NOW.isoformat(), "irradiance": 200}],
-    })
+    reading = SimpleNamespace(
+        state="210",
+        attributes={
+            "unit_of_measurement": "W/m²",
+            "issued_at": _NOW.isoformat(),
+            "forecast": [{"valid_at": _NOW.isoformat(), "irradiance": 200}],
+        },
+    )
     hass = SimpleNamespace(states={sensor: reading})
 
     anchors = {} if track_changes else None
 
     def fingerprint():
         return _decision_input_fingerprint(
-            hass, mapping, _OPTIONS, [], now=_NOW, include_time_bucket=False,
-            refreshable_readings={}, tariff_fingerprint_issues=tariff_issues, ai_material_values=anchors,
+            hass,
+            mapping,
+            _OPTIONS,
+            [],
+            now=_NOW,
+            include_time_bucket=False,
+            refreshable_readings={},
+            tariff_fingerprint_issues=tariff_issues,
+            ai_material_values=anchors,
         )
 
     return reading, fingerprint
@@ -833,11 +946,20 @@ def test_weather_temperature_and_irradiance_forecast_have_independent_identity()
     assert fingerprint() != original
 
 
-@pytest.mark.parametrize("roles", [
-    (), (CONF_PV_FORECAST,), (CONF_HOUSEHOLD_LOAD,), (CONF_DAIKIN_POWER,),
-    ("ev_power_entity",), ("ev_energy_entity",), ("ev_power_entity", CONF_PV_FORECAST),
-    (CONF_AMBER_IMPORT_PRICE,), (CONF_AMBER_EXPORT_PRICE,),
-])
+@pytest.mark.parametrize(
+    "roles",
+    [
+        (),
+        (CONF_PV_FORECAST,),
+        (CONF_HOUSEHOLD_LOAD,),
+        (CONF_DAIKIN_POWER,),
+        ("ev_power_entity",),
+        ("ev_energy_entity",),
+        ("ev_power_entity", CONF_PV_FORECAST),
+        (CONF_AMBER_IMPORT_PRICE,),
+        (CONF_AMBER_EXPORT_PRICE,),
+    ],
+)
 @pytest.mark.parametrize("solar_roles", [(), (CONF_HVAC_IRRADIANCE,), (CONF_HVAC_IRRADIANCE_FORECAST,)])
 def test_irradiance_refresh_keeps_shared_control_target_strict(roles, solar_roles) -> None:
     reading, fingerprint = _make_sensor_fingerprint_probe("climate_target_high_entity", *roles, *solar_roles)
@@ -857,7 +979,9 @@ def test_tariff_cannot_hide_a_shared_irradiance_measurement() -> None:
 def test_incomplete_tariff_fingerprint_retains_shared_irradiance_forecast() -> None:
     issues = {}
     reading, fingerprint = _make_sensor_fingerprint_probe(
-        CONF_HVAC_IRRADIANCE_FORECAST, CONF_AMBER_IMPORT_PRICE, tariff_issues=issues,
+        CONF_HVAC_IRRADIANCE_FORECAST,
+        CONF_AMBER_IMPORT_PRICE,
+        tariff_issues=issues,
     )
     reading.attributes["detailedForecast"] = [{"per_kwh": "9" * 257}]
     original = fingerprint()
@@ -907,8 +1031,13 @@ def test_battery_telemetry_below_material_threshold_preserves_request_identity()
 
     def fingerprint():
         return _decision_input_fingerprint(
-            hass, {CONF_BATTERY_SOC: "sensor.battery"}, _OPTIONS, [], now=_NOW,
-            include_time_bucket=False, ai_material_values=values,
+            hass,
+            {CONF_BATTERY_SOC: "sensor.battery"},
+            _OPTIONS,
+            [],
+            now=_NOW,
+            include_time_bucket=False,
+            ai_material_values=values,
         )
 
     original = fingerprint()
@@ -947,16 +1076,26 @@ def test_replacement_compiles_a_continuation_only_for_identical_settings() -> No
     context.ev_charging = True
     context.ev_evidence["ai_reserved_ev_kw"] = 7.0
     updated, _ = project(
-        planner, context, renewed, status="ai_response_ready", active_ends={"vehicle": prior},
-        active_windows=windows, new_response=True,
+        planner,
+        context,
+        renewed,
+        status="ai_response_ready",
+        active_ends={"vehicle": prior},
+        active_windows=windows,
+        new_response=True,
     )
     assert updated.actions[0].desired_state[AI_CONTINUATION] == prior.isoformat()
     assert updated.device_plans["ev"]["ai_readiness"]["projected_soc_percent"] == pytest.approx(51.667)
     context.ev_session_generation = 2
     with pytest.raises(ScheduleError, match="ai_control_window_reserved"):
         project(
-            planner, context, renewed, status="ai_response_ready", active_ends={"vehicle": prior},
-            active_windows=windows, new_response=True,
+            planner,
+            context,
+            renewed,
+            status="ai_response_ready",
+            active_ends={"vehicle": prior},
+            active_windows=windows,
+            new_response=True,
         )
 
 
@@ -974,7 +1113,9 @@ def test_ai_export_intervals_respect_release_gap(gap_seconds: int, both_negative
     middle = _NOW + timedelta(minutes=30)
     end = middle + timedelta(minutes=30)
     context.export_limit = {
-        "ready": True, "feedback_ready": True, "feedback": {"watts": 0},
+        "ready": True,
+        "feedback_ready": True,
+        "feedback": {"watts": 0},
         "blocks": [
             {"start": _NOW.isoformat(), "end": middle.isoformat(), "watts": None, "price": 0.01, "confidence": 1},
             {"start": middle.isoformat(), "end": end.isoformat(), "watts": 0, "price": -0.01, "confidence": 1},
@@ -983,13 +1124,18 @@ def test_ai_export_intervals_respect_release_gap(gap_seconds: int, both_negative
     if both_negative:
         context.export_limit["feedback"]["watts"] = None
         context.export_limit["blocks"][0].update(watts=0, price=-0.03)
-    options = {**_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: True,
-               CONF_COMMAND_RATE_LIMIT_SECONDS: gap_seconds}
+    options = {
+        **_OPTIONS,
+        CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: True,
+        CONF_COMMAND_RATE_LIMIT_SECONDS: gap_seconds,
+    }
     targets = {"export_limit": "export"}
     data = request_snapshot(instructions(context, options, targets))
     assert data["export_min_gap_seconds"] == gap_seconds
-    rows = [{"operation": "export_limit", "target": "export", "setting": setting, "start": start, "end": stop}
-            for start, stop, setting in data["export_intervals"]]
+    rows = [
+        {"operation": "export_limit", "target": "export", "setting": setting, "start": start, "end": stop}
+        for start, stop, setting in data["export_intervals"]
+    ]
     assert len(rows) == 2
     if gap_seconds == 1200:
         assert rows[1]["start"] == middle.isoformat()
@@ -1008,7 +1154,8 @@ def test_ai_export_intervals_respect_release_gap(gap_seconds: int, both_negative
 def test_export_request_omits_redundant_confirmed_settings(watts, setting) -> None:
     context = _context()
     context.export_limit = {
-        "feedback_ready": True, "feedback": {"watts": watts},
+        "feedback_ready": True,
+        "feedback": {"watts": watts},
         "blocks": [{"start": _NOW.isoformat(), "end": _action()["end"], "watts": watts if setting else 0}],
     }
     data = request_snapshot(instructions(context, _OPTIONS, {"export_limit": "export"}))
@@ -1021,7 +1168,9 @@ def test_confirmed_disabled_does_not_delay_zero_export_at_negative_boundary() ->
     middle = _NOW + timedelta(minutes=30)
     end = middle + timedelta(minutes=30)
     context.export_limit = {
-        "ready": True, "feedback_ready": True, "feedback": {"watts": None},
+        "ready": True,
+        "feedback_ready": True,
+        "feedback": {"watts": None},
         "blocks": [
             {"start": _NOW.isoformat(), "end": middle.isoformat(), "watts": None, "price": 0.01},
             {"start": middle.isoformat(), "end": end.isoformat(), "watts": 0, "price": -0.01},
@@ -1037,7 +1186,9 @@ def test_export_request_leaves_a_gap_after_the_owned_window() -> None:
     end = release + timedelta(minutes=30)
     context.ev_evidence["ai_owned_until"] = {"export": release.isoformat()}
     context.export_limit = {
-        "ready": True, "feedback_ready": True, "feedback": {"watts": None},
+        "ready": True,
+        "feedback_ready": True,
+        "feedback": {"watts": None},
         "blocks": [
             {"start": _NOW.isoformat(), "end": release.isoformat(), "watts": None, "price": 0.01, "confidence": 1},
             {"start": release.isoformat(), "end": end.isoformat(), "watts": 0, "price": -0.01, "confidence": 1},
@@ -1046,12 +1197,18 @@ def test_export_request_leaves_a_gap_after_the_owned_window() -> None:
     options = {**_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: True}
     targets = {"export_limit": "export"}
     data = request_snapshot(instructions(context, options, targets))
-    (start, stop, setting), = data["export_intervals"]
+    ((start, stop, setting),) = data["export_intervals"]
     assert start == (release + timedelta(minutes=5)).isoformat()
     row = {"operation": "export_limit", "target": "export", "setting": setting, "start": start, "end": stop}
     schedule = decode_schedule(_reply(row), targets=targets, start=_NOW, end=end)
-    plan, _ = project(DryRunPlanner(options), context, schedule, status="ai_accepted",
-                      active_ends={"export": release}, new_response=True)
+    plan, _ = project(
+        DryRunPlanner(options),
+        context,
+        schedule,
+        status="ai_accepted",
+        active_ends={"export": release},
+        new_response=True,
+    )
     assert len(plan.actions) == 1
 
 
@@ -1059,18 +1216,31 @@ def test_export_only_writes_are_bound_to_proposed_tariff_window() -> None:
     context = _context()
     context.input_health = InputHealth.UNSAFE
     context.export_limit = {
-        "ready": True, "feedback_ready": True, "feedback": {"watts": None},
-        "blocks": [{
-            "start": _NOW.isoformat(), "end": (_NOW + timedelta(minutes=30)).isoformat(),
-            "watts": 0, "price": -0.1, "confidence": 1,
-        }],
+        "ready": True,
+        "feedback_ready": True,
+        "feedback": {"watts": None},
+        "blocks": [
+            {
+                "start": _NOW.isoformat(),
+                "end": (_NOW + timedelta(minutes=30)).isoformat(),
+                "watts": 0,
+                "price": -0.1,
+                "confidence": 1,
+            }
+        ],
     }
     options = {**_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: True}
     start = (_NOW + timedelta(minutes=5)).isoformat()
-    row = {"operation": "export_limit", "target": "export", "setting": "zero",
-           "start": start, "end": (_NOW + timedelta(minutes=20)).isoformat()}
-    schedule = decode_schedule(_reply(row), targets={"export_limit": "export"},
-                               start=_NOW, end=_NOW + timedelta(hours=1))
+    row = {
+        "operation": "export_limit",
+        "target": "export",
+        "setting": "zero",
+        "start": start,
+        "end": (_NOW + timedelta(minutes=20)).isoformat(),
+    }
+    schedule = decode_schedule(
+        _reply(row), targets={"export_limit": "export"}, start=_NOW, end=_NOW + timedelta(hours=1)
+    )
     plan, projected = project(DryRunPlanner(options), context, schedule, status="ai_accepted")
     assert plan.actions[0].kind == ActionKind.SET_EXPORT_LIMIT
     assert plan.actions[0].desired_state["tariff_block"]["start"] == _NOW.isoformat()
@@ -1082,13 +1252,25 @@ def test_export_only_writes_are_bound_to_proposed_tariff_window() -> None:
     assert unavailable.control_area_health[ActionAsset.ENPHASE_EXPORT_LIMIT]["ready"] is False
 
     with pytest.raises(ScheduleError, match="ai_export_tariff_mismatch"):
-        project(DryRunPlanner(options), context, replace(
-            schedule, actions=(replace(schedule.actions[0], setting="disabled"),),
-        ), status="ai_accepted")
+        project(
+            DryRunPlanner(options),
+            context,
+            replace(
+                schedule,
+                actions=(replace(schedule.actions[0], setting="disabled"),),
+            ),
+            status="ai_accepted",
+        )
     with pytest.raises(ScheduleError, match="ai_export_cooldown"):
-        project(DryRunPlanner(options), context, replace(
-            schedule, actions=(replace(schedule.actions[0], end=_NOW + timedelta(minutes=8)),),
-        ), status="ai_accepted")
+        project(
+            DryRunPlanner(options),
+            context,
+            replace(
+                schedule,
+                actions=(replace(schedule.actions[0], end=_NOW + timedelta(minutes=8)),),
+            ),
+            status="ai_accepted",
+        )
     action = plan.actions[0]
     assert acquisition_rejection(action, action.execute_not_before, options) is None
     assert acquisition_rejection(action, action.execute_not_before + timedelta(seconds=1), options) == "ai_action_dwell"
@@ -1100,15 +1282,30 @@ def test_export_only_cap_removal_requires_safe_unrestricted_export() -> None:
     context = _context()
     context.input_health = InputHealth.UNSAFE
     context.export_limit = {
-        "ready": True, "feedback_ready": True, "feedback": {"watts": 0},
-        "blocks": [{"start": _NOW.isoformat(), "end": (_NOW + timedelta(minutes=30)).isoformat(),
-                    "watts": None, "price": 0.1, "confidence": 1}],
+        "ready": True,
+        "feedback_ready": True,
+        "feedback": {"watts": 0},
+        "blocks": [
+            {
+                "start": _NOW.isoformat(),
+                "end": (_NOW + timedelta(minutes=30)).isoformat(),
+                "watts": None,
+                "price": 0.1,
+                "confidence": 1,
+            }
+        ],
     }
     options = {**_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: True, CONF_GRID_EXPORT_LIMIT_KW: 2}
-    row = {"operation": "export_limit", "target": "export", "setting": "disabled",
-           "start": (_NOW + timedelta(minutes=5)).isoformat(), "end": (_NOW + timedelta(minutes=25)).isoformat()}
-    schedule = decode_schedule(_reply(row), targets={"export_limit": "export"},
-                               start=_NOW, end=_NOW + timedelta(hours=1))
+    row = {
+        "operation": "export_limit",
+        "target": "export",
+        "setting": "disabled",
+        "start": (_NOW + timedelta(minutes=5)).isoformat(),
+        "end": (_NOW + timedelta(minutes=25)).isoformat(),
+    }
+    schedule = decode_schedule(
+        _reply(row), targets={"export_limit": "export"}, start=_NOW, end=_NOW + timedelta(hours=1)
+    )
     assert project(DryRunPlanner(options), context, schedule, status="ai_accepted")[0].actions
     context.slots[1].pv_forecast_kw = 6
     with pytest.raises(ScheduleError, match="grid_export_limit_exceeded"):
@@ -1118,12 +1315,17 @@ def test_export_only_cap_removal_requires_safe_unrestricted_export() -> None:
 def test_export_projection_restores_the_saved_baseline_at_the_owned_end() -> None:
     context = _context()
     context.export_limit = {
-        "feedback_ready": True, "feedback": {"watts": 0},
+        "feedback_ready": True,
+        "feedback": {"watts": 0},
         "ownership": {"baseline": {"watts": None}},
     }
     end = _NOW + timedelta(minutes=5)
     plan, _ = project(
-        DryRunPlanner(_OPTIONS), context, _decode(_reply()), status="ai_accepted", active_ends={"export": end},
+        DryRunPlanner(_OPTIONS),
+        context,
+        _decode(_reply()),
+        status="ai_accepted",
+        active_ends={"export": end},
     )
     assert plan.preview[0]["assumed_zero_export"] is True
     assert plan.preview[1]["assumed_zero_export"] is False
@@ -1162,10 +1364,20 @@ def test_enphase_profile_requires_local_savings_in_proposed_interval(monkeypatch
     context.enphase_ai_profile = context.current_enphase_profile
     context.enphase_arbitrage_profile = "local backup"
     options = {**_OPTIONS, CONF_ENPHASE_CONTROL_ENABLED: True}
-    schedule = decode_schedule(_reply({
-        "operation": "battery_profile", "target": "battery", "setting": "arbitrage",
-        "start": _action()["start"], "end": _action()["end"],
-    }), targets={"battery_profile": "battery"}, start=_NOW, end=_NOW + timedelta(hours=1))
+    schedule = decode_schedule(
+        _reply(
+            {
+                "operation": "battery_profile",
+                "target": "battery",
+                "setting": "arbitrage",
+                "start": _action()["start"],
+                "end": _action()["end"],
+            }
+        ),
+        targets={"battery_profile": "battery"},
+        start=_NOW,
+        end=_NOW + timedelta(hours=1),
+    )
     calls = []
 
     def savings(scoped, *_):
@@ -1188,10 +1400,20 @@ def test_battery_savings_cannot_claim_solar_reserved_for_other_chargers() -> Non
         slot.baseline_load_forecast_kw = 1
         slot.export_price = 0.4
     options = {**_OPTIONS, CONF_ENPHASE_CONTROL_ENABLED: True}
-    schedule = decode_schedule(_reply({
-        "operation": "battery_profile", "target": "battery", "setting": "arbitrage",
-        "start": _action()["start"], "end": _action()["end"],
-    }), targets={"battery_profile": "battery"}, start=_NOW, end=_NOW + timedelta(hours=1))
+    schedule = decode_schedule(
+        _reply(
+            {
+                "operation": "battery_profile",
+                "target": "battery",
+                "setting": "arbitrage",
+                "start": _action()["start"],
+                "end": _action()["end"],
+            }
+        ),
+        targets={"battery_profile": "battery"},
+        start=_NOW,
+        end=_NOW + timedelta(hours=1),
+    )
     assert project(DryRunPlanner(options), context, schedule, status="ai_accepted")[0].actions
     context.ev_evidence["ai_other_ev_kw"] = 4
     with pytest.raises(ScheduleError, match="ai_battery_takeover_unproven"):
@@ -1208,10 +1430,20 @@ def test_climate_uses_an_independent_trajectory_for_the_selected_window(monkeypa
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 26
     options = {**_OPTIONS, CONF_CLIMATE_CONTROL_ENABLED: True}
-    schedule = decode_schedule(_reply({
-        "operation": "cool", "target": "climate", "temperature_c": 22,
-        "start": _action()["start"], "end": _action()["end"],
-    }), targets={"cool": "climate"}, start=_NOW, end=_NOW + timedelta(hours=1))
+    schedule = decode_schedule(
+        _reply(
+            {
+                "operation": "cool",
+                "target": "climate",
+                "temperature_c": 22,
+                "start": _action()["start"],
+                "end": _action()["end"],
+            }
+        ),
+        targets={"cool": "climate"},
+        start=_NOW,
+        end=_NOW + timedelta(hours=1),
+    )
     calls = []
 
     def simulate(projected, options, model, intent, *, retained_windows):
@@ -1235,8 +1467,16 @@ def test_climate_uses_an_independent_trajectory_for_the_selected_window(monkeypa
         main = "switch.main"
         context.climate_inputs = {
             "zone_topology": {"supported": True, "pairs": {main: "climate.main"}, "safe_open_sets": [[main]]},
-            "zones": {main: {"temperature": 22, "temperature_entity": "sensor.main", "low": 22, "high": 25,
-                             "temperature_source": {"fresh": True}, "cooling_equipment_offset_c": -1}},
+            "zones": {
+                main: {
+                    "temperature": 22,
+                    "temperature_entity": "sensor.main",
+                    "low": 22,
+                    "high": 25,
+                    "temperature_source": {"fresh": True},
+                    "cooling_equipment_offset_c": -1,
+                }
+            },
         }
         trajectory = ClimateTrajectory((23.0,) * 12, (1.0,) * 12, zones={main: (26.0,) * 12})
         future.setattr(ai_climate, "simulate", lambda *args, **kwargs: trajectory)
@@ -1254,19 +1494,38 @@ def test_climate_uses_an_independent_trajectory_for_the_selected_window(monkeypa
         with pytest.raises(ScheduleError, match="ai_hvac_trajectory_unproven"):
             project(DryRunPlanner(options), context, schedule, status="ai_accepted")
     with pytest.raises(ScheduleError, match="ai_hvac_maximum_lead"):
-        project(DryRunPlanner(options), context, schedule, status="ai_accepted",
-                active_ends={"climate": _NOW + timedelta(minutes=20)},
-                active_windows={"climate": {"start": (_NOW - timedelta(minutes=150)).isoformat(),
-                                             "intent": {"hvac_mode": "cool", "target_temperature": 22}}})
+        project(
+            DryRunPlanner(options),
+            context,
+            schedule,
+            status="ai_accepted",
+            active_ends={"climate": _NOW + timedelta(minutes=20)},
+            active_windows={
+                "climate": {
+                    "start": (_NOW - timedelta(minutes=150)).isoformat(),
+                    "intent": {"hvac_mode": "cool", "target_temperature": 22},
+                }
+            },
+        )
     with pytest.raises(ScheduleError, match="ai_hvac_maximum_lead"):
-        project(DryRunPlanner({**options, "hvac_precondition_max_lead_minutes": 25,
-                              "hvac_precondition_lead_minutes": 20}), context, schedule, status="ai_accepted")
+        project(
+            DryRunPlanner({**options, "hvac_precondition_max_lead_minutes": 25, "hvac_precondition_lead_minutes": 20}),
+            context,
+            schedule,
+            status="ai_accepted",
+        )
     context.hvac_control = {"released_until": (_NOW + timedelta(minutes=10)).isoformat()}
     with pytest.raises(ScheduleError, match="ai_hvac_release_hold"):
-        project(DryRunPlanner(options), context, schedule, status="ai_accepted",
-                active_ends={"climate": _NOW + timedelta(minutes=20)},
-                active_windows={"climate": {"start": _NOW.isoformat(),
-                                             "intent": {"hvac_mode": "cool", "target_temperature": 22}}})
+        project(
+            DryRunPlanner(options),
+            context,
+            schedule,
+            status="ai_accepted",
+            active_ends={"climate": _NOW + timedelta(minutes=20)},
+            active_windows={
+                "climate": {"start": _NOW.isoformat(), "intent": {"hvac_mode": "cool", "target_temperature": 22}}
+            },
+        )
     context.hvac_control = {}
     context.climate_inputs["zone_topology"] = {"supported": True}
     with pytest.raises(ScheduleError, match="ai_hvac_trajectory_unproven"):
@@ -1344,8 +1603,11 @@ def test_export_retry_uses_published_action_and_rechecks_material_evidence() -> 
     context = _context()
     plan, _ = project(DryRunPlanner(_OPTIONS), context, _decode(_reply(_action())), status="ai_accepted")
     block = {"watts": 0}
-    action = replace(plan.actions[0], asset=ActionAsset.ENPHASE_EXPORT_LIMIT,
-                     desired_state={**plan.actions[0].desired_state, "tariff_block": block})
+    action = replace(
+        plan.actions[0],
+        asset=ActionAsset.ENPHASE_EXPORT_LIMIT,
+        desired_state={**plan.actions[0].desired_state, "tariff_block": block},
+    )
     plan.actions = [action]
     coordinator._ai_export_admission = _PlanExecution(7, plan, context, _OPTIONS)
     when = action.execute_not_before
@@ -1380,13 +1642,23 @@ def test_ai_evidence_deadline_combines_tariffs_forecasts_and_recovery_by_area() 
     def state(age: int):
         return SimpleNamespace(state="1", attributes={"unit": "W"}, last_updated=_NOW - timedelta(minutes=age))
 
-    sensors = {"sensor.import": state(11), "sensor.export": state(10),
-               "sensor.pv": state(112), "sensor.load": state(103)}
+    sensors = {
+        "sensor.import": state(11),
+        "sensor.export": state(10),
+        "sensor.pv": state(112),
+        "sensor.load": state(103),
+    }
     issued_at = (_NOW - timedelta(minutes=24)).isoformat()
-    manager = InputManager(SimpleNamespace(states=sensors), {
-        CONF_AMBER_IMPORT_PRICE: "sensor.import", CONF_AMBER_EXPORT_PRICE: "sensor.export",
-        CONF_PV_FORECAST: "sensor.pv", CONF_HOUSEHOLD_LOAD: "sensor.load",
-    }, _OPTIONS)
+    manager = InputManager(
+        SimpleNamespace(states=sensors),
+        {
+            CONF_AMBER_IMPORT_PRICE: "sensor.import",
+            CONF_AMBER_EXPORT_PRICE: "sensor.export",
+            CONF_PV_FORECAST: "sensor.pv",
+            CONF_HOUSEHOLD_LOAD: "sensor.load",
+        },
+        _OPTIONS,
+    )
     manager._tariff_inputs = {
         "sensor.import": (sensors["sensor.import"], _TariffInput({})),
         "sensor.export": (sensors["sensor.export"], _TariffInput({"issued_at": issued_at})),
@@ -1425,10 +1697,14 @@ def test_battery_prompt_uses_generic_profile_and_ev_uses_available_capability(la
 @pytest.mark.parametrize("export_sample", ["unmapped", "uncaptured", "empty", "unusable"])
 def test_incomplete_export_sample_cannot_extend_ai_authority(export_sample) -> None:
     entity = "sensor.export"
-    manager = InputManager(SimpleNamespace(states={}), {
-        **({CONF_AMBER_EXPORT_PRICE: entity} if export_sample != "unmapped" else {}),
-        CONF_AMBER_IMPORT_PRICE: "sensor.import",
-    }, _OPTIONS)
+    manager = InputManager(
+        SimpleNamespace(states={}),
+        {
+            **({CONF_AMBER_EXPORT_PRICE: entity} if export_sample != "unmapped" else {}),
+            CONF_AMBER_IMPORT_PRICE: "sensor.import",
+        },
+        _OPTIONS,
+    )
     if export_sample in {"empty", "unusable"}:
         state = SimpleNamespace(last_updated=_NOW) if export_sample == "unusable" else None
         manager._tariff_inputs[entity] = (state, _TariffInput({"issued_at": "bad date"}))
@@ -1442,9 +1718,13 @@ def test_incomplete_export_sample_cannot_extend_ai_authority(export_sample) -> N
 @pytest.mark.parametrize("weather_grace", [None, "bogus", "2026-12-11T00:01:00"])
 def test_missing_fallback_deadline_fails_closed(weather_grace) -> None:
     load = SimpleNamespace(state="1250", attributes={"unit": "W"}, last_updated=_NOW - timedelta(days=1))
-    manager = InputManager(SimpleNamespace(states={"sensor.load": load}), {
-        CONF_HOUSEHOLD_LOAD: "sensor.load",
-    }, _OPTIONS)
+    manager = InputManager(
+        SimpleNamespace(states={"sensor.load": load}),
+        {
+            CONF_HOUSEHOLD_LOAD: "sensor.load",
+        },
+        _OPTIONS,
+    )
     manager.load_forecast_details = {"fallback_applied": True}
     context = _context()
     context.weather_evidence["grace_expires_at"] = weather_grace
@@ -1541,7 +1821,10 @@ def _provider_runtime(monkeypatch, provider, now=lambda: _NOW):
 
 
 def _timed_provider_runtime(
-    monkeypatch, elapsed_seconds: Callable[[], int], *, replies=None,
+    monkeypatch,
+    elapsed_seconds: Callable[[], int],
+    *,
+    replies=None,
 ) -> tuple[ai_runtime.AIPlanningRuntime, Callable[[], datetime], AsyncMock]:
     """Advance the request timer and authority clock together."""
     provider = AsyncMock(return_value=_decode(_reply()), side_effect=replies)
@@ -1569,7 +1852,13 @@ class _MarketRevalidation(NamedTuple):
 
 def _consider_market(runtime, identity, *, options, now):
     return runtime.consider(
-        identity, _context(), options, _TARGETS, _NOW + timedelta(hours=1), now, projection_identity="same",
+        identity,
+        _context(),
+        options,
+        _TARGETS,
+        _NOW + timedelta(hours=1),
+        now,
+        projection_identity="same",
     )
 
 
@@ -1680,7 +1969,9 @@ def test_revalidation_rejection_preserves_outage_backoff(monkeypatch, timeout_fi
         if timeout_first:
             assert await check.runtime.async_wait_for_response()
         check.runtime.reject_projection(
-            check.candidate, "ai_ev_price_limit", clear_provider_backoff=True,
+            check.candidate,
+            "ai_ev_price_limit",
+            clear_provider_backoff=True,
         )
         assert not await check.runtime.async_wait_for_response()
         assert not check.runtime.valid(check.candidate.revision, _NOW)
@@ -1696,8 +1987,7 @@ def test_revalidation_rejection_preserves_outage_backoff(monkeypatch, timeout_fi
 def test_superseded_retry_reply_cannot_mark_an_old_schedule_as_new(monkeypatch) -> None:
     async def run():
         elapsed = 0
-        options = {**_OPTIONS, CONF_AI_PLANNING_REFRESH_INTERVAL: 1,
-                   CONF_AI_TIMEOUT_SECONDS: 120}
+        options = {**_OPTIONS, CONF_AI_PLANNING_REFRESH_INTERVAL: 1, CONF_AI_TIMEOUT_SECONDS: 120}
         replies = [_decode(_reply(_action())), ScheduleError("ai_timeout"), _decode(_reply())]
         runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed, replies=replies)
 
@@ -1737,8 +2027,16 @@ def test_changed_market_requires_new_commit_within_original_lease(monkeypatch, e
         end = _NOW + timedelta(hours=1)
 
         def consider(identity, deadline):
-            return runtime.consider(identity, context, _OPTIONS, _TARGETS, end, _NOW,
-                                    projection_identity="same", evidence=AIEvidence(deadline))
+            return runtime.consider(
+                identity,
+                context,
+                _OPTIONS,
+                _TARGETS,
+                end,
+                _NOW,
+                projection_identity="same",
+                evidence=AIEvidence(deadline),
+            )
 
         consider("initial", end)
         original = await _publish_initial_response(runtime)
@@ -1751,15 +2049,20 @@ def test_changed_market_requires_new_commit_within_original_lease(monkeypatch, e
         assert runtime.published is None
         assert not runtime.valid(original.revision, _NOW)
         assert candidate.expires == deadline
-        plan, _ = project(DryRunPlanner(_OPTIONS), context, candidate.schedule,
-                          status="ai_accepted", revision=candidate.revision)
+        plan, _ = project(
+            DryRunPlanner(_OPTIONS), context, candidate.schedule, status="ai_accepted", revision=candidate.revision
+        )
         runtime.accepted(plan.decision_audit["ai_revision"])
         assert runtime.published is candidate
         refreshed = consider("higher", end)
         assert refreshed.expires == deadline
         with pytest.raises(ScheduleError, match="ai_ev_price_limit"):
-            project(DryRunPlanner({**_OPTIONS, CONF_EV_PRICE_LIMIT_ENABLED: True, CONF_EV_MAX_IMPORT_PRICE: 0.1}),
-                    context, refreshed.schedule, status="ai_accepted")
+            project(
+                DryRunPlanner({**_OPTIONS, CONF_EV_PRICE_LIMIT_ENABLED: True, CONF_EV_MAX_IMPORT_PRICE: 0.1}),
+                context,
+                refreshed.schedule,
+                status="ai_accepted",
+            )
         runtime.reject_projection(refreshed, "ai_ev_price_limit")
         assert runtime.published is None
         assert consider("newer", end) is None
@@ -1895,9 +2198,16 @@ def test_routine_response_does_not_replace_authority_until_publication(monkeypat
         clock = [_NOW, 0]
         monkeypatch.setattr(ai_runtime, "monotonic", lambda: clock[1])
         monkeypatch.setattr(ai_runtime.dt_util, "utcnow", lambda: clock[0])
-        monkeypatch.setattr(ai_runtime, "async_request_schedule", AsyncMock(side_effect=[
-            _decode(_reply(_action())), _decode(_reply()),
-        ]))
+        monkeypatch.setattr(
+            ai_runtime,
+            "async_request_schedule",
+            AsyncMock(
+                side_effect=[
+                    _decode(_reply(_action())),
+                    _decode(_reply()),
+                ]
+            ),
+        )
         runtime = ai_runtime.AIPlanningRuntime(None, asyncio.create_task, lambda: None)
         end = _NOW + timedelta(hours=1)
         runtime.consider("steady", _context(), _OPTIONS, _TARGETS, end, _NOW)
@@ -1920,6 +2230,7 @@ def test_routine_response_does_not_replace_authority_until_publication(monkeypat
 
 def test_provider_deadline_keeps_unexpired_published_authority_while_late_work_drains(monkeypatch) -> None:
     monkeypatch.setattr(ai_runtime.dt_util, "utcnow", lambda: _NOW)
+
     async def run() -> None:
         finish = asyncio.Event()
         notified = asyncio.Event()
@@ -1933,8 +2244,9 @@ def test_provider_deadline_keeps_unexpired_published_authority_while_late_work_d
         runtime.identity = "steady"
         runtime.decision = ai_runtime.Decision(3, _decode(_reply(_action())), _NOW + timedelta(minutes=10))
         runtime.accepted(3)
-        runtime.consider("steady", _context(), {**_OPTIONS, CONF_AI_TIMEOUT_SECONDS: 1},
-                         _TARGETS, _NOW + timedelta(hours=1), _NOW)
+        runtime.consider(
+            "steady", _context(), {**_OPTIONS, CONF_AI_TIMEOUT_SECONDS: 1}, _TARGETS, _NOW + timedelta(hours=1), _NOW
+        )
         task = runtime._task
         await asyncio.wait_for(notified.wait(), timeout=3)
         assert runtime.pending and runtime.status == "ai_timeout"
@@ -1950,9 +2262,11 @@ def test_provider_deadline_keeps_unexpired_published_authority_while_late_work_d
 def test_startup_cannot_accept_a_published_plan_retired_while_waiting_for_ai() -> None:
     async def run() -> None:
         coordinator = SimpleNamespace(
-            options={CONF_DECISION_SOURCE: "ai"}, data=object(),
+            options={CONF_DECISION_SOURCE: "ai"},
+            data=object(),
             ai_planning=SimpleNamespace(async_wait_for_response=AsyncMock(return_value=False)),
-            _mark_forced_refresh=Mock(), _resume_ev_capacity_after_validation=Mock(),
+            _mark_forced_refresh=Mock(),
+            _resume_ev_capacity_after_validation=Mock(),
             _ai_plan_current=Mock(return_value=False),
         )
 
@@ -1961,7 +2275,8 @@ def test_startup_cannot_accept_a_published_plan_retired_while_waiting_for_ai() -
 
         coordinator.async_refresh = publish
         assert await _async_run_startup_auto_recovery_validation(coordinator) == (
-            False, "validation_ai_schedule_unavailable",
+            False,
+            "validation_ai_schedule_unavailable",
         )
         assert not coordinator._startup_auto_recovery_validation_active
         coordinator._resume_ev_capacity_after_validation.assert_called_once()
@@ -1969,18 +2284,23 @@ def test_startup_cannot_accept_a_published_plan_retired_while_waiting_for_ai() -
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("closed", "identity", "targets", "end", "reason"), [
-    (True, "steady", _TARGETS, _NOW + timedelta(hours=1), "ai_disabled"),
-    (False, "steady", {}, _NOW + timedelta(hours=1), "ai_no_eligible_inputs"),
-    (False, None, _TARGETS, _NOW + timedelta(hours=1), "ai_input_fingerprint_unavailable"),
-    (False, "steady", _TARGETS, _NOW, "ai_forecast_horizon_expired"),
-])
+@pytest.mark.parametrize(
+    ("closed", "identity", "targets", "end", "reason"),
+    [
+        (True, "steady", _TARGETS, _NOW + timedelta(hours=1), "ai_disabled"),
+        (False, "steady", {}, _NOW + timedelta(hours=1), "ai_no_eligible_inputs"),
+        (False, None, _TARGETS, _NOW + timedelta(hours=1), "ai_input_fingerprint_unavailable"),
+        (False, "steady", _TARGETS, _NOW, "ai_forecast_horizon_expired"),
+    ],
+)
 def test_ai_admission_reports_why_it_skips_a_schedule(closed, identity, targets, end, reason) -> None:
     spawn = Mock()
     runtime = ai_runtime.AIPlanningRuntime(None, spawn, Mock())
     runtime.closed = closed
     runtime.published = runtime.decision = ai_runtime.Decision(
-        1, _decode(_reply()), _NOW + timedelta(minutes=15),
+        1,
+        _decode(_reply()),
+        _NOW + timedelta(minutes=15),
     )
 
     assert runtime.consider(identity, _context(), _OPTIONS, targets, end, _NOW) is None
@@ -1998,7 +2318,10 @@ def test_ai_admission_reports_why_it_skips_a_schedule(closed, identity, targets,
     ],
 )
 def test_pending_refresh_retains_decision_only_for_outages(
-    monkeypatch, failure, expected, retained,
+    monkeypatch,
+    failure,
+    expected,
+    retained,
 ) -> None:
     async def run() -> None:
         clock = [_NOW, 0]
@@ -2157,9 +2480,18 @@ def test_in_flight_export_reconciliation_defers_a_new_request(monkeypatch) -> No
         runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
         end = _NOW + timedelta(hours=1)
 
-        assert runtime.consider(
-            "settling", _context(), _OPTIONS, _TARGETS, end, _NOW, request_allowed=False,
-        ) is None
+        assert (
+            runtime.consider(
+                "settling",
+                _context(),
+                _OPTIONS,
+                _TARGETS,
+                end,
+                _NOW,
+                request_allowed=False,
+            )
+            is None
+        )
         provider.assert_not_awaited()
         assert not runtime.pending
         # The request is due, but reconciliation must complete before another wakeup.
@@ -2358,15 +2690,19 @@ def test_enphase_ai_window_persists_until_profile_restoration_is_confirmed(tmp_p
         profile_options = [baseline, requested, "Full Backup"]
         hass.states.async_set(entity, baseline, {"options": profile_options})
         entry_data = {
-            CONF_ENPHASE_PROFILE: entity, CONF_ENPHASE_AI_PROFILE: baseline,
+            CONF_ENPHASE_PROFILE: entity,
+            CONF_ENPHASE_AI_PROFILE: baseline,
             CONF_ENPHASE_SELF_CONSUMPTION_PROFILE: requested,
         }
         options = {**_OPTIONS, CONF_DRY_RUN: False, CONF_ENPHASE_CONTROL_ENABLED: True}
         executor = Executor(store, hass=hass, entry_data=entry_data, options=options)
-        await store.async_save_production({
-            "armed": True, "dry_run_ready_cycles": 3,
-            "dry_run_evidence_fingerprint": production_evidence_fingerprint(entry_data, options),
-        })
+        await store.async_save_production(
+            {
+                "armed": True,
+                "dry_run_ready_cycles": 3,
+                "dry_run_evidence_fingerprint": production_evidence_fingerprint(entry_data, options),
+            }
+        )
         commands = []
         ownership_at_dispatch = []
         end = _NOW + timedelta(minutes=30)
@@ -2387,8 +2723,17 @@ def test_enphase_ai_window_persists_until_profile_restoration_is_confirmed(tmp_p
         hass.services.async_register("select", "select_option", set_profile)
         plan, _ = project(DryRunPlanner(options), _context(), _decode(_reply()), status="ai_accepted")
         action = PlanAction(
-            "ai-profile", plan.plan_id, _NOW, end, ActionAsset.ENPHASE, ActionKind.SET_PROFILE,
-            {"profile": requested, AI_WINDOW: _NOW.isoformat(), AI_END: end.isoformat()}, [], [], 1.0, 1.0,
+            "ai-profile",
+            plan.plan_id,
+            _NOW,
+            end,
+            ActionAsset.ENPHASE,
+            ActionKind.SET_PROFILE,
+            {"profile": requested, AI_WINDOW: _NOW.isoformat(), AI_END: end.isoformat()},
+            [],
+            [],
+            1.0,
+            1.0,
         )
         plan = replace(plan, actions=[action], mode=PlannerMode.ACTIVE_HEALTHY)
         try:
@@ -2432,10 +2777,13 @@ def test_superseded_ai_export_clears_durable_intent_before_gateway_dispatch(monk
     async def run() -> None:
         options = {**EXPORT_OPTIONS, CONF_DRY_RUN: False}
         executor = Executor(gateway.store, hass=gateway.hass, entry_data=EXPORT_DATA, options=options)
-        await gateway.store.async_save_production({
-            "armed": True, "dry_run_ready_cycles": 3,
-            "dry_run_evidence_fingerprint": production_evidence_fingerprint(EXPORT_DATA, options),
-        })
+        await gateway.store.async_save_production(
+            {
+                "armed": True,
+                "dry_run_ready_cycles": 3,
+                "dry_run_evidence_fingerprint": production_evidence_fingerprint(EXPORT_DATA, options),
+            }
+        )
         now = gateway.clock["now"]
         action = export_action(gateway)
         action.desired_state.update({AI_WINDOW: now.isoformat(), AI_END: action.execute_not_after.isoformat()})
@@ -2455,7 +2803,9 @@ def test_superseded_ai_export_clears_durable_intent_before_gateway_dispatch(monk
 
         monkeypatch.setattr(gateway.store, "async_flush", flush_then_supersede)
         result = await executor.async_execute_export_limit(
-            action, now, dispatch_guard=lambda: None if current else "plan_superseded_before_dispatch",
+            action,
+            now,
+            dispatch_guard=lambda: None if current else "plan_superseded_before_dispatch",
         )
         assert result == (OutcomeResult.REJECTED, "plan_superseded_before_dispatch", False)
         assert not gateway.calls
@@ -2472,8 +2822,13 @@ def test_superseded_ai_export_clears_durable_intent_before_gateway_dispatch(monk
         (ActionAsset.EV, ActionKind.EV_SCHEDULE, "vehicle", "ev_smart_charging_state", {"switch.charger": "off"}),
         (ActionAsset.DAIKIN, ActionKind.SET_HVAC, "climate", "hvac_control", {"phase": "preconditioning"}),
         (ActionAsset.ENPHASE, ActionKind.SET_PROFILE, "battery", "enphase_profile", "Prior profile"),
-        (ActionAsset.ENPHASE_EXPORT_LIMIT, ActionKind.SET_EXPORT_LIMIT, "export", "enphase_export_limit",
-         {"baseline": {"watts": None}}),
+        (
+            ActionAsset.ENPHASE_EXPORT_LIMIT,
+            ActionKind.SET_EXPORT_LIMIT,
+            "export",
+            "enphase_export_limit",
+            {"baseline": {"watts": None}},
+        ),
     ],
 )
 def test_durable_end_reopens_from_store_and_releases_only_its_area(tmp_path, asset, kind, target, key, owned) -> None:
@@ -2494,9 +2849,9 @@ def test_durable_end_reopens_from_store_and_releases_only_its_area(tmp_path, ass
 
         async def restore(restored_asset, reason):
             assert restored_asset == asset and reason == "ai_control_window_ended"
-            await reopened.async_save_ownership({
-                name: value for name, value in reopened.data["ownership"].items() if name != key
-            })
+            await reopened.async_save_ownership(
+                {name: value for name, value in reopened.data["ownership"].items() if name != key}
+            )
 
         executor = SimpleNamespace(store=reopened, async_restore_device_control=AsyncMock(side_effect=restore))
         await async_finish_ends(executor, end - timedelta(seconds=1))
@@ -2509,29 +2864,41 @@ def test_durable_end_reopens_from_store_and_releases_only_its_area(tmp_path, ass
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("interruption", [
-    "staged_revocation", "commit_failed", "source_changes_after_authorization", "queued_update", "concurrent_update",
-])
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        "staged_revocation",
+        "commit_failed",
+        "source_changes_after_authorization",
+        "queued_update",
+        "concurrent_update",
+    ],
+)
 def test_restart_recovers_the_latest_durable_continuation(tmp_path, monkeypatch, interruption) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
         store = PlannerStore(hass, "ai-continuation")
         await store.async_load()
-        await store.async_save_ownership({
-            "ev_smart_charging_command_entity_id": "switch.charger",
-            "manual_hvac_override_expires_at": (_NOW + timedelta(hours=1)).isoformat(),
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_command_entity_id": "switch.charger",
+                "manual_hvac_override_expires_at": (_NOW + timedelta(hours=1)).isoformat(),
+            }
+        )
         plan, _ = project(DryRunPlanner(_OPTIONS), _context(), _decode(_reply(_action())), status="ai_accepted")
         executor = SimpleNamespace(store=store, ai_continuation_verified=lambda *_: True)
         action = plan.actions[0]
         prior = datetime.fromisoformat(action.desired_state[AI_END])
         assert await async_reserve_end(executor, action, _NOW)
         longer = prior + timedelta(minutes=15)
-        continuation = replace(action, desired_state={
-            **action.desired_state,
-            AI_CONTINUATION: prior.isoformat(),
-            AI_END: longer.isoformat(),
-        })
+        continuation = replace(
+            action,
+            desired_state={
+                **action.desired_state,
+                AI_CONTINUATION: prior.isoformat(),
+                AI_END: longer.isoformat(),
+            },
+        )
         current = True
         writes = 0
         save = store._store.async_save
@@ -2619,10 +2986,12 @@ def test_closeout_failure_does_not_delay_other_inherited_releases(tmp_path) -> N
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
         store = PlannerStore(hass, "ai-inherited")
-        await store.async_save_ownership({
-            "ev_smart_charging_command_entity_id": "switch.charger",
-            "enphase_profile": "Prior profile",
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_command_entity_id": "switch.charger",
+                "enphase_profile": "Prior profile",
+            }
+        )
         attempted = []
 
         async def restore(asset, _):
@@ -2647,14 +3016,17 @@ def test_closeout_failure_does_not_delay_other_inherited_releases(tmp_path) -> N
 @pytest.mark.parametrize(
     ("asset", "key", "owned", "unsafe_inputs"),
     [
-        (ActionAsset.DAIKIN, "hvac_control", {"phase": "preconditioning"},
-         {"occupancy_state": OccupancyState.UNKNOWN}),
+        (ActionAsset.DAIKIN, "hvac_control", {"phase": "preconditioning"}, {"occupancy_state": OccupancyState.UNKNOWN}),
         (ActionAsset.ENPHASE, "enphase_profile", "Prior Profile", {"current_battery_soc_percent": 1}),
         (ActionAsset.EV, "ev_smart_charging_state", {"switch.charger": "off"}, {"current_ev_soc_percent": 80}),
     ],
 )
 def test_local_safety_releases_ai_ownership_before_scheduled_end(
-    tmp_path, asset, key, owned, unsafe_inputs,
+    tmp_path,
+    asset,
+    key,
+    owned,
+    unsafe_inputs,
 ) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
@@ -2697,7 +3069,9 @@ def test_mixed_running_zones_ai_receives_only_anonymous_limits(as_list) -> None:
     assert "private" not in message and "climate" not in data
     assert "Never request zone changes" in message
     assert data["zone_limits"] == {
-        "individual_control": False, "climate_offered": False, "thermostat_enabled": [True, False, False],
+        "individual_control": False,
+        "climate_offered": False,
+        "thermostat_enabled": [True, False, False],
     }
 
 
@@ -2710,17 +3084,33 @@ def test_request_includes_only_qualified_thermal_and_forecast_metrics() -> None:
     context.occupied_temperature_high_c = 24
     context.current_hvac_temperature_c = 18
     context.ai_power_kw = {"grid": -2, "battery": 1, "hvac": 1.4, "private": 123}
-    context.ai_forecast_errors = forecast_errors({"pv_forecast_kw": {"buckets": {
-        "0": {"enabled": True, "calibrated_abs_pct_error_sum": 0.3, "holdout_sample_count": 3},
-        "1": {"raw_abs_pct_error_sum": 0.5, "holdout_sample_count": 1},
-        "2": {},
-    }}}, {"status": "ready", "validation": {"mae_kw": 0.4}})
-    context.climate_inputs["thermal_model"] = {"sources": {"head": {"buckets": {
-        "heat": {"last_at": _NOW.isoformat(), "count": 15, "minutes": 100, "rate_c_per_hour": 2},
-    }}}}
-    context.climate_engine = {"modes": {"heat": {"ready": True}}, "model": {
-        "physical": {"heat": {"active_power": 1.5}, "cool": {"active_power": 4}},
-    }}
+    context.ai_forecast_errors = forecast_errors(
+        {
+            "pv_forecast_kw": {
+                "buckets": {
+                    "0": {"enabled": True, "calibrated_abs_pct_error_sum": 0.3, "holdout_sample_count": 3},
+                    "1": {"raw_abs_pct_error_sum": 0.5, "holdout_sample_count": 1},
+                    "2": {},
+                }
+            }
+        },
+        {"status": "ready", "validation": {"mae_kw": 0.4}},
+    )
+    context.climate_inputs["thermal_model"] = {
+        "sources": {
+            "head": {
+                "buckets": {
+                    "heat": {"last_at": _NOW.isoformat(), "count": 15, "minutes": 100, "rate_c_per_hour": 2},
+                }
+            }
+        }
+    }
+    context.climate_engine = {
+        "modes": {"heat": {"ready": True}},
+        "model": {
+            "physical": {"heat": {"active_power": 1.5}, "cool": {"active_power": 4}},
+        },
+    }
     payload = instructions(context, _OPTIONS, {"heat": "climate", "cool": "climate"})
     assert "private" not in payload
     data = request_snapshot(payload)
@@ -2751,12 +3141,24 @@ def test_ai_continuity_is_advisory_and_excludes_raw_history(monkeypatch) -> None
     async def run() -> None:
         runtime, request = _runtime_with_history(monkeypatch)
         context = _context()
-        record = {"decision_source": "ai", "kind": "ev_start", "attempted_at": _NOW.isoformat(),
-                  "result": "applied", "reason": "private", "service_target": "switch.private"}
-        context.ai_results = recent_results([
-            record, {**record, "result": "private"}, {**record, "decision_source": "deterministic"},
-            {**record, "attempted_at": (_NOW - timedelta(days=2)).isoformat()}, {**record, "attempted_at": "bad"},
-        ], _NOW)
+        record = {
+            "decision_source": "ai",
+            "kind": "ev_start",
+            "attempted_at": _NOW.isoformat(),
+            "result": "applied",
+            "reason": "private",
+            "service_target": "switch.private",
+        }
+        context.ai_results = recent_results(
+            [
+                record,
+                {**record, "result": "private"},
+                {**record, "decision_source": "deterministic"},
+                {**record, "attempted_at": (_NOW - timedelta(days=2)).isoformat()},
+                {**record, "attempted_at": "bad"},
+            ],
+            _NOW,
+        )
         assert runtime.consider("changed", context, _OPTIONS, _TARGETS, _NOW + timedelta(hours=1), _NOW) is None
         await runtime._task
         request.assert_awaited_once()
@@ -2794,7 +3196,8 @@ def test_invalid_optional_errors_do_not_break_planning() -> None:
     from custom_components.ha_energy_planner.ai_schedule import forecast_errors
 
     assert forecast_errors({"pv_forecast_kw": {"buckets": {"0": None}}}, {"validation": None}) == {
-        "solar_holdout_mape_percent": None, "load_validation_mae_kw": None,
+        "solar_holdout_mape_percent": None,
+        "load_validation_mae_kw": None,
     }
 
 
@@ -2808,13 +3211,20 @@ def test_ai_preparation_does_not_send_expired_or_obsolete_requests(monkeypatch, 
         prepare = AsyncMock(return_value=("prepared", set()))
         hass = SimpleNamespace(
             states=SimpleNamespace(get=lambda _: SimpleNamespace(state="ready")),
-            services=SimpleNamespace(has_service=lambda *_: True), async_add_executor_job=prepare,
+            services=SimpleNamespace(has_service=lambda *_: True),
+            async_add_executor_job=prepare,
         )
         deadline = asyncio.get_running_loop().time() + (-1 if expired else 10)
         with pytest.raises(ScheduleError, match="ai_timeout" if expired else "ai_provider_unavailable"):
             await async_request_schedule(
-                hass, "ai_task.test", _context(), _OPTIONS, {"heat": "climate"},
-                _NOW + timedelta(hours=1), deadline, lambda: False,
+                hass,
+                "ai_task.test",
+                _context(),
+                _OPTIONS,
+                {"heat": "climate"},
+                _NOW + timedelta(hours=1),
+                deadline,
+                lambda: False,
             )
         prepare.assert_awaited_once()
         generate.assert_not_awaited()
@@ -2831,14 +3241,19 @@ def test_ai_positive_export_pair_keeps_one_deadline_and_checks_both_blocks(tmp_p
         for start, stop, price in [(_NOW, middle, 0.03), (middle, end, 0.05)]
     ]
     context.export_limit = {
-        "ready": True, "feedback_ready": True, "feedback": {"watts": 0}, "blocks": blocks,
+        "ready": True,
+        "feedback_ready": True,
+        "feedback": {"watts": 0},
+        "blocks": blocks,
     }
     options = {**_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: True}
     targets = {"export_limit": "export"}
     data = request_snapshot(instructions(context, options, targets))
     assert data["export_intervals"] == [[_NOW.isoformat(), end.isoformat(), "disabled"]]
-    row = dict(operation="export_limit", target="export", setting="disabled",
-               start=_NOW.isoformat(), end=end.isoformat())
+    row = dict(
+        operation="export_limit", target="export", setting="disabled", start=_NOW.isoformat(), end=end.isoformat()
+    )
+
     async def request_pair():
         from homeassistant.components import ai_task
 
@@ -2873,16 +3288,19 @@ def test_ai_positive_export_pair_keeps_one_deadline_and_checks_both_blocks(tmp_p
     late_plan, _ = project(planner, late, delayed, status="ai_accepted", new_response=True)
     assert late_plan.actions[0].desired_state[AI_END] == end.isoformat()
     plan, projected = project(planner, context, schedule, status="ai_accepted", new_response=True)
-    action, = plan.actions
+    (action,) = plan.actions
     assert action.desired_state[AI_END] == end.isoformat()
     assert action.desired_state["tariff_block"] == blocks[0]
     assert action.desired_state["next_tariff_block"] == blocks[1]
     assert control_signature(action)["next_tariff_block"] == blocks[1]
     record = {"intent": control_signature(action), "end": end.isoformat()}
-    ownership = {"ai_control_ends": {"enphase_export_limit": record},
-                 "enphase_export_limit": {"baseline": {"watts": 0}}}
-    executor = SimpleNamespace(store=SimpleNamespace(data={"ownership": ownership}), options=options,
-                               async_restore_device_control=AsyncMock())
+    ownership = {
+        "ai_control_ends": {"enphase_export_limit": record},
+        "enphase_export_limit": {"baseline": {"watts": 0}},
+    }
+    executor = SimpleNamespace(
+        store=SimpleNamespace(data={"ownership": ownership}), options=options, async_restore_device_control=AsyncMock()
+    )
     asyncio.run(async_finish_ends(executor, _NOW, context))
     executor.async_restore_device_control.assert_not_called()
     second_period = replace(context, created_at=middle, export_limit={"blocks": blocks[1:]})
@@ -2891,7 +3309,11 @@ def test_ai_positive_export_pair_keeps_one_deadline_and_checks_both_blocks(tmp_p
     assert projected.export_limit["scheduled_blocks"] == blocks
     for current, remaining in ((context, blocks), (second_period, blocks[1:])):
         retained, snapshot = project(
-            planner, current, schedule, status="ai_accepted", active_ends={"export": end},
+            planner,
+            current,
+            schedule,
+            status="ai_accepted",
+            active_ends={"export": end},
         )
         assert not retained.actions
         assert snapshot.export_limit["scheduled_blocks"] == remaining
@@ -2900,9 +3322,12 @@ def test_ai_positive_export_pair_keeps_one_deadline_and_checks_both_blocks(tmp_p
     asyncio.run(async_finish_ends(executor, _NOW, context))
     executor.async_restore_device_control.assert_not_called()
     record["end"] = end.isoformat()
-    for invalid in ({**valid, "next_tariff_block": {}},
-                    {"tariff_block": blocks[0]}, {"next_tariff_block": blocks[1]},
-                    {**valid, "tariff_block": {"end": blocks[0]["end"]}}):
+    for invalid in (
+        {**valid, "next_tariff_block": {}},
+        {"tariff_block": blocks[0]},
+        {"next_tariff_block": blocks[1]},
+        {**valid, "tariff_block": {"end": blocks[0]["end"]}},
+    ):
         record["intent"] = invalid
         asyncio.run(async_finish_ends(executor, _NOW, context))
         executor.async_restore_device_control.assert_awaited_once()
@@ -2958,14 +3383,22 @@ def test_local_preparation_tariff_boundary_and_audit(tmp_path) -> None:
     def project_with_import_interval(start, end):
         tariff.attributes = {"start_time": start, "end_time": end}
         inputs = read_climate_inputs(
-            hass, {"amber_import_price_entity": "sensor.price"}, options, _NOW,
-            _NOW + timedelta(hours=4), {}, tariff_intervals=[],
+            hass,
+            {"amber_import_price_entity": "sensor.price"},
+            options,
+            _NOW,
+            _NOW + timedelta(hours=4),
+            {},
+            tariff_intervals=[],
         )
         context.climate_inputs["import_interval"] = inputs["import_interval"]
         return project(planner, context, _decode(_reply()), status="ai_accepted")[0]
 
-    for start, end in [(_NOW - timedelta(minutes=30), _NOW), (_NOW, "bad"),
-                       (_NOW + timedelta(seconds=1), _NOW + timedelta(minutes=30))]:
+    for start, end in [
+        (_NOW - timedelta(minutes=30), _NOW),
+        (_NOW, "bad"),
+        (_NOW + timedelta(seconds=1), _NOW + timedelta(minutes=30)),
+    ]:
         plan = project_with_import_interval(start, end)
         assert not plan.actions
         assert plan.device_plans["climate"]["preconditioning"]["reason"] == "import_interval_pending"
@@ -3016,10 +3449,18 @@ def test_shared_airflow_respects_tighter_bedroom_band() -> None:
 
 def test_positive_export_hold_reprojects_only_when_settled(tmp_path) -> None:
     context, options = powercalc_afternoon(_NOW)
-    context.export_limit.update(feedback={"watts": None}, blocks=[{
-        "watts": None, "price": 0.08, "confidence": 1.0,
-        "start": _NOW.isoformat(), "end": (_NOW + timedelta(minutes=30)).isoformat(),
-    }])
+    context.export_limit.update(
+        feedback={"watts": None},
+        blocks=[
+            {
+                "watts": None,
+                "price": 0.08,
+                "confidence": 1.0,
+                "start": _NOW.isoformat(),
+                "end": (_NOW + timedelta(minutes=30)).isoformat(),
+            }
+        ],
+    )
     targets = {"export_limit": "export"}
     assert _confirmed_export_hold(context, targets, {})
     assert not _confirmed_export_hold(context, targets, {"climate": {}})
@@ -3041,7 +3482,8 @@ def test_shared_heating_margin_and_missing_bounds() -> None:
     context, _ = powercalc_afternoon(_NOW)
     context.occupied_temperature_high_c = None
     context.climate_inputs["zones"] = {
-        "switch.main": {"temperature": 19}, "switch.bed": {"temperature": 21.4, "high": 22},
+        "switch.main": {"temperature": 19},
+        "switch.bed": {"temperature": 21.4, "high": 22},
     }
     assert shared_room_at_limit(context, {"hvac_mode": "heat", "target_temperature": 24})
 
@@ -3086,7 +3528,12 @@ def test_expired_live_import_blocks_local_start_despite_valid_forecast() -> None
     now = datetime.fromisoformat(fixture["now"])
     context, options = powercalc_afternoon(now)
     context.climate_inputs = read_climate_inputs(
-        SimpleNamespace(states=states), fixture["data"], options, now, datetime.fromisoformat(fixture["end"]), {},
+        SimpleNamespace(states=states),
+        fixture["data"],
+        options,
+        now,
+        datetime.fromisoformat(fixture["end"]),
+        {},
     )
     current = context.climate_inputs["tariff_intervals"][0]
     context.slots[0].import_price = current["price"]
@@ -3107,9 +3554,13 @@ def test_expired_price_bridge_rejects_missing_or_late_evidence() -> None:
     context.climate_inputs["import_interval"] = {"end_time": _NOW.isoformat()}
     assert not _owned_price_context(context, _NOW, options)
     context.climate_inputs["import_interval"]["start_time"] = (_NOW - timedelta(minutes=30)).isoformat()
-    context.climate_inputs["tariff_intervals"] = [{
-        "start": _NOW.isoformat(), "end": (_NOW + timedelta(minutes=30)).isoformat(), "price": 0.38,
-    }]
+    context.climate_inputs["tariff_intervals"] = [
+        {
+            "start": _NOW.isoformat(),
+            "end": (_NOW + timedelta(minutes=30)).isoformat(),
+            "price": 0.38,
+        }
+    ]
     assert not _owned_price_context(context, _NOW, options)
     context.slots[0].import_price = 0.38
     assert _owned_price_context(context, _NOW, options)
@@ -3160,7 +3611,12 @@ def test_request_deadlines_after_two_provider_timeouts(monkeypatch, outcome) -> 
 
         def consider(*, allowed=True):
             return runtime.consider(
-                options[CONF_AI_PLANNING_PROVIDER], _context(), options, _TARGETS, end, utcnow(),
+                options[CONF_AI_PLANNING_PROVIDER],
+                _context(),
+                options,
+                _TARGETS,
+                end,
+                utcnow(),
                 request_allowed=allowed,
             )
 
@@ -3211,15 +3667,22 @@ def test_meter_renewal_requires_fresh_evidence_before_expiry(monkeypatch, readin
         elapsed = 0
         runtime, utcnow, provider = _timed_provider_runtime(monkeypatch, lambda: elapsed)
         sample = SimpleNamespace(state="1200", attributes={"unit": "W"}, last_updated=_NOW - timedelta(seconds=30))
-        manager = InputManager(SimpleNamespace(states={"sensor.load": sample}),
-                               {CONF_HOUSEHOLD_LOAD: "sensor.load"}, _OPTIONS)
+        manager = InputManager(
+            SimpleNamespace(states={"sensor.load": sample}), {CONF_HOUSEHOLD_LOAD: "sensor.load"}, _OPTIONS
+        )
 
         def consider():
             now = utcnow()
             context = replace(_context(), created_at=now)
             return runtime.consider(
-                sample.state, context, _OPTIONS, _TARGETS, _NOW + timedelta(hours=1), now,
-                projection_identity="stable", evidence=manager.ai_evidence(context, _TARGETS),
+                sample.state,
+                context,
+                _OPTIONS,
+                _TARGETS,
+                _NOW + timedelta(hours=1),
+                now,
+                projection_identity="stable",
+                evidence=manager.ai_evidence(context, _TARGETS),
             )
 
         consider()
@@ -3285,17 +3748,26 @@ def test_earlier_meter_deadline_fences_unchanged_watts_during_renewal(monkeypatc
         options = {**_OPTIONS, CONF_AI_PLANNING_REFRESH_INTERVAL: 1}
 
         def consider(evidence):
-            return runtime.consider("same", _context(), options, _TARGETS, end, now(),
-                                    projection_identity="stable", evidence=evidence)
+            return runtime.consider(
+                "same", _context(), options, _TARGETS, end, now(), projection_identity="stable", evidence=evidence
+            )
 
         consider(AIEvidence(meter_until=end))
         original = await _publish_initial_response(runtime)
         elapsed = 60
         expired = AIEvidence(meter_until=now())
         if offline:
-            assert runtime.offline_decision(
-                "same", runtime.provider, _TARGETS, InputHealth.HEALTHY, now(), expired,
-            ) is None
+            assert (
+                runtime.offline_decision(
+                    "same",
+                    runtime.provider,
+                    _TARGETS,
+                    InputHealth.HEALTHY,
+                    now(),
+                    expired,
+                )
+                is None
+            )
             provider.assert_awaited_once()
         else:
             assert consider(AIEvidence(meter_until=end)) is original
@@ -3317,8 +3789,16 @@ def test_meter_renewal_retains_a_shorter_fixed_limit(monkeypatch):
         fixed = _NOW + timedelta(minutes=10)
 
         def consider(limit, sample):
-            return runtime.consider("same", _context(), _OPTIONS, _TARGETS, end, now(),
-                                    projection_identity="stable", evidence=AIEvidence(limit, sample))
+            return runtime.consider(
+                "same",
+                _context(),
+                _OPTIONS,
+                _TARGETS,
+                end,
+                now(),
+                projection_identity="stable",
+                evidence=AIEvidence(limit, sample),
+            )
 
         consider(end, meter)
         original = await _publish_initial_response(runtime)
@@ -3349,8 +3829,14 @@ def test_one_minute_meter_refresh_uses_same_watts_report(monkeypatch, initial_ag
 
         def consider(sample_at):
             return runtime.consider(
-                "same", _context(), options, _TARGETS, _NOW + timedelta(hours=1), now(),
-                projection_identity="stable", evidence=AIEvidence(meter_until=_NOW + timedelta(seconds=sample_at + 60)),
+                "same",
+                _context(),
+                options,
+                _TARGETS,
+                _NOW + timedelta(hours=1),
+                now(),
+                projection_identity="stable",
+                evidence=AIEvidence(meter_until=_NOW + timedelta(seconds=sample_at + 60)),
             )
 
         consider(-initial_age)
@@ -3380,7 +3866,13 @@ def test_meter_refresh_during_provider_call_preserves_independent_revisions(monk
 
         def consider(seconds):
             return runtime.consider(
-                "same", _context(), options, _TARGETS, end, now(), projection_identity="stable",
+                "same",
+                _context(),
+                options,
+                _TARGETS,
+                end,
+                now(),
+                projection_identity="stable",
                 evidence=AIEvidence(meter_until=_NOW + timedelta(seconds=seconds) if seconds else None),
             )
 
@@ -3417,8 +3909,14 @@ def test_same_watts_renew_a_superseded_draft_before_commit(monkeypatch):
 
         def consider(identity, meter):
             return runtime.consider(
-                identity, _context(), _OPTIONS, _TARGETS, end, now(),
-                projection_identity="stable", evidence=AIEvidence(meter_until=_NOW + timedelta(seconds=meter)),
+                identity,
+                _context(),
+                _OPTIONS,
+                _TARGETS,
+                end,
+                now(),
+                projection_identity="stable",
+                evidence=AIEvidence(meter_until=_NOW + timedelta(seconds=meter)),
             )
 
         consider("initial", 120)
@@ -3440,8 +3938,9 @@ def test_same_watts_renew_a_superseded_draft_before_commit(monkeypatch):
 
 
 def test_battery_export_advice_cannot_add_operations():
-    request = instructions(_context(), {**_OPTIONS, "enphase_battery_export_control_enabled": True,
-                                        "battery_wear_cost": .03}, _TARGETS)
+    request = instructions(
+        _context(), {**_OPTIONS, "enphase_battery_export_control_enabled": True, "battery_wear_cost": 0.03}, _TARGETS
+    )
     assert request_snapshot(request)["battery_export"]["advisory_only"]
     imports = instructions(_context(), {**_OPTIONS, "enphase_battery_import_control_enabled": True}, _TARGETS)
     assert request_snapshot(imports)["battery_import"]["advisory_only"]
@@ -3460,14 +3959,19 @@ def test_retained_charge_credits_only_energy_to_target(charging):
     context.ev_target_soc_percent = 41
     end = _NOW + timedelta(minutes=17)
     _, projected = project(
-        DryRunPlanner(_OPTIONS), context, _decode(_reply()), status="ai_accepted", active_ends={"vehicle": end},
+        DryRunPlanner(_OPTIONS),
+        context,
+        _decode(_reply()),
+        status="ai_accepted",
+        active_ends={"vehicle": end},
     )
     assert projected.slots[0].projected_ev_load_kw == 7
     energy = sum(
         slot.expected_ev_load_kw * (slot.end_at - slot.valid_at).total_seconds() / 3600
-        for slot in _delivery_slots(projected.slots, [], 5) if slot.valid_at < end
+        for slot in _delivery_slots(projected.slots, [], 5)
+        if slot.valid_at < end
     )
-    assert energy == pytest.approx(.5 if charging else 0)
+    assert energy == pytest.approx(0.5 if charging else 0)
 
 
 @pytest.mark.parametrize("gap", [0, 15])
@@ -3482,10 +3986,16 @@ def test_retained_charge_prefix_survives_new_allocation(gap):
     context.ev_evidence["ai_reserved_ev_kw"] = 7.0
     end = _NOW + timedelta(minutes=7)
     start = end + timedelta(minutes=gap)
-    schedule = _decode(_reply({**_action(), "start": start.isoformat(),
-                               "end": (_NOW + timedelta(minutes=50)).isoformat()}))
+    schedule = _decode(
+        _reply({**_action(), "start": start.isoformat(), "end": (_NOW + timedelta(minutes=50)).isoformat()})
+    )
     plan, projected = project(
-        planner, context, schedule, status="ai_response_ready", new_response=True, active_windows=owned,
+        planner,
+        context,
+        schedule,
+        status="ai_response_ready",
+        new_response=True,
+        active_windows=owned,
         active_ends={"vehicle": end if gap else _NOW + timedelta(minutes=35)},
     )
     slots = list(_delivery_slots(projected.slots, plan.actions, 5))
@@ -3501,9 +4011,14 @@ def test_local_schedule_manager_projects_authorised_self_consumption():
     context.ev_connected = False
     context.battery_export_evidence.update(schedule_ready=["cfg"], load_excludes_ev=True, load_excludes_hvac=True)
     for slot in context.slots:
-        slot.import_price = -1.
-    options = {**_OPTIONS, CONF_DRY_RUN: False, CONF_ENPHASE_CONTROL_ENABLED: True,
-               "enphase_battery_import_control_enabled": True, "battery_charge_enabled": True}
+        slot.import_price = -1.0
+    options = {
+        **_OPTIONS,
+        CONF_DRY_RUN: False,
+        CONF_ENPHASE_CONTROL_ENABLED: True,
+        "enphase_battery_import_control_enabled": True,
+        "battery_charge_enabled": True,
+    }
     assert "battery_profile" not in permitted_targets(context, options)
     plan, projected = project(DryRunPlanner(options), context, _decode(_reply()), status="ai_accepted")
     assert projected.current_enphase_profile == "AI"

@@ -58,7 +58,9 @@ class HVACPlanningPolicy:
             # Disabling temperature adaptation must not discard measured watts.
             self.thermal_model.update(enabled=False, learning_enabled=False)
             for key in (
-                "active_heat_rate_c_per_hour", "active_cool_rate_c_per_hour", "passive_indoor_drift_c_per_hour",
+                "active_heat_rate_c_per_hour",
+                "active_cool_rate_c_per_hour",
+                "passive_indoor_drift_c_per_hour",
             ):
                 self.thermal_model.pop(key, None)
 
@@ -126,8 +128,9 @@ class HVACPlanningPolicy:
         execute_not_after: datetime,
     ) -> list[PlanAction]:
         """Apply bounded advisory-weather policy to the existing lifecycle."""
-        return bound_weather_actions(context, self.options, self._lifecycle_actions(
-            context, execute_not_before, execute_not_after))
+        return bound_weather_actions(
+            context, self.options, self._lifecycle_actions(context, execute_not_before, execute_not_after)
+        )
 
     def _lifecycle_actions(
         self,
@@ -142,15 +145,28 @@ class HVACPlanningPolicy:
             return []
         now = context.created_at
         if active.get("mode") in {"heat", "cool"} and not mode_allowed(self.options, active["mode"]):
-            return [self._hvac_release_action(
-                context, now, now + timedelta(minutes=int(self.options[CONF_PLANNING_INTERVAL_MINUTES])),
-                "hvac_preconditioning_mode_changed",
-            )]
+            return [
+                self._hvac_release_action(
+                    context,
+                    now,
+                    now + timedelta(minutes=int(self.options[CONF_PLANNING_INTERVAL_MINUTES])),
+                    "hvac_preconditioning_mode_changed",
+                )
+            ]
         if feedback_missing(context):
             _hvac_reject(context, "zone_temperature_unavailable", {})
-            return [self._hvac_release_action(context, now, now + timedelta(minutes=int(
-                self.options[CONF_PLANNING_INTERVAL_MINUTES]
-            )), "hvac_required_evidence_lost")] if active else []
+            return (
+                [
+                    self._hvac_release_action(
+                        context,
+                        now,
+                        now + timedelta(minutes=int(self.options[CONF_PLANNING_INTERVAL_MINUTES])),
+                        "hvac_required_evidence_lost",
+                    )
+                ]
+                if active
+                else []
+            )
         low = context.occupied_temperature_low_c
         high = context.occupied_temperature_high_c
         current = control_temperature(context, str(active.get("mode", "")))
@@ -191,8 +207,12 @@ class HVACPlanningPolicy:
                     context,
                     now,
                     now + interval,
-                    (continuation_rejection(context, now) if weather_degraded(context)
-                     else "hvac_confidence_below_threshold") or "hvac_confidence_below_threshold",
+                    (
+                        continuation_rejection(context, now)
+                        if weather_degraded(context)
+                        else "hvac_confidence_below_threshold"
+                    )
+                    or "hvac_confidence_below_threshold",
                 )
             ]
 
@@ -297,12 +317,15 @@ class HVACPlanningPolicy:
                 return [self._hvac_release_action(context, now, now + interval, "hvac_tariff_evidence_lost")]
             precondition_end = _datetime_value(active.get("precondition_end")) or period_start
             context.climate_legacy_decision["thermal_timing"] = timing(
-                context, self.options, mode, self.thermal_model,
+                context,
+                self.options,
+                mode,
+                self.thermal_model,
                 available_minutes=max((precondition_end - now).total_seconds() / 60, 0),
             )
-            target_reached = rooms_reached(context, mode, float(active.get("precondition_target") or (
-                high if mode == "heat" else low
-            )))
+            target_reached = rooms_reached(
+                context, mode, float(active.get("precondition_target") or (high if mode == "heat" else low))
+            )
             if active.get("phase") in {"pre_peak_coast", "peak_coast"} or target_reached:
                 precondition_end = min(precondition_end, now)
             phase = (
@@ -323,8 +346,11 @@ class HVACPlanningPolicy:
                 active.get("projected_precondition_end_temperature")
             )
             if projected_precondition_end_temperature is None:
-                projected_precondition_end_temperature = (precondition_target
-                    if thermal_active_temperature_rate_c_per_hour(self.thermal_model, mode) else coast_target)
+                projected_precondition_end_temperature = (
+                    precondition_target
+                    if thermal_active_temperature_rate_c_per_hour(self.thermal_model, mode)
+                    else coast_target
+                )
             if phase == "preconditioning":
                 self._project_active_hvac_slots(
                     context,
@@ -340,8 +366,10 @@ class HVACPlanningPolicy:
                     active_until=period_end,
                     starting_temperature=projected_precondition_end_temperature,
                     comfort_boundary=coast_target,
-                    room_temperatures={zone: row["predicted_finishing_temperature"] for zone, row in
-                                       context.climate_legacy_decision["thermal_timing"]["zones"].items()},
+                    room_temperatures={
+                        zone: row["predicted_finishing_temperature"]
+                        for zone, row in context.climate_legacy_decision["thermal_timing"]["zones"].items()
+                    },
                 )
             else:
                 self._project_active_hvac_slots(
@@ -364,9 +392,11 @@ class HVACPlanningPolicy:
                 "suppression_min_price_delta": suppression_delta,
                 "precondition_target": _finite_number(active.get("precondition_target")) or precondition_target,
                 "coast_target": _finite_number(active.get("coast_target")) or coast_target,
-                "projected_precondition_end_temperature": (projected_precondition_end_temperature
+                "projected_precondition_end_temperature": (
+                    projected_precondition_end_temperature
                     if context.climate_legacy_decision.get("thermal_timing", {}).get("finishing_temperature_known")
-                    else None),
+                    else None
+                ),
             }
             actions = [
                 self._hvac_control_action(
@@ -538,7 +568,10 @@ class HVACPlanningPolicy:
                 index += 1
                 continue
             thermal_timing = timing(
-                context, self.options, mode or "cool", self.thermal_model,
+                context,
+                self.options,
+                mode or "cool",
+                self.thermal_model,
                 deadline_minutes=max((slot.valid_at - context.created_at).total_seconds() / 60, 0),
             )
             lead_slots = bounded_lead_slots(thermal_timing, self.options)
@@ -559,8 +592,10 @@ class HVACPlanningPolicy:
                 continue
             baseline = min(price for _position, price in priced_window)
             if float(slot.import_price) < baseline + start_delta:
-                _hvac_reject(context, "price_difference",
-                    {"actual_delta": round(float(slot.import_price) - baseline, 6), "required_delta": start_delta}
+                _hvac_reject(
+                    context,
+                    "price_difference",
+                    {"actual_delta": round(float(slot.import_price) - baseline, 6), "required_delta": start_delta},
                 )
                 index += 1
                 continue
@@ -572,9 +607,10 @@ class HVACPlanningPolicy:
             ):
                 end_index += 1
             if mode is None:
-                _hvac_reject(context, context.climate_legacy_decision.get("direction", {}).get(
-                    "reason", "thermal_direction"),
-                    {"current_temperature": current, "comfort_low": low, "comfort_high": high}
+                _hvac_reject(
+                    context,
+                    context.climate_legacy_decision.get("direction", {}).get("reason", "thermal_direction"),
+                    {"current_temperature": current, "comfort_low": low, "comfort_high": high},
                 )
                 index = end_index
                 continue
@@ -589,9 +625,18 @@ class HVACPlanningPolicy:
             rate = thermal_active_temperature_rate_c_per_hour(self.thermal_model, mode)
             if any(row["evidence_selection"] == "candidate_regime" for row in thermal_timing["zones"].values()):
                 # Current-regime aggregates cannot bypass prospective qualification.
-                rate = (min((row["rate_c_per_hour"] for row in thermal_timing["zones"].values()
-                             if row["preparation_active"] and row["rate_c_per_hour"] is not None), default=None)
-                        if thermal_timing["rates_ready"] else None)
+                rate = (
+                    min(
+                        (
+                            row["rate_c_per_hour"]
+                            for row in thermal_timing["zones"].values()
+                            if row["preparation_active"] and row["rate_c_per_hour"] is not None
+                        ),
+                        default=None,
+                    )
+                    if thermal_timing["rates_ready"]
+                    else None
+                )
             best_start: int | None = None
             best_required_slots: int | None = None
             best_projected_end_temperature = target
@@ -626,13 +671,17 @@ class HVACPlanningPolicy:
                     if passive_drift is not None:
                         projected_start_temperature += passive_drift * hours_to_start
                     if mode == "heat" and projected_start_temperature >= high:
-                        _hvac_reject(context, "comfort_target_reached",
-                            {"projected_temperature": projected_start_temperature, "target": high}
+                        _hvac_reject(
+                            context,
+                            "comfort_target_reached",
+                            {"projected_temperature": projected_start_temperature, "target": high},
                         )
                         continue
                     if mode == "cool" and projected_start_temperature <= low:
-                        _hvac_reject(context, "comfort_target_reached",
-                            {"projected_temperature": projected_start_temperature, "target": low}
+                        _hvac_reject(
+                            context,
+                            "comfort_target_reached",
+                            {"projected_temperature": projected_start_temperature, "target": low},
                         )
                         continue
                     required_slots = max(
@@ -641,18 +690,28 @@ class HVACPlanningPolicy:
                     )
                 required_minutes = required_slots * interval_minutes
                 completion = possible_start
-                while completion < index and sum(
-                    slot_hours(item, interval_minutes) * 60 for item in context.slots[possible_start:completion]
-                ) < required_minutes:
+                while (
+                    completion < index
+                    and sum(
+                        slot_hours(item, interval_minutes) * 60 for item in context.slots[possible_start:completion]
+                    )
+                    < required_minutes
+                ):
                     completion += 1
-                actual_minutes = sum(slot_hours(item, interval_minutes) * 60
-                                     for item in context.slots[possible_start:completion])
+                actual_minutes = sum(
+                    slot_hours(item, interval_minutes) * 60 for item in context.slots[possible_start:completion]
+                )
                 required_slots = completion - possible_start
                 if actual_minutes < required_minutes or actual_minutes > thermal_timing["maximum_lead_minutes"]:
-                    _hvac_reject(context, "preparation_time",
-                        {"required_minutes": required_minutes,
-                         "available_minutes": sum(slot_hours(item, interval_minutes) * 60
-                                                  for item in context.slots[possible_start:index])}
+                    _hvac_reject(
+                        context,
+                        "preparation_time",
+                        {
+                            "required_minutes": required_minutes,
+                            "available_minutes": sum(
+                                slot_hours(item, interval_minutes) * 60 for item in context.slots[possible_start:index]
+                            ),
+                        },
                     )
                     continue
                 run = context.slots[possible_start : possible_start + required_slots]
@@ -666,13 +725,21 @@ class HVACPlanningPolicy:
                 coast_hours = (slot.valid_at - context.slots[completion].valid_at).total_seconds() / 3600
                 if coast_hours > 0:
                     available_coast = _room_coast_hours(
-                        context, self.thermal_model, mode, target, low if mode == "heat" else high,
-                        {zone: bounds(context, room)[1 if mode == "heat" else 0]
-                         for zone, room in temperatures(context).items()},
+                        context,
+                        self.thermal_model,
+                        mode,
+                        target,
+                        low if mode == "heat" else high,
+                        {
+                            zone: bounds(context, room)[1 if mode == "heat" else 0]
+                            for zone, room in temperatures(context).items()
+                        },
                     )
                     if available_coast is None or available_coast < coast_hours:
-                        _hvac_reject(context, "thermal_coast",
-                            {"available_hours": available_coast, "required_hours": coast_hours}
+                        _hvac_reject(
+                            context,
+                            "thermal_coast",
+                            {"available_hours": available_coast, "required_hours": coast_hours},
                         )
                         continue
                 cost = sum(_known_float(item.import_price) * slot_hours(item, interval_minutes) for item in run)
@@ -714,18 +781,30 @@ class HVACPlanningPolicy:
                     if passive_drift is not None:
                         projected_start_temperature += passive_drift * hours_to_start
                     if mode == "heat" and projected_start_temperature >= high:
-                        _hvac_reject(context, "comfort_target_reached",
-                            {"projected_temperature": projected_start_temperature, "target": high}
+                        _hvac_reject(
+                            context,
+                            "comfort_target_reached",
+                            {"projected_temperature": projected_start_temperature, "target": high},
                         )
                         continue
                     if mode == "cool" and projected_start_temperature <= low:
-                        _hvac_reject(context, "comfort_target_reached",
-                            {"projected_temperature": projected_start_temperature, "target": low}
+                        _hvac_reject(
+                            context,
+                            "comfort_target_reached",
+                            {"projected_temperature": projected_start_temperature, "target": low},
                         )
                         continue
-                    if thermal_timing["rates_ready"] and timing(
-                        context, self.options, mode, self.thermal_model, delay_minutes=hours_to_start * 60,
-                    )["required_minutes"] <= 0:
+                    if (
+                        thermal_timing["rates_ready"]
+                        and timing(
+                            context,
+                            self.options,
+                            mode,
+                            self.thermal_model,
+                            delay_minutes=hours_to_start * 60,
+                        )["required_minutes"]
+                        <= 0
+                    ):
                         _hvac_reject(context, "comfort_target_reached", {})
                         continue
                     run = context.slots[possible_start:index]
@@ -764,15 +843,20 @@ class HVACPlanningPolicy:
                 index = end_index
                 continue
             selected_timing = timing(
-                context, self.options, mode, self.thermal_model,
+                context,
+                self.options,
+                mode,
+                self.thermal_model,
                 delay_minutes=max((context.slots[best_start].valid_at - context.created_at).total_seconds() / 60, 0),
-                available_minutes=sum(slot_hours(item, interval_minutes) * 60
-                                      for item in context.slots[best_start:best_start + best_required_slots]),
+                available_minutes=sum(
+                    slot_hours(item, interval_minutes) * 60
+                    for item in context.slots[best_start : best_start + best_required_slots]
+                ),
             )
             context.climate_legacy_decision["thermal_timing"] = selected_timing
             predictions = [row["predicted_finishing_temperature"] for row in selected_timing["zones"].values()]
             if predictions and all(value is not None for value in predictions):
-                best_projected_end_temperature = (min(predictions) if mode == "heat" else max(predictions))
+                best_projected_end_temperature = min(predictions) if mode == "heat" else max(predictions)
             context.climate_legacy_decision.update(
                 reason="schedule_selected", summary="A thermally feasible tariff window was selected."
             )
@@ -794,8 +878,9 @@ class HVACPlanningPolicy:
                 active_until=period_end,
                 starting_temperature=best_projected_end_temperature,
                 comfort_boundary=low if mode == "heat" else high,
-                room_temperatures={zone: row["predicted_finishing_temperature"]
-                                   for zone, row in selected_timing["zones"].items()},
+                room_temperatures={
+                    zone: row["predicted_finishing_temperature"] for zone, row in selected_timing["zones"].items()
+                },
             )
             return {
                 "precondition_start": context.slots[best_start].valid_at,
@@ -880,8 +965,9 @@ class HVACPlanningPolicy:
                 "active_heat_rate_c_per_hour": thermal_summary["active_heat_rate_c_per_hour"],
                 "active_cool_rate_c_per_hour": thermal_summary["active_cool_rate_c_per_hour"],
                 "passive_indoor_drift_c_per_hour": thermal_summary["passive_indoor_drift_c_per_hour"],
-                **desired_fields(context, mode, precondition_target if precondition_target is not None else target,
-                                 phase),
+                **desired_fields(
+                    context, mode, precondition_target if precondition_target is not None else target, phase
+                ),
             },
             hard_constraints=[
                 (
@@ -950,7 +1036,12 @@ class HVACPlanningPolicy:
             HVAC_PRECONDITION_PROJECTED_LOAD_KW,
         )
         coast_hours = _room_coast_hours(
-            context, self.thermal_model, mode, starting_temperature, comfort_boundary, room_temperatures,
+            context,
+            self.thermal_model,
+            mode,
+            starting_temperature,
+            comfort_boundary,
+            room_temperatures,
         )
         for slot in context.slots:
             if slot.valid_at < coast_started_at:
@@ -1029,8 +1120,9 @@ def _persisted_hvac_period_qualifies(
     if interval <= timedelta(0):
         return False
     period_slots = [
-        slot for slot in slots if slot.valid_at < period_end
-        and slot_end(slot, interval.total_seconds() / 60) > period_start
+        slot
+        for slot in slots
+        if slot.valid_at < period_end and slot_end(slot, interval.total_seconds() / 60) > period_start
     ]
     if (
         not period_slots
@@ -1075,15 +1167,20 @@ def _tariff_evidence_covers_period(
 
 
 def _room_coast_hours(
-    context: DecisionContext, model: Mapping[str, Any], mode: str,
-    starting_temperature: float, comfort_boundary: float,
+    context: DecisionContext,
+    model: Mapping[str, Any],
+    mode: str,
+    starting_temperature: float,
+    comfort_boundary: float,
     room_temperatures: Mapping[str, Any] | None = None,
 ) -> float | None:
     """The first participating room to reach its comfort limit bounds coast."""
     rooms = temperatures(context)
     if not rooms:
         return _thermal_coast_hours(
-            mode=mode, target_temperature=starting_temperature, comfort_boundary=comfort_boundary,
+            mode=mode,
+            target_temperature=starting_temperature,
+            comfort_boundary=comfort_boundary,
             passive_drift_c_per_hour=_effective_passive_drift_c_per_hour(context, mode, model),
         )
     available = []
@@ -1098,7 +1195,9 @@ def _room_coast_hours(
         initial = starting_temperature if initial is None else initial
         drift = learned_rate(dict(model), zone, "passive", context.created_at)
         hours = _thermal_coast_hours(
-            mode=mode, target_temperature=initial, comfort_boundary=boundary,
+            mode=mode,
+            target_temperature=initial,
+            comfort_boundary=boundary,
             passive_drift_c_per_hour=drift,
         )
         if hours is None:

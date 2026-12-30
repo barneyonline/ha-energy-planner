@@ -72,8 +72,14 @@ def observed_temperature(row: dict[str, Any], zone: str | None) -> float | None:
     bucket = instant(row.get("at"))
     sampled = instant(row.get("sampled_at"))
     phase_start = instant(row.get("phase_started_at"))
-    if (report is None or bucket is None or sampled is None or not bucket <= report <= sampled
-            or phase_start is not None and report < phase_start):
+    if (
+        report is None
+        or bucket is None
+        or sampled is None
+        or not bucket <= report <= sampled
+        or phase_start is not None
+        and report < phase_start
+    ):
         return None
     return finite(room.get("temperature"))
 
@@ -132,17 +138,24 @@ def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) 
     # A command or manual change inside an already sampled bucket contaminates
     # the whole interval, even though its first sample preceded the intervention.
     # Washout cannot turn a pre-release reading into evidence of the temperature after release.
-    if last == bucket and provenance != "normal" and not (
-        provenance == "washout" and rows[-1].get("provenance") in ("planner", "manual")
+    if (
+        last == bucket
+        and provenance != "normal"
+        and not (provenance == "washout" and rows[-1].get("provenance") in ("planner", "manual"))
     ):
         rows[-1]["provenance"] = provenance
     control = context.hvac_control
     is_coast_phase = control.get("phase") in {"pre_peak_coast", "peak_coast"}
-    confirmed = (control.get("main_state_committed") is True and not manual
-                 and not control.get("command_confirmation") and not control.get("pending_restore")
-                 and not control.get("required_evidence_lost"))
+    confirmed = (
+        control.get("main_state_committed") is True
+        and not manual
+        and not control.get("command_confirmation")
+        and not control.get("pending_restore")
+        and not control.get("required_evidence_lost")
+    )
     temperature_sample = {
-        "sampled_at": now.isoformat(), "temperature": context.current_hvac_temperature_c,
+        "sampled_at": now.isoformat(),
+        "temperature": context.current_hvac_temperature_c,
         "head_reported_at": context.climate_inputs.get("head_reported_at"),
         "zones": context.climate_inputs.get("zones", {}),
     }
@@ -184,8 +197,14 @@ def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) 
             phase_start = instant(rows[-2].get("release_observed_at"))
         if phase_start is not None:
             rows[-1]["phase_started_at"] = phase_start.isoformat()
-    if (rows and rows[-1]["at"] == bucket.isoformat() and confirmed and not context.input_issues
-            and "preparation_target_c" not in rows[-1] and not rows[-1].get("coasting")):
+    if (
+        rows
+        and rows[-1]["at"] == bucket.isoformat()
+        and confirmed
+        and not context.input_issues
+        and "preparation_target_c" not in rows[-1]
+        and not rows[-1].get("coasting")
+    ):
         if last == bucket:
             # The original learning sample can predate confirmation or even the mode switch.
             started = instant(control.get("phase_started_at")) or now
@@ -199,20 +218,33 @@ def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) 
     if last == bucket and not manual and not context.input_issues:
         sample = rows[-1]
         coasting = confirmed and is_coast_phase
-        if (sample.get("preparation_target_c") is not None and "transition_sample" not in sample
-                and (coasting or not owned)):
+        if (
+            sample.get("preparation_target_c") is not None
+            and "transition_sample" not in sample
+            and (coasting or not owned)
+        ):
             boundary = instant(control.get("phase_started_at") if coasting else sample.get("release_observed_at"))
-            endpoint = {**temperature_sample, "at": bucket.isoformat(), "coasting": coasting,
-                        "phase_started_at": (boundary or now).isoformat(), "provenance": provenance}
+            endpoint = {
+                **temperature_sample,
+                "at": bucket.isoformat(),
+                "coasting": coasting,
+                "phase_started_at": (boundary or now).isoformat(),
+                "provenance": provenance,
+            }
             if all(observed_temperature(endpoint, zone) is not None for zone in (temperatures(context) or [None])):
                 sample["transition_sample"] = endpoint
-        continuing = (sample.get("preparation_target_c") is not None and control.get("phase") == "preconditioning"
-                      or sample.get("coasting") and is_coast_phase)
+        continuing = (
+            sample.get("preparation_target_c") is not None
+            and control.get("phase") == "preconditioning"
+            or sample.get("coasting")
+            and is_coast_phase
+        )
         released = not owned and len(rows) > 1 and rows[-2].get("release_observed_at")
         same_phase = instant(sample.get("phase_started_at")) == instant(control.get("phase_started_at"))
         previous = feedback_reading(sample)
-        same_command = (previous.get("mode") == context.current_hvac_mode and
-                        sample.get("preparation_target_c") == finite(control.get("precondition_target")))
+        same_command = previous.get("mode") == context.current_hvac_mode and sample.get(
+            "preparation_target_c"
+        ) == finite(control.get("precondition_target"))
         if released or (continuing and confirmed and same_phase and (sample.get("coasting") or same_command)):
             if any(observed_temperature(previous, zone) is None for zone in (temperatures(context) or [None])):
                 sample["feedback_sample"] = {**temperature_sample, "mode": context.current_hvac_mode}
@@ -222,7 +254,9 @@ def observe(state: dict[str, Any], context: DecisionContext, rest_minutes: int) 
 
 
 def neighbours(
-    rows: list[dict[str, Any]] | NormalHistoryIndex, sample: dict[str, Any], timezone: str,
+    rows: list[dict[str, Any]] | NormalHistoryIndex,
+    sample: dict[str, Any],
+    timezone: str,
 ) -> BaselinePrediction | None:
     """Match only earlier, normal-operation measurements in comparable conditions."""
     at = instant(sample.get("at"))
@@ -728,7 +762,9 @@ def _is_weekend(local: datetime) -> bool:
 
 
 def normal_history_for_slot(
-    rows: list[dict[str, Any]] | NormalHistoryIndex, sample: dict[str, Any], timezone: str,
+    rows: list[dict[str, Any]] | NormalHistoryIndex,
+    sample: dict[str, Any],
+    timezone: str,
 ) -> list[dict[str, Any]]:
     """Prefilter reusable time/weather/occupancy support before thermal lookup."""
     at = instant(sample.get("at"))
@@ -778,8 +814,6 @@ class NormalHistoryIndex:
         last = (minute + NORMAL_HISTORY_WINDOW_MINUTES) // 60
         # Overnight lookups still use the sample's weekday class.
         candidates = sorted(
-            candidate
-            for hour in range(first, last + 1)
-            for candidate in self._buckets.get((weekend, hour % 24), ())
+            candidate for hour in range(first, last + 1) for candidate in self._buckets.get((weekend, hour % 24), ())
         )
         return [row for _, row in candidates]

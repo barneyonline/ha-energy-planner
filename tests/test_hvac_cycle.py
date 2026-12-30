@@ -34,8 +34,14 @@ from custom_components.ha_energy_planner.storage import PlannerStore
 
 STOP = datetime(2026, 10, 25, 4, 53, 16, 502000, tzinfo=UTC)
 HEAD = "climate.daikin"
-OPTIONS = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, "climate_control_enabled": True,
-           "hvac_min_cycle_minutes": 20, "command_rate_limit_seconds": 0}
+OPTIONS = {
+    **DEFAULT_OPTIONS,
+    "planner_enabled": True,
+    "dry_run": False,
+    "climate_control_enabled": True,
+    "hvac_min_cycle_minutes": 20,
+    "command_rate_limit_seconds": 0,
+}
 
 
 def stopped():
@@ -43,9 +49,16 @@ def stopped():
 
 
 def mode_record(service="turn_off", previous="heat", stage="intent"):
-    return {"entity_id": HEAD, "service": service, "previous_mode": previous, "stage": stage,
-            "context_id": "stop-1", "issued_at": (STOP - timedelta(seconds=2)).isoformat(),
-            "deadline": (STOP + timedelta(minutes=3)).isoformat(), "observed": {"hvac_mode": "off"}}
+    return {
+        "entity_id": HEAD,
+        "service": service,
+        "previous_mode": previous,
+        "stage": stage,
+        "context_id": "stop-1",
+        "issued_at": (STOP - timedelta(seconds=2)).isoformat(),
+        "deadline": (STOP + timedelta(minutes=3)).isoformat(),
+        "observed": {"hvac_mode": "off"},
+    }
 
 
 def wire(executor, adapter, pending):
@@ -70,11 +83,15 @@ def test_cycle_boundary_and_confirmation_use_feedback_without_refresh_extension(
     assert cycle_active(confirmed, STOP, 20, "cool", "heat")
 
 
-@pytest.mark.parametrize("service,previous,requested", [
-    ("set_temperature", "heat", {"temperature": 23}),
-    ("turn_on", "heat", {}), ("turn_off", "off", {}),
-    ("set_hvac_mode", "heat", {"hvac_mode": "heat"}),
-])
+@pytest.mark.parametrize(
+    "service,previous,requested",
+    [
+        ("set_temperature", "heat", {"temperature": 23}),
+        ("turn_on", "heat", {}),
+        ("turn_off", "off", {}),
+        ("set_hvac_mode", "heat", {"hvac_mode": "heat"}),
+    ],
+)
 def test_noop_targets_and_continuations_do_not_restart_cycle(service, previous, requested):
     record = {**mode_record(service, previous), "requested": requested}
     assert not mode_intent(record)
@@ -91,8 +108,7 @@ def test_uncertain_commands_require_feedback_after_the_reconciliation_lease():
     assert cycle_active({"pending": {}}, STOP, 20, "heat", "off")
     failed = {**record, "stage": "readback_failed"}
     assert record_cycle(cycle, failed, STOP) == cycle
-    confirmed = {**record, "stage": "confirmed", "feedback_changed_at": STOP,
-                 "observed": {"hvac_mode": "off"}}
+    confirmed = {**record, "stage": "confirmed", "feedback_changed_at": STOP, "observed": {"hvac_mode": "off"}}
     assert record_cycle(cycle, {**confirmed, "context_id": "stale"}, STOP) == cycle
     assert record_cycle(cycle, {**confirmed, "observed": {}}, STOP) == cycle
     assert instant(record_cycle(cycle, confirmed, STOP)["changed_at"]) == STOP
@@ -117,13 +133,15 @@ def test_constraints_block_new_and_same_lifecycle_restart_but_allow_target_conti
     context.hvac_control = {"phase": "preconditioning", "mode": "heat", "lifecycle_id": "new"}
     ownership = OwnershipState(planner_takeover_started_at=STOP, hvac_control_phase="preconditioning")
     assert "hvac_min_cycle_active" in validator.validate_action(
-        context, _plan(now, action), action, now=now, ownership=ownership)
+        context, _plan(now, action), action, now=now, ownership=ownership
+    )
     context.current_hvac_mode = "heat"
     assert "hvac_min_cycle_active" not in validator.validate_action(context, _plan(now, action), action, now=now)
 
 
-@pytest.mark.parametrize("release_reason", ["hvac_tariff_period_changed", "hvac_required_evidence_lost",
-                                          "manual_hvac_override"])
+@pytest.mark.parametrize(
+    "release_reason", ["hvac_tariff_period_changed", "hvac_required_evidence_lost", "manual_hvac_override"]
+)
 def test_real_restoration_clears_ownership_retains_stop_and_blocks_same_plan_and_reload(monkeypatch, release_reason):
     clock = [STOP]
     monkeypatch.setattr(adapter_module.dt_util, "utcnow", lambda: clock[0])
@@ -138,15 +156,25 @@ def test_real_restoration_clears_ownership_retains_stop_and_blocks_same_plan_and
 
     monkeypatch.setattr(hass.services, "async_call", retaining_targets)
     store = FakeStore()
-    store.data["ownership"] = {"planner_takeover_started_at": STOP - timedelta(minutes=15),
-                               "hvac_control": {"main_state": {"hvac_mode": "off", "target_temperature": 20},
-                                                "main_state_committed": True, "lifecycle_id": "old"}}
+    store.data["ownership"] = {
+        "planner_takeover_started_at": STOP - timedelta(minutes=15),
+        "hvac_control": {
+            "main_state": {"hvac_mode": "off", "target_temperature": 20},
+            "main_state_committed": True,
+            "lifecycle_id": "old",
+        },
+    }
     executor = Executor(store, hass=hass, entry_data={"daikin_climate_entity": HEAD}, options=OPTIONS)
     _arm_store(store, executor)
-    action = _action(STOP, ActionAsset.DAIKIN, ActionKind.SET_HVAC,
-                     {"hvac_mode": "heat", "target_temperature": 24, "lifecycle_id": "new"})
-    release = replace(action, action_id="release", kind=ActionKind.RELEASE_HVAC,
-                      desired_state={"release_reason": release_reason})
+    action = _action(
+        STOP,
+        ActionAsset.DAIKIN,
+        ActionKind.SET_HVAC,
+        {"hvac_mode": "heat", "target_temperature": 24, "lifecycle_id": "new"},
+    )
+    release = replace(
+        action, action_id="release", kind=ActionKind.RELEASE_HVAC, desired_state={"release_reason": release_reason}
+    )
     plan = replace(_plan(STOP, action), actions=[release, action])
     asyncio.run(executor.async_evaluate(plan))
     assert hass.states.get(HEAD).state == "off"
@@ -205,8 +233,7 @@ def test_service_boundary_rechecks_after_persistence_and_safe_restoration_bypass
     # Mandatory restoration of an original active baseline also remains immediate.
     restoring = DaikinHVACAdapter(hass, executor.entry_data)
     wire(executor, restoring, {"restore_main": {"hvac_mode": "heat"}})
-    asyncio.run(restoring._async_command(hass, "climate", "set_hvac_mode",
-                                        {"entity_id": HEAD, "hvac_mode": "heat"}))
+    asyncio.run(restoring._async_command(hass, "climate", "set_hvac_mode", {"entity_id": HEAD, "hvac_mode": "heat"}))
     assert hass.services.calls[-1][1] == "set_hvac_mode"
 
 
@@ -241,18 +268,32 @@ def test_planning_paths_withhold_new_start_until_rest_expires(policy):
     context.current_hvac_temperature_c = 17.5
     context.occupied_temperature_low_c = 18
     context.occupied_temperature_high_c = 24
-    context.slots = [DecisionSlot(valid_at=context.created_at + timedelta(minutes=i), import_price=price,
-                                  export_price=0.05, pv_forecast_kw=1, baseline_load_forecast_kw=2)
-                     for i, price in [(0, .10), (5, .12), (10, .15), (15, .14), (20, .13), (25, .11), (30, .45)]]
-    options = {**OPTIONS, "hvac_precondition_lead_minutes": 30,
-               "hvac_precondition_min_price_delta": .20, "hvac_decision_policy": policy}
+    context.slots = [
+        DecisionSlot(
+            valid_at=context.created_at + timedelta(minutes=i),
+            import_price=price,
+            export_price=0.05,
+            pv_forecast_kw=1,
+            baseline_load_forecast_kw=2,
+        )
+        for i, price in [(0, 0.10), (5, 0.12), (10, 0.15), (15, 0.14), (20, 0.13), (25, 0.11), (30, 0.45)]
+    ]
+    options = {
+        **OPTIONS,
+        "hvac_precondition_lead_minutes": 30,
+        "hvac_precondition_min_price_delta": 0.20,
+        "hvac_decision_policy": policy,
+    }
     baseline = DryRunPlanner(options).create_plan(deepcopy(context))
-    assert any(a.asset == ActionAsset.DAIKIN and a.desired_state.get("hvac_mode") == "heat"
-               for a in baseline.actions)
+    assert any(a.asset == ActionAsset.DAIKIN and a.desired_state.get("hvac_mode") == "heat" for a in baseline.actions)
     context.hvac_cycle = stopped()
     plan = DryRunPlanner(options).create_plan(context)
-    assert not any(a.asset == ActionAsset.DAIKIN and a.desired_state.get("hvac_mode") == "heat"
-                   and a.execute_not_before < STOP + timedelta(minutes=20) for a in plan.actions)
+    assert not any(
+        a.asset == ActionAsset.DAIKIN
+        and a.desired_state.get("hvac_mode") == "heat"
+        and a.execute_not_before < STOP + timedelta(minutes=20)
+        for a in plan.actions
+    )
     assert context.climate_decision["reason"] == "hvac_min_cycle_active"
 
 
@@ -266,15 +307,23 @@ def test_active_economic_candidate_cannot_bypass_post_release_rest():
     ctx.slots[0].import_price = 0
     for slot in ctx.slots[1:]:
         slot.import_price = 5
-    ctx.climate_engine = {"status": "active", "ever_active": True, "model": simulation_model(),
-                          "modes": {"heat": {"ready": True}}}
-    options = {**OPTIONS, "hvac_minimum_saving": .01}
+    ctx.climate_engine = {
+        "status": "active",
+        "ever_active": True,
+        "model": simulation_model(),
+        "modes": {"heat": {"ready": True}},
+    }
+    options = {**OPTIONS, "hvac_minimum_saving": 0.01}
     baseline = DryRunPlanner(options).create_plan(deepcopy(ctx))
     assert any(a.desired_state.get("economic_policy_version") == 1 for a in baseline.actions)
     ctx.hvac_cycle = {**stopped(), "changed_at": (ctx.created_at - timedelta(seconds=104.971)).isoformat()}
     plan = DryRunPlanner(options).create_plan(ctx)
-    assert not any(a.asset == ActionAsset.DAIKIN and a.kind != ActionKind.RELEASE_HVAC
-                   and a.desired_state.get("hvac_mode") != "off" for a in plan.actions)
+    assert not any(
+        a.asset == ActionAsset.DAIKIN
+        and a.kind != ActionKind.RELEASE_HVAC
+        and a.desired_state.get("hvac_mode") != "off"
+        for a in plan.actions
+    )
     assert ctx.climate_decision["reason"] == "hvac_min_cycle_active"
     assert "scheduled" not in ctx.climate_engine
 
@@ -343,10 +392,10 @@ def test_noop_ownership_refresh_cannot_extend_an_expired_confirmed_rest():
     context.current_hvac_mode = "off"
     context.hvac_cycle = stopped()
     ownership = OwnershipState(planner_takeover_started_at=now - timedelta(minutes=1), hvac_control_phase="away_off")
-    action = _action(now, ActionAsset.DAIKIN, ActionKind.SET_HVAC,
-                     {"hvac_mode": "heat", "target_temperature": 24})
+    action = _action(now, ActionAsset.DAIKIN, ActionKind.SET_HVAC, {"hvac_mode": "heat", "target_temperature": 24})
     violations = ConstraintValidator(OPTIONS).validate_action(
-        context, _plan(now, action), action, now=now, ownership=ownership)
+        context, _plan(now, action), action, now=now, ownership=ownership
+    )
     assert "hvac_min_cycle_active" not in violations
 
 
@@ -473,10 +522,17 @@ def test_release_confirms_late_off_after_dispatched_stop_times_out(monkeypatch):
     assert "hvac_control" not in store.data["ownership"]
 
 
-@pytest.mark.parametrize("feedback", [
-    "mode_transition", "assumed_then_observed", "adapter_confirmation", "attribute_poll", "adapter_attribute_poll",
-    "unresolved_reload",
-])
+@pytest.mark.parametrize(
+    "feedback",
+    [
+        "mode_transition",
+        "assumed_then_observed",
+        "adapter_confirmation",
+        "attribute_poll",
+        "adapter_attribute_poll",
+        "unresolved_reload",
+    ],
+)
 def test_late_stop_feedback_starts_rest_from_the_observed_stop(monkeypatch, feedback):
     from types import SimpleNamespace
 
@@ -490,8 +546,10 @@ def test_late_stop_feedback_starts_rest_from_the_observed_stop(monkeypatch, feed
     cycle = record_cycle({}, mode_record(), STOP)
     hass = FakeHass({})
     state = SimpleNamespace(
-        state="off", attributes={"temperature": 20},
-        last_changed=STOP if assumed or unresolved_reload else late_stop, last_reported=now,
+        state="off",
+        attributes={"temperature": 20},
+        last_changed=STOP if assumed or unresolved_reload else late_stop,
+        last_reported=now,
     )
     if unresolved_reload:
         # The restarted executor has only the pending record and the first
@@ -553,9 +611,13 @@ def test_reconciliation_requires_fresh_matching_feedback_even_after_deadline():
     record = {**mode_record("turn_on", "off"), "requested": {}}
     cycle = record_cycle({}, record, STOP)
     now = STOP + timedelta(minutes=24)
-    for mode, changed, reported in [(None, STOP, now), ("unknown", STOP, now),
-                                    ("off", STOP, None), ("off", STOP, STOP - timedelta(minutes=1)),
-                                    ("off", STOP, now + timedelta(seconds=1))]:
+    for mode, changed, reported in [
+        (None, STOP, now),
+        ("unknown", STOP, now),
+        ("off", STOP, None),
+        ("off", STOP, STOP - timedelta(minutes=1)),
+        ("off", STOP, now + timedelta(seconds=1)),
+    ]:
         assert reconcile_cycle(cycle, now, mode, changed, reported) == cycle
     assert reconcile_cycle({}, now, "off", STOP, now) == {}
     assert reconcile_cycle({"pending": {}}, now, "off", STOP, now) == {"pending": {}}
@@ -575,12 +637,25 @@ def test_blocked_fallback_does_not_reserve_hvac_load_or_reduce_ev_capacity(polic
     ctx.current_hvac_temperature_c = 18
     ctx.occupied_temperature_low_c = 18
     ctx.occupied_temperature_high_c = 24
-    ctx.slots = [DecisionSlot(valid_at=ctx.created_at + timedelta(minutes=i), import_price=price,
-                             export_price=.05, pv_forecast_kw=1, baseline_load_forecast_kw=2)
-                 for i, price in [(0, .10), (5, .12), (10, .15), (15, .14), (20, .13), (25, .11), (30, .45)]]
+    ctx.slots = [
+        DecisionSlot(
+            valid_at=ctx.created_at + timedelta(minutes=i),
+            import_price=price,
+            export_price=0.05,
+            pv_forecast_kw=1,
+            baseline_load_forecast_kw=2,
+        )
+        for i, price in [(0, 0.10), (5, 0.12), (10, 0.15), (15, 0.14), (20, 0.13), (25, 0.11), (30, 0.45)]
+    ]
     ctx.hvac_cycle = stopped()
-    options = {**OPTIONS, "hvac_decision_policy": policy, "hvac_precondition_lead_minutes": 30,
-               "hvac_precondition_min_price_delta": .20, "grid_import_limit_kw": 8, "ev_readiness_buffer_minutes": 0}
+    options = {
+        **OPTIONS,
+        "hvac_decision_policy": policy,
+        "hvac_precondition_lead_minutes": 30,
+        "hvac_precondition_min_price_delta": 0.20,
+        "grid_import_limit_kw": 8,
+        "ev_readiness_buffer_minutes": 0,
+    }
     reference = deepcopy(ctx)
     reference_options = {**options, "hvac_precondition_lead_minutes": 0}
     reference_plan = DryRunPlanner(reference_options).create_plan(reference)
@@ -619,11 +694,18 @@ def test_unchanged_feedback_cannot_retire_a_stop_that_takes_effect_later():
     assert not cycle_active(confirmed, late_stop + timedelta(minutes=20), 20, "heat", "off")
 
 
-@pytest.mark.parametrize("baseline,service,requested", [
-    ("off", "turn_on", {}), ("heat", "set_hvac_mode", {"hvac_mode": "cool"}),
-])
+@pytest.mark.parametrize(
+    "baseline,service,requested",
+    [
+        ("off", "turn_on", {}),
+        ("heat", "set_hvac_mode", {"hvac_mode": "cool"}),
+    ],
+)
 def test_unchanged_baseline_needs_confirmed_compensation_before_uncertainty_retires(
-    monkeypatch, baseline, service, requested,
+    monkeypatch,
+    baseline,
+    service,
+    requested,
 ):
     now = STOP + timedelta(minutes=25)
     monkeypatch.setattr(adapter_module.dt_util, "utcnow", lambda: now)

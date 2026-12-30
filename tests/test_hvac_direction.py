@@ -350,8 +350,11 @@ def test_direction_explanation_never_overrides_fallback_safety_blockers(subset, 
     opts = options(climate_control_enabled=True)
     HVACPlanningPolicy(opts, {})._next_hvac_period(c)
     expected = {
-        "confidence": "insufficient_confidence", "manual": "manual_hvac_override", "away": "occupancy_away",
-        "unknown": "occupancy_unknown", "temperature": "comfort_inputs_missing",
+        "confidence": "insufficient_confidence",
+        "manual": "manual_hvac_override",
+        "away": "occupancy_away",
+        "unknown": "occupancy_unknown",
+        "temperature": "comfort_inputs_missing",
     }[blocker]
     if subset:
         economic_actions(c, opts, [])

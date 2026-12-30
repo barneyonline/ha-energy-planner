@@ -1,4 +1,5 @@
 """Prospective thermal rates require exact physical compatibility before acquisition."""
+
 from __future__ import annotations
 
 import json
@@ -38,7 +39,7 @@ def trained_idle(mode="heat", *, offset=0, aliases=False, equipment_target=None,
     for index in range(13):
         c.created_at = NOW + timedelta(minutes=index * 5)
         for zone, room in c.climate_inputs["zones"].items():
-            room["temperature"] = (20 + index * .1) if mode == "heat" else (26 - index * .1)
+            room["temperature"] = (20 + index * 0.1) if mode == "heat" else (26 - index * 0.1)
             if closed_bed and zone in {BED, PAIRS[BED]}:
                 room["temperature"] = 24 if mode == "heat" else 20.5
             hass.states.get(room["temperature_entity"]).last_updated = c.created_at
@@ -81,11 +82,33 @@ def test_idle_candidate_uses_qualified_rates_before_any_acquisition(mode, aliase
     assert states == {entity: hass.states.get(entity).state for entity in states}
 
 
-@pytest.mark.parametrize("change", ["subset", "head_target", "zone_target", "source", "controller", "topology",
-                                    "unsupported", "missing_head", "legacy", "legacy_summary", "metadata_version",
-                                    "expired", "future", "eleven_windows", "short_duration", "mixed", "disabled",
-                                    "model_disabled", "owner_identity", "unsafe_subset", "missing_feedback",
-                                    "all_complete"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "subset",
+        "head_target",
+        "zone_target",
+        "source",
+        "controller",
+        "topology",
+        "unsupported",
+        "missing_head",
+        "legacy",
+        "legacy_summary",
+        "metadata_version",
+        "expired",
+        "future",
+        "eleven_windows",
+        "short_duration",
+        "mixed",
+        "disabled",
+        "model_disabled",
+        "owner_identity",
+        "unsafe_subset",
+        "missing_feedback",
+        "all_complete",
+    ],
+)
 def test_candidate_incompatibility_and_unqualified_evidence_use_configured_fallback(change):
     c, hass, model = trained_idle()
     options = dict(DEFAULT_OPTIONS)
@@ -166,7 +189,7 @@ def test_legacy_regimes_stay_retained_without_prospective_authority_on_new_sampl
     for _index in range(4):
         c.created_at += timedelta(minutes=5)
         for room in c.climate_inputs["zones"].values():
-            room["temperature"] += .1
+            room["temperature"] += 0.1
             hass.states.get(room["temperature_entity"]).last_updated = c.created_at
         model = update(model, sample(c, DEFAULT_OPTIONS, hass.states, "climate.head"))
     assert rate(model, MAIN, "heat", c.created_at) is not None
@@ -176,8 +199,17 @@ def test_legacy_regimes_stay_retained_without_prospective_authority_on_new_sampl
 
 def test_fallback_plans_with_prospective_rates_while_head_remains_off():
     c, hass, model = trained_idle()
-    c.slots = [DecisionSlot(c.created_at + timedelta(minutes=i * 5), .1 if i < 36 else .5,
-                           .05, 0, 1, outdoor_temperature_forecast_c=10) for i in range(60)]
+    c.slots = [
+        DecisionSlot(
+            c.created_at + timedelta(minutes=i * 5),
+            0.1 if i < 36 else 0.5,
+            0.05,
+            0,
+            1,
+            outdoor_temperature_forecast_c=10,
+        )
+        for i in range(60)
+    ]
     c.current_hvac_temperature_c = 22
     c.current_outdoor_temperature_c = 10
     # Qualified active rates select timing only after actual room demand is established.
@@ -194,7 +226,7 @@ def test_economic_candidates_match_their_own_target_before_search_and_keep_energ
     c, hass, model = trained_idle()
     c.current_hvac_temperature_c = 22
     c.climate_inputs.update(thermal_model=model, load_excludes_hvac=True, target=22, currency="AUD")
-    c.slots = [DecisionSlot(c.created_at + timedelta(minutes=i * 5), .5, .1, 0, 0) for i in range(40)]
+    c.slots = [DecisionSlot(c.created_at + timedelta(minutes=i * 5), 0.5, 0.1, 0, 0) for i in range(40)]
     economic = simulation_model()
     economic["rooms"] = {entity: {} for entity in c.climate_inputs["zones"]}
     monkeypatch.setattr(climate_optimizer, "candidate_schedules", lambda *a: [(0, 20, 30, 24), (0, 20, 30, 23)])
@@ -215,7 +247,8 @@ def test_economic_candidates_match_their_own_target_before_search_and_keep_energ
     assert not summary(model, c.created_at)["electrical_load_model_ready"]
     c.climate_inputs["load_excludes_hvac"] = False
     assert climate_optimizer.optimise(c, DEFAULT_OPTIONS, economic)[1]["rejected"] == {
-        "household_load_hvac_provenance_missing": 1}
+        "household_load_hvac_provenance_missing": 1
+    }
 
 
 @pytest.mark.parametrize("mode", ["heat", "cool"])
@@ -229,7 +262,7 @@ def test_matching_candidate_excludes_incompatible_and_expired_retained_evidence(
             row["regime"] = "other_setpoint"
             row["conditions"]["controls"][0][2] = 23.5
         for row in expired:
-            row["rate"] = .1
+            row["rate"] = 0.1
             row["at"] = (c.created_at - timedelta(days=15)).isoformat()
         windows.extend(incompatible + expired)
     details = timing(c, DEFAULT_OPTIONS, mode, model)
@@ -262,8 +295,17 @@ def test_fallback_aggregate_cannot_bypass_candidate_qualification(compatible):
     model.update(enabled=True, active_heat_rate_c_per_hour={"average": 10, "sample_count": 12})
     if not compatible:
         c.occupied_temperature_high_c = 23
-    c.slots = [DecisionSlot(c.created_at + timedelta(minutes=i * 5), .1 if i < 36 else .5,
-                           .05, 0, 1, outdoor_temperature_forecast_c=10) for i in range(60)]
+    c.slots = [
+        DecisionSlot(
+            c.created_at + timedelta(minutes=i * 5),
+            0.1 if i < 36 else 0.5,
+            0.05,
+            0,
+            1,
+            outdoor_temperature_forecast_c=10,
+        )
+        for i in range(60)
+    ]
     c.current_hvac_temperature_c = 22
     c.current_outdoor_temperature_c = 10
     # Qualified active rates select timing only after actual room demand is established.
@@ -289,7 +331,7 @@ def test_upgrade_anchor_without_structured_metadata_rejects_cross_upgrade_window
     for item in model["sources"].values():
         del item["anchor"]["conditions"]
     for room in c.climate_inputs["zones"].values():
-        room["temperature"] += .1
+        room["temperature"] += 0.1
         hass.states.get(room["temperature_entity"]).last_updated = c.created_at + timedelta(minutes=5)
     c.created_at += timedelta(minutes=5)
     after = update(model, sample(c, DEFAULT_OPTIONS, hass.states, "climate.head"))
@@ -310,8 +352,17 @@ def test_candidate_predictions_use_the_proposed_room_limit_and_explicit_helpers(
 
 def test_prospective_heating_rates_do_not_create_demand_for_comfortable_rooms():
     c, hass, model = trained_idle()
-    c.slots = [DecisionSlot(c.created_at + timedelta(minutes=i * 5), .1 if i < 36 else .5,
-                           .05, 0, 1, outdoor_temperature_forecast_c=10) for i in range(60)]
+    c.slots = [
+        DecisionSlot(
+            c.created_at + timedelta(minutes=i * 5),
+            0.1 if i < 36 else 0.5,
+            0.05,
+            0,
+            1,
+            outdoor_temperature_forecast_c=10,
+        )
+        for i in range(60)
+    ]
     assert timing(c, DEFAULT_OPTIONS, "heat", model)["rates_ready"]
     assert HVACPlanningPolicy(DEFAULT_OPTIONS, model)._next_hvac_period(c) is None
     assert c.climate_legacy_decision["reason"] == "room_demand_unproven"
@@ -358,8 +409,17 @@ def test_matching_cooling_subset_extends_fallback_preparation_without_closed_roo
     for zone in (MAIN, MAIN_CLIMATE):
         if zone in c.climate_inputs["zones"]:
             c.climate_inputs["zones"][zone]["temperature"] = 24.5
-    c.slots = [DecisionSlot(c.created_at + timedelta(minutes=i * 5), .1 if i < 36 else .5,
-                           .05, 0, 1, outdoor_temperature_forecast_c=30) for i in range(60)]
+    c.slots = [
+        DecisionSlot(
+            c.created_at + timedelta(minutes=i * 5),
+            0.1 if i < 36 else 0.5,
+            0.05,
+            0,
+            1,
+            outdoor_temperature_forecast_c=30,
+        )
+        for i in range(60)
+    ]
     options = {**DEFAULT_OPTIONS, "hvac_preconditioning_mode": "cooling_only"}
     period = HVACPlanningPolicy(options, model)._next_hvac_period(c)
     assert period is not None
@@ -370,10 +430,16 @@ def test_matching_cooling_subset_extends_fallback_preparation_without_closed_roo
     assert details["zones"][BED]["predicted_finishing_temperature"] is None
     assert period["projected_precondition_end_temperature"] is None
     assert hass.states.get("climate.head").state == "off" and not c.hvac_control
-    c.hvac_control = {**period, "phase": "preconditioning", "main_state_committed": True,
-                      "projected_precondition_end_temperature": 21}
+    c.hvac_control = {
+        **period,
+        "phase": "preconditioning",
+        "main_state_committed": True,
+        "projected_precondition_end_temperature": 21,
+    }
     actions = HVACPlanningPolicy(options, model)._hvac_lifecycle_actions(
-        c, c.created_at, c.created_at + timedelta(minutes=5),
+        c,
+        c.created_at,
+        c.created_at + timedelta(minutes=5),
     )
     assert actions[0].desired_state["projected_precondition_end_temperature"] is None
 

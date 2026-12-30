@@ -92,11 +92,14 @@ def test_daylight_windows_skip_dates_without_solar_events(monkeypatch: Any) -> N
     hass = FakeHass({}, "UTC")
     monkeypatch.setattr(inputs_module, "get_astral_event_date", lambda *_args: None)
 
-    assert _daylight_windows(
-        hass,
-        datetime(2026, 6, 27, tzinfo=UTC),
-        datetime(2026, 6, 28, tzinfo=UTC),
-    ) == []
+    assert (
+        _daylight_windows(
+            hass,
+            datetime(2026, 6, 27, tzinfo=UTC),
+            datetime(2026, 6, 28, tzinfo=UTC),
+        )
+        == []
+    )
 
 
 def test_daylight_windows_handle_invalid_timezone_and_solar_error(monkeypatch: Any) -> None:
@@ -107,11 +110,14 @@ def test_daylight_windows_handle_invalid_timezone_and_solar_error(monkeypatch: A
 
     monkeypatch.setattr(inputs_module, "get_astral_event_date", failed_event)
 
-    assert _daylight_windows(
-        hass,
-        datetime(2026, 6, 27, tzinfo=UTC),
-        datetime(2026, 6, 28, tzinfo=UTC),
-    ) == []
+    assert (
+        _daylight_windows(
+            hass,
+            datetime(2026, 6, 27, tzinfo=UTC),
+            datetime(2026, 6, 28, tzinfo=UTC),
+        )
+        == []
+    )
 
 
 @dataclass(slots=True)
@@ -413,26 +419,16 @@ def test_builtin_load_fails_closed_at_grace_boundary_and_for_wrong_model() -> No
         CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES: 10,
     }
     expired = _RawInputManager(
-        FakeHass(
-            {
-                "sensor.house": FakeState(
-                    "unknown", last_changed=now - timedelta(minutes=10)
-                )
-            }
-        ),
+        FakeHass({"sensor.house": FakeState("unknown", last_changed=now - timedelta(minutes=10))}),
         {CONF_HOUSEHOLD_LOAD: "sensor.house"},
         options,
         load_forecast_model=_constant_load_model("sensor.house", 1.0, now),
     )
     wrong_timezone = _RawInputManager(
-        FakeHass(
-            {"sensor.house": FakeState("unavailable", last_changed=now)}
-        ),
+        FakeHass({"sensor.house": FakeState("unavailable", last_changed=now)}),
         {CONF_HOUSEHOLD_LOAD: "sensor.house"},
         options,
-        load_forecast_model=_constant_load_model(
-            "sensor.house", 1.0, now, timezone="Australia/Sydney"
-        ),
+        load_forecast_model=_constant_load_model("sensor.house", 1.0, now, timezone="Australia/Sydney"),
     )
 
     assert expired._built_in_load_series(now, 1, 15)[1] == "household_load_entity_unavailable"
@@ -616,8 +612,12 @@ def test_input_manager_applies_forecast_coverage_health_thresholds(
     if covered_hours == 7:
         from custom_components.ha_energy_planner.safety import FORCED_AREAS
 
-        options = {**DEFAULT_OPTIONS, "planning_horizon_hours": 24, "planning_interval_minutes": 60,
-                   FORCED_AREAS: ("ev",)}
+        options = {
+            **DEFAULT_OPTIONS,
+            "planning_horizon_hours": 24,
+            "planning_interval_minutes": 60,
+            FORCED_AREAS: ("ev",),
+        }
         forced = InputManager(hass, entry_data, options).build_context()
         assert forced.input_health != InputHealth.UNSAFE
         assert any(issue.endswith("_incomplete_horizon") for issue in forced.input_issues)
@@ -644,8 +644,8 @@ def test_twelve_hour_coverage_in_longer_context_never_schedules_in_missing_tail(
         CONF_BASELINE_LOAD_FORECAST: "sensor.load",
         CONF_BATTERY_SOC: "sensor.battery",
         CONF_EV_SOC: "sensor.ev_soc",
-            CONF_EV_CONNECTED: "binary_sensor.ev_connected",
-            CONF_EV_SMART_CHARGING_TARGET_SOC: "sensor.ev_target",
+        CONF_EV_CONNECTED: "binary_sensor.ev_connected",
+        CONF_EV_SMART_CHARGING_TARGET_SOC: "sensor.ev_target",
         CONF_PERSON_ENTITIES: "person.home",
     }
     hass = FakeHass(
@@ -656,8 +656,8 @@ def test_twelve_hour_coverage_in_longer_context_never_schedules_in_missing_tail(
             "sensor.load": _forecast_state(now, 12, "load_kw", 2.0),
             "sensor.battery": FakeState("60", last_updated=now),
             "sensor.ev_soc": FakeState("40", last_updated=now),
-                "binary_sensor.ev_connected": FakeState("on", last_updated=now),
-                "sensor.ev_target": FakeState("80", last_updated=now),
+            "binary_sensor.ev_connected": FakeState("on", last_updated=now),
+            "sensor.ev_target": FakeState("80", last_updated=now),
             "person.home": FakeState("home", last_updated=now),
         }
     )
@@ -1406,9 +1406,7 @@ def test_input_manager_prefers_hourly_weather_service_response() -> None:
 
     assert current == 10
     assert forecast[0] == 14
-    assert manager.forecast_confidence_details[-1]["source"].startswith(
-        "weather_service_hourly"
-    )
+    assert manager.forecast_confidence_details[-1]["source"].startswith("weather_service_hourly")
 
 
 def test_input_manager_weather_fallback_diagnostics_report_actual_source_and_coverage() -> None:
@@ -1555,8 +1553,7 @@ def test_input_manager_applies_enabled_forecast_calibration_to_planning_slots() 
     assert context.input_health == InputHealth.UNSAFE
     assert all(slot["pv_forecast_kw_issued_at"] <= slot["valid_at"] for slot in manager.forecast_training_slots)
     assert all(
-        slot["baseline_load_forecast_kw_issued_at"] <= slot["valid_at"]
-        for slot in manager.forecast_training_slots
+        slot["baseline_load_forecast_kw_issued_at"] <= slot["valid_at"] for slot in manager.forecast_training_slots
     )
 
 
@@ -1887,17 +1884,28 @@ def test_input_manager_reports_missing_unavailable_and_unknown_occupancy() -> No
     assert "occupancy_unknown" in context.input_issues
 
 
-@pytest.mark.parametrize(("status", "observed", "power_kw", "planning_state"), [
-    ("Finishing", True, 0, False), ("unavailable", None, 0, False), ("off", False, 6, True),
-])
+@pytest.mark.parametrize(
+    ("status", "observed", "power_kw", "planning_state"),
+    [
+        ("Finishing", True, 0, False),
+        ("unavailable", None, 0, False),
+        ("off", False, 6, True),
+    ],
+)
 def test_input_manager_captures_off_charger_when_charging_feedback_is_inconclusive(
-    status: str, observed: bool | None, power_kw: int, planning_state: bool,
+    status: str,
+    observed: bool | None,
+    power_kw: int,
+    planning_state: bool,
 ) -> None:
     manager = InputManager(
-        FakeHass({
-            "switch.charger": FakeState("off"), "sensor.ev": FakeState(status),
-            "sensor.ev_power": FakeState(str(power_kw), {"unit_of_measurement": "kW"}),
-        }),
+        FakeHass(
+            {
+                "switch.charger": FakeState("off"),
+                "sensor.ev": FakeState(status),
+                "sensor.ev_power": FakeState(str(power_kw), {"unit_of_measurement": "kW"}),
+            }
+        ),
         {CONF_EV_CHARGER: "switch.charger", CONF_EV_CHARGING: "sensor.ev", "ev_power_entity": "sensor.ev_power"},
         {**DEFAULT_OPTIONS, "planning_horizon_hours": 1},
     )
@@ -2082,18 +2090,27 @@ def test_input_manager_state_cache_and_small_helpers() -> None:
     ],
 )
 def test_solar_freshness_tracks_stitched_intervals_at_midnight(
-    at: str, secondary: str, stale: bool, series_issue: str | None,
+    at: str,
+    secondary: str,
+    stale: bool,
+    series_issue: str | None,
 ) -> None:
     now = datetime.fromisoformat(at)
     start = datetime.fromisoformat("2026-09-06T00:00:00+10:00")
+
     def source(day: int) -> FakeState:
-        return FakeState("0", {
-            "unit_of_measurement": "kW",
-            "detailedForecast": [
-                {"period_start": (start + timedelta(days=day, minutes=30 * i)).isoformat(), "pv_estimate": 0.0}
-                for i in range(48)
-            ],
-        }, last_updated=start)
+        return FakeState(
+            "0",
+            {
+                "unit_of_measurement": "kW",
+                "detailedForecast": [
+                    {"period_start": (start + timedelta(days=day, minutes=30 * i)).isoformat(), "pv_estimate": 0.0}
+                    for i in range(48)
+                ],
+            },
+            last_updated=start,
+        )
+
     today, tomorrow = source(0), source(1)
     if secondary == "expired":
         tomorrow = source(0)
@@ -2108,11 +2125,21 @@ def test_solar_freshness_tracks_stitched_intervals_at_midnight(
     states = {"sensor.today": today}
     if secondary != "missing":
         states["sensor.tomorrow"] = tomorrow
-    manager = _RawInputManager(FakeHass(states, "Australia/Melbourne"), {
-        CONF_PV_FORECAST: "sensor.today", CONF_PV_FORECAST_SECONDARY: "sensor.tomorrow",
-    }, {**DEFAULT_OPTIONS, "planning_interval_minutes": 15})
+    manager = _RawInputManager(
+        FakeHass(states, "Australia/Melbourne"),
+        {
+            CONF_PV_FORECAST: "sensor.today",
+            CONF_PV_FORECAST_SECONDARY: "sensor.tomorrow",
+        },
+        {**DEFAULT_OPTIONS, "planning_interval_minutes": 15},
+    )
     values, issue = manager._required_series(
-        CONF_PV_FORECAST, ("pv_estimate", "value"), "power", now, 12, 15,
+        CONF_PV_FORECAST,
+        ("pv_estimate", "value"),
+        "power",
+        now,
+        12,
+        15,
         secondary_config_key=CONF_PV_FORECAST_SECONDARY,
     )
     assert issue == series_issue
@@ -2138,21 +2165,36 @@ def test_solar_freshness_tracks_stitched_intervals_at_midnight(
     ],
 )
 def test_load_fallback_reason_preserves_safety_decision(
-    state_value: str | None, elapsed: float, grace: int, model_status: str,
-    expected: list[float | None], reason: str,
+    state_value: str | None,
+    elapsed: float,
+    grace: int,
+    model_status: str,
+    expected: list[float | None],
+    reason: str,
 ) -> None:
     now = datetime(2026, 9, 6, tzinfo=UTC)
     state = None if state_value is None else FakeState(state_value, last_changed=now - timedelta(seconds=elapsed))
-    manager = _RawInputManager(FakeHass({}), {}, {
-        **DEFAULT_OPTIONS, CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES: grace,
-    })
+    manager = _RawInputManager(
+        FakeHass({}),
+        {},
+        {
+            **DEFAULT_OPTIONS,
+            CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES: grace,
+        },
+    )
     active, _age, actual_reason = manager._load_model_fallback_status(
-        state, now=now,
+        state,
+        now=now,
         source_issue=(
-            None if state_value == "2.0" else "household_load_entity_non_numeric"
-            if state_value == "bad" else "household_load_entity_unavailable"
+            None
+            if state_value == "2.0"
+            else "household_load_entity_non_numeric"
+            if state_value == "bad"
+            else "household_load_entity_unavailable"
         ),
-        model_status=model_status, expected=expected, upper=[1.2],
+        model_status=model_status,
+        expected=expected,
+        upper=[1.2],
     )
     assert actual_reason == reason
     assert active is (reason == "model_covering_outage")
@@ -2163,8 +2205,12 @@ def test_load_fallback_requires_verifiable_transition_time() -> None:
     manager = _RawInputManager(FakeHass({}), {}, DEFAULT_OPTIONS)
     state = SimpleNamespace(state="unavailable", last_changed=None)
     assert manager._load_model_fallback_status(
-        state, now=now, source_issue="household_load_entity_unavailable",
-        model_status="ready", expected=[1.0], upper=[1.2],
+        state,
+        now=now,
+        source_issue="household_load_entity_unavailable",
+        model_status="ready",
+        expected=[1.0],
+        upper=[1.2],
     ) == (False, None, "outage_start_unknown")
 
 
@@ -2172,15 +2218,28 @@ def test_load_fallback_requires_verifiable_transition_time() -> None:
 def test_old_ordered_forecast_with_invalid_dated_record_stays_stale(invalid_value: Any) -> None:
     now = datetime(2026, 9, 6, 14, tzinfo=UTC)
     old = now - timedelta(days=2)
-    state = FakeState("1.0", {
-        "unit_of_measurement": "kW",
-        "forecast": [1.0] * 48 + [{"period_start": old.isoformat(), "pv_estimate": invalid_value}],
-    }, last_updated=old)
-    manager = _RawInputManager(FakeHass({"sensor.pv": state}), {
-        CONF_PV_FORECAST: "sensor.pv",
-    }, {**DEFAULT_OPTIONS, "planning_interval_minutes": 15})
+    state = FakeState(
+        "1.0",
+        {
+            "unit_of_measurement": "kW",
+            "forecast": [1.0] * 48 + [{"period_start": old.isoformat(), "pv_estimate": invalid_value}],
+        },
+        last_updated=old,
+    )
+    manager = _RawInputManager(
+        FakeHass({"sensor.pv": state}),
+        {
+            CONF_PV_FORECAST: "sensor.pv",
+        },
+        {**DEFAULT_OPTIONS, "planning_interval_minutes": 15},
+    )
     values, issue = manager._required_series(
-        CONF_PV_FORECAST, ("pv_estimate", "value"), "power", now, 12, 15,
+        CONF_PV_FORECAST,
+        ("pv_estimate", "value"),
+        "power",
+        now,
+        12,
+        15,
     )
     # Ordered forecasts retain normal planning support, but cannot manufacture
     # current temporal evidence to bypass their entity freshness timeout.
@@ -2195,19 +2254,44 @@ def test_old_ordered_forecast_with_invalid_dated_record_stays_stale(invalid_valu
 def test_old_mixed_secondary_forecast_cannot_supply_midnight_coverage() -> None:
     now = datetime(2026, 9, 6, 14, tzinfo=UTC)
     old = now - timedelta(days=2)
-    manager = _RawInputManager(FakeHass({
-        "sensor.today": FakeState("0", {"forecast": [
-            {"period_start": (old + timedelta(minutes=30 * i)).isoformat(), "pv_estimate": 0.0}
-            for i in range(48)
-        ]}, last_updated=old),
-        "sensor.tomorrow": FakeState("1", {"forecast": [1.0] * 48 + [
-            {"period_start": old.isoformat(), "pv_estimate": "invalid"},
-        ]}, last_updated=old),
-    }), {
-        CONF_PV_FORECAST: "sensor.today", CONF_PV_FORECAST_SECONDARY: "sensor.tomorrow",
-    }, {**DEFAULT_OPTIONS, "planning_interval_minutes": 15})
+    manager = _RawInputManager(
+        FakeHass(
+            {
+                "sensor.today": FakeState(
+                    "0",
+                    {
+                        "forecast": [
+                            {"period_start": (old + timedelta(minutes=30 * i)).isoformat(), "pv_estimate": 0.0}
+                            for i in range(48)
+                        ]
+                    },
+                    last_updated=old,
+                ),
+                "sensor.tomorrow": FakeState(
+                    "1",
+                    {
+                        "forecast": [1.0] * 48
+                        + [
+                            {"period_start": old.isoformat(), "pv_estimate": "invalid"},
+                        ]
+                    },
+                    last_updated=old,
+                ),
+            }
+        ),
+        {
+            CONF_PV_FORECAST: "sensor.today",
+            CONF_PV_FORECAST_SECONDARY: "sensor.tomorrow",
+        },
+        {**DEFAULT_OPTIONS, "planning_interval_minutes": 15},
+    )
     _values, issue = manager._required_series(
-        CONF_PV_FORECAST, ("pv_estimate", "value"), "power", now, 12, 15,
+        CONF_PV_FORECAST,
+        ("pv_estimate", "value"),
+        "power",
+        now,
+        12,
+        15,
         secondary_config_key=CONF_PV_FORECAST_SECONDARY,
     )
     assert issue == "pv_forecast_entity_incomplete_horizon"
@@ -2226,19 +2310,23 @@ def test_owned_climate_tariffs_keep_original_grid_across_refresh_and_restart(ela
     start = datetime(2026, 9, 17, 5, 0, 18, tzinfo=UTC)
     source_start = start.replace(second=0)
     forecast = [
-        {"time": (source_start + timedelta(minutes=30 * index)).isoformat(),
-         "value": 0.05 if index < 2 or index >= 12 else 0.35}
+        {
+            "time": (source_start + timedelta(minutes=30 * index)).isoformat(),
+            "value": 0.05 if index < 2 or index >= 12 else 0.35,
+        }
         for index in range(30)
     ]
     state = FakeState("0.05", {"forecast": forecast, "unit_of_measurement": "AUD/kWh"})
     manager = _RawInputManager(
-        FakeHass({"sensor.tariff": state}), {CONF_AMBER_IMPORT_PRICE: "sensor.tariff"},
+        FakeHass({"sensor.tariff": state}),
+        {CONF_AMBER_IMPORT_PRICE: "sensor.tariff"},
         {**DEFAULT_OPTIONS, "planning_interval_minutes": 15},
     )
     peak = start + timedelta(hours=1)
     end = start + timedelta(hours=6)
-    context = DecisionContext(start + timedelta(seconds=elapsed), "refresh", [], None, None,
-                              OccupancyState.OCCUPIED, InputHealth.HEALTHY)
+    context = DecisionContext(
+        start + timedelta(seconds=elapsed), "refresh", [], None, None, OccupancyState.OCCUPIED, InputHealth.HEALTHY
+    )
     # Ownership round-trips through JSON on restart; it cannot rely on old Python objects.
     context.hvac_control = json.loads(json.dumps({"period_start": peak.isoformat()}))
     context.slots = [DecisionSlot(context.created_at, 0.05, None, None, None)]
@@ -2275,10 +2363,13 @@ def test_retained_climate_tariff_evidence_fails_closed() -> None:
     context.hvac_control.pop("economic_policy_version")
     context.created_at += timedelta(minutes=1)
     context.slots = [DecisionSlot(context.created_at, 0.1, None, None, None)]
-    hass.states.values["sensor.tariff"].attributes = {"unit_of_measurement": "AUD/kWh", "forecast": [
-        {"time": context.created_at.isoformat(), "value": 0.1},
-        {"time": (context.created_at + timedelta(minutes=30)).isoformat(), "value": 0.4},
-    ]}
+    hass.states.values["sensor.tariff"].attributes = {
+        "unit_of_measurement": "AUD/kWh",
+        "forecast": [
+            {"time": context.created_at.isoformat(), "value": 0.1},
+            {"time": (context.created_at + timedelta(minutes=30)).isoformat(), "value": 0.4},
+        ],
+    }
     manager = _RawInputManager(hass, {CONF_AMBER_IMPORT_PRICE: "sensor.tariff"}, DEFAULT_OPTIONS)
     slots = manager.retained_hvac_tariff_slots(context)
     assert slots and slots[0].import_price == 0.1
@@ -2295,12 +2386,23 @@ def test_retained_climate_reuses_parsed_import_forecast(monkeypatch, worker):
         {"valid_at": valid_at, "importPrice": 30, "general_price": 60},
         {"valid_at": valid_at + timedelta(minutes=30), "importPrice": 40, "general_price": 70},
     ]
-    hass = FakeHass({"sensor.tariff": FakeState("0.30", {
-        "detailedForecast": forecast, "forecast": [1.0], "unit": "c/kWh",
-    }, last_updated=now)})
+    hass = FakeHass(
+        {
+            "sensor.tariff": FakeState(
+                "0.30",
+                {
+                    "detailedForecast": forecast,
+                    "forecast": [1.0],
+                    "unit": "c/kWh",
+                },
+                last_updated=now,
+            )
+        }
+    )
     hass.async_add_executor_job = asyncio.to_thread
     manager = _RawInputManager(
-        hass, {CONF_AMBER_IMPORT_PRICE: "sensor.tariff"},
+        hass,
+        {CONF_AMBER_IMPORT_PRICE: "sensor.tariff"},
         {**DEFAULT_OPTIONS, "planning_interval_minutes": 5},
     )
     source_calls = []
@@ -2328,8 +2430,9 @@ def test_retained_climate_reuses_parsed_import_forecast(monkeypatch, worker):
 def test_default_outage_covers_six_hours_with_added_capacity_margin_and_expires() -> None:
     now = datetime(2026, 9, 22, tzinfo=UTC)
     manager = _RawInputManager(
-        FakeHass({"sensor.house": FakeState("unavailable", last_changed=now-timedelta(minutes=18))}),
-        {CONF_HOUSEHOLD_LOAD: "sensor.house"}, dict(DEFAULT_OPTIONS),
+        FakeHass({"sensor.house": FakeState("unavailable", last_changed=now - timedelta(minutes=18))}),
+        {CONF_HOUSEHOLD_LOAD: "sensor.house"},
+        dict(DEFAULT_OPTIONS),
         load_forecast_model=_constant_load_model("sensor.house", 1.0, now),
     )
     _, issue = manager._built_in_load_series(now, 1, 15)
@@ -2343,7 +2446,7 @@ def test_default_outage_covers_six_hours_with_added_capacity_margin_and_expires(
         assert issue == "household_load_model_fallback_active"
         evidence = manager.ai_evidence(SimpleNamespace(created_at=observed), {"charge_ev": "vehicle"})
         assert evidence.fixed_until == now + timedelta(minutes=342)
-    _, issue = manager._built_in_load_series(now+timedelta(minutes=342), 1, 15)
+    _, issue = manager._built_in_load_series(now + timedelta(minutes=342), 1, 15)
     assert issue == "household_load_entity_unavailable"
     assert manager.load_forecast_details["fallback_reason"] == "grace_expired"
 
@@ -2363,8 +2466,9 @@ def test_restored_reading_requires_live_report_even_when_load_is_unchanged() -> 
     hass.states.values["sensor.house"] = live
     now = live.last_reported
     assert _updated_load_source_outage(hass, entry, outage, now=now) == {}
-    manager = _RawInputManager(hass, entry, DEFAULT_OPTIONS,
-                               load_forecast_model=_constant_load_model("sensor.house", 1.0, now))
+    manager = _RawInputManager(
+        hass, entry, DEFAULT_OPTIONS, load_forecast_model=_constant_load_model("sensor.house", 1.0, now)
+    )
     assert manager._built_in_load_series(now, 1, 15)[1] is None
     assert manager._freshness_issues(now) == []
     assert manager.sampled_household_power_kw() == 1.2
@@ -2378,8 +2482,11 @@ def test_meter_sample_bounds_ai_authority_despite_newer_ha_reports() -> None:
     sample = now - timedelta(minutes=9)
     state = FakeState("1200", {"unit_of_measurement": "W", "sampled_at_utc": sample.isoformat()}, last_updated=now)
     hass = FakeHass({"sensor.house": state, "sensor.pv": FakeState("1", last_updated=now - timedelta(days=1))})
-    manager = _RawInputManager(hass, {CONF_HOUSEHOLD_LOAD: "sensor.house", CONF_PV_FORECAST: "sensor.pv"},
-                               {**DEFAULT_OPTIONS, "load_recovery_max_age_minutes": 10})
+    manager = _RawInputManager(
+        hass,
+        {CONF_HOUSEHOLD_LOAD: "sensor.house", CONF_PV_FORECAST: "sensor.pv"},
+        {**DEFAULT_OPTIONS, "load_recovery_max_age_minutes": 10},
+    )
     # An optional stale PV source contributes no fixed deadline.
     assert manager.ai_evidence(SimpleNamespace(created_at=now), {"charge_ev": "vehicle"}).fixed_until is None
     assert manager.ai_evidence(SimpleNamespace(created_at=now), {"charge_ev": "vehicle"}).meter_until == (
@@ -2392,16 +2499,21 @@ def test_numeric_source_without_a_valid_clock_keeps_original_fallback_deadline(s
     from custom_components.ha_energy_planner.coordinator import _updated_load_source_outage
 
     now = datetime(2026, 10, 17, 4, tzinfo=UTC)
-    clock = {"missing": None, "invalid": "invalid", "future": (now+timedelta(days=1)).isoformat()}[sample_kind]
+    clock = {"missing": None, "invalid": "invalid", "future": (now + timedelta(days=1)).isoformat()}[sample_kind]
     state = FakeState("1200", {"unit_of_measurement": "W", "sampled_at_utc": clock}, last_updated=now)
     hass = FakeHass({"sensor.house": state})
     entry_data = {CONF_HOUSEHOLD_LOAD: "sensor.house"}
     outage = _updated_load_source_outage(hass, entry_data, {}, now=now, options=DEFAULT_OPTIONS)
     assert outage["started_at"] == now.isoformat()
-    later = now+timedelta(hours=5)
+    later = now + timedelta(hours=5)
     outage = _updated_load_source_outage(hass, entry_data, dict(outage), now=later, options=DEFAULT_OPTIONS)
-    manager = _RawInputManager(hass, entry_data, dict(DEFAULT_OPTIONS), load_source_outage=outage,
-                              load_forecast_model=_constant_load_model("sensor.house", 1.0, now))
+    manager = _RawInputManager(
+        hass,
+        entry_data,
+        dict(DEFAULT_OPTIONS),
+        load_source_outage=outage,
+        load_forecast_model=_constant_load_model("sensor.house", 1.0, now),
+    )
     _, issue = manager._built_in_load_series(later, 12, 15)
     assert issue == "household_load_model_fallback_active"
     assert manager.load_forecast_details["fallback_remaining_seconds"] == 3600
@@ -2415,22 +2527,31 @@ def test_six_hour_fallback_survives_stale_publications_and_reload(monkeypatch, s
     now = datetime(2026, 10, 17, 4, tzinfo=UTC)
     started = now - timedelta(hours=5, minutes=59)
     sample = started - timedelta(minutes=15)
-    state = FakeState(source_state, {"unit_of_measurement": "W", "sampled_at_utc": sample.isoformat()},
-                      last_updated=now, last_changed=started)
+    state = FakeState(
+        source_state,
+        {"unit_of_measurement": "W", "sampled_at_utc": sample.isoformat()},
+        last_updated=now,
+        last_changed=started,
+    )
     hass = FakeHass({"sensor.house": state})
     entry_data = {CONF_HOUSEHOLD_LOAD: "sensor.house"}
     outage = _updated_load_source_outage(hass, entry_data, {}, now=now, options=DEFAULT_OPTIONS)
     assert outage["started_at"] == started.isoformat()
-    for tick in [now, now+timedelta(seconds=59), now+timedelta(seconds=60)]:
+    for tick in [now, now + timedelta(seconds=59), now + timedelta(seconds=60)]:
         monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda tick=tick: tick)
         outage = _updated_load_source_outage(hass, entry_data, dict(outage), now=tick, options=DEFAULT_OPTIONS)
-        manager = _RawInputManager(hass, entry_data, dict(DEFAULT_OPTIONS), load_source_outage=dict(outage),
-                                  load_forecast_model=_constant_load_model("sensor.house", 1.0, now))
+        manager = _RawInputManager(
+            hass,
+            entry_data,
+            dict(DEFAULT_OPTIONS),
+            load_source_outage=dict(outage),
+            load_forecast_model=_constant_load_model("sensor.house", 1.0, now),
+        )
         manager._built_in_load_series(tick, 12, 15)
-        active = tick < started+timedelta(hours=6)
+        active = tick < started + timedelta(hours=6)
         assert manager.load_forecast_details["fallback_applied"] is active
         assert manager.load_forecast_details["current_correction_applied"] is False
-        assert manager.load_forecast_details["fallback_remaining_seconds"] == max(60-(tick-now).total_seconds(), 0)
+        assert manager.load_forecast_details["fallback_remaining_seconds"] == max(60 - (tick - now).total_seconds(), 0)
         if active:
             assert manager._freshness_issues(tick) == []
         assert outage["started_at"] == started.isoformat()
@@ -2440,10 +2561,15 @@ def test_unconfirmed_numeric_sample_keeps_fallback_until_freshness_is_verified()
     now = datetime(2026, 9, 22, tzinfo=UTC)
     manager = _RawInputManager(
         FakeHass({"sensor.house": FakeState("1", attributes={"unit_of_measurement": "kW"})}),
-        {CONF_HOUSEHOLD_LOAD: "sensor.house"}, dict(DEFAULT_OPTIONS),
+        {CONF_HOUSEHOLD_LOAD: "sensor.house"},
+        dict(DEFAULT_OPTIONS),
         load_forecast_model=_constant_load_model("sensor.house", 1.0, now),
-        load_source_outage={"entity_id": "sensor.house", "started_at": (now-timedelta(minutes=18)).isoformat(),
-                            "fallback_eligible": True, "recovering": True},
+        load_source_outage={
+            "entity_id": "sensor.house",
+            "started_at": (now - timedelta(minutes=18)).isoformat(),
+            "fallback_eligible": True,
+            "recovering": True,
+        },
     )
     _, issue = manager._built_in_load_series(now, 1, 15)
     assert issue == "household_load_model_fallback_active"
@@ -2456,14 +2582,21 @@ def test_single_sample_recovery_ends_fallback_immediately():
 
     now = datetime(2026, 9, 22, tzinfo=UTC)
     state = FakeState("1", attributes={"unit_of_measurement": "kW", "sampled_at_utc": now.isoformat()})
-    prior = {"entity_id": "sensor.house", "started_at": (now-timedelta(minutes=20)).isoformat(),
-             "fallback_eligible": True, "ev_power_ceiling_kw": 4.6}
+    prior = {
+        "entity_id": "sensor.house",
+        "started_at": (now - timedelta(minutes=20)).isoformat(),
+        "fallback_eligible": True,
+        "ev_power_ceiling_kw": 4.6,
+    }
     first = recovering_load_source(state, prior, "sensor.house", now)
     assert first == {}
-    manager = _RawInputManager(FakeHass({"sensor.house": state}), {CONF_HOUSEHOLD_LOAD: "sensor.house"},
-                              {**DEFAULT_OPTIONS, CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES: 30},
-                              load_forecast_model=_constant_load_model("sensor.house", 1, now),
-                              load_source_outage=first)
+    manager = _RawInputManager(
+        FakeHass({"sensor.house": state}),
+        {CONF_HOUSEHOLD_LOAD: "sensor.house"},
+        {**DEFAULT_OPTIONS, CONF_HOUSEHOLD_LOAD_OUTAGE_GRACE_MINUTES: 30},
+        load_forecast_model=_constant_load_model("sensor.house", 1, now),
+        load_source_outage=first,
+    )
     _, issue = manager._built_in_load_series(now, 1, 15)
     assert issue is None
     details = manager.load_forecast_details
@@ -2475,21 +2608,39 @@ def test_single_sample_recovery_ends_fallback_immediately():
 
 def test_native_grid_retains_partial_intervals_and_exact_horizon(monkeypatch):
     now = datetime(2026, 10, 19, 9, 3, tzinfo=UTC)
-    monkeypatch.setattr(inputs_module.dt_util, 'utcnow', lambda: now)
+    monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
     origin = now.replace(hour=9, minute=0)
-    native = [{'start_time': (origin + timedelta(minutes=m)).isoformat(), 'per_kwh': .1}
-              for m in range(0, 13 * 60, 30)]
-    data = {CONF_AMBER_IMPORT_PRICE: 'sensor.import', CONF_AMBER_EXPORT_PRICE: 'sensor.export',
-            CONF_PV_FORECAST: 'sensor.pv', CONF_HOUSEHOLD_LOAD: 'sensor.house', CONF_BATTERY_SOC: 'sensor.battery'}
-    hass = FakeHass({'sensor.import': FakeState('.1', {'forecast': native}, now),
-                     'sensor.export': FakeState('.1', {'forecast': native}, now),
-                     'sensor.pv': FakeState('1', {'forecast': [1] * 48}, now),
-                     'sensor.house': FakeState('1', {}, now), 'sensor.battery': FakeState('50', {}, now)})
-    calibration = {'pv_forecast_kw': {'model_version': 4, 'buckets': {
-        '0': {'enabled': True, 'factor': 1.2}, '1': {'enabled': True, 'factor': .8}}}}
-    manager = InputManager(hass, data, {**DEFAULT_OPTIONS,
-                                        "planning_horizon_hours": 12, 'planning_interval_minutes': 15},
-                           forecast_calibration=calibration)
+    native = [
+        {"start_time": (origin + timedelta(minutes=m)).isoformat(), "per_kwh": 0.1} for m in range(0, 13 * 60, 30)
+    ]
+    data = {
+        CONF_AMBER_IMPORT_PRICE: "sensor.import",
+        CONF_AMBER_EXPORT_PRICE: "sensor.export",
+        CONF_PV_FORECAST: "sensor.pv",
+        CONF_HOUSEHOLD_LOAD: "sensor.house",
+        CONF_BATTERY_SOC: "sensor.battery",
+    }
+    hass = FakeHass(
+        {
+            "sensor.import": FakeState(".1", {"forecast": native}, now),
+            "sensor.export": FakeState(".1", {"forecast": native}, now),
+            "sensor.pv": FakeState("1", {"forecast": [1] * 48}, now),
+            "sensor.house": FakeState("1", {}, now),
+            "sensor.battery": FakeState("50", {}, now),
+        }
+    )
+    calibration = {
+        "pv_forecast_kw": {
+            "model_version": 4,
+            "buckets": {"0": {"enabled": True, "factor": 1.2}, "1": {"enabled": True, "factor": 0.8}},
+        }
+    }
+    manager = InputManager(
+        hass,
+        data,
+        {**DEFAULT_OPTIONS, "planning_horizon_hours": 12, "planning_interval_minutes": 15},
+        forecast_calibration=calibration,
+    )
     context = manager.build_context()
     assert context.slots[0].valid_at == now
     assert context.slots[0].end_at == origin + timedelta(minutes=15)
@@ -2497,16 +2648,17 @@ def test_native_grid_retains_partial_intervals_and_exact_horizon(monkeypatch):
     assert context.slots[-1].end_at - context.slots[-1].valid_at == timedelta(minutes=3)
     assert len(context.slots) == 49
     assert context.slots[2].pv_forecast_kw == 1.2  # 27-minute lead, not index 2 * 15 minutes.
-    assert manager.forecast_training_slots[-1]['valid_at'] == context.slots[-1].valid_at
+    assert manager.forecast_training_slots[-1]["valid_at"] == context.slots[-1].valid_at
     assert all(s.baseline_load_forecast_kw is not None for s in context.slots)
-    imported = next(x for x in manager.forecast_coverage_details if x['config_key'] == CONF_AMBER_IMPORT_PRICE)
-    assert imported['requested_hours'] == imported['covered_hours'] == 12
-    context.hvac_control = {'period_start': (now + timedelta(hours=7)).isoformat()}
+    imported = next(x for x in manager.forecast_coverage_details if x["config_key"] == CONF_AMBER_IMPORT_PRICE)
+    assert imported["requested_hours"] == imported["covered_hours"] == 12
+    context.hvac_control = {"period_start": (now + timedelta(hours=7)).isoformat()}
     assert manager.retained_hvac_tariff_slots(context) == context.slots
     # An export grid must not promote untimestamped import arrays to native evidence.
-    hass.states.values['sensor.import'] = FakeState('.1', {'forecast': [.1] * 48}, now)
-    relative = InputManager(hass, data, {**DEFAULT_OPTIONS,
-                                        "planning_horizon_hours": 12, 'planning_interval_minutes': 15})
+    hass.states.values["sensor.import"] = FakeState(".1", {"forecast": [0.1] * 48}, now)
+    relative = InputManager(
+        hass, data, {**DEFAULT_OPTIONS, "planning_horizon_hours": 12, "planning_interval_minutes": 15}
+    )
     relative_context = relative.build_context()
     relative_context.hvac_control = dict(context.hvac_control)
     assert relative.retained_hvac_tariff_slots(relative_context) == []
@@ -2514,12 +2666,17 @@ def test_native_grid_retains_partial_intervals_and_exact_horizon(monkeypatch):
 
 def test_stale_carbon_state_uses_current_final_forecast_bucket():
     now = datetime(2026, 10, 19, tzinfo=UTC)
-    state = FakeState("200", {
-        "forecast_interval_minutes": 30,
-        "forecast": [{"valid_at": (now - timedelta(minutes=10)).isoformat(), "value": 200}],
-    }, now - timedelta(hours=6))
-    manager = InputManager(FakeHass({"sensor.carbon": state}),
-                           {CONF_CARBON_INTENSITY_FORECAST: "sensor.carbon"}, DEFAULT_OPTIONS)
+    state = FakeState(
+        "200",
+        {
+            "forecast_interval_minutes": 30,
+            "forecast": [{"valid_at": (now - timedelta(minutes=10)).isoformat(), "value": 200}],
+        },
+        now - timedelta(hours=6),
+    )
+    manager = InputManager(
+        FakeHass({"sensor.carbon": state}), {CONF_CARBON_INTENSITY_FORECAST: "sensor.carbon"}, DEFAULT_OPTIONS
+    )
     issue = f"advisory_{CONF_CARBON_INTENSITY_FORECAST}_stale"
     assert issue not in manager._freshness_issues(now)
     assert issue in manager._freshness_issues(now + timedelta(minutes=20))
@@ -2533,40 +2690,76 @@ def test_ev_horizon_extension_recomputes_the_previous_partial_tail_average(monke
     from custom_components.ha_energy_planner import forecasts
 
     now = datetime(2026, 10, 19, 20, 3, tzinfo=UTC)
-    monkeypatch.setattr(inputs_module.dt_util, 'utcnow', lambda: now)
+    monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
     origin = now.replace(minute=2)
-    tariffs = [{'start_time': (origin + timedelta(minutes=m)).isoformat(), 'per_kwh': .1}
-               for m in range(0, 4 * 60, 30)]
-    data = {CONF_AMBER_IMPORT_PRICE: 'sensor.import', CONF_AMBER_EXPORT_PRICE: 'sensor.export',
-            CONF_PV_FORECAST: 'sensor.pv', CONF_HOUSEHOLD_LOAD: 'sensor.house', CONF_BATTERY_SOC: 'sensor.battery',
-            CONF_EV_SOC: 'sensor.soc', CONF_EV_CONNECTED: 'binary_sensor.connected',
-            CONF_EV_SMART_CHARGING_TARGET_SOC: 'sensor.target'}
-    hass = FakeHass({'sensor.import': FakeState('.1', {'forecast': tariffs}, now),
-                     'sensor.export': FakeState('.1', {'forecast': tariffs}, now),
-                     'sensor.pv': FakeState('1', {'forecast': [1] * 20}, now),
-                     'sensor.house': FakeState('1', {}, now), 'sensor.battery': FakeState('50', {}, now),
-                     'sensor.soc': FakeState('40', {}, now), 'binary_sensor.connected': FakeState('on', {}, now),
-                     'sensor.target': FakeState('80', {}, now)})
+    tariffs = [
+        {"start_time": (origin + timedelta(minutes=m)).isoformat(), "per_kwh": 0.1} for m in range(0, 4 * 60, 30)
+    ]
+    data = {
+        CONF_AMBER_IMPORT_PRICE: "sensor.import",
+        CONF_AMBER_EXPORT_PRICE: "sensor.export",
+        CONF_PV_FORECAST: "sensor.pv",
+        CONF_HOUSEHOLD_LOAD: "sensor.house",
+        CONF_BATTERY_SOC: "sensor.battery",
+        CONF_EV_SOC: "sensor.soc",
+        CONF_EV_CONNECTED: "binary_sensor.connected",
+        CONF_EV_SMART_CHARGING_TARGET_SOC: "sensor.target",
+    }
+    hass = FakeHass(
+        {
+            "sensor.import": FakeState(".1", {"forecast": tariffs}, now),
+            "sensor.export": FakeState(".1", {"forecast": tariffs}, now),
+            "sensor.pv": FakeState("1", {"forecast": [1] * 20}, now),
+            "sensor.house": FakeState("1", {}, now),
+            "sensor.battery": FakeState("50", {}, now),
+            "sensor.soc": FakeState("40", {}, now),
+            "binary_sensor.connected": FakeState("on", {}, now),
+            "sensor.target": FakeState("80", {}, now),
+        }
+    )
     if use_secondary:
         data[CONF_PV_FORECAST_SECONDARY] = "sensor.pv_secondary"
-        hass.states.values["sensor.pv"] = FakeState("1", {"forecast": [
-            {"valid_at": (now + timedelta(minutes=15)).isoformat(), "value": 1},
-        ]}, now)
-        hass.states.values["sensor.pv_secondary"] = FakeState("2", {
-            "forecast_interval_minutes": 30,
-            "forecast": [{"valid_at": (now - timedelta(minutes=2)).isoformat(), "value": 2}],
-        }, now - timedelta(hours=6))
+        hass.states.values["sensor.pv"] = FakeState(
+            "1",
+            {
+                "forecast": [
+                    {"valid_at": (now + timedelta(minutes=15)).isoformat(), "value": 1},
+                ]
+            },
+            now,
+        )
+        hass.states.values["sensor.pv_secondary"] = FakeState(
+            "2",
+            {
+                "forecast_interval_minutes": 30,
+                "forecast": [{"valid_at": (now - timedelta(minutes=2)).isoformat(), "value": 2}],
+            },
+            now - timedelta(hours=6),
+        )
     if stale_primary:
-        hass.states.values["sensor.pv"] = FakeState("1", {
-            "forecast_interval_minutes": 30,
-            "forecast": [{"valid_at": (now - timedelta(minutes=2)).isoformat(), "value": 1}],
-        }, now - timedelta(hours=6))
-    model = _constant_load_model('sensor.house', 1, now)
-    for profile in model['profiles'].values():
-        profile['expected'][21 * 4 + 1] = profile['upper'][21 * 4 + 1] = 10
-    manager = InputManager(hass, data, {**DEFAULT_OPTIONS, 'planning_interval_minutes': 15,
-                'enphase_battery_export_control_enabled': True,
-                'planning_horizon_hours': 1, 'default_ready_by': '23:00'}, load_forecast_model=model)
+        hass.states.values["sensor.pv"] = FakeState(
+            "1",
+            {
+                "forecast_interval_minutes": 30,
+                "forecast": [{"valid_at": (now - timedelta(minutes=2)).isoformat(), "value": 1}],
+            },
+            now - timedelta(hours=6),
+        )
+    model = _constant_load_model("sensor.house", 1, now)
+    for profile in model["profiles"].values():
+        profile["expected"][21 * 4 + 1] = profile["upper"][21 * 4 + 1] = 10
+    manager = InputManager(
+        hass,
+        data,
+        {
+            **DEFAULT_OPTIONS,
+            "planning_interval_minutes": 15,
+            "enphase_battery_export_control_enabled": True,
+            "planning_horizon_hours": 1,
+            "default_ready_by": "23:00",
+        },
+        load_forecast_model=model,
+    )
     parse = Mock(wraps=inputs_module.parse_forecast_source)
     monkeypatch.setattr(inputs_module, "parse_forecast_source", parse)
     prepare_tariff = Mock(wraps=forecasts._prepare_tariff_rows)
@@ -2589,45 +2782,67 @@ def test_ev_horizon_extension_recomputes_the_previous_partial_tail_average(monke
     assert read.call_args_list.count((("sensor.pv",), {})) == 1
 
 
-@pytest.mark.parametrize('config_key', [CONF_AMBER_IMPORT_PRICE, CONF_PV_FORECAST, CONF_WEATHER])
+@pytest.mark.parametrize("config_key", [CONF_AMBER_IMPORT_PRICE, CONF_PV_FORECAST, CONF_WEATHER])
 def test_split_interval_confidence_measures_covered_time(config_key):
     now = datetime(2026, 10, 19, tzinfo=UTC)
-    state = FakeState('1', {'forecast': [
-        {'valid_at': (now + timedelta(minutes=m)).isoformat(), 'value': 1}
-        for m in range(0, 12 * 60, 5)]}, now)
-    manager = InputManager(FakeHass({'sensor.source': state}), {config_key: 'sensor.source'},
-        {**DEFAULT_OPTIONS, 'planning_interval_minutes': 15, 'planning_horizon_hours': 24})
-    manager._slot_starts = [now + timedelta(minutes=m) for m in [
-        *range(0, 12 * 60, 5), *range(12 * 60, 24 * 60, 15)]]
+    state = FakeState(
+        "1",
+        {
+            "forecast": [
+                {"valid_at": (now + timedelta(minutes=m)).isoformat(), "value": 1} for m in range(0, 12 * 60, 5)
+            ]
+        },
+        now,
+    )
+    manager = InputManager(
+        FakeHass({"sensor.source": state}),
+        {config_key: "sensor.source"},
+        {**DEFAULT_OPTIONS, "planning_interval_minutes": 15, "planning_horizon_hours": 24},
+    )
+    manager._slot_starts = [now + timedelta(minutes=m) for m in [*range(0, 12 * 60, 5), *range(12 * 60, 24 * 60, 15)]]
     if config_key == CONF_WEATHER:
         manager._optional_weather_temperatures(config_key, now, 24, 15)
     else:
-        manager._required_series(config_key, ('value',), 'price' if config_key == CONF_AMBER_IMPORT_PRICE else 'power',
-                                 now, 24, 15)
-    assert manager.forecast_confidence_details[-1]['confidence'] == .5
+        manager._required_series(
+            config_key, ("value",), "price" if config_key == CONF_AMBER_IMPORT_PRICE else "power", now, 24, 15
+        )
+    assert manager.forecast_confidence_details[-1]["confidence"] == 0.5
 
 
 def test_load_forecast_coverage_cannot_exceed_native_grid_horizon(monkeypatch):
     now = datetime(2026, 10, 19, 9, 3, tzinfo=UTC)
-    monkeypatch.setattr(inputs_module.dt_util, 'utcnow', lambda: now)
-    data = {CONF_HOUSEHOLD_LOAD: 'sensor.house', CONF_AMBER_IMPORT_PRICE: 'sensor.import'}
-    state = FakeState('1', {'forecast': [
-        {'valid_at': (now.replace(minute=0) + timedelta(minutes=m)).isoformat(), 'price': .1}
-        for m in range(0, 90, 30)]}, now)
-    manager = InputManager(FakeHass({'sensor.house': FakeState('1', {}, now), 'sensor.import': state}), data,
-        {**DEFAULT_OPTIONS, 'planning_interval_minutes': 15, 'planning_horizon_hours': 1})
+    monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
+    data = {CONF_HOUSEHOLD_LOAD: "sensor.house", CONF_AMBER_IMPORT_PRICE: "sensor.import"}
+    state = FakeState(
+        "1",
+        {
+            "forecast": [
+                {"valid_at": (now.replace(minute=0) + timedelta(minutes=m)).isoformat(), "price": 0.1}
+                for m in range(0, 90, 30)
+            ]
+        },
+        now,
+    )
+    manager = InputManager(
+        FakeHass({"sensor.house": FakeState("1", {}, now), "sensor.import": state}),
+        data,
+        {**DEFAULT_OPTIONS, "planning_interval_minutes": 15, "planning_horizon_hours": 1},
+    )
     manager.build_context()
-    details = next(d for d in manager.forecast_coverage_details if d['config_key'] == CONF_HOUSEHOLD_LOAD)
-    assert details['covered_hours'] == details['continuous_hours'] == 1
+    details = next(d for d in manager.forecast_coverage_details if d["config_key"] == CONF_HOUSEHOLD_LOAD)
+    assert details["covered_hours"] == details["continuous_hours"] == 1
 
 
 def test_point_sensor_confidence_uses_only_the_partial_current_interval():
     now = datetime(2026, 10, 19, tzinfo=UTC)
-    manager = InputManager(FakeHass({'sensor.pv': FakeState('1', {}, now)}), {CONF_PV_FORECAST: 'sensor.pv'},
-        {**DEFAULT_OPTIONS, 'planning_interval_minutes': 15, 'planning_horizon_hours': 1})
+    manager = InputManager(
+        FakeHass({"sensor.pv": FakeState("1", {}, now)}),
+        {CONF_PV_FORECAST: "sensor.pv"},
+        {**DEFAULT_OPTIONS, "planning_interval_minutes": 15, "planning_horizon_hours": 1},
+    )
     manager._slot_starts = [now + timedelta(minutes=m) for m in [0, 2, 15, 30, 45]]
-    manager._required_series(CONF_PV_FORECAST, ('value',), 'power', now, 1, 15)
-    assert manager.forecast_confidence_details[-1]['confidence'] == pytest.approx(.7 * 2 / 60, abs=5e-5)
+    manager._required_series(CONF_PV_FORECAST, ("value",), "power", now, 1, 15)
+    assert manager.forecast_confidence_details[-1]["confidence"] == pytest.approx(0.7 * 2 / 60, abs=5e-5)
 
 
 @pytest.mark.parametrize("seconds", [-0.8, 0, 9])
@@ -2641,14 +2856,25 @@ def test_captured_amber_inputs_share_grid_lifecycle_and_health(monkeypatch, seco
     monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
     rows = json.loads((Path(__file__).parent / "fixtures/tariffs/amber_boundary_2026_11_04.json").read_text())
     states = {row["entity_id"]: FakeState(row["state"], row["attributes"], now) for row in rows}
-    states.update({"person.home": FakeState("home", {}, now),
-                   "sensor.pv": FakeState("1", {"forecast": [1] * 60}, now),
-                   "sensor.house": FakeState("1", {}, now), "sensor.battery": FakeState("50", {}, now)})
-    data = {CONF_PERSON_ENTITIES: ["person.home"],
-            CONF_AMBER_IMPORT_PRICE: "sensor.tariff_import", CONF_AMBER_EXPORT_PRICE: "sensor.tariff_export",
-            CONF_PV_FORECAST: "sensor.pv", CONF_HOUSEHOLD_LOAD: "sensor.house", CONF_BATTERY_SOC: "sensor.battery"}
-    manager = InputManager(FakeHass(states), data, {**DEFAULT_OPTIONS,
-                                                    "planning_horizon_hours": 12, "planning_interval_minutes": 15})
+    states.update(
+        {
+            "person.home": FakeState("home", {}, now),
+            "sensor.pv": FakeState("1", {"forecast": [1] * 60}, now),
+            "sensor.house": FakeState("1", {}, now),
+            "sensor.battery": FakeState("50", {}, now),
+        }
+    )
+    data = {
+        CONF_PERSON_ENTITIES: ["person.home"],
+        CONF_AMBER_IMPORT_PRICE: "sensor.tariff_import",
+        CONF_AMBER_EXPORT_PRICE: "sensor.tariff_export",
+        CONF_PV_FORECAST: "sensor.pv",
+        CONF_HOUSEHOLD_LOAD: "sensor.house",
+        CONF_BATTERY_SOC: "sensor.battery",
+    }
+    manager = InputManager(
+        FakeHass(states), data, {**DEFAULT_OPTIONS, "planning_horizon_hours": 12, "planning_interval_minutes": 15}
+    )
     context = manager.build_context()
     assert context.input_health == InputHealth.HEALTHY, context.input_issues
     assert len(context.slots) == 49
@@ -2658,9 +2884,13 @@ def test_captured_amber_inputs_share_grid_lifecycle_and_health(monkeypatch, seco
     native = tariff_source_intervals(states["sensor.tariff_import"], 15)
     assert context.climate_inputs["tariff_intervals"] == native
     assert {datetime.fromisoformat(row["start"]) for row in native[:24]} - {now.replace(microsecond=0, second=0)} <= {
-        slot.valid_at for slot in context.slots}
-    details = [row for row in manager.forecast_coverage_details
-               if row["config_key"] in (CONF_AMBER_IMPORT_PRICE, CONF_AMBER_EXPORT_PRICE)]
+        slot.valid_at for slot in context.slots
+    }
+    details = [
+        row
+        for row in manager.forecast_coverage_details
+        if row["config_key"] in (CONF_AMBER_IMPORT_PRICE, CONF_AMBER_EXPORT_PRICE)
+    ]
     assert len(details) == 2
     for row in details:
         assert row["classification"] == "healthy"
@@ -2670,22 +2900,36 @@ def test_captured_amber_inputs_share_grid_lifecycle_and_health(monkeypatch, seco
         assert row["next_retry_at"] is None
 
 
-@pytest.mark.parametrize("gap,stale,invalid,expected_retry", [
-    (2, False, False, True), (3, False, False, False),
-    (2, True, False, False), (2, False, True, False),
-])
+@pytest.mark.parametrize(
+    "gap,stale,invalid,expected_retry",
+    [
+        (2, False, False, True),
+        (3, False, False, False),
+        (2, True, False, False),
+        (2, False, True, False),
+    ],
+)
 def test_tariff_gap_diagnostics_and_known_validity_retry(monkeypatch, gap, stale, invalid, expected_retry):
     origin = datetime(2026, 11, 4, 8, tzinfo=UTC)
     now = origin + timedelta(seconds=0.2)
     monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
-    items = [{"start_time": (origin + timedelta(minutes=i * 30, seconds=gap)).isoformat(),
-              "end_time": (origin + timedelta(minutes=(i + 1) * 30, seconds=gap)).isoformat(),
-              "duration": 30, "per_kwh": 0.1} for i in range(27)]
+    items = [
+        {
+            "start_time": (origin + timedelta(minutes=i * 30, seconds=gap)).isoformat(),
+            "end_time": (origin + timedelta(minutes=(i + 1) * 30, seconds=gap)).isoformat(),
+            "duration": 30,
+            "per_kwh": 0.1,
+        }
+        for i in range(27)
+    ]
     if invalid:
         items[1]["duration"] = "30"
     state = FakeState("99", {"detailedForecast": items}, now - timedelta(minutes=31 if stale else 0))
-    manager = InputManager(FakeHass({"sensor.tariff": state}), {CONF_AMBER_IMPORT_PRICE: "sensor.tariff"},
-                           {**DEFAULT_OPTIONS, "planning_interval_minutes": 15})
+    manager = InputManager(
+        FakeHass({"sensor.tariff": state}),
+        {CONF_AMBER_IMPORT_PRICE: "sensor.tariff"},
+        {**DEFAULT_OPTIONS, "planning_interval_minutes": 15},
+    )
     context = manager.build_context()
     assert context.input_health == InputHealth.UNSAFE
     assert f"{CONF_AMBER_IMPORT_PRICE}_incomplete_horizon" in context.input_issues
@@ -2717,7 +2961,9 @@ def test_stale_captured_amber_payload_cannot_make_inputs_healthy(monkeypatch):
     row = rows[1]
     state = FakeState(row["state"], row["attributes"], now - timedelta(minutes=31))
     manager = InputManager(
-        FakeHass({"sensor.tariff": state}), {CONF_AMBER_IMPORT_PRICE: "sensor.tariff"}, DEFAULT_OPTIONS,
+        FakeHass({"sensor.tariff": state}),
+        {CONF_AMBER_IMPORT_PRICE: "sensor.tariff"},
+        DEFAULT_OPTIONS,
     )
     context = manager.build_context()
     assert context.input_health == InputHealth.UNSAFE
@@ -2743,9 +2989,14 @@ def test_async_tariff_capture_handles_subclass_containers(monkeypatch, reorder_a
     debug = {}
     for _ in range(800):
         debug = {"nested": debug}
-    row = OrderedDict([
-        ("valid_at", now), ("Import Price", 0.25), ("importPrice", 0.50), ("debug", debug),
-    ])
+    row = OrderedDict(
+        [
+            ("valid_at", now),
+            ("Import Price", 0.25),
+            ("importPrice", 0.50),
+            ("debug", debug),
+        ]
+    )
     tariff = State("sensor.tariff", "0.15", {"forecast": ProviderRows([row], provider="test")}, last_updated=now)
     hass = FakeHass({tariff.entity_id: tariff})
 
@@ -2765,12 +3016,15 @@ def test_async_tariff_capture_handles_subclass_containers(monkeypatch, reorder_a
         assert context.slots[0].import_price == 0.25
 
 
-@pytest.mark.parametrize(("field", "malformed"), [
-    ("debug", "read_only_mapping"),
-    ("import_price", "read_only_mapping"),
-    ("import_price", "identity_only"),
-    ("import_price", "broken_copy"),
-])
+@pytest.mark.parametrize(
+    ("field", "malformed"),
+    [
+        ("debug", "read_only_mapping"),
+        ("import_price", "read_only_mapping"),
+        ("import_price", "identity_only"),
+        ("import_price", "broken_copy"),
+    ],
+)
 def test_async_tariff_capture_handles_malformed_row_attributes(monkeypatch, field, malformed):
     import asyncio
 
@@ -2783,8 +3037,11 @@ def test_async_tariff_capture_handles_malformed_row_attributes(monkeypatch, fiel
     now = datetime(2026, 11, 4, 8, tzinfo=UTC)
     monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
     row = {
-        "start_time": now, "end_time": now + timedelta(minutes=30), "duration": 30,
-        "per_kwh": 0.25, "import_price": 0.25,
+        "start_time": now,
+        "end_time": now + timedelta(minutes=30),
+        "duration": 30,
+        "per_kwh": 0.25,
+        "import_price": 0.25,
     }
     row[field] = {
         "read_only_mapping": lambda: MappingProxyType({"details": "from provider"}),
@@ -2830,16 +3087,25 @@ def test_async_tariff_fingerprint_preserves_datetime_capture(monkeypatch, copyab
     monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
     zone = timezone(timedelta(hours=10)) if copyable else ProviderTimezone()
     start = now.astimezone(zone)
-    attributes = {"detailedForecast": [{
-        "start_time": start, "end_time": start + timedelta(minutes=5), "duration": 5, "per_kwh": 0.15,
-    }]}
+    attributes = {
+        "detailedForecast": [
+            {
+                "start_time": start,
+                "end_time": start + timedelta(minutes=5),
+                "duration": 5,
+                "per_kwh": 0.15,
+            }
+        ]
+    }
     snapshot = cacheable_tariff_snapshot(attributes)
     assert snapshot is not None
     entity_id = "sensor.tariff"
     hass = FakeHass({entity_id: FakeState("0.15", attributes, last_updated=now)})
     hass.async_add_executor_job = asyncio.to_thread
     manager = InputManager(
-        hass, {CONF_AMBER_IMPORT_PRICE: entity_id}, {**DEFAULT_OPTIONS, "planning_interval_minutes": 5},
+        hass,
+        {CONF_AMBER_IMPORT_PRICE: entity_id},
+        {**DEFAULT_OPTIONS, "planning_interval_minutes": 5},
         fingerprint_tariffs={entity_id: snapshot},
     )
 
@@ -2877,16 +3143,22 @@ def test_ai_tariff_identity_refuses_unverifiable_provider_values(monkeypatch, fi
         attributes[field] = ProviderReading(1.0)
         attributes["forecasts"] = [{"valid_at": now.isoformat(), "per_kwh": 0.25}]
     elif field == "forecast_row_unit":
-        attributes["forecasts"] = [{
-            "valid_at": now.isoformat(), "per_kwh": 0.25, "unit": ProviderReading("$/kWh"),
-        }]
+        attributes["forecasts"] = [
+            {
+                "valid_at": now.isoformat(),
+                "per_kwh": 0.25,
+                "unit": ProviderReading("$/kWh"),
+            }
+        ]
     else:
         attributes[field] = ProviderReading("$/kWh")
     state = FakeState("0.25", attributes, last_updated=now)
     hass = FakeHass({entity: state})
     hass.async_add_executor_job = asyncio.to_thread
     manager = InputManager(
-        hass, {CONF_AMBER_IMPORT_PRICE: entity}, DEFAULT_OPTIONS,
+        hass,
+        {CONF_AMBER_IMPORT_PRICE: entity},
+        DEFAULT_OPTIONS,
         incomplete_tariff_fingerprint_entities=(entity,),
     )
 
@@ -2914,7 +3186,9 @@ def test_ai_tariff_identity_distinguishes_native_from_provider_timestamps(monkey
     hass = FakeHass({entity: state})
     hass.async_add_executor_job = asyncio.to_thread
     manager = InputManager(
-        hass, {CONF_AMBER_IMPORT_PRICE: entity}, DEFAULT_OPTIONS,
+        hass,
+        {CONF_AMBER_IMPORT_PRICE: entity},
+        DEFAULT_OPTIONS,
         incomplete_tariff_fingerprint_entities=(entity,),
     )
 
@@ -2945,9 +3219,16 @@ def test_async_tariff_checks_read_only_configured_entities(monkeypatch, configur
     assert reads.count(entity_id) == (3 if configured else 0)
 
 
-@pytest.mark.parametrize(("age_at_sample", "elapsed", "current"), [
-    (59, 2, False), (61, 2, True), (30, 2, True), (-1, 2, False), (59, 1, True),
-])
+@pytest.mark.parametrize(
+    ("age_at_sample", "elapsed", "current"),
+    [
+        (59, 2, False),
+        (61, 2, True),
+        (30, 2, True),
+        (-1, 2, False),
+        (59, 1, True),
+    ],
+)
 def test_tariff_freshness_rechecked_after_sampling_same_state(monkeypatch, age_at_sample, elapsed, current):
     import asyncio
 
@@ -2973,21 +3254,27 @@ def test_tariff_freshness_rechecked_after_sampling_same_state(monkeypatch, age_a
 
 
 @pytest.mark.parametrize("during_worker", [False, True])
-@pytest.mark.parametrize(("change", "expected_current"), [
-    ("provider_metadata", True),
-    ("payload_last_updated", True),
-    ("same_update_time", True),
-    ("stale_point_source", False),
-    ("future_point_source", False),
-    ("export_update_time_fallback", False),
-    ("provider_issued_at", False),
-    ("scalar", False),
-    ("row", False),
-    ("missing", False),
-    ("appeared", False),
-])
+@pytest.mark.parametrize(
+    ("change", "expected_current"),
+    [
+        ("provider_metadata", True),
+        ("payload_last_updated", True),
+        ("same_update_time", True),
+        ("stale_point_source", False),
+        ("future_point_source", False),
+        ("export_update_time_fallback", False),
+        ("provider_issued_at", False),
+        ("scalar", False),
+        ("row", False),
+        ("missing", False),
+        ("appeared", False),
+    ],
+)
 def test_async_tariff_state_replacement_compares_decision_evidence(
-    monkeypatch, during_worker, change, expected_current,
+    monkeypatch,
+    during_worker,
+    change,
+    expected_current,
 ):
     import asyncio
 
@@ -2999,9 +3286,13 @@ def test_async_tariff_state_replacement_compares_decision_evidence(
     attributes = {"provider_diagnostics": "initial"}
     point_source = change in {"stale_point_source", "future_point_source"}
     if not point_source:
-        attributes["forecast"] = [{
-            "start_time": now, "end_time": now + timedelta(minutes=30), "per_kwh": 0.25,
-        }]
+        attributes["forecast"] = [
+            {
+                "start_time": now,
+                "end_time": now + timedelta(minutes=30),
+                "per_kwh": 0.25,
+            }
+        ]
         if change != "export_update_time_fallback":
             attributes["lastUpdated" if change == "payload_last_updated" else "Issued At"] = now.isoformat()
     original_time = now - timedelta(seconds=1)
@@ -3024,7 +3315,10 @@ def test_async_tariff_state_replacement_compares_decision_evidence(
             "future_point_source": now + timedelta(seconds=1),
         }.get(change, now)
         hass.states.values[entity] = State(
-            entity, "0.1" if change == "scalar" else "0.25", updated, last_updated=timestamp,
+            entity,
+            "0.1" if change == "scalar" else "0.25",
+            updated,
+            last_updated=timestamp,
         )
 
     async def finish_worker(function, *args):
@@ -3034,8 +3328,9 @@ def test_async_tariff_state_replacement_compares_decision_evidence(
 
     hass.async_add_executor_job = finish_worker
     # Observing Export makes the state update time significant when its payload has no issue time.
-    manager = InputManager(hass, {CONF_AMBER_EXPORT_PRICE: entity}, DEFAULT_OPTIONS,
-                           observe_export_limit=not point_source)
+    manager = InputManager(
+        hass, {CONF_AMBER_EXPORT_PRICE: entity}, DEFAULT_OPTIONS, observe_export_limit=not point_source
+    )
     context = asyncio.run(manager.async_build_context())
     if during_worker:
         assert (context is not None) is expected_current
@@ -3070,7 +3365,10 @@ def test_oversized_declared_tariff_price_leaves_planning_inputs_unavailable(monk
 @pytest.mark.parametrize("available,invalid_tail", [(True, False), (True, True), (False, False)])
 @pytest.mark.parametrize("mutation", [None, "value", "type", "alias_order", "ignored_metadata", "ignored_row_metadata"])
 def test_async_tariff_capture_is_detached_and_validates_beyond_planning_horizon(
-    monkeypatch, available, invalid_tail, mutation,
+    monkeypatch,
+    available,
+    invalid_tail,
+    mutation,
 ):
     import asyncio
     from threading import get_ident
@@ -3142,7 +3440,8 @@ def test_async_tariff_capture_is_detached_and_validates_beyond_planning_horizon(
     monkeypatch.setattr(hass.states, "get", only_loop_reads)
     hass.async_add_executor_job = async_add_executor_job
     manager = InputManager(
-        hass, {CONF_AMBER_IMPORT_PRICE: "sensor.tariff", CONF_AMBER_EXPORT_PRICE: "sensor.tariff"},
+        hass,
+        {CONF_AMBER_IMPORT_PRICE: "sensor.tariff", CONF_AMBER_EXPORT_PRICE: "sensor.tariff"},
         options,
     )
     context = asyncio.run(manager.async_build_context())
@@ -3197,8 +3496,12 @@ def test_async_tariff_worker_samples_current_block_and_fresh_export_readback(mon
     tariff = "sensor.tariff"
     feedback = "sensor.export_limit"
     rows = [
-        {"start_time": start.isoformat(), "end_time": (start + timedelta(minutes=30)).isoformat(),
-         "duration": 30, "per_kwh": price}
+        {
+            "start_time": start.isoformat(),
+            "end_time": (start + timedelta(minutes=30)).isoformat(),
+            "duration": 30,
+            "per_kwh": price,
+        }
         for start, price in ((boundary - timedelta(minutes=30), 0.1), (boundary, -0.1))
     ]
     states = {}
@@ -3207,11 +3510,20 @@ def test_async_tariff_worker_samples_current_block_and_fresh_export_readback(mon
         states[tariff] = FakeState(state, {"forecasts": rows}, last_updated=clock)
     hass = FakeHass(states)
     hass.services = SimpleNamespace(has_service=lambda *_args: True)
-    registration = SimpleNamespace(platform="enphase_ev", domain="sensor", config_entry_id="site",
-                                   unique_id="site_export_limit", device_id="gateway")
-    monkeypatch.setattr(enphase_export_limit.er, "async_get", lambda _: SimpleNamespace(
-        async_get=lambda _: registration,
-    ))
+    registration = SimpleNamespace(
+        platform="enphase_ev",
+        domain="sensor",
+        config_entry_id="site",
+        unique_id="site_export_limit",
+        device_id="gateway",
+    )
+    monkeypatch.setattr(
+        enphase_export_limit.er,
+        "async_get",
+        lambda _: SimpleNamespace(
+            async_get=lambda _: registration,
+        ),
+    )
     main_thread = get_ident()
     strict_parser = inputs_module.parse_export_tariff
     parsed = []
@@ -3226,16 +3538,25 @@ def test_async_tariff_worker_samples_current_block_and_fresh_export_readback(mon
     async def finish_worker(function, *args):
         nonlocal clock
         clock = boundary + timedelta(milliseconds=15)
-        hass.states.values[feedback] = FakeState("disabled", {
-            "confirmed_watts": None, "slew_rate": 1.0, "pending": False,
-            "last_successful_readback": clock.timestamp(),
-        }, last_updated=clock)
+        hass.states.values[feedback] = FakeState(
+            "disabled",
+            {
+                "confirmed_watts": None,
+                "slew_rate": 1.0,
+                "pending": False,
+                "last_successful_readback": clock.timestamp(),
+            },
+            last_updated=clock,
+        )
         return await asyncio.to_thread(function, *args)
 
     hass.async_add_executor_job = finish_worker
-    manager = InputManager(hass, {CONF_AMBER_EXPORT_PRICE: tariff, CONF_ENPHASE_EXPORT_LIMIT_ENTITY: feedback},
-                           {**DEFAULT_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: enabled},
-                           observe_export_limit=not enabled)
+    manager = InputManager(
+        hass,
+        {CONF_AMBER_EXPORT_PRICE: tariff, CONF_ENPHASE_EXPORT_LIMIT_ENTITY: feedback},
+        {**DEFAULT_OPTIONS, CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED: enabled},
+        observe_export_limit=not enabled,
+    )
     context = asyncio.run(manager.async_build_context())
 
     assert context.created_at == clock
@@ -3252,10 +3573,14 @@ def test_async_tariff_worker_samples_current_block_and_fresh_export_readback(mon
 
 def test_future_pv_issue_time_never_calibrates_negative_lead_time() -> None:
     now = datetime(2026, 7, 12, tzinfo=UTC)
-    state = FakeState("1.0", {
-        "forecast_issued_at": now + timedelta(minutes=1),
-        "forecast": [{"period_start": now.isoformat(), "power": 1.0}],
-    }, last_updated=now)
+    state = FakeState(
+        "1.0",
+        {
+            "forecast_issued_at": now + timedelta(minutes=1),
+            "forecast": [{"period_start": now.isoformat(), "power": 1.0}],
+        },
+        last_updated=now,
+    )
     manager = InputManager(FakeHass({"sensor.pv": state}), {CONF_PV_FORECAST: "sensor.pv"}, dict(DEFAULT_OPTIONS))
     series, _ = manager._required_series(CONF_PV_FORECAST, ("power", "value"), "power", now, 1, 60)
     assert series == [1.0]
@@ -3264,18 +3589,30 @@ def test_future_pv_issue_time_never_calibrates_negative_lead_time() -> None:
 
 def test_ai_power_snapshot_is_signed_fresh_and_optional() -> None:
     now = inputs_module.dt_util.utcnow()
-    hass = FakeHass({
-        "sensor.grid": FakeState("-1400", {"unit_of_measurement": "W"}, now),
-        "sensor.battery": FakeState("2", {"unit_of_measurement": "kW"}, now),
-        "sensor.pv": FakeState("6", {"unit_of_measurement": "kW"}, now),
-        "sensor.load": FakeState("1", {"unit_of_measurement": "kW"}, now - timedelta(minutes=6)),
-    })
-    manager = InputManager(hass, {
-        "grid_net_power_entity": "sensor.grid", "battery_net_power_entity": "sensor.battery",
-        "pv_observed_entity": "sensor.pv", "household_load_entity": "sensor.load",
-    }, DEFAULT_OPTIONS)
+    hass = FakeHass(
+        {
+            "sensor.grid": FakeState("-1400", {"unit_of_measurement": "W"}, now),
+            "sensor.battery": FakeState("2", {"unit_of_measurement": "kW"}, now),
+            "sensor.pv": FakeState("6", {"unit_of_measurement": "kW"}, now),
+            "sensor.load": FakeState("1", {"unit_of_measurement": "kW"}, now - timedelta(minutes=6)),
+        }
+    )
+    manager = InputManager(
+        hass,
+        {
+            "grid_net_power_entity": "sensor.grid",
+            "battery_net_power_entity": "sensor.battery",
+            "pv_observed_entity": "sensor.pv",
+            "household_load_entity": "sensor.load",
+        },
+        DEFAULT_OPTIONS,
+    )
     assert manager.ai_power_snapshot(now) == {
-        "grid": -1.4, "battery": 2, "solar": 6, "household": None, "hvac": None,
+        "grid": -1.4,
+        "battery": 2,
+        "solar": 6,
+        "household": None,
+        "hvac": None,
     }
     assert not any(manager.ai_power_snapshot(now - timedelta(minutes=7)).values())
     hass.states.values["sensor.pv"].state = "-1"
@@ -3287,16 +3624,28 @@ def test_ai_power_snapshot_is_signed_fresh_and_optional() -> None:
 def test_ai_power_snapshot_checks_source_clock_before_republication() -> None:
     fixture = json.loads((Path(__file__).parent / "fixtures/ai_schedule/power_snapshot.json").read_text())
     now = datetime.fromisoformat(fixture["now"])
-    hass = FakeHass({
-        name: SimpleNamespace(state=record["state"], attributes=record["attributes"],
-                              last_updated=datetime.fromisoformat(record.get("last_updated", fixture["now"])),
-                              last_reported=datetime.fromisoformat(record.get("last_reported", fixture["now"])))
-        for name, record in fixture["states"].items()
-    })
-    manager = InputManager(hass, {
-        "grid_net_power_entity": "sensor.grid", "battery_net_power_entity": "sensor.battery",
-        CONF_PV_OBSERVED: "sensor.pv", CONF_HOUSEHOLD_LOAD: "sensor.home", CONF_DAIKIN_POWER: "sensor.hvac",
-    }, DEFAULT_OPTIONS)
+    hass = FakeHass(
+        {
+            name: SimpleNamespace(
+                state=record["state"],
+                attributes=record["attributes"],
+                last_updated=datetime.fromisoformat(record.get("last_updated", fixture["now"])),
+                last_reported=datetime.fromisoformat(record.get("last_reported", fixture["now"])),
+            )
+            for name, record in fixture["states"].items()
+        }
+    )
+    manager = InputManager(
+        hass,
+        {
+            "grid_net_power_entity": "sensor.grid",
+            "battery_net_power_entity": "sensor.battery",
+            CONF_PV_OBSERVED: "sensor.pv",
+            CONF_HOUSEHOLD_LOAD: "sensor.home",
+            CONF_DAIKIN_POWER: "sensor.hvac",
+        },
+        DEFAULT_OPTIONS,
+    )
     assert manager.ai_power_snapshot(now) == fixture["expected"]
     restored = FakeHass({"sensor.grid": FakeState(**fixture["restored"], last_updated=now)})
     assert InputManager(restored, manager.entry_data, DEFAULT_OPTIONS).ai_power_snapshot(now)["grid"] is None
@@ -3304,10 +3653,12 @@ def test_ai_power_snapshot_checks_source_clock_before_republication() -> None:
 
 def test_ev_at_capture_requires_synchronised_measurements() -> None:
     now = inputs_module.dt_util.utcnow()
-    hass = FakeHass({
-        "sensor.load": FakeState("1200", {"unit_of_measurement": "W"}, now),
-        "sensor.ev": FakeState("0", {"unit_of_measurement": "W"}, now),
-    })
+    hass = FakeHass(
+        {
+            "sensor.load": FakeState("1200", {"unit_of_measurement": "W"}, now),
+            "sensor.ev": FakeState("0", {"unit_of_measurement": "W"}, now),
+        }
+    )
     entry = {"household_load_entity": "sensor.load", "ev_power_entity": "sensor.ev"}
     manager = InputManager(hass, entry, DEFAULT_OPTIONS)
     assert manager.sampled_ev_power_with_load(now) == 0
@@ -3324,10 +3675,13 @@ def test_ai_meter_report_advances_between_context_and_validation(monkeypatch):
     observed = captured + timedelta(seconds=2)
     monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: observed)
     meter = SimpleNamespace(
-        state="1200", attributes={"unit_of_measurement": "W"}, last_reported=captured,
+        state="1200",
+        attributes={"unit_of_measurement": "W"},
+        last_reported=captured,
     )
-    manager = _RawInputManager(FakeHass({"sensor.house": meter}), {CONF_HOUSEHOLD_LOAD: "sensor.house"},
-                               DEFAULT_OPTIONS)
+    manager = _RawInputManager(
+        FakeHass({"sensor.house": meter}), {CONF_HOUSEHOLD_LOAD: "sensor.house"}, DEFAULT_OPTIONS
+    )
     context = SimpleNamespace(created_at=captured)
     assert manager.sampled_household_power_kw() == 1.2
 
@@ -3349,22 +3703,43 @@ def test_amber_spike_on_quarter_hour_plan_and_coarse_following_day(monkeypatch):
     origin = datetime(2026, 10, 3, 15, 30, tzinfo=UTC)
     now = origin + timedelta(seconds=93)
     monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
-    rows = [{"startTime": (origin + timedelta(minutes=m)).isoformat(),
-             "endTime": (origin + timedelta(minutes=m + duration)).isoformat(),
-             "duration": duration, "perKwh": 1.15 if m == 5 else -.1}
-            for duration, offsets in [(5, range(0, 30, 5)), (30, range(30, 1470, 30))] for m in offsets]
-    states = {"sensor.sell": FakeState("-.1", {"detailedForecast": rows}),
-              "sensor.buy": FakeState(".2", {"detailedForecast": [{**row, "perKwh": .2} for row in rows]}),
-              "person.home": FakeState("home"), "sensor.pv": FakeState("1", {"forecast": [1] * 100}),
-              "sensor.house": FakeState("1"), "sensor.soc": FakeState("50", {"unit_of_measurement": "%"}),
-              "select.profile": FakeState("Self", {"control_update_status": "idle"})}
-    data = {CONF_PERSON_ENTITIES: ["person.home"], CONF_AMBER_IMPORT_PRICE: "sensor.buy",
-            CONF_AMBER_EXPORT_PRICE: "sensor.sell", CONF_PV_FORECAST: "sensor.pv", CONF_HOUSEHOLD_LOAD: "sensor.house",
-            CONF_BATTERY_SOC: "sensor.soc", CONF_ENPHASE_PROFILE: "select.profile",
-            CONF_ENPHASE_SELF_CONSUMPTION_PROFILE: "Self"}
-    options = {**DEFAULT_OPTIONS, "planning_interval_minutes": 15, "planning_horizon_hours": 24,
-               "enphase_battery_export_control_enabled": True, "battery_max_discharge_kw": 4,
-               "battery_round_trip_efficiency_percent": 100}
+    rows = [
+        {
+            "startTime": (origin + timedelta(minutes=m)).isoformat(),
+            "endTime": (origin + timedelta(minutes=m + duration)).isoformat(),
+            "duration": duration,
+            "perKwh": 1.15 if m == 5 else -0.1,
+        }
+        for duration, offsets in [(5, range(0, 30, 5)), (30, range(30, 1470, 30))]
+        for m in offsets
+    ]
+    states = {
+        "sensor.sell": FakeState("-.1", {"detailedForecast": rows}),
+        "sensor.buy": FakeState(".2", {"detailedForecast": [{**row, "perKwh": 0.2} for row in rows]}),
+        "person.home": FakeState("home"),
+        "sensor.pv": FakeState("1", {"forecast": [1] * 100}),
+        "sensor.house": FakeState("1"),
+        "sensor.soc": FakeState("50", {"unit_of_measurement": "%"}),
+        "select.profile": FakeState("Self", {"control_update_status": "idle"}),
+    }
+    data = {
+        CONF_PERSON_ENTITIES: ["person.home"],
+        CONF_AMBER_IMPORT_PRICE: "sensor.buy",
+        CONF_AMBER_EXPORT_PRICE: "sensor.sell",
+        CONF_PV_FORECAST: "sensor.pv",
+        CONF_HOUSEHOLD_LOAD: "sensor.house",
+        CONF_BATTERY_SOC: "sensor.soc",
+        CONF_ENPHASE_PROFILE: "select.profile",
+        CONF_ENPHASE_SELF_CONSUMPTION_PROFILE: "Self",
+    }
+    options = {
+        **DEFAULT_OPTIONS,
+        "planning_interval_minutes": 15,
+        "planning_horizon_hours": 24,
+        "enphase_battery_export_control_enabled": True,
+        "battery_max_discharge_kw": 4,
+        "battery_round_trip_efficiency_percent": 100,
+    }
     manager = InputManager(FakeHass(states, "Australia/Melbourne"), data, options)
     context = manager.build_context()
     assert context.input_health == InputHealth.HEALTHY, context.input_issues
@@ -3375,9 +3750,9 @@ def test_amber_spike_on_quarter_hour_plan_and_coarse_following_day(monkeypatch):
     assert sum(p.hours for p in periods) == pytest.approx(24)
     result = recommendation(context, options, [])
     assert result["status"] == "planned", result
-    window, = result["windows"]
+    (window,) = result["windows"]
     assert window["start"] == rows[1]["startTime"] and window["end"] == rows[1]["endTime"]
-    assert result["net_benefit"] == pytest.approx((1.15 * context.forecast_confidence - .2 - .05) * 4 / 12)
+    assert result["net_benefit"] == pytest.approx((1.15 * context.forecast_confidence - 0.2 - 0.05) * 4 / 12)
     assert context.slots[-2].end_at - context.slots[-2].valid_at == timedelta(minutes=15)
     context.slots[1].export_price = None
     # Only the continuous prefix before the missing feed-in price is priced.
@@ -3387,9 +3762,15 @@ def test_amber_spike_on_quarter_hour_plan_and_coarse_following_day(monkeypatch):
     assert prefix["coverage_shortfall_hours"] == pytest.approx(24 - prefix["coverage_hours"])
 
 
-@pytest.mark.parametrize("system,head,expected", [
-    ("°F", None, None), (None, "°F", None), ("°F", "°C", None), ("°C", "°C", 22),
-])
+@pytest.mark.parametrize(
+    "system,head,expected",
+    [
+        ("°F", None, None),
+        (None, "°F", None),
+        ("°F", "°C", None),
+        ("°C", "°C", 22),
+    ],
+)
 def test_head_demand_requires_compatible_temperature_units(system, head, expected):
     attrs = {"current_temperature": 72 if expected is None else 22, "temperature_unit": head}
     hass = FakeHass({"climate.head": FakeState("off", attrs)})

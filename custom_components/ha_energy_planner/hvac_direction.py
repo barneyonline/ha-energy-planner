@@ -51,7 +51,10 @@ def _recent_drift(model: dict[str, Any], zone: str, context: DecisionContext) ->
 
 
 def fallback_direction(
-    context: DecisionContext, options: Mapping[str, Any], model: dict[str, Any], peak: DecisionSlot | None,
+    context: DecisionContext,
+    options: Mapping[str, Any],
+    model: dict[str, Any],
+    peak: DecisionSlot | None,
 ) -> str | None:
     """Apply the same demand evidence for tariff planning and new commands."""
     if temperatures(context):
@@ -134,11 +137,11 @@ def mapped_direction(
         projected = value + drift * horizon if drift is not None and horizon is not None else None
         # A transient indoor trend may reverse before the tariff boundary.
         # Require outdoor support for extrapolation, never for a measured breach.
-        warming = forecast is not None and forecast > value and (
-            forecast > high or (outdoor is not None and outdoor > high)
+        warming = (
+            forecast is not None and forecast > value and (forecast > high or (outdoor is not None and outdoor > high))
         )
-        cooling = forecast is not None and forecast < value and (
-            forecast < low or (outdoor is not None and outdoor < low)
+        cooling = (
+            forecast is not None and forecast < value and (forecast < low or (outdoor is not None and outdoor < low))
         )
         heat_needs.append(value < low or (cooling and projected is not None and projected < low))
         cool_needs.append(value > high or (warming and projected is not None and projected > high))
