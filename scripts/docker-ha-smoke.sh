@@ -623,7 +623,8 @@ class SmokeWeather(WeatherEntity):
     _attr_name = "Smoke weather forecast"
     _attr_unique_id = "smoke_weather_forecast"
     _attr_condition = "sunny"
-    _attr_native_temperature = 21.0
+    # Cold now and at peak, with distinct values to detect forecast substitution.
+    _attr_native_temperature = 16.0
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_supported_features = WeatherEntityFeature.FORECAST_HOURLY
     _attr_should_poll = False

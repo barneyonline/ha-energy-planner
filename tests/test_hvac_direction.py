@@ -84,7 +84,7 @@ def passive(c, drift=-0.5, age=0, count=12, duration=5):
 @pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda c: c["name"])
 def test_live_snapshots_choose_room_evidence_over_cold_forecast(case):
     c = replay(case)
-    mode = mapped_direction(c, options(), {}, c.slots[16].valid_at)
+    mode = mapped_direction(c, options(), {}, c.slots[16])
     assert mode == case["expected_mode"]
     assert c.climate_legacy_decision["direction"]["reason"] == case["reason"]
     candidate = HVACPlanningPolicy(options(), {})._next_hvac_period(c)
@@ -95,9 +95,11 @@ def test_live_snapshots_choose_room_evidence_over_cold_forecast(case):
         assert candidate["mode"] == "cool"
 
 
-def test_cooling_only_remains_available_from_idle_in_mild_weather():
+def test_cooling_only_from_idle_requires_demand():
     c = replay(FIXTURE["cases"][0])
     opts = options(hvac_preconditioning_mode="cooling_only")
+    assert HVACPlanningPolicy(opts, {})._next_hvac_period(c) is None
+    c.climate_inputs["zones"][MAIN]["temperature"] = 25
     candidate = HVACPlanningPolicy(opts, {})._next_hvac_period(c)
     assert candidate["mode"] == "cool"
     action = HVACPlanningPolicy(opts, {})._hvac_lifecycle_actions(c, c.created_at, c.slots[1].valid_at)[0]
@@ -105,20 +107,22 @@ def test_cooling_only_remains_available_from_idle_in_mild_weather():
     assert action.desired_state["zone_targets"]
     c.climate_inputs["zones"][MAIN]["temperature"] = 21
     c.climate_inputs["zones"][BED]["temperature"] = 21
-    assert mapped_direction(c, opts, {}, c.slots[16].valid_at) is None
-    assert c.climate_legacy_decision["direction"]["reason"] == "room_target_reached"
+    assert mapped_direction(c, opts, {}, c.slots[16]) is None
+    assert c.climate_legacy_decision["direction"]["reason"] == "room_demand_unproven"
 
 
 @pytest.mark.parametrize(("drift", "expected"), [(-0.5, "heat"), (0.6, "cool"), (0, None)])
 def test_qualified_recent_room_drift_supports_a_future_need(drift, expected):
     c = replay(FIXTURE["cases"][0])
+    if drift > 0:
+        c.slots[16].outdoor_temperature_forecast_c = 30
     model = passive(c, drift)
     assert _recent_drift(model, MAIN, c) == drift
-    assert mapped_direction(c, options(), model, c.slots[16].valid_at) == expected
+    assert mapped_direction(c, options(), model, c.slots[16]) == expected
     assert c.climate_legacy_decision["direction"]["rooms"][MAIN]["projected_peak_temperature"] == pytest.approx(
         c.climate_inputs["zones"][MAIN]["temperature"] + 4 * drift
     )
-    assert mapped_direction(c, options(hvac_thermal_learning_enabled=False), model, c.slots[16].valid_at) is None
+    assert mapped_direction(c, options(hvac_thermal_learning_enabled=False), model, c.slots[16]) is None
 
 
 @pytest.mark.parametrize(("age", "count", "duration"), [(31, 12, 5), (0, 11, 5), (0, 12, 4), (90, 12, 5)])
@@ -126,7 +130,7 @@ def test_old_sparse_or_unqualified_drift_does_not_justify_preheating(age, count,
     c = replay(FIXTURE["cases"][0])
     model = passive(c, age=age, count=count, duration=duration)
     assert _recent_drift(model, MAIN, c) is None
-    assert mapped_direction(c, options(), model, c.slots[16].valid_at) is None
+    assert mapped_direction(c, options(), model, c.slots[16]) is None
 
 
 def test_drift_filter_rejects_incompatible_future_and_malformed_windows():
@@ -154,27 +158,27 @@ def test_drift_filter_rejects_incompatible_future_and_malformed_windows():
 def test_current_mode_needs_no_weather_switch_and_idle_hot_rooms_can_cool():
     c = replay(FIXTURE["cases"][0])
     c.current_hvac_mode = "heat"
-    assert mapped_direction(c, options(), {}, c.slots[16].valid_at) is None
+    assert mapped_direction(c, options(), {}, c.slots[16]) is None
     c.current_hvac_mode = "off"
     for room in c.climate_inputs["zones"].values():
         room["temperature"] = 20
-    assert mapped_direction(c, options(), {}, c.slots[16].valid_at) == "heat"
+    assert mapped_direction(c, options(), {}, c.slots[16]) == "heat"
     for room in c.climate_inputs["zones"].values():
         room["temperature"] = 25
-    assert mapped_direction(c, options(), {}, c.slots[16].valid_at) == "cool"
-    assert mapped_direction(c, options(hvac_preconditioning_mode="heating_only"), {}, c.slots[16].valid_at) is None
+    assert mapped_direction(c, options(), {}, c.slots[16]) == "cool"
+    assert mapped_direction(c, options(hvac_preconditioning_mode="heating_only"), {}, c.slots[16]) is None
     assert c.climate_legacy_decision["direction"]["reason"] == "preconditioning_mode_not_allowed"
 
 
 def test_failed_room_feedback_and_missing_bounds_fail_closed():
     c = replay(FIXTURE["cases"][0])
     c.climate_inputs["zones"][MAIN]["temperature"] = None
-    assert mapped_direction(c, options(), {}, c.slots[16].valid_at) is None
+    assert mapped_direction(c, options(), {}, c.slots[16]) is None
     c.climate_inputs["zones"] = {}
-    assert mapped_direction(c, options(), {}, c.slots[16].valid_at) is None
+    assert mapped_direction(c, options(), {}, c.slots[16]) is None
     c = replay(FIXTURE["cases"][0])
     c.occupied_temperature_low_c = None
-    assert mapped_direction(c, options(), {}, c.slots[16].valid_at) is None
+    assert mapped_direction(c, options(), {}, c.slots[16]) is None
 
 
 @pytest.mark.parametrize(
@@ -249,13 +253,13 @@ def test_economic_candidates_and_incumbents_respect_direction_permissions():
     assert revalidate_schedule(c, options(hvac_preconditioning_mode="cooling_only"), {}, {"mode": "cool"}) is None
 
 
-def test_unmapped_feedback_retains_legacy_policy_and_cooling_only_can_override_weather():
+def test_unmapped_cooling_only_cannot_override_weather():
     c = replay(FIXTURE["cases"][0])
     c.climate_inputs = {}
     c.current_hvac_temperature_c = 23
     assert HVACPlanningPolicy(options(), {})._next_hvac_period(c)["mode"] == "heat"
     opts = options(hvac_preconditioning_mode="cooling_only")
-    assert HVACPlanningPolicy(opts, {})._next_hvac_period(c)["mode"] == "cool"
+    assert HVACPlanningPolicy(opts, {})._next_hvac_period(c) is None
     c.current_hvac_temperature_c = 20
     assert HVACPlanningPolicy(opts, {})._next_hvac_period(c) is None
     c.current_hvac_temperature_c = 23
@@ -346,8 +350,11 @@ def test_direction_explanation_never_overrides_fallback_safety_blockers(subset, 
     opts = options(climate_control_enabled=True)
     HVACPlanningPolicy(opts, {})._next_hvac_period(c)
     expected = {
-        "confidence": "insufficient_confidence", "manual": "manual_hvac_override", "away": "occupancy_away",
-        "unknown": "occupancy_unknown", "temperature": "comfort_inputs_missing",
+        "confidence": "insufficient_confidence",
+        "manual": "manual_hvac_override",
+        "away": "occupancy_away",
+        "unknown": "occupancy_unknown",
+        "temperature": "comfort_inputs_missing",
     }[blocker]
     if subset:
         economic_actions(c, opts, [])

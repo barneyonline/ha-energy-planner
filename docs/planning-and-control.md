@@ -79,8 +79,15 @@ Tariff plans retain the provider's UTC boundaries across refreshes, including pa
 **Preconditioning mode** separately permits Automatic, Cooling only or Heating only.
 Cooling only keeps the configured room goal and equipment compensation while
 preventing planner heating acquisition in both planning paths and at execution.
-Automatic fallback with mapped room sensors requires actual room-boundary demand
-or recent qualified passive room trends, regardless of the current equipment mode.
+In every mode, mapped-room fallback requires a measured comfort breach or a
+qualified indoor trend predicting a breach by peak start. For a predicted breach, the
+peak forecast must be warmer than the room for cooling or colder for heating.
+Either current or forecast outdoor temperature must also cross the relevant
+comfort limit. A missing forecast or repeated current reading blocks
+trend-based starts. A measured breach still counts.
+While climate control is enabled, changes to mapped room temperatures and
+comfort limits invalidate queued plans before the debounced refresh, even
+below the general percentage threshold.
 Cold weather alone cannot justify heating comfortable rooms. Outdoor temperatures
 do not supply a fabricated indoor drift rate or coast prediction. Conflicting room needs remain with normal comfort controls. Original
 state restoration and safe stops are still allowed. Zones with only humidity,

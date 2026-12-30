@@ -39,9 +39,14 @@ class SmokeWarningTests(unittest.TestCase):
             "Example: WARNING (MainThread) [example] sample",
         ]
         self.assertEqual(REPORTER.collect_diagnostics("\n".join(harmless)), [])
-        records = REPORTER.collect_diagnostics("\n".join([
-            *harmless, log("example", "A genuine warning"),
-        ]))
+        records = REPORTER.collect_diagnostics(
+            "\n".join(
+                [
+                    *harmless,
+                    log("example", "A genuine warning"),
+                ]
+            )
+        )
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["message"], "A genuine warning")
         with tempfile.TemporaryDirectory() as directory:
@@ -77,9 +82,11 @@ class SmokeWarningTests(unittest.TestCase):
         stream = io.StringIO()
         logger = logging.Logger("smoke_worker", level=logging.WARNING)
         handler = logging.StreamHandler(stream)
-        handler.setFormatter(logging.Formatter(
-            "%(asctime)s %(levelname)s (%(threadName)s) [%(name)s] %(message)s",
-        ))
+        handler.setFormatter(
+            logging.Formatter(
+                "%(asctime)s %(levelname)s (%(threadName)s) [%(name)s] %(message)s",
+            )
+        )
         logger.addHandler(handler)
 
         def emit():
@@ -108,8 +115,13 @@ class SmokeWarningTests(unittest.TestCase):
             log("homeassistant.loader", REPORTER._LOADER_MESSAGE.format(domain=domain))
             for domain in ("ha_energy_planner", "fake_planner_test")
         ]
-        lines.append(log("py.warnings", "/usr/local/lib/python3.14/site-packages/rich/segment.py:547: "
-                         "SyntaxWarning: 'return' in a 'finally' block"))
+        lines.append(
+            log(
+                "py.warnings",
+                "/usr/local/lib/python3.14/site-packages/rich/segment.py:547: "
+                "SyntaxWarning: 'return' in a 'finally' block",
+            )
+        )
         records = REPORTER.collect_diagnostics("\x1b[33m" + "\n".join(lines) + "\x1b[0m")
         self.assertEqual(len(records), 3)
         self.assertTrue(all(item["expected"] for item in records))
@@ -120,8 +132,11 @@ class SmokeWarningTests(unittest.TestCase):
             log("homeassistant.loader", REPORTER._LOADER_MESSAGE.format(domain="other_component")),
             log("custom_components.ha_energy_planner", "The planner raised a warning"),
             log("homeassistant.loader", REPORTER._LOADER_MESSAGE.format(domain="ha_energy_planner"), "ERROR"),
-            log("py.warnings", "/usr/local/lib/python3.14/site-packages/ours/segment.py:547: "
-                "SyntaxWarning: 'return' in a 'finally' block"),
+            log(
+                "py.warnings",
+                "/usr/local/lib/python3.14/site-packages/ours/segment.py:547: "
+                "SyntaxWarning: 'return' in a 'finally' block",
+            ),
             log("homeassistant.helpers.entity", "Updating state for sensor.energy_planner_next_actions took 3 seconds"),
             log("homeassistant.helpers.service", "Referenced entities weather.smoke_weather_forecast are missing"),
             "our_module.py:2: RuntimeWarning: coroutine was never awaited",
@@ -134,14 +149,26 @@ class SmokeWarningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             console = root / "console.log"
-            console.write_text("\n".join([
-                log("homeassistant.loader", REPORTER._LOADER_MESSAGE.format(domain="ha_energy_planner")),
-                log("custom_components.ha_energy_planner", "Synthetic failure", "ERROR"),
-            ]))
+            console.write_text(
+                "\n".join(
+                    [
+                        log("homeassistant.loader", REPORTER._LOADER_MESSAGE.format(domain="ha_energy_planner")),
+                        log("custom_components.ha_energy_planner", "Synthetic failure", "ERROR"),
+                    ]
+                )
+            )
             output = root / "artifacts"
             completed = subprocess.run(
-                [sys.executable, str(ROOT / "scripts/report-smoke-warnings.py"), str(console),
-                 "--output-dir", str(output)], capture_output=True, text=True, check=False,
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/report-smoke-warnings.py"),
+                    str(console),
+                    "--output-dir",
+                    str(output),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
             )
             self.assertEqual(completed.returncode, 1)
             report = json.loads((output / "warnings.json").read_text())
@@ -158,24 +185,41 @@ class SmokeWarningTests(unittest.TestCase):
             self.assertTrue(REPORTER.report(console, root))
             self.assertEqual(json.loads((root / "warnings.json").read_text())["records"], [])
 
+
 class SmokeEvidenceContractTests(unittest.TestCase):
     def test_weather_forecast_keeps_initial_price_peak_in_heating_regime(self):
         source = (ROOT / "scripts/docker-ha-smoke.sh").read_text()
         weather = source.split(
-            'cat > "$TMP_DIR/custom_components/fake_planner_test/weather.py" <<\'PY\'\n', 1,
+            "cat > \"$TMP_DIR/custom_components/fake_planner_test/weather.py\" <<'PY'\n",
+            1,
         )[1].split("\nPY\n", 1)[0]
         tree = ast.parse(weather)
         entity = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+        current = next(
+            ast.literal_eval(node.value)
+            for node in entity.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_attr_native_temperature" for t in node.targets)
+        )
+        self.assertLess(current, 18)
         forecast = next(node for node in entity.body if isinstance(node, ast.AsyncFunctionDef))
-        assertions = ast.parse(source.split('python3 - <<\'PY\' "$TMP_DIR"\n', 1)[1].split("\nPY\n", 1)[0])
-        preview_index = next(index for index, node in enumerate(assertions.body) if (
-            isinstance(node, ast.Assign) and any(
-                isinstance(target, ast.Name) and target.id == "weather_preview" for target in node.targets
+        assertions = ast.parse(source.split("python3 - <<'PY' \"$TMP_DIR\"\n", 1)[1].split("\nPY\n", 1)[0])
+        preview_index = next(
+            index
+            for index, node in enumerate(assertions.body)
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "weather_preview" for target in node.targets)
             )
-        ))
-        preview_check = compile(ast.Module(
-            body=assertions.body[preview_index:preview_index + 2], type_ignores=[],
-        ), "smoke weather storage assertion", "exec")
+        )
+        preview_check = compile(
+            ast.Module(
+                body=assertions.body[preview_index : preview_index + 2],
+                type_ignores=[],
+            ),
+            "smoke weather storage assertion",
+            "exec",
+        )
         for minute in (0, 59):
             now = datetime(2026, 10, 31, 5, minute, tzinfo=UTC)
             namespace = {"dt_util": SimpleNamespace(utcnow=lambda now=now: now), "timedelta": timedelta}
@@ -192,11 +236,17 @@ class SmokeEvidenceContractTests(unittest.TestCase):
             preview = [{"outdoor_temperature_forecast_c": point["native_temperature"]} for point in points[:4]]
             exec(preview_check, {"latest_snapshot": {"preview": preview}})
             for invalid in (
-                [{"outdoor_temperature_forecast_c": 21.0}] * 4,  # Current-state fallback is not hourly evidence.
-                preview[:3], [], [{}] * 4,
+                [{"outdoor_temperature_forecast_c": current}] * 4,  # Current-state fallback is not hourly evidence.
+                preview[:3],
+                [],
+                [{}] * 4,
             ):
-                with self.subTest(minute=minute, invalid=invalid), self.assertRaisesRegex(
-                    SystemExit, "hourly Weather service forecast",
+                with (
+                    self.subTest(minute=minute, invalid=invalid),
+                    self.assertRaisesRegex(
+                        SystemExit,
+                        "hourly Weather service forecast",
+                    ),
                 ):
                     exec(preview_check, {"latest_snapshot": {"preview": invalid}})
 
@@ -204,24 +254,41 @@ class SmokeEvidenceContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             executable = root / "docker"
-            executable.write_text("#!/bin/sh\nprintf '%s\\n' '" + log(
-                "custom_components.ha_energy_planner", "Synthetic runtime failure", "ERROR",
-            ) + "'\nexit 42\n")
+            executable.write_text(
+                "#!/bin/sh\nprintf '%s\\n' '"
+                + log(
+                    "custom_components.ha_energy_planner",
+                    "Synthetic runtime failure",
+                    "ERROR",
+                )
+                + "'\nexit 42\n"
+            )
             executable.chmod(0o755)
             environment = {
-                **os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
-                "HEP_HA_IMAGE": "synthetic", "HEP_VALIDATION_ARTIFACTS_DIR": str(root / "evidence"),
-                "HEP_COMPONENT_DIR": str(ROOT / "custom_components/ha_energy_planner"), "KEEP_HA_SMOKE": "0",
+                **os.environ,
+                "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                "HEP_HA_IMAGE": "synthetic",
+                "HEP_VALIDATION_ARTIFACTS_DIR": str(root / "evidence"),
+                "HEP_COMPONENT_DIR": str(ROOT / "custom_components/ha_energy_planner"),
+                "KEEP_HA_SMOKE": "0",
             }
             completed = subprocess.run(
                 ["bash", str(ROOT / "scripts/docker-ha-smoke.sh")],
-                env=environment, capture_output=True, text=True, check=False,
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
             )
             self.assertEqual(completed.returncode, 42, completed.stdout + completed.stderr)
             evidence = root / "evidence"
-            self.assertEqual({path.name for path in evidence.iterdir()}, {
-                "docker-console.log", "warnings.json", "warnings.txt",
-            })
+            self.assertEqual(
+                {path.name for path in evidence.iterdir()},
+                {
+                    "docker-console.log",
+                    "warnings.json",
+                    "warnings.txt",
+                },
+            )
             self.assertNotIn("docker-smoke-secret-token", "".join(path.read_text() for path in evidence.iterdir()))
             self.assertEqual(json.loads((evidence / "warnings.json").read_text())["unexpected"], 1)
             self.assertNotIn("Docker smoke test passed", completed.stdout)

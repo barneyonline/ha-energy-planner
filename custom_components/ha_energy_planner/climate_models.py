@@ -20,6 +20,7 @@ MAX_OBSERVATIONS = HISTORY_DAYS * 24 * 60 // OBSERVATION_MINUTES
 MIN_HISTORY_DAYS = 14
 MIN_VALIDATION_WINDOWS = 20
 MIN_ACTIVE_EPISODES = 5
+MIN_ACTIVE_POWER_KW = 0.1
 MAX_TEMPERATURE_MAE = 0.5
 MAX_TEMPERATURE_P90 = 1.0
 MAX_ENERGY_ERROR = 0.20
@@ -48,7 +49,10 @@ class ClimateSetting:
 
     @classmethod
     def resolve(
-        cls, mode: str, target: float, fields: dict[str, Any],
+        cls,
+        mode: str,
+        target: float,
+        fields: dict[str, Any],
     ) -> ClimateSetting | Literal["blocked", "complete"]:
         """Resolve a proposed command or explain why it cannot run."""
         if fields.get("zone_control_blocked"):
@@ -56,20 +60,30 @@ class ClimateSetting:
         if fields.get("zone_stop"):
             return "complete"
         return cls.from_intent(
-            mode, fields.get("target_temperature", target), fields.get("zone_intent", {}), requested_target=target,
+            mode,
+            fields.get("target_temperature", target),
+            fields.get("zone_intent", {}),
+            requested_target=target,
         )
 
     @classmethod
     def from_intent(
-        cls, mode: str, target: float, intent: dict[str, Any], *, requested_target: float | None = None,
+        cls,
+        mode: str,
+        target: float,
+        intent: dict[str, Any],
+        *,
+        requested_target: float | None = None,
     ) -> ClimateSetting:
         pairs = intent.get("pairs") or {}
         power = intent.get("power") or {}
 
         def entities(state: str) -> frozenset[str]:
             return frozenset(
-                entity for actuator, thermostat in pairs.items()
-                if power.get(actuator) == state for entity in (actuator, thermostat)
+                entity
+                for actuator, thermostat in pairs.items()
+                if power.get(actuator) == state
+                for entity in (actuator, thermostat)
             )
 
         return cls(mode, target, entities("on"), entities("off"), requested_target)
@@ -119,6 +133,7 @@ class BaselinePrediction:
     active_fraction: float
     neighbours: int
     mode: str
+    active_mode: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +150,16 @@ class ClimateTrajectory:
     zone_upper: dict[str, tuple[float, ...]] = field(default_factory=dict)
     normal_targets: tuple[float | None, ...] = ()
     upper_powers_kw: tuple[float, ...] = ()
+    active_modes: tuple[str, ...] = ()
+
+    def has_coast_demand(self, mode: str, stop: int, release: int) -> bool:
+        """Require aligned active mode and power evidence during coasting."""
+        if len(self.active_modes) != len(self.powers_kw):
+            return False
+        return any(
+            predicted == mode and power >= MIN_ACTIVE_POWER_KW
+            for predicted, power in zip(self.active_modes[stop:release], self.powers_kw[stop:release], strict=True)
+        )
 
     def power_bounds(self) -> Iterator[tuple[float, float]]:
         """Pair central demand with the available uncertainty envelope."""
