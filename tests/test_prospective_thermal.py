@@ -204,7 +204,7 @@ def test_economic_candidates_match_their_own_target_before_search_and_keep_energ
         if "target" in kwargs:
             selected.append(kwargs["target"])
             return None
-        return ClimateTrajectory((22,) * 40, (1,) * 40)
+        return ClimateTrajectory((22,) * 40, (1,) * 40, active_modes=("heat",) * 40)
 
     monkeypatch.setattr(climate_optimizer, "simulate", unsupported_trajectory)
     candidate, decision = climate_optimizer.optimise(c, DEFAULT_OPTIONS, economic)
@@ -352,6 +352,9 @@ def test_matching_subset_needs_active_rates_only_for_open_rooms(mode, aliases):
 @pytest.mark.parametrize("aliases", [False, True])
 def test_matching_cooling_subset_extends_fallback_preparation_without_closed_room_forecast(aliases):
     c, hass, model = trained_idle("cool", aliases=aliases, closed_bed=True)
+    for zone in (BED, PAIRS[BED]):
+        if zone in c.climate_inputs["zones"]:
+            c.climate_inputs["zones"][zone]["temperature"] = 21
     for zone in (MAIN, MAIN_CLIMATE):
         if zone in c.climate_inputs["zones"]:
             c.climate_inputs["zones"][zone]["temperature"] = 24.5

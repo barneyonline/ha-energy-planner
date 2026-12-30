@@ -15,12 +15,11 @@ from .const import (
     CONF_HVAC_PRECONDITION_LEAD_MINUTES,
     CONF_HVAC_PRECONDITION_MIN_PRICE_DELTA,
     CONF_HVAC_PRECONDITION_WHILE_AWAY,
-    CONF_HVAC_PRECONDITIONING_MODE,
     CONF_HVAC_SUPPRESSION_MIN_PRICE_DELTA,
     CONF_PLANNING_INTERVAL_MINUTES,
 )
 from .forecasts import import_interval_status
-from .hvac_direction import mapped_direction, mode_allowed
+from .hvac_direction import fallback_direction, mode_allowed
 from .models import (
     ActionAsset,
     ActionKind,
@@ -533,10 +532,7 @@ class HVACPlanningPolicy:
             # candidate generation, including newly available earlier cheap slots.
             current = control_temperature(context)
             assert current is not None
-            mode = (mapped_direction(context, self.options, self.thermal_model, slot.valid_at)
-                    if temperatures(context) else _future_hvac_mode(context, slot, current, low, high))
-            if not temperatures(context) and self.options.get(CONF_HVAC_PRECONDITIONING_MODE) == "cooling_only":
-                mode = "cool" if current > low else None
+            mode = fallback_direction(context, self.options, self.thermal_model, slot)
             if mode is not None and not mode_allowed(self.options, mode):
                 _hvac_reject(context, "preconditioning_mode_not_allowed", {})
                 index += 1
@@ -1078,34 +1074,6 @@ def _tariff_evidence_covers_period(
     return slot_end(remaining_slots[-1], interval.total_seconds() / 60) >= period_end
 
 
-def _future_hvac_mode(
-    context: DecisionContext,
-    peak_slot: Any,
-    current_temperature: float,
-    low: float,
-    high: float,
-) -> str | None:
-    """Infer equipment-only demand from weather and temperature, never device mode."""
-    future_outdoor = _finite_number(getattr(peak_slot, "outdoor_temperature_forecast_c", None))
-    if future_outdoor is not None:
-        if future_outdoor < low:
-            return "heat"
-        if future_outdoor > high:
-            return "cool"
-    current_outdoor = _finite_number(context.current_outdoor_temperature_c)
-    if current_outdoor is not None:
-        if current_outdoor < low:
-            return "heat"
-        if current_outdoor > high:
-            return "cool"
-    midpoint = (low + high) / 2
-    if current_temperature < midpoint:
-        return "heat"
-    if current_temperature > midpoint:
-        return "cool"
-    return None
-
-
 def _room_coast_hours(
     context: DecisionContext, model: Mapping[str, Any], mode: str,
     starting_temperature: float, comfort_boundary: float,
@@ -1183,7 +1151,7 @@ _LEGACY_REASONS = {
     "zone_temperature_unavailable": "A configured zone temperature or comfort input is missing, invalid or stale.",
     "price_difference": "The forecast price difference is below the configured minimum.",
     "thermal_direction": "The temperature forecast does not support heating or cooling preconditioning.",
-    "room_demand_unproven": "Room feedback does not establish a need for automatic preconditioning.",
+    "room_demand_unproven": "Room feedback does not establish a need for preconditioning.",
     "conflicting_room_demand": "Rooms have different heating needs; normal comfort controls retain authority.",
     "room_target_reached": "The participating rooms already meet the requested preparation target.",
     "preconditioning_mode_not_allowed": "The selected preconditioning mode does not permit this HVAC direction.",

@@ -53,7 +53,7 @@ def mixed_site_snapshot(start: datetime) -> tuple[DecisionContext, dict[str, Any
         occupancy_state=OccupancyState.OCCUPIED, input_health=InputHealth.HEALTHY,
         current_enphase_profile=baseline["battery"], enphase_full_backup_profile=baseline["battery"],
         enphase_self_consumption_profile="Self Consumption", current_hvac_mode="heat",
-        current_hvac_temperature_c=baseline["temperature_c"],
+        current_hvac_temperature_c=baseline["temperature_c"], current_outdoor_temperature_c=10,
         occupied_temperature_low_c=19, occupied_temperature_high_c=24,
         climate_inputs={"load_excludes_hvac": True, "target": 21, "battery_configured": True},
         climate_engine={"model": {
@@ -97,6 +97,7 @@ def powercalc_afternoon(start: datetime) -> tuple[DecisionContext, dict[str, Any
     context.current_hvac_mode = "cool"
     context.current_hvac_power_kw = 4.64
     context.current_hvac_temperature_c = 22
+    context.current_outdoor_temperature_c = 28
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 22
     context.climate_inputs = {"power_source_type": "estimated", "power_source_reason": "synthetic_source"}

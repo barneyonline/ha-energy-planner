@@ -1942,7 +1942,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                 getattr(event.data.get("old_state"), "state", None)
                 != getattr(event.data.get("new_state"), "state", None)
             )
-            exact_state_changed = ai_inputs is not None and entity_id in ai_inputs.exact_states and state_changed
+            # Even a fraction of a degree can invalidate an admitted start.
+            # Fence queued writes immediately, before the debounced refresh.
+            exact_state_changed = state_changed and (
+                (ai_inputs is not None and entity_id in ai_inputs.exact_states)
+                or (options.get(CONF_CLIMATE_CONTROL_ENABLED)
+                    and _climate_demand_inputs(entry_data).includes(entity_id))
+            )
             bypass_threshold = exact_state_changed or boundary_changed or irradiance_forecast_changed
             if not bypass_threshold and not _is_material_state_change(
                 event, options, tariff=tariff, measurement_anchor=anchor if kind else None,
@@ -6853,6 +6859,25 @@ def _mapped_entity_ids(entry_data: dict[str, Any], *keys: str) -> set[str]:
     return {entity_id for key in keys for entity_id in split_entity_ids(entry_data.get(key))}
 
 
+class _ClimateDemandInputs(NamedTuple):
+    targets: set[str]
+    temperatures: set[str]
+
+    def includes(self, entity: str) -> bool:
+        return entity in self.targets or entity in self.temperatures
+
+
+def _climate_demand_inputs(data: dict[str, Any]) -> _ClimateDemandInputs:
+    """Identify room measurements and comfort helpers used by the demand check."""
+    targets = _mapped_entity_ids(data, *_CLIMATE_TARGET_KEYS)
+    temperatures: set[str] = set()
+    for mapping in data.get(CONF_HVAC_ZONE_MAPPINGS, {}).values():
+        if isinstance(mapping, dict):
+            targets.update(_mapped_entity_ids(mapping, "low", "high"))
+            temperatures.update(_mapped_entity_ids(mapping, "temperature"))
+    return _ClimateDemandInputs(targets, temperatures)
+
+
 _MeasurementKind = ClimateMeasurementKind | Literal["soc"]
 
 
@@ -6874,19 +6899,18 @@ def _decision_input_groups(
     control_and_context_ids = _mapped_entity_ids(entry_data, *_DECISION_INPUT_ENTITY_KEYS)
     profiles = vehicle_inputs(entry_data)
     control_and_context_ids.update(profiles.connection)
-    exact_targets = _mapped_entity_ids(entry_data, *_CLIMATE_TARGET_KEYS, CONF_EV_SMART_CHARGING_TARGET_SOC)
+    demand = _climate_demand_inputs(entry_data)
+    exact_targets = demand.targets | _mapped_entity_ids(entry_data, CONF_EV_SMART_CHARGING_TARGET_SOC)
     roles: dict[_MeasurementKind, set[str]] = {
         "irradiance": _mapped_entity_ids(entry_data, CONF_HVAC_IRRADIANCE),
         "humidity": _mapped_entity_ids(entry_data, CONF_HVAC_HUMIDITY),
-        "temperature": set[str](),
+        "temperature": demand.temperatures,
         "soc": _mapped_entity_ids(entry_data, CONF_BATTERY_SOC, CONF_EV_SOC),
     }
     roles["soc"].update(profiles.soc)
     exact_targets.update(profiles.targets)
     for mapping in entry_data.get(CONF_HVAC_ZONE_MAPPINGS, {}).values():
         if isinstance(mapping, dict):
-            exact_targets.update(_mapped_entity_ids(mapping, "low", "high"))
-            roles["temperature"].update(_mapped_entity_ids(mapping, "temperature"))
             roles["humidity"].update(_mapped_entity_ids(mapping, "humidity"))
             control_and_context_ids.update(
                 value for key, value in mapping.items()

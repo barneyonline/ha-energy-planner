@@ -26,7 +26,7 @@ from .const import (
 from .export_limit_policy import area_safe
 from .hvac_cycle import cycle_active
 from .hvac_cycle import instant as cycle_instant
-from .hvac_direction import mapped_direction, mode_allowed
+from .hvac_direction import fallback_direction, mode_allowed
 from .models import (
     ActionAsset,
     ActionKind,
@@ -40,7 +40,6 @@ from .models import (
 )
 from .ownership import EnphaseProfileGuard, OwnershipState
 from .safety import forced, strict_bool
-from .zone_temperature import temperatures
 
 
 class ConstraintValidator:
@@ -315,13 +314,14 @@ class ConstraintValidator:
         lifecycle_continuation = _is_same_hvac_lifecycle(context, action, ownership)
         if (desired_mode in {"heat", "cool"} and not lifecycle_continuation
                 and action.desired_state.get("phase") == "preconditioning"
-                and not action.desired_state.get("economic_policy_version")
-                and temperatures(context)):
+                and not action.desired_state.get("economic_policy_version")):
             deadline = action.desired_state.get("period_start")
             if not isinstance(deadline, datetime) or deadline.tzinfo is None:
-                deadline = now
-            direction = mapped_direction(context, self.options, context.climate_inputs.get("thermal_model", {}),
-                                         deadline)
+                deadline = None
+            peak = next((slot for slot in context.slots if slot.valid_at == deadline), None)
+            direction = fallback_direction(
+                context, self.options, context.climate_inputs.get("thermal_model", {}), peak,
+            )
             if direction != desired_mode:
                 label = "heating" if desired_mode == "heat" else "cooling"
                 violations.append(_action_violation(

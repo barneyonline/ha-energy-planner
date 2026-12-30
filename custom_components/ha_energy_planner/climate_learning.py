@@ -6,7 +6,7 @@ import json
 from collections import defaultdict
 from dataclasses import asdict
 from datetime import datetime, timedelta
-from math import ceil
+from math import ceil, fsum
 from statistics import mean
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -20,6 +20,7 @@ from .climate_models import (
     MAX_TEMPERATURE_MAE,
     MAX_TEMPERATURE_P90,
     MIN_ACTIVE_EPISODES,
+    MIN_ACTIVE_POWER_KW,
     MIN_ACTIVE_RECALL,
     MIN_HISTORY_DAYS,
     MIN_STATE_ACCURACY,
@@ -249,19 +250,23 @@ def neighbours(
     powers = [max(float(row["power_kw"]), 0.0) for _, row in selected]
     target_pairs = [(weight, finite(row.get("target"))) for weight, (_, row) in zip(weights, selected, strict=True)]
     targets = [(weight, value) for weight, value in target_pairs if value is not None]
+    # Retain the validated thermostat-mode prediction for thermal simulation.
+    # Only a majority of active observations can authorize shifting that load.
+    mode_weights: dict[str, float] = {}
+    demand_votes: list[float] = []
+    for weight, (_, row) in zip(weights, selected, strict=True):
+        mode = str(row["mode"])
+        demand_votes.append(-weight if _effective_mode(row) == "off" else weight)
+        mode_weights[mode] = mode_weights.get(mode, 0.0) + weight
+    predicted_mode = max(mode_weights, key=lambda mode: (mode_weights[mode], mode))
     return BaselinePrediction(
         sum(w * p for w, p in zip(weights, powers, strict=True)) / sum(weights),
         quantile(powers, 0.9),
         sum(w * t for w, t in targets) / sum(w for w, _ in targets) if targets else None,
-        sum(w for w, p in zip(weights, powers, strict=True) if p >= 0.1) / sum(weights),
+        sum(w for w, p in zip(weights, powers, strict=True) if p >= MIN_ACTIVE_POWER_KW) / sum(weights),
         len(selected),
-        max(
-            {str(row["mode"]) for _, row in selected},
-            key=lambda mode: (
-                sum(w for w, (_, row) in zip(weights, selected, strict=True) if row["mode"] == mode),
-                mode,
-            ),
-        ),
+        predicted_mode,
+        predicted_mode if fsum(demand_votes) > 0 else "off",
     )
 
 
@@ -303,6 +308,11 @@ def physical_features(row: dict[str, Any], *, enhanced: bool = False) -> list[fl
     return result
 
 
+def _effective_mode(row: dict[str, Any]) -> str:
+    """Use the same standby classification when fitting and applying thermal responses."""
+    return str(row.get("mode")) if float(row["power_kw"]) >= MIN_ACTIVE_POWER_KW else "off"
+
+
 def fit_physical(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Fit bounded responses using valid same-regime measurement pairs."""
     result: dict[str, Any] = {"version": PHYSICAL_VERSION}
@@ -312,8 +322,8 @@ def fit_physical(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if start is None or end is None:
             continue
         hours = (end - start).total_seconds() / 3600
-        mode = str(left.get("mode")) if float(left["power_kw"]) >= 0.1 else "off"
-        other_mode = str(right.get("mode")) if float(right["power_kw"]) >= 0.1 else "off"
+        mode = _effective_mode(left)
+        other_mode = _effective_mode(right)
         if mode not in pairs or mode != other_mode or not OBSERVATION_HOURS <= hours <= 0.5:
             continue
         rate = (float(right["temperature"]) - float(left["temperature"])) / hours
@@ -360,7 +370,7 @@ def fit_physical(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def temperature_step(model: dict[str, Any], row: dict[str, Any], hours: float, residual: float = 0.0) -> float | None:
     """Predict only within learned outdoor support; no uncontrolled extrapolation."""
-    mode = str(row["mode"]) if float(row["power_kw"]) >= 0.1 else "off"
+    mode = _effective_mode(row)
     fit = model.get(mode)
     if (
         not fit
@@ -461,7 +471,7 @@ def validate(rows: list[dict[str, Any]], mode: str, timezone: str, window_minute
         for forecast, observed_power, active_fraction in predictions:
             predicted_energy += forecast * OBSERVATION_HOURS
             actual_energy += observed_power * OBSERVATION_HOURS
-            is_active = observed_power >= 0.1
+            is_active = observed_power >= MIN_ACTIVE_POWER_KW
             forecast_active = active_fraction >= 0.5
             correct += is_active == forecast_active
             states += 1
@@ -616,7 +626,7 @@ def electrical_power(
     rows: list[dict[str, Any]], mode: str, outdoor: float, table: list[dict[str, float]]
 ) -> float | None:
     """Condition electrical demand on weather; use COP only after empirical calibration."""
-    active = [row for row in rows if row["mode"] == mode and float(row["power_kw"]) >= 0.1]
+    active = [row for row in rows if row["mode"] == mode and float(row["power_kw"]) >= MIN_ACTIVE_POWER_KW]
     local = [row for row in active if abs(float(row["outdoor"]) - outdoor) <= 3]
     if len(local) < MIN_NEIGHBOURS:
         return None

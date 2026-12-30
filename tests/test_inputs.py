@@ -3385,3 +3385,14 @@ def test_amber_spike_on_quarter_hour_plan_and_coarse_following_day(monkeypatch):
     assert prefix["status"] == "retain"
     assert prefix["coverage_hours"] == pytest.approx((300 - 93) / 3600)
     assert prefix["coverage_shortfall_hours"] == pytest.approx(24 - prefix["coverage_hours"])
+
+
+@pytest.mark.parametrize("system,head,expected", [
+    ("°F", None, None), (None, "°F", None), ("°F", "°C", None), ("°C", "°C", 22),
+])
+def test_head_demand_requires_compatible_temperature_units(system, head, expected):
+    attrs = {"current_temperature": 72 if expected is None else 22, "temperature_unit": head}
+    hass = FakeHass({"climate.head": FakeState("off", attrs)})
+    hass.config.units = SimpleNamespace(temperature_unit=system)
+    manager = InputManager(hass, {CONF_DAIKIN_CLIMATE: "climate.head"}, DEFAULT_OPTIONS)
+    assert manager._optional_climate_state(CONF_DAIKIN_CLIMATE) == ("off", expected, None)

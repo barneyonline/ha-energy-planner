@@ -1202,6 +1202,9 @@ def test_climate_uses_an_independent_trajectory_for_the_selected_window(monkeypa
     context = _context()
     context.current_hvac_mode = "cool"
     context.current_hvac_temperature_c = 23
+    context.current_outdoor_temperature_c = 30
+    for slot in context.slots:
+        slot.outdoor_temperature_forecast_c = 32
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 26
     options = {**_OPTIONS, CONF_CLIMATE_CONTROL_ENABLED: True}
@@ -1235,7 +1238,7 @@ def test_climate_uses_an_independent_trajectory_for_the_selected_window(monkeypa
             "zones": {main: {"temperature": 22, "temperature_entity": "sensor.main", "low": 22, "high": 25,
                              "temperature_source": {"fresh": True}, "cooling_equipment_offset_c": -1}},
         }
-        trajectory = ClimateTrajectory((23.0,) * 12, (1.0,) * 12, zones={main: (23.0,) * 12})
+        trajectory = ClimateTrajectory((23.0,) * 12, (1.0,) * 12, zones={main: (26.0,) * 12})
         future.setattr(ai_climate, "simulate", lambda *args, **kwargs: trajectory)
         future.setitem(options, "hvac_preconditioning_mode", "cooling_only")
         plan, projected = project(DryRunPlanner(options), context, schedule, status="ai_accepted")

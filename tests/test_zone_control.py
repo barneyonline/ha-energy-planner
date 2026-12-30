@@ -194,7 +194,7 @@ def test_active_and_initial_satisfied_room_fallback_and_economic_guard():
     # A running cooler cannot justify a new Automatic takeover of mixed rooms.
     assert HVACPlanningPolicy(DEFAULT_OPTIONS, {})._next_hvac_period(c) is None
     cooling = {**DEFAULT_OPTIONS, "hvac_preconditioning_mode": "cooling_only"}
-    assert HVACPlanningPolicy(cooling, {})._next_hvac_period(c) is not None
+    assert HVACPlanningPolicy(cooling, {})._next_hvac_period(c) is None
     assert economic_actions(c, DEFAULT_OPTIONS, actions) == actions
     assert c.climate_decision["reason"] == "zone_subset_economic_model_unvalidated"
     assert "expected_saving" not in c.climate_decision
@@ -218,10 +218,10 @@ def test_dry_independent_zone_control_blocks_synchronized_preconditioning() -> N
         CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: False,
     }
     model = DryRunPlanner(options)
-    baseline = model.create_plan(room_context("dry"))
+    baseline = model.create_plan(room_context("dry", main=25, bed=22))
     assert any(action.desired_state.get("configured_zones_only") for action in baseline.actions)
 
-    current = room_context("dry")
+    current = room_context("dry", main=25, bed=22)
     hass = device(current)
     for index, zone in enumerate(PAIRS.values()):
         hass.states.values[zone] = FakeState("dry", {"zone_id": index})
@@ -988,7 +988,7 @@ def test_subset_economic_guard_preserves_release_and_treats_hold_as_unowned(poli
 @pytest.mark.parametrize("policy", ["automatic", "observe", "legacy"])
 @pytest.mark.parametrize("ever_active", [False, True])
 def test_away_off_ownership_cannot_authorize_new_subset_fallback_after_activation(policy, ever_active):
-    c = room_context()
+    c = room_context(main=25, bed=22)
     c.occupancy_state = OccupancyState.AWAY
     c.hvac_control = {"phase": "away_off", "started_at": NOW - timedelta(minutes=30)}
     c.climate_engine = {"ever_active": ever_active, "status": "degraded" if ever_active else "learning"}

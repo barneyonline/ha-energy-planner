@@ -1487,6 +1487,13 @@ class InputManager:
         if not hvac_feedback_is_observed(state):
             return None, None, f"{config_key}_unavailable"
         attributes = getattr(state, "attributes", {}) or {}
+        # Climate readback normally follows the HA system unit. Do not infer
+        # Celsius demand from a head whose command units are incompatible.
+        units = getattr(getattr(self.hass, "config", None), "units", None)
+        system_unit = getattr(units, "temperature_unit", None)
+        head_unit = _attribute_value(attributes, "temperature_unit", "unit_of_measurement")
+        if any(unit not in (None, "°C", "C") for unit in (system_unit, head_unit)):
+            return str(state.state), None, None
         temperature = _finite_float_or_none(_attribute_value(attributes, "current_temperature"))
         return str(state.state), temperature, None
 

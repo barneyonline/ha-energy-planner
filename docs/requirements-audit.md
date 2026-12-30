@@ -287,8 +287,15 @@ use throughout; the Docker and pull-request gates enforce that result.
   retaining confidence, manual override, occupancy and missing-input blockers
   ahead of no-demand explanations in ordinary and independent-zone fallback.
   `tests/test_hvac_direction.py` includes sanitized 24 October snapshots, recent
-  versus stale/unqualified drift, cooling-only preparation from idle, invalid
-  settings, both planning paths and stale-plan rejection. Metadata-only zones
+  versus stale/unqualified drift, cooling-only demand checks from idle, invalid
+  settings, both planning paths and stale-plan rejection. The December noon
+  regression in `tests/test_hvac_demand.py` uses synthetic forecasts to verify
+  outdoor corroboration, repeated observations, missing deadlines and queued-start rejection for room
+  and thermostat feedback. `tests/test_climate_engine.py` verifies that a negative
+  price cannot justify an economic start when the predicted mode differs or demand stays below 100 W.
+  `tests/test_coordinator.py` exercises a queued start across subthreshold changes
+  to a mapped room or its limits in both AI and deterministic modes.
+  Metadata-only zones
   retain Daikin-based heating through execution, while explicitly configured
   temperature-sensor loss still blocks acquisition. See the decision
   assessment in `docs/climate-decisions.md` for evidence limits; full acceptance

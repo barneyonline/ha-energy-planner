@@ -871,7 +871,7 @@ def test_candidate_constraints_fail_closed_when_cost_evidence_changes(monkeypatc
 
     ctx = context(4)
     model = simulation_model()
-    reference = ClimateTrajectory((21,) * 4, (1,) * 4)
+    reference = ClimateTrajectory((21,) * 4, (1,) * 4, active_modes=("heat",) * 4)
     modified = ClimateTrajectory((21,) * 4, (2,) * 4)
     monkeypatch.setattr(module, "simulate", lambda *args, **kw: modified if "start" in kw else reference)
     assert optimise(ctx, DEFAULT_OPTIONS, model)[1]["rejected"]["insufficient_saving"]
@@ -1280,7 +1280,7 @@ def test_revalidation_applies_acquisition_minimum_and_conservative_battery_floor
         "mode": "heat",
         "target": 22,
     }
-    base = ClimateTrajectory((21,) * 4, (2,) * 4)
+    base = ClimateTrajectory((21,) * 4, (2,) * 4, active_modes=("heat",) * 4)
     candidate = ClimateTrajectory((21,) * 4, (1,) * 4)
     monkeypatch.setattr(module, "simulate", lambda *a, **kw: candidate if "start" in kw else base)
 
@@ -1421,7 +1421,7 @@ def test_validation_does_not_use_future_mode_and_checks_intermediate_errors(monk
         assert sample["mode"] == "heat"
         local = datetime.fromisoformat(sample["at"]).astimezone(ZoneInfo(timezone))
         assert all(r["at"][:10] < sample["at"][:10] for r in train.candidates(local))
-        return BaselinePrediction(0, 0, 21, 0, 5, "off")
+        return BaselinePrediction(0, 0, 21, 0, 5, "off", "off")
 
     monkeypatch.setattr(module, "neighbours", predict)
     monkeypatch.setattr(module, "fit_physical", lambda rows: {})
@@ -1580,7 +1580,7 @@ def test_simulation_cache_is_independent_of_candidate_order(monkeypatch):
     monkeypatch.setattr(
         module,
         "neighbours",
-        lambda rows, sample, tz: BaselinePrediction(sample["temperature"] / 10, 3, 21, 1, 5, "heat"),
+        lambda rows, sample, tz: BaselinePrediction(sample["temperature"] / 10, 3, 21, 1, 5, "heat", "heat"),
     )
     cache = {}
     ctx.current_hvac_temperature_c = 21.01
@@ -1600,7 +1600,7 @@ def test_revalidation_integrates_persisted_phase_boundaries(monkeypatch):
     model = simulation_model()
     for fit in model["physical"].values():
         fit["coefficients"] = [0, 0]
-    monkeypatch.setattr(module, "neighbours", lambda *a: BaselinePrediction(1, 1, 21, 1, 5, "heat"))
+    monkeypatch.setattr(module, "neighbours", lambda *a: BaselinePrediction(1, 1, 21, 1, 5, "heat", "heat"))
     monkeypatch.setattr(module, "electrical_power", lambda *a: 2)
     schedule = {
         "identity": "id",
@@ -1787,7 +1787,7 @@ def test_candidate_target_uses_learned_normal_target_at_start(monkeypatch):
 
     def simulate_target(c, m, options, **kwargs):
         if "start" not in kwargs:
-            return ClimateTrajectory((21,) * 4, (2,) * 4, normal_targets=(23,) * 4)
+            return ClimateTrajectory((21,) * 4, (2,) * 4, normal_targets=(23,) * 4, active_modes=("heat",) * 4)
         targets.append(kwargs["target"])
         return ClimateTrajectory((21,) * 4, (1,) * 4)
 
@@ -1796,7 +1796,8 @@ def test_candidate_target_uses_learned_normal_target_at_start(monkeypatch):
     assert candidate is not None and candidate.target == 23
     assert targets and min(targets) >= 23
     monkeypatch.setattr(
-        module, "simulate", lambda *a, **kw: ClimateTrajectory((21,) * 4, (2,) * 4, normal_targets=(None,) * 4)
+        module, "simulate", lambda *a, **kw: ClimateTrajectory((21,) * 4, (2,) * 4, normal_targets=(None,) * 4,
+                                                          active_modes=("heat",) * 4)
     )
     assert optimise(ctx, DEFAULT_OPTIONS, simulation_model())[1]["rejected"]["normal_target_missing"]
 
@@ -2141,7 +2142,8 @@ def test_second_review_economic_candidates_enforce_their_own_lead_and_report_act
         for name,value in [('heat',2),('passive',1)]
     }}}}
     monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.simulate',
-                        lambda *a,**k:ClimateTrajectory((21,)*145,((1 if k.get('start',-1)<0 else 0),)*145))
+                        lambda *a,**k:ClimateTrajectory((21,)*145,((1 if k.get('start',-1)<0 else 0),)*145,
+                                                       active_modes=('heat',)*145))
     monkeypatch.setattr('custom_components.ha_energy_planner.climate_optimizer.candidate_schedules',
                         lambda *a:[(7,36,100,24),(12,36,100,24)])
     candidate,decision = optimise(ctx,DEFAULT_OPTIONS,simulation_model())
@@ -2787,3 +2789,81 @@ def test_candidate_passive_drift_reaches_target_without_active_runtime(mode, tar
     assert target_timing(ctx, DEFAULT_OPTIONS, mode, target, 60)["zones"]["head"]["required_minutes"] == 0
     prediction = target_timing(ctx, DEFAULT_OPTIONS, mode, target, deadline)
     assert prediction["zones"]["head"]["required_minutes"] == expected
+
+
+@pytest.mark.parametrize("mode,power", [("heat", 0), ("heat", 0.01), ("heat", 0.099), ("off", 0.11), ("cool", 1)])
+def test_negative_price_cannot_create_economic_preparation_without_forecast_demand(monkeypatch, mode, power):
+    from custom_components.ha_energy_planner import climate_optimizer
+
+    ctx = context(6)
+    ctx.slots[0].import_price = 0
+    for slot in ctx.slots[1:]:
+        slot.import_price = 5
+    model = simulation_model()
+    candidate, schedule = optimise(ctx, DEFAULT_OPTIONS, model)
+    assert candidate is not None
+    ctx.slots[0].import_price = -5
+    baseline = ClimateTrajectory((21,) * 6, (power,) * 6, active_modes=(mode,) * 6)
+    powered = ClimateTrajectory((21,) * 6, (1, 0, 0, 0, 0, 0))
+    monkeypatch.setattr(climate_optimizer, "simulate", lambda *a, **kw: powered if "start" in kw else baseline)
+    candidate, decision = optimise(ctx, DEFAULT_OPTIONS, model)
+    assert candidate is None
+    assert decision["rejected"]["no_forecast_hvac_demand"]
+    assert revalidate_schedule(ctx, DEFAULT_OPTIONS, model, schedule) is None
+
+
+def test_economic_simulation_needs_forecast_not_repeated_observation():
+    ctx = context()
+    ctx.weather_evidence = {"source_type": "point_value_repeated"}
+    assert simulate(ctx, simulation_model(), DEFAULT_OPTIONS, mode="heat") is None
+
+
+def test_off_mode_above_standby_threshold_cannot_justify_economic_cooling():
+    ctx = context()
+    ctx.current_hvac_mode = "off"
+    ctx.current_outdoor_temperature_c = 17.9
+    for index, slot in enumerate(ctx.slots):
+        slot.outdoor_temperature_forecast_c = 17.9
+        slot.import_price = 5 if index else -5
+    model = simulation_model()
+    model["physical"]["cool"] = model["physical"].pop("heat")
+    model["physical"]["cool"]["coefficients"] = [0.05, -1.5]
+    model["validation"]["cool"] = model["validation"].pop("heat")
+    for sample in model["normal"]:
+        # Warmer historical rooms provide cooling power evidence, but the
+        # matched observations for today's comfortable room were all off.
+        active = sample["temperature"] == 24
+        sample.update(outdoor=17.9, mode="cool" if active else "off", power_kw=1 if active else 0.11)
+    opts = {**DEFAULT_OPTIONS, "hvac_preconditioning_mode": "cooling_only"}
+    baseline = simulate(ctx, model, opts, mode="cool")
+    assert baseline.active_modes == ("off",) * 6
+    assert baseline.powers_kw == pytest.approx((0.11,) * 6)
+    assert baseline.temperatures[-1] < ctx.current_hvac_temperature_c
+    candidate, decision = optimise(ctx, opts, model)
+    assert candidate is None
+    assert decision["rejected"]["no_forecast_hvac_demand"]
+
+
+def test_idle_cooling_and_off_draw_cannot_combine_into_active_demand():
+    earlier = NOW - timedelta(days=7)
+    history = [row(earlier, mode="cool", power_kw=0.08) for _ in range(3)]
+    history.extend(row(earlier, mode="off", power_kw=0.15) for _ in range(2))
+    prediction = neighbours(history, row(mode="cool"), "UTC")
+    assert prediction.power_kw == pytest.approx(0.108)
+    assert prediction.mode == "cool"
+    assert prediction.active_mode == "off"
+
+
+@pytest.mark.parametrize("modes", [(), ("cool",), ("cool",) * 3])
+def test_incomplete_mode_alignment_cannot_establish_coast_demand(modes):
+    baseline = ClimateTrajectory((22, 22), (1, 1), active_modes=modes)
+    assert not baseline.has_coast_demand("cool", 0, 2)
+
+
+@pytest.mark.parametrize("active_count,expected", [(6, "off"), (7, "cool")])
+def test_equally_weighted_cooling_history_requires_strict_majority(active_count, expected):
+    times = [NOW - timedelta(weeks=week, minutes=offset) for week in range(1, 7) for offset in (-5, 5)]
+    history = [row(at, mode="cool", power_kw=1 if i < active_count else 0.08) for i, at in enumerate(times)]
+    prediction = neighbours(history, row(mode="cool"), "UTC")
+    assert prediction.neighbours == 12
+    assert prediction.active_mode == expected

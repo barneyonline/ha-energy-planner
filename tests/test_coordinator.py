@@ -16042,3 +16042,45 @@ def test_battery_schedule_coordinator_lifecycle(monkeypatch):
     owner._battery_wake = wake
     owner._begin_shutdown()
     wake.assert_called_once()
+
+
+@pytest.mark.parametrize("source", ["ai", "deterministic"])
+@pytest.mark.parametrize("mapping", [
+    {"hvac_zone_mappings": {"switch.room": {"temperature": "sensor.reading"}}},
+    {"hvac_zone_mappings": {"switch.room": {"high": "sensor.reading"}}},
+    {"climate_target_high_entity": "sensor.reading"},
+])
+def test_small_room_or_limit_change_fences_queued_preconditioning(monkeypatch, source, mapping):
+    from ai_schedule_test_helpers import start_state_listener
+
+    async def run():
+        monkeypatch.setattr(coordinator_module, "async_call_later", lambda *_: lambda: None)
+        owner = _coordinator_for_runtime_services(entry_data=mapping, options={
+            "decision_source": source, "material_change_threshold_percent": 5, "climate_control_enabled": True,
+        })
+        listener = start_state_listener(owner, monkeypatch)
+        generation = owner._refresh_generation
+        plan = _plan("pending-room-cooling")
+        start = _coordinated_action(plan, "cool", ActionAsset.DAIKIN, ActionKind.SET_HVAC)
+        start.desired_state.update(phase="preconditioning", hvac_mode="cool", target_temperature=21)
+        plan.actions = [start]
+        async with owner._command_lock:
+            owner.data = await owner._async_commit_plan_if_current(
+                generation, plan, object(), owner.planner_options, execute=False,
+            )
+            owner._pending_plan_execution = owner._deferred_plan_execution
+            drain = asyncio.create_task(owner._async_drain_plan_execution())
+            await asyncio.sleep(0)
+            assert not drain.done()
+            # Either the room cooled below 24 or the comfort limit rose above it.
+            room_sensor = "temperature" in mapping.get("hvac_zone_mappings", {}).get("switch.room", {})
+            old, new = ("24.1", "23.9") if room_sensor else ("23.9", "24.1")
+            listener(FakeEvent("sensor.reading", old, old))
+            assert owner._refresh_generation == generation
+            listener(FakeEvent("sensor.reading", old, new))
+            assert owner._refresh_generation > generation
+        await drain
+        assert not owner.executor.evaluated
+        owner._debounce_cancel()
+
+    asyncio.run(run())

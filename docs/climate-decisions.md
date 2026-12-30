@@ -102,8 +102,31 @@ crossing of that boundary by the proposed peak. A single colder bedroom does not
 justify raising the other comfortable rooms to their upper boundary. Conflicting
 needs leave normal comfort controls in charge; no acquisition is preferable to an
 unsupported whole-unit intervention. Cooling is supported by a room above its
-upper boundary or a qualified trend predicting that crossing. Cooling only also
-explicitly permits preparation toward the lower room goal while the head is idle.
+upper boundary or a qualified trend predicting that crossing. Cooling only
+uses the same demand test, including when the head is idle. The lower cooling
+goal determines when to finish and cannot justify starting.
+
+For a projected crossing, the outdoor forecast at peak start must be warmer
+than the room for cooling, or colder for heating. Either that forecast or the
+current outdoor reading must also be beyond the corresponding comfort limit.
+A missing peak forecast rules out extrapolation. A current reading repeated
+across the horizon cannot substitute for a forecast. A measured room breach can
+still justify preparation. The planner checks again before a new takeover.
+
+Without mapped temperatures, a thermostat outside its comfort band can justify
+preparation. Inside the band, including either boundary, both current and
+forecast outdoor temperatures must be beyond the same limit. The thermostat
+must still have room to move toward the preparation target. The planner ignores
+the head temperature if the thermostat or Home Assistant reports a non-Celsius
+unit. This does not add Fahrenheit command or restoration support.
+
+Economic planning checks the simulated normal HVAC load during the proposed
+coast window before selecting or renewing an unstarted schedule. At least
+one interval must predict the requested mode and reach the learning model’s
+100 W active threshold. More than half the matched historical weight must
+come from active operation in that mode. Standby and off readings still
+contribute to normal energy estimates but cannot establish demand.
+Standby power below that threshold cannot justify preparation at negative prices.
 
 Direction inference uses only source/mode/regime-compatible passive evidence that
 already qualifies for temperature learning. In addition, it requires 12 accepted

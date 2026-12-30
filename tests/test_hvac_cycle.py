@@ -238,7 +238,7 @@ def test_planning_paths_withhold_new_start_until_rest_expires(policy):
     context.created_at = STOP + timedelta(seconds=104.971)
     context.current_ev_soc_percent = None
     context.current_hvac_mode = "off"
-    context.current_hvac_temperature_c = 18.0
+    context.current_hvac_temperature_c = 17.5
     context.occupied_temperature_low_c = 18
     context.occupied_temperature_high_c = 24
     context.slots = [DecisionSlot(valid_at=context.created_at + timedelta(minutes=i), import_price=price,

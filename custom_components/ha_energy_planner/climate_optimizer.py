@@ -32,7 +32,7 @@ from .const import (
     DEFAULT_OPTIONS,
     DETERMINISTIC_HVAC_TIMING_OPTIONS,
 )
-from .hvac_direction import mode_allowed
+from .hvac_direction import mode_allowed, repeated_observation
 from .models import DecisionContext, DecisionSlot, OccupancyState
 from .planning_grid import slot_end as interval_end
 from .thermal_learning import bounded_lead_slots, timing
@@ -73,7 +73,7 @@ def simulate(
     """
     temperature = context.current_hvac_temperature_c
     low, high = context.occupied_temperature_low_c, context.occupied_temperature_high_c
-    if temperature is None or low is None or high is None:
+    if temperature is None or low is None or high is None or repeated_observation(context):
         return None
     physical = model.get("physical", {})
     temperatures: list[float] = []
@@ -81,6 +81,7 @@ def simulate(
     upper_temperatures: list[float] = []
     powers: list[float] = []
     normal_targets: list[float | None] = []
+    active_modes: list[str] = []
     humidity = finite(context.climate_inputs.get("humidity"))
     humidities: list[float | None] = []
     room_temperatures = {
@@ -131,6 +132,7 @@ def simulate(
         if prediction is None:
             return None
         normal_targets.append(prediction.target)
+        active_modes.append(prediction.active_mode)
         power = prediction.power_kw
         if conservative:
             error = float(model.get("validation", {}).get(mode, {}).get("energy_error", 0))
@@ -255,6 +257,7 @@ def simulate(
         {key: tuple(values) for key, values in room_lower.items()},
         {key: tuple(values) for key, values in room_upper.items()},
         tuple(normal_targets),
+        active_modes=tuple(active_modes),
     )
 
 
@@ -471,6 +474,10 @@ def optimise(
                 bounded_lead_slots(candidate_timing, options) * float(options[CONF_PLANNING_INTERVAL_MINUTES]) * 60
             ):
                 reject("adaptive_lead_limit")
+                continue
+            # Even a profitable negative tariff cannot create demand to shift.
+            if not baseline.has_coast_demand(mode, stop, release):
+                reject("no_forecast_hvac_demand")
                 continue
             normal_target = baseline.normal_targets[start] if baseline.normal_targets else reference
             if normal_target is None:
@@ -761,6 +768,8 @@ def revalidate_schedule(
         or candidate is None
         or lower_demand is None
         or conservative is None
+        or (not context.hvac_control.get("economic_policy_version")
+            and not baseline.has_coast_demand(mode, split_stop, split_end))
         or not comfort_valid(context, candidate, baseline, options)
         or not comfort_valid(context, conservative, baseline, options)
         or not comfort_valid(context, lower_demand, baseline, options)
@@ -848,6 +857,7 @@ def collapse_trajectory(
         {entity: tuple(values[i] for i in ends) for entity, values in trajectory.zone_lower.items()},
         {entity: tuple(values[i] for i in ends) for entity, values in trajectory.zone_upper.items()},
         tuple(trajectory.normal_targets[i] for i in ends) if trajectory.normal_targets else (),
+        active_modes=tuple(trajectory.active_modes[i] for i in ends) if trajectory.active_modes else (),
     )
 
 

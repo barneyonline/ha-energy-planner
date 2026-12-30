@@ -166,6 +166,9 @@ class SmokeEvidenceContractTests(unittest.TestCase):
         )[1].split("\nPY\n", 1)[0]
         tree = ast.parse(weather)
         entity = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+        current = next(ast.literal_eval(node.value) for node in entity.body if isinstance(node, ast.Assign)
+                       and any(isinstance(t, ast.Name) and t.id == "_attr_native_temperature" for t in node.targets))
+        self.assertLess(current, 18)
         forecast = next(node for node in entity.body if isinstance(node, ast.AsyncFunctionDef))
         assertions = ast.parse(source.split('python3 - <<\'PY\' "$TMP_DIR"\n', 1)[1].split("\nPY\n", 1)[0])
         preview_index = next(index for index, node in enumerate(assertions.body) if (
@@ -192,7 +195,7 @@ class SmokeEvidenceContractTests(unittest.TestCase):
             preview = [{"outdoor_temperature_forecast_c": point["native_temperature"]} for point in points[:4]]
             exec(preview_check, {"latest_snapshot": {"preview": preview}})
             for invalid in (
-                [{"outdoor_temperature_forecast_c": 21.0}] * 4,  # Current-state fallback is not hourly evidence.
+                [{"outdoor_temperature_forecast_c": current}] * 4,  # Current-state fallback is not hourly evidence.
                 preview[:3], [], [{}] * 4,
             ):
                 with self.subTest(minute=minute, invalid=invalid), self.assertRaisesRegex(

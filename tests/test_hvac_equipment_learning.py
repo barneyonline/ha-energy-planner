@@ -629,7 +629,7 @@ def test_compensated_calendar_and_action_describe_room_goal_separately_from_equi
 @pytest.mark.parametrize("initial_mode", ["heat", "off"])
 @pytest.mark.parametrize("cooling_target_valid", [True, False])
 def test_compensation_rejects_unproven_mode_restoration_before_selecting_cooling(initial_mode, cooling_target_valid):
-    c, config = compensated()
+    c, config = compensated(main=25)
     c.current_hvac_mode = "heat"
     # Explicit cooling permission can request a mode change; weather alone must not reverse a running head.
     cooling = HVACPlanningPolicy({**DEFAULT_OPTIONS, "hvac_preconditioning_mode": "cooling_only"}, {})

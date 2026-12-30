@@ -218,6 +218,7 @@ def test_adaptive_lead_and_partial_progress():
     assert timing(c, disabled, 'cool', model)['effective_lead_minutes'] == 0
     assert timing(c, DEFAULT_OPTIONS, 'cool', {})['effective_lead_minutes'] == 90
     c.climate_inputs['thermal_model'] = model
+    c.occupied_temperature_high_c = 23
     candidate = HVACPlanningPolicy(
         {**DEFAULT_OPTIONS, 'hvac_preconditioning_mode': 'cooling_only'}, model
     )._next_hvac_period(c)
@@ -378,6 +379,7 @@ def test_source_change_preserves_unaffected_room_history_and_passive_projection(
 
 def test_owned_cycle_uses_room_completion_instead_of_cold_head_feedback():
     c = context()
+    c.occupied_temperature_high_c = 23
     policy = HVACPlanningPolicy({**DEFAULT_OPTIONS, 'hvac_preconditioning_mode':'cooling_only'}, {})
     actions = policy._hvac_lifecycle_actions(c, NOW, NOW + timedelta(minutes=5))
     c.hvac_control = {**actions[0].desired_state, 'main_state_committed':True}
@@ -442,7 +444,7 @@ def test_review_blocks_takeover_at_an_opposite_room_comfort_boundary(mode):
     opts = {**DEFAULT_OPTIONS, 'hvac_preconditioning_mode':'heating_only' if mode == 'heat' else 'cooling_only'}
     assert HVACPlanningPolicy(opts, {})._next_hvac_period(c) is None
     assert c.climate_legacy_decision['reason'] == (
-        'preconditioning_mode_not_allowed' if mode == 'heat' else 'zone_comfort_boundary')
+        'preconditioning_mode_not_allowed' if mode == 'heat' else 'conflicting_room_demand')
 
 
 @pytest.mark.parametrize('helper', ['low','high'])
@@ -465,6 +467,7 @@ def test_review_missing_room_comfort_helpers_block_instead_of_falling_back(helpe
 
 def test_review_extended_lead_qualifies_against_the_extended_price_window():
     c = context()
+    c.occupied_temperature_high_c = 23
     for i, slot in enumerate(c.slots):
         slot.import_price = .1 if i < 18 else .2 if i < 36 else .35
     candidate = HVACPlanningPolicy(
@@ -478,6 +481,7 @@ def test_review_extended_lead_qualifies_against_the_extended_price_window():
 @pytest.mark.parametrize(('interval','maximum'), [(25,180),(30,175),(60,175),(60,30)])
 def test_review_grid_rounding_never_exceeds_the_maximum_lead(interval,maximum):
     c = context()
+    c.occupied_temperature_high_c = 23
     c.slots = [DecisionSlot(NOW+timedelta(minutes=interval*i),.1 if i < 8 else .5,.05,0,1,
                             outdoor_temperature_forecast_c=30) for i in range(20)]
     options = {**DEFAULT_OPTIONS,'hvac_preconditioning_mode':'cooling_only','planning_interval_minutes':interval,
@@ -609,7 +613,7 @@ def test_second_review_learning_off_preserves_qualified_measured_load():
 
 def test_second_review_coast_uses_each_rooms_drift_and_bounds():
     c = context()
-    c.climate_inputs['zones'][ZONE].update(temperature=23.5,low=23,high=24)
+    c.climate_inputs['zones'][ZONE].update(temperature=24.1,low=23,high=24)
     other = 'climate.other'
     c.climate_inputs['zones'][other] = {'temperature_entity':'sensor.other','temperature':23.5,'low':23,'high':24}
     model = mature(value=6)

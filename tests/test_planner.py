@@ -1834,6 +1834,7 @@ def test_degraded_ev_issue_does_not_block_asset_eligible_hvac_preconditioning() 
     context.current_ev_soc_percent = None
     context.current_hvac_mode = "heat"
     context.current_hvac_temperature_c = 21
+    context.current_outdoor_temperature_c = 5
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 23
     context.hvac_control = {}
@@ -1929,18 +1930,11 @@ def test_disabled_climate_control_only_releases_persisted_ownership() -> None:
     }
 
 
-def test_active_plan_preconditions_from_comfort_boundary_before_price_rise() -> None:
-    options = {
-        **DEFAULT_OPTIONS,
-        "planner_enabled": True,
-        "dry_run": False,
-        "climate_control_enabled": True,
-        "hvac_precondition_lead_minutes": 30,
-        "hvac_precondition_min_price_delta": 0.20,
-    }
+def _cold_weather_preconditioning_context() -> DecisionContext:
     context = _context()
     context.current_ev_soc_percent = None
     context.current_hvac_temperature_c = 18.0
+    context.current_outdoor_temperature_c = 12
     context.occupied_temperature_low_c = 18
     context.occupied_temperature_high_c = 24
     context.slots = [
@@ -1950,6 +1944,7 @@ def test_active_plan_preconditions_from_comfort_boundary_before_price_rise() -> 
             export_price=0.05,
             pv_forecast_kw=1.0,
             baseline_load_forecast_kw=2.0,
+            outdoor_temperature_forecast_c=10,
         )
         for offset, price in [
             (0, 0.10),
@@ -1961,6 +1956,19 @@ def test_active_plan_preconditions_from_comfort_boundary_before_price_rise() -> 
             (30, 0.45),
         ]
     ]
+    return context
+
+
+def test_active_plan_preconditions_from_comfort_boundary_before_price_rise() -> None:
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        "climate_control_enabled": True,
+        "hvac_precondition_lead_minutes": 30,
+        "hvac_precondition_min_price_delta": 0.20,
+    }
+    context = _cold_weather_preconditioning_context()
 
     plan = DryRunPlanner(options).create_plan(context)
 
@@ -1983,30 +1991,8 @@ def test_active_plan_can_precondition_while_away_when_explicitly_enabled() -> No
         "hvac_precondition_min_price_delta": 0.20,
         "hvac_precondition_while_away": True,
     }
-    context = _context()
-    context.current_ev_soc_percent = None
+    context = _cold_weather_preconditioning_context()
     context.occupancy_state = OccupancyState.AWAY
-    context.current_hvac_temperature_c = 18.0
-    context.occupied_temperature_low_c = 18
-    context.occupied_temperature_high_c = 24
-    context.slots = [
-        DecisionSlot(
-            valid_at=context.created_at + timedelta(minutes=offset),
-            import_price=price,
-            export_price=0.05,
-            pv_forecast_kw=1.0,
-            baseline_load_forecast_kw=2.0,
-        )
-        for offset, price in [
-            (0, 0.10),
-            (5, 0.12),
-            (10, 0.15),
-            (15, 0.14),
-            (20, 0.13),
-            (25, 0.11),
-            (30, 0.45),
-        ]
-    ]
 
     plan = DryRunPlanner(options).create_plan(context)
 
@@ -2031,12 +2017,14 @@ def test_future_away_preconditioning_keeps_hvac_off_until_window_starts() -> Non
         "enabled": True,
         "active_hvac_load_kw": {"sample_count": 12, "average": 2.0},
         "active_heat_rate_c_per_hour": {"sample_count": 3, "average": 12.0},
+        "passive_indoor_drift_c_per_hour": {"sample_count": 12, "average": 0.0},
     }
     context = _context()
     context.current_ev_soc_percent = None
     context.occupancy_state = OccupancyState.AWAY
     context.current_hvac_mode = "heat"
     context.current_hvac_temperature_c = 23.0
+    context.current_outdoor_temperature_c = 5
     context.occupied_temperature_low_c = 18.0
     context.occupied_temperature_high_c = 24.0
     context.slots = [
@@ -2095,6 +2083,7 @@ def test_future_away_preconditioning_can_start_immediately_without_away_off_take
     context.occupancy_state = OccupancyState.AWAY
     context.current_hvac_mode = "heat"
     context.current_hvac_temperature_c = 23.0
+    context.current_outdoor_temperature_c = 5
     context.occupied_temperature_low_c = 18.0
     context.occupied_temperature_high_c = 24.0
     context.slots = [
@@ -2131,34 +2120,12 @@ def test_away_off_ownership_transitions_to_opted_in_preconditioning() -> None:
         "hvac_precondition_min_price_delta": 0.20,
         "hvac_precondition_while_away": True,
     }
-    context = _context()
-    context.current_ev_soc_percent = None
+    context = _cold_weather_preconditioning_context()
     context.occupancy_state = OccupancyState.AWAY
-    context.current_hvac_temperature_c = 18.0
-    context.occupied_temperature_low_c = 18
-    context.occupied_temperature_high_c = 24
     context.hvac_control = {
         "phase": "away_off",
         "started_at": context.created_at - timedelta(minutes=30),
     }
-    context.slots = [
-        DecisionSlot(
-            valid_at=context.created_at + timedelta(minutes=offset),
-            import_price=price,
-            export_price=0.05,
-            pv_forecast_kw=1.0,
-            baseline_load_forecast_kw=2.0,
-        )
-        for offset, price in [
-            (0, 0.10),
-            (5, 0.12),
-            (10, 0.15),
-            (15, 0.14),
-            (20, 0.13),
-            (25, 0.11),
-            (30, 0.45),
-        ]
-    ]
 
     climate_actions = [
         action for action in DryRunPlanner(options).create_plan(context).actions if action.asset == ActionAsset.DAIKIN
@@ -2282,6 +2249,7 @@ def test_active_plan_uses_thermal_model_for_hvac_precondition_projection() -> No
     context.occupied_temperature_high_c = 24
     context.slots = [
         DecisionSlot(
+            outdoor_temperature_forecast_c=5,
             valid_at=context.created_at + timedelta(minutes=offset),
             import_price=price,
             export_price=0.05,
@@ -2584,6 +2552,7 @@ def test_active_plan_discovers_peak_beyond_immediate_lead_window() -> None:
     context.current_ev_soc_percent = None
     context.current_hvac_mode = "heat"
     context.current_hvac_temperature_c = 21
+    context.current_outdoor_temperature_c = 5
     context.occupied_temperature_low_c = 18
     context.occupied_temperature_high_c = 24
     context.slots = [
@@ -2619,6 +2588,7 @@ def test_hvac_precondition_lead_window_does_not_include_partial_next_slot() -> N
     context.current_ev_soc_percent = None
     context.current_hvac_mode = "heat"
     context.current_hvac_temperature_c = 21
+    context.current_outdoor_temperature_c = 5
     context.occupied_temperature_low_c = 18
     context.occupied_temperature_high_c = 24
     context.slots = [
@@ -2685,6 +2655,7 @@ def test_fallback_hvac_preconditioning_catches_up_with_remaining_lead_window(old
     context.current_ev_soc_percent = None
     context.current_hvac_mode = "heat"
     context.current_hvac_temperature_c = 21
+    context.current_outdoor_temperature_c = 5
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 23
     context.slots = [
@@ -2746,6 +2717,7 @@ def test_fallback_hvac_preconditioning_scans_past_a_tariff_gap() -> None:
     context.current_ev_soc_percent = None
     context.current_hvac_mode = "heat"
     context.current_hvac_temperature_c = 21
+    context.current_outdoor_temperature_c = 5
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 23
     context.slots = [
@@ -3076,6 +3048,7 @@ def test_peak_projection_adds_maintenance_load_after_comfort_coast() -> None:
     context.current_ev_soc_percent = None
     context.current_hvac_mode = "heat"
     context.current_hvac_temperature_c = 21
+    context.current_outdoor_temperature_c = 5
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 23
     context.slots = [
@@ -3463,16 +3436,15 @@ def test_hvac_lifecycle_period_and_mode_helpers_cover_forecast_edges() -> None:
     assert catch_up is not None
     assert catch_up["precondition_start"] == now + timedelta(minutes=5)
 
-    peak = DecisionSlot(now + timedelta(minutes=5), 0.60, 0.05, 1, 2, outdoor_temperature_forecast_c=21)
+    from custom_components.ha_energy_planner.hvac_direction import equipment_direction
+
+    peak = context.slots[1]
+    peak.outdoor_temperature_forecast_c = 21
     context.current_hvac_mode = "off"
-    context.current_outdoor_temperature_c = 5
-    assert hvac_module._future_hvac_mode(context, peak, 21, 19, 23) == "heat"
-    context.current_outdoor_temperature_c = 30
-    assert hvac_module._future_hvac_mode(context, peak, 21, 19, 23) == "cool"
-    context.current_outdoor_temperature_c = 21
-    assert hvac_module._future_hvac_mode(context, peak, 20, 19, 23) == "heat"
-    assert hvac_module._future_hvac_mode(context, peak, 22, 19, 23) == "cool"
-    assert hvac_module._future_hvac_mode(context, peak, 21, 19, 23) is None
+    for outdoor, indoor in [(5, 21), (30, 21), (21, 20), (21, 22), (21, 21)]:
+        context.current_outdoor_temperature_c = outdoor
+        context.current_hvac_temperature_c = indoor
+        assert equipment_direction(context, peak) is None
 
     context.slots = []
     assert not hvac_module._tariff_evidence_covers_period(
@@ -3576,7 +3548,7 @@ def test_hvac_lifecycle_rejects_tariff_gaps_but_can_catch_up_without_coasting() 
             0.05,
             1,
             2,
-            outdoor_temperature_forecast_c=21,
+            outdoor_temperature_forecast_c=5,
         )
         for index, price in enumerate([0.10, None, 0.10, 0.60])
     ]
@@ -3641,6 +3613,7 @@ def test_hvac_lifecycle_transitions_to_pre_peak_coast_after_selected_run() -> No
     context.current_ev_soc_percent = None
     context.current_hvac_mode = "heat"
     context.current_hvac_temperature_c = 22
+    context.current_outdoor_temperature_c = 5
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 23
     context.climate_zone_entities = ["climate.living_zone"]
@@ -3731,10 +3704,12 @@ def test_hold_only_state_expires_before_comfort_handoff(
     context = _context()
     context.current_ev_soc_percent = None
     context.current_hvac_temperature_c = temperature
+    context.current_outdoor_temperature_c = 12 if temperature == 19 else 30
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 24
     context.slots = [
-        DecisionSlot(context.created_at + timedelta(minutes=index * 5), price, 0.05, 1.0, 2.0)
+        DecisionSlot(context.created_at + timedelta(minutes=index * 5), price, 0.05, 1.0, 2.0,
+                     outdoor_temperature_forecast_c=10 if temperature == 19 else 32)
         for index, price in enumerate([0.10, 0.12, 0.15, 0.14, 0.13, 0.11, 0.45])
     ]
     hold = (context.created_at + timedelta(seconds=hold_offset_seconds)).isoformat()
@@ -3773,6 +3748,7 @@ def _boundary_preconditioning_context(mode: str, temperature: float) -> Decision
     context.created_at = datetime(2026, 9, 12, 5, 0, tzinfo=UTC)
     context.current_ev_soc_percent = None
     context.current_hvac_mode = mode
+    context.current_outdoor_temperature_c = 5 if mode == "heat" else 32
     context.current_hvac_temperature_c = temperature
     context.occupied_temperature_low_c = 19
     context.occupied_temperature_high_c = 24
@@ -4069,6 +4045,7 @@ def test_native_tariff_boundaries_and_lifecycle_do_not_drift_with_refresh(offset
         context.current_ev_soc_percent = None
         context.current_hvac_mode = "off"
         context.current_hvac_temperature_c = 20.85
+        context.current_outdoor_temperature_c = 30
         context.occupied_temperature_low_c, context.occupied_temperature_high_c = 19, 24
         context.climate_inputs = {"tariff_intervals": native}
         plan = DryRunPlanner(options).create_plan(context)
@@ -4193,7 +4170,7 @@ def test_configured_base_lead_schedules_full_fallback_before_tariff_boundary(lea
     context.climate_inputs = {
         "power_source_type": "estimated",
         "thermal_model": {},
-        "zones": {zone: {"temperature_entity": f"sensor.{name}", "temperature": 23.5}
+        "zones": {zone: {"temperature_entity": f"sensor.{name}", "temperature": 25.5}
                   for zone, name in [("climate.main", "main"), ("climate.bedrooms", "bedrooms")]},
     }
     context.slots = [DecisionSlot(
