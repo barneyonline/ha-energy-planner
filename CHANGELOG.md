@@ -22,6 +22,31 @@
 
 - None
 
+## 2.0.1 - 2026-12-30
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Fixed unnecessary heating and cooling before peak tariffs in all preconditioning modes. With mapped room sensors, Planner now requires a room outside its comfort range or a recent indoor trend that predicts a breach by peak start. The outdoor forecast must support that prediction. A repeated current reading cannot substitute for a forecast.
+- Without mapped room temperatures, a thermostat within its comfort range requires both current and forecast outdoor temperatures beyond the same limit and room to move towards the target. Planner ignores thermostat readings in non-Celsius systems.
+- Fixed economic plans that could start preconditioning based on standby power alone, even at negative prices. New and renewed plans must predict active heating or cooling during the period when the system would coast, supported by historical operation in that mode.
+- Planner now discards queued climate plans when mapped room temperatures or comfort limits change, even slightly, and checks demand again before taking control.
+
+### 🔧 Improvements
+
+- Clarified the preconditioning settings and [climate decision guide](docs/climate-decisions.md). Cooling only still requires cooling demand. The lower cooling target determines when to stop.
+
+### 🔄 Other changes
+
+- Expanded regression tests and updated the Home Assistant smoke test to distinguish current weather from the peak forecast. Applied the pinned Ruff formatter in [#273](https://github.com/barneyonline/ha-energy-planner/pull/273).
+
 ## 2.0.0 - 2026-12-27
 
 ### 🚧 Breaking changes
