@@ -19,7 +19,8 @@
 # tests/test_coordinator.py, tests/test_config_flow.py and tests/test_battery_export.py.
 # battery_export.py and tests/test_battery_export.py cover optional advisory
 # economics, stale telemetry and gateway restrictions. See docs/battery-export.md.
-# tests/test_ev_modes.py verifies synchronized solar export, forecast bounds and Green hold limits
+# tests/test_ev_modes.py verifies synchronized solar export, forecast bounds, Green hold limits
+# and safe reductions from charger settings above the planned rate
 # in inputs.py, vehicle_runtime.py and ev_modes.py. See docs/ev-scheduling.md.
 # tests/test_control_runtime.py covers Automatic and Green starts with idle reports before and after amp confirmation,
 # real draw, invalid samples and unplugging during dispatch. See coordinator.py and docs/requirements-audit.md.

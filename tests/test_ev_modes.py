@@ -89,6 +89,60 @@ def test_battery_share_and_measurements(priority, result):
     assert mode_action(ctx, options, GREEN).desired_state["charging_reason"] == "green_control_unavailable"
 
 
+@pytest.mark.parametrize(
+    ("surplus", "remaining", "reason", "amps"),
+    [
+        (8, 1, "green_surplus", 29),
+        (4, 1, "green_surplus", 16),
+        (1, 1, "green_waiting_for_solar", 0),
+        (8, 0, "green_adjustment_limit", 0),
+    ],
+)
+def test_green_running_above_charge_rate(surplus, remaining, reason, amps):
+    from test_ev_dispatch import dispatch_setup
+
+    from custom_components.ha_energy_planner.ev_modes import green_capacities
+
+    options = dict(_OPTIONS, ev_charge_rate_kw=7.0)
+    cap = replace(CAP, current=32, kw_per_unit=0.24)
+    ctx = context(surplus=surplus, power_capability=cap, green_remaining=remaining)
+    ctx.ev_charging = True
+    assert green_capacities(ctx, options)[0] == pytest.approx(amps * 0.24)
+    action = mode_action(ctx, options, GREEN)
+    desired = action.desired_state
+    assert desired["charging_reason"] == reason
+    assert desired["charging_required_now"] == bool(amps)
+    if amps:
+        assert desired["observed_amps"] == 32
+        assert desired["green_adjustment"] and desired["enphase_restart"]
+        assert desired["power_limit"]["value"] == amps
+        assert desired["projected_load_kw_now"] == pytest.approx(amps * 0.24)
+    else:
+        assert "power_limit" not in desired
+    executor, _, _, _ = dispatch_setup([0.1, 0.8, 0.8, 0.8])
+    alerts = executor._async_create_plan_fallback_notification = AsyncMock()
+    asyncio.run(executor._async_green_feedback(action, True, "applied"))
+    alerts.assert_not_awaited()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_green_over_limit_hold_stops_without_rewriting_current(manual):
+    ctx = context(
+        surplus=8, power_capability=replace(CAP, current=32, kw_per_unit=0.24),
+        external_hold=manual, green_hold_until=(_NOW + timedelta(minutes=20)).isoformat(),
+    )
+    ctx.ev_charging = True
+    desired = mode_action(ctx, dict(_OPTIONS, ev_charge_rate_kw=7.0), GREEN).desired_state
+    assert desired["charging_reason"] == "green_hold_above_limit"
+    assert not desired["charging_required_now"] and "power_limit" not in desired
+
+
+def test_green_running_off_step_still_rejects_control():
+    ctx = context(power_capability=replace(CAP, current=15.5))
+    ctx.ev_charging = True
+    assert mode_action(ctx, _OPTIONS, GREEN).desired_state["charging_reason"] == "green_control_unavailable"
+
+
 def test_adjustment_interval_budget_and_small_increases():
     ctx = context()
     ctx.input_issues.append("ev_power_feedback_unavailable")
@@ -635,13 +689,15 @@ def test_enphase_restarts_itself_after_amp_change(monkeypatch, outcome):
     assert adapter.confirmation_timeout_seconds == 30
     timeout.assert_called_with(30)
     if outcome == "resume":
-        ctx = context(surplus=3.45, power_capability=replace(CAP, current=10))
-        ctx.ev_charging = True
-        values["number.amps"] = State("number.amps", "10", meta)
-        adapter._async_start = AsyncMock(side_effect=AssertionError)
-        result = asyncio.run(adapter.async_execute(mode_action(ctx, _OPTIONS, GREEN)))
-        assert result.applied
-        adapter._async_start.assert_not_awaited()
+        # Replay both an increase and a reduction from above the planning limit.
+        for current in (10, 32):
+            ctx = context(surplus=3.45, power_capability=replace(CAP, current=current))
+            ctx.ev_charging = True
+            values["number.amps"] = State("number.amps", str(current), meta)
+            adapter._async_start = AsyncMock(side_effect=AssertionError)
+            result = asyncio.run(adapter.async_execute(mode_action(ctx, _OPTIONS, GREEN)))
+            assert result.applied
+            adapter._async_start.assert_not_awaited()
 
 
 def test_native_release_failure_is_recoverable(monkeypatch):

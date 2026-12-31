@@ -42,6 +42,7 @@ def decision_text(desired: dict[str, Any]) -> str:
         "green_waiting_for_solar": "Surplus solar is below the minimum charging current",
         "green_surplus": "Charging from forecast surplus solar",
         "green_manual_hold": "Respecting the manually selected current for one hour",
+        "green_hold_above_limit": "Charging paused because the held current exceeds the charging limit",
         "green_holding": "Holding the confirmed current to avoid another restart",
         "green_small_increase": "Less than 2 A of additional solar current available",
         "green_adjustment_limit": "Daily current adjustment limit reached",
@@ -234,9 +235,13 @@ def _green_rate(
         return 0.0, "green_control_unavailable"
     if _battery_unavailable(context):
         return 0.0, "green_battery_unavailable"
-    if previous and abs(cap.power(min(previous, options["ev_charge_rate_kw"])) - previous) > 1e-6:
+    # Validate the observed setting against the charger. The planning limit
+    # constrains the next setpoint, which may need to be lower.
+    if previous and abs(cap.power(previous) - previous) > 1e-6:
         return 0.0, "green_control_unavailable"
     if previous is not None and start < (timestamp(evidence.get("green_hold_until")) or start):
+        if previous > options["ev_charge_rate_kw"] + 1e-6:
+            return 0.0, "green_hold_above_limit"
         return previous, "green_manual_hold" if evidence.get("external_hold") else "green_holding"
     if available is None or evidence.get("load_fallback", {}).get("fallback_applied"):
         return 0.0, "green_forecast_unavailable"
