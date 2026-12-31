@@ -82,6 +82,11 @@ use throughout; the Docker and pull-request gates enforce that result.
   fresh measurements. See `tests/test_availability.py` and
   `test_disconnected_ev_power_warning` in `tests/test_coordinator.py`.
 
+- Green charge validates the observed current against the charger before
+  applying the planning rate to the next solar allocation. See `ev_modes.py`
+  and `tests/test_ev_modes.py` for reductions, holds, exhausted adjustments,
+  insufficient solar, invalid steps and notification checks.
+
 - With a full home battery, synchronized solar export can support the
   expected forecast during the initial Green hold. `inputs.py` reads the
   shared Enphase sample clock. `vehicle_runtime.py` excludes discharge and

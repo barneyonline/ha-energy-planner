@@ -55,6 +55,13 @@ window. Green charge ignores the economic earliest start time and can
 finish a hold after the ready-by time. Missing forecasts prevent starts and increases. Cheap or negative
 prices never add a grid top-up. The hard price ceiling remains in force.
 
+If charging is already underway above the configured charging rate, Green
+charge can reduce the current to fit both the rate and available solar.
+For example, at 240 V on one phase, a 7 kW limit allows up to 29 A.
+Planner pauses charging if solar cannot support the minimum, a hold prevents
+the reduction or the daily adjustment allowance is exhausted. A valid
+charger setting above the planning limit alone does not trigger a setup alert.
+
 **Green charge solar priority** applies across vehicles on this entry.
 **Battery first** reserves the home battery's charging capacity by default.
 It reserves at least the measured battery draw during the initial window,

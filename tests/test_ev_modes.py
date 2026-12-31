@@ -89,6 +89,62 @@ def test_battery_share_and_measurements(priority, result):
     assert mode_action(ctx, options, GREEN).desired_state["charging_reason"] == "green_control_unavailable"
 
 
+@pytest.mark.parametrize(
+    ("surplus", "remaining", "reason", "amps"),
+    [
+        (8, 1, "green_surplus", 29),
+        (4, 1, "green_surplus", 16),
+        (1, 1, "green_waiting_for_solar", 0),
+        (8, 0, "green_adjustment_limit", 0),
+    ],
+)
+def test_green_running_above_charge_rate(surplus, remaining, reason, amps):
+    from test_ev_dispatch import dispatch_setup
+
+    from custom_components.ha_energy_planner.ev_modes import green_capacities
+
+    options = dict(_OPTIONS, ev_charge_rate_kw=7.0)
+    cap = replace(CAP, current=32, kw_per_unit=0.24)
+    ctx = context(surplus=surplus, power_capability=cap, green_remaining=remaining)
+    ctx.ev_charging = True
+    assert green_capacities(ctx, options)[0] == pytest.approx(amps * 0.24)
+    action = mode_action(ctx, options, GREEN)
+    desired = action.desired_state
+    assert desired["charging_reason"] == reason
+    assert desired["charging_required_now"] == bool(amps)
+    if amps:
+        assert desired["observed_amps"] == 32
+        assert desired["green_adjustment"] and desired["enphase_restart"]
+        assert desired["power_limit"]["value"] == amps
+        assert desired["projected_load_kw_now"] == pytest.approx(amps * 0.24)
+    else:
+        assert "power_limit" not in desired
+    executor, _, _, _ = dispatch_setup([0.1, 0.8, 0.8, 0.8])
+    alerts = executor._async_create_plan_fallback_notification = AsyncMock()
+    asyncio.run(executor._async_green_feedback(action, True, "applied"))
+    alerts.assert_not_awaited()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_green_over_limit_hold_stops_without_rewriting_current(manual):
+    ctx = context(
+        surplus=8,
+        power_capability=replace(CAP, current=32, kw_per_unit=0.24),
+        external_hold=manual,
+        green_hold_until=(_NOW + timedelta(minutes=20)).isoformat(),
+    )
+    ctx.ev_charging = True
+    desired = mode_action(ctx, dict(_OPTIONS, ev_charge_rate_kw=7.0), GREEN).desired_state
+    assert desired["charging_reason"] == "green_hold_above_limit"
+    assert not desired["charging_required_now"] and "power_limit" not in desired
+
+
+def test_green_running_off_step_still_rejects_control():
+    ctx = context(power_capability=replace(CAP, current=15.5))
+    ctx.ev_charging = True
+    assert mode_action(ctx, _OPTIONS, GREEN).desired_state["charging_reason"] == "green_control_unavailable"
+
+
 def test_adjustment_interval_budget_and_small_increases():
     ctx = context()
     ctx.input_issues.append("ev_power_feedback_unavailable")
@@ -220,8 +276,12 @@ def store():
 def test_feedback_gap_keeps_original_interruption_time_across_replans(monkeypatch):
     async def run():
         saved = store()
-        await vehicle_runtime.record_current(saved, mode_action(context(surplus=3.45), _OPTIONS, GREEN).desired_state,
-                                             _NOW - timedelta(minutes=10), _OPTIONS)
+        await vehicle_runtime.record_current(
+            saved,
+            mode_action(context(surplus=3.45), _OPTIONS, GREEN).desired_state,
+            _NOW - timedelta(minutes=10),
+            _OPTIONS,
+        )
         feedback = NS(state="off", attributes={}, last_changed=_NOW)
         hass = NS(states=NS(get=lambda _: feedback))
         coordinator = NS(hass=hass, store=saved, options=_OPTIONS, executor=NS(ai_grid_capacity=lambda: (4, 0, 10)))
@@ -635,13 +695,15 @@ def test_enphase_restarts_itself_after_amp_change(monkeypatch, outcome):
     assert adapter.confirmation_timeout_seconds == 30
     timeout.assert_called_with(30)
     if outcome == "resume":
-        ctx = context(surplus=3.45, power_capability=replace(CAP, current=10))
-        ctx.ev_charging = True
-        values["number.amps"] = State("number.amps", "10", meta)
-        adapter._async_start = AsyncMock(side_effect=AssertionError)
-        result = asyncio.run(adapter.async_execute(mode_action(ctx, _OPTIONS, GREEN)))
-        assert result.applied
-        adapter._async_start.assert_not_awaited()
+        # Replay both an increase and a reduction from above the planning limit.
+        for current in (10, 32):
+            ctx = context(surplus=3.45, power_capability=replace(CAP, current=current))
+            ctx.ev_charging = True
+            values["number.amps"] = State("number.amps", str(current), meta)
+            adapter._async_start = AsyncMock(side_effect=AssertionError)
+            result = asyncio.run(adapter.async_execute(mode_action(ctx, _OPTIONS, GREEN)))
+            assert result.applied
+            adapter._async_start.assert_not_awaited()
 
 
 def test_native_release_failure_is_recoverable(monkeypatch):
@@ -835,9 +897,16 @@ def test_uncertain_dispatch_retains_evidence_and_counts_adjustment(monkeypatch):
     adapter = EVChargerAdapter(executor.hass, DATA)
     adapter.can_prepare_limit = lambda _: True
     adapter._async_issue_safe_stop = AsyncMock(return_value=(True, False))
-    adapter.async_execute = AsyncMock(return_value=EVCommandResult(
-        False, "ev_power_limit_unconfirmed", {}, {}, command_sent=True, power_limit_written=True,
-    ))
+    adapter.async_execute = AsyncMock(
+        return_value=EVCommandResult(
+            False,
+            "ev_power_limit_unconfirmed",
+            {},
+            {},
+            command_sent=True,
+            power_limit_written=True,
+        )
+    )
     result = asyncio.run(executor._async_dispatch_ev(adapter, action, lambda: True, ctx))
     adapter._async_issue_safe_stop.assert_awaited_once()
     assert result.reason == "ev_native_mode_unconfirmed" and result.safe_state_confirmed is False
@@ -1043,9 +1112,14 @@ def test_confirmed_zero_export_uses_forecast_without_live_pv_cap(live):
     assert not mode_action(ctx, _OPTIONS, GREEN).desired_state["charging_required_now"]
 
 
-@pytest.mark.parametrize("feedback", [
-    {"watts": 0, "pending": True}, {"watts": None}, {"watts": 500},
-])
+@pytest.mark.parametrize(
+    "feedback",
+    [
+        {"watts": 0, "pending": True},
+        {"watts": None},
+        {"watts": 500},
+    ],
+)
 def test_unconfirmed_or_nonzero_export_keeps_live_cap(feedback):
     ctx = context(live_surplus_kw=0)
     ctx.export_limit = {"feedback_ready": True, "feedback": feedback}
@@ -1191,8 +1265,9 @@ def green_coordinator(monkeypatch, options, *, hass=None):
 @pytest.mark.parametrize("mode", [AUTO, GREEN])
 def test_green_deficit_stop_waits_for_recovery(monkeypatch, amps, remaining, mode):
     meter = NS(last_updated=_NOW)
-    owner = green_coordinator(monkeypatch, dict(_OPTIONS, green_daily_adjustments=remaining),
-                              hass=NS(states={"sensor.grid": meter}))
+    owner = green_coordinator(
+        monkeypatch, dict(_OPTIONS, green_daily_adjustments=remaining), hass=NS(states={"sensor.grid": meter})
+    )
 
     def refresh(minute, charging, grid):
         ctx = context(power_capability=replace(CAP, current=amps))
@@ -1209,7 +1284,11 @@ def test_green_deficit_stop_waits_for_recovery(monkeypatch, amps, remaining, mod
     assert refresh(0, False, 1)
     owner.store.data["vehicle_modes"] = {"*": mode}
     owner.store.data["ev_green_runtime"] = {
-        "key": context().ev_vehicle_id, "entity": CAP.entity_id, "amps": amps, "until": _NOW.isoformat(), "changes": [],
+        "key": context().ev_vehicle_id,
+        "entity": CAP.entity_id,
+        "amps": amps,
+        "until": _NOW.isoformat(),
+        "changes": [],
     }
     refresh(1, True, 1)
     assert not refresh(2, True, 1)
@@ -1228,8 +1307,9 @@ def test_deficit_does_not_mask_missing_forecast():
 @pytest.mark.parametrize("issue", [None, "stale"])
 def test_green_reads_manual_export_limit_without_gateway_control(monkeypatch, issue):
     owner = green_coordinator(monkeypatch, _OPTIONS)
-    manager = NS(ai_power_snapshot=lambda now: {"solar": 0.5, "household": 0.5},
-                 sampled_ev_power_with_load=lambda now: 0)
+    manager = NS(
+        ai_power_snapshot=lambda now: {"solar": 0.5, "household": 0.5}, sampled_ev_power_with_load=lambda now: 0
+    )
     monkeypatch.setattr(vehicle_runtime, "export_feedback", lambda *args: ({"watts": 0, "pending": False}, issue))
     ctx = context()
     data = dict(DATA, enphase_export_limit_entity="sensor.limit")
@@ -1243,8 +1323,15 @@ def test_taper_expires_inside_forecast_slot():
 
     ctx = context(surplus=5, has_battery=True, live_surplus_kw=5, green_grid_kw=-4.2, green_battery_kw=-0.8)
     ctx.slots = ctx.slots[::6]
-    opts = dict(_OPTIONS, planning_interval_minutes=30, battery_max_charge_kw=7, green_priority="battery_first",
-                battery_usable_capacity_kwh=20, green_hold_minutes=30, ev_min_dwell_minutes=30)
+    opts = dict(
+        _OPTIONS,
+        planning_interval_minutes=30,
+        battery_max_charge_kw=7,
+        green_priority="battery_first",
+        battery_usable_capacity_kwh=20,
+        green_hold_minutes=30,
+        ev_min_dwell_minutes=30,
+    )
     rows = _surplus(ctx, opts, _NOW + timedelta(hours=1))
     boundary = _NOW + timedelta(minutes=31)
     assert rows[1] == (_NOW + timedelta(minutes=30), boundary, 4.2)
@@ -1263,8 +1350,9 @@ def test_zero_export_keeps_household_load_and_confirmed_current(monkeypatch, pen
     ctx.ev_charging = True
     ctx.export_limit = {"feedback_ready": True, "feedback": {"watts": 0}}
     owner = green_coordinator(monkeypatch, options)
-    manager = NS(ai_power_snapshot=lambda now: {"solar": None, "household": 5.61},
-                 sampled_ev_power_with_load=lambda now: 1.61)
+    manager = NS(
+        ai_power_snapshot=lambda now: {"solar": None, "household": 5.61}, sampled_ev_power_with_load=lambda now: 1.61
+    )
     desired = mode_action(ctx, options, GREEN).desired_state
     desired["power_limit"]["value"] = 7
     asyncio.run(vehicle_runtime.record_current(owner.store, desired, _NOW - timedelta(minutes=30), options))
@@ -1275,8 +1363,9 @@ def test_zero_export_keeps_household_load_and_confirmed_current(monkeypatch, pen
 
 
 def test_real_fractional_amp_setting_survives_readback():
-    state = NS(entity_id="number.amps", state="7.5",
-               attributes={"min": 6, "max": 32, "step": 0.5, "unit_of_measurement": "A"})
+    state = NS(
+        entity_id="number.amps", state="7.5", attributes={"min": 6, "max": 32, "step": 0.5, "unit_of_measurement": "A"}
+    )
     options = dict(_OPTIONS, ev_limit_min=6, ev_limit_max=32, ev_voltage=230, ev_phases=1)
     assert power_capability(state, options).current == 7.5
 
@@ -1314,12 +1403,18 @@ def test_battery_reserve_requires_synchronized_export(monkeypatch, invalid_meter
     options = dict(_OPTIONS, green_priority="battery_first", battery_max_charge_kw=7, battery_usable_capacity_kwh=20)
     # Live states have advanced since the planner captured its meter snapshot.
     owner = green_coordinator(monkeypatch, options, hass=NS(states=dict.fromkeys(meters, NS(last_updated=_NOW))))
-    manager = NS(ai_power_snapshot=lambda now: {"solar": None, "household": 4.45, "grid": -0.75, "battery": -0.8},
-                 sampled_power_at=lambda entity: meters[entity].last_updated,
-                 sampled_ev_power_with_load=lambda now: 3.45)
-    data = dict(DATA, grid_net_power_entity="battery" if invalid_meter == "aliased" else "grid",
-                battery_net_power_entity="battery",
-                household_load_entity="load", battery_soc_entity="soc")
+    manager = NS(
+        ai_power_snapshot=lambda now: {"solar": None, "household": 4.45, "grid": -0.75, "battery": -0.8},
+        sampled_power_at=lambda entity: meters[entity].last_updated,
+        sampled_ev_power_with_load=lambda now: 3.45,
+    )
+    data = dict(
+        DATA,
+        grid_net_power_entity="battery" if invalid_meter == "aliased" else "grid",
+        battery_net_power_entity="battery",
+        household_load_entity="load",
+        battery_soc_entity="soc",
+    )
     ctx = context(surplus=5)
     ctx.current_battery_soc_percent = 50
     ctx.ev_charging = True
@@ -1336,8 +1431,14 @@ def solar_export(monkeypatch):
     """Replay a full battery, strong export and a pessimistic household load bound."""
     from custom_components.ha_energy_planner.inputs import InputManager
 
-    data = dict(DATA, grid_net_power_entity="sensor.grid", battery_net_power_entity="sensor.battery",
-                household_load_entity="sensor.home", pv_observed_entity="sensor.pv", battery_soc_entity="sensor.soc")
+    data = dict(
+        DATA,
+        grid_net_power_entity="sensor.grid",
+        battery_net_power_entity="sensor.battery",
+        household_load_entity="sensor.home",
+        pv_observed_entity="sensor.pv",
+        battery_soc_entity="sensor.soc",
+    )
     fixture = Path(__file__).parent / "fixtures/enphase_charger/solar_export.json"
     states = {
         entity: NS(**row, last_updated=_NOW - timedelta(microseconds=i))
@@ -1345,11 +1446,11 @@ def solar_export(monkeypatch):
     }
     options = dict(_OPTIONS, green_priority="shared", green_hold_minutes=30, ev_min_dwell_minutes=30)
     owner = green_coordinator(monkeypatch, options, hass=NS(states=states))
-    ctx = context(power_capability=replace(CAP, kw_per_unit=.24))
+    ctx = context(power_capability=replace(CAP, kw_per_unit=0.24))
     ctx.current_battery_soc_percent = 100
     ctx.current_ev_soc_percent, ctx.ev_target_soc_percent = 88, 90
     for slot in ctx.slots:
-        slot.pv_forecast_kw, slot.baseline_load_forecast_kw = 3.1356, .8052
+        slot.pv_forecast_kw, slot.baseline_load_forecast_kw = 3.1356, 0.8052
         slot.pv_forecast_lower_kw, slot.baseline_load_forecast_upper_kw = 2.3875, 2.0247
     ctx.slots[6].pv_forecast_kw = 2.3198
 
@@ -1370,33 +1471,46 @@ def test_verified_export_supports_first_green_hold(solar_export, lower_kw):
     assert desired["power_limit"]["value"] == 6
 
 
-@pytest.mark.parametrize(("entity", "field", "offset"), [
-    ("pv", "live_status_received_at_utc", -11),
-    ("grid", "live_status_received_at_utc", -301),
-    ("grid", "live_status_received_at_utc", None),
-    ("grid", "live_status_received_at_utc", 1),
-    ("home", "sampled_at_utc", -8),
-])
+@pytest.mark.parametrize(
+    ("entity", "field", "offset"),
+    [
+        ("pv", "live_status_received_at_utc", -11),
+        ("grid", "live_status_received_at_utc", -301),
+        ("grid", "live_status_received_at_utc", None),
+        ("grid", "live_status_received_at_utc", 1),
+        ("home", "sampled_at_utc", -8),
+    ],
+)
 def test_export_requires_fresh_synchronized_clocks(solar_export, entity, field, offset):
     stamp = (_NOW + timedelta(seconds=offset)).isoformat() if offset is not None else "invalid"
     solar_export.states[f"sensor.{entity}"].attributes[field] = stamp
     assert not solar_export.plan()["charging_required_now"]
 
 
-@pytest.mark.parametrize(("meter", "watts"), [
-    ("grid", -1100), ("pv", 1700), ("grid", 500), ("battery", 1800), ("battery", -700),
-])
+@pytest.mark.parametrize(
+    ("meter", "watts"),
+    [
+        ("grid", -1100),
+        ("pv", 1700),
+        ("grid", 500),
+        ("battery", 1800),
+        ("battery", -700),
+    ],
+)
 def test_insufficient_measured_export(solar_export, meter, watts):
     solar_export.states[f"sensor.{meter}"].state = str(watts)
     assert not solar_export.plan()["charging_required_now"]
 
 
-@pytest.mark.parametrize(("pv", "home", "battery", "grid", "ev_watts", "expected_amps"), [
-    pytest.param(3000, 1000, -1000, -2000, 0, None, id="conflicting_charge"),
-    pytest.param(3120, 514, 2700, -2615, 0, None, id="battery_export"),
-    pytest.param(1000, 4000, 4000, -1000, 3000, None, id="charging_on_battery"),
-    pytest.param(3120, 514, -1000, -1500, 0, 6, id="net_export"),
-])
+@pytest.mark.parametrize(
+    ("pv", "home", "battery", "grid", "ev_watts", "expected_amps"),
+    [
+        pytest.param(3000, 1000, -1000, -2000, 0, None, id="conflicting_charge"),
+        pytest.param(3120, 514, 2700, -2615, 0, None, id="battery_export"),
+        pytest.param(1000, 4000, 4000, -1000, 3000, None, id="charging_on_battery"),
+        pytest.param(3120, 514, -1000, -1500, 0, 6, id="net_export"),
+    ],
+)
 def test_export_accounts_for_battery_flow(solar_export, pv, home, battery, grid, ev_watts, expected_amps):
     solar_export.options["green_priority"] = "battery_first"
     for slot in solar_export.ctx.slots:
@@ -1407,10 +1521,13 @@ def test_export_accounts_for_battery_flow(solar_export, pv, home, battery, grid,
         states[f"sensor.{name}"].state = str(watts)
     if ev_watts:
         solar_export.ctx.ev_charging = True
-        states[DATA["ev_power_entity"]] = NS(state=str(ev_watts), attributes={
-            "unit_of_measurement": "W",
-            "sampled_at_utc": states["sensor.home"].attributes["live_status_received_at_utc"],
-        })
+        states[DATA["ev_power_entity"]] = NS(
+            state=str(ev_watts),
+            attributes={
+                "unit_of_measurement": "W",
+                "sampled_at_utc": states["sensor.home"].attributes["live_status_received_at_utc"],
+            },
+        )
     desired = solar_export.plan()
     if expected_amps is None:
         assert not desired["charging_required_now"]
@@ -1419,14 +1536,17 @@ def test_export_accounts_for_battery_flow(solar_export, pv, home, battery, grid,
         assert desired["power_limit"]["value"] == expected_amps
 
 
-@pytest.mark.parametrize(("index", "changes"), [
-    (6, {"pv_forecast_kw": 1.8, "pv_forecast_lower_kw": 1.8}),
-    (1, {"pv_forecast_kw": None}),
-    (2, {"projected_hvac_load_kw": 1}),
-    (3, {"import_price": .4}),
-])
+@pytest.mark.parametrize(
+    ("index", "changes"),
+    [
+        (6, {"pv_forecast_kw": 1.8, "pv_forecast_lower_kw": 1.8}),
+        (1, {"pv_forecast_kw": None}),
+        (2, {"projected_hvac_load_kw": 1}),
+        (3, {"import_price": 0.4}),
+    ],
+)
 def test_export_requires_complete_affordable_hold(solar_export, index, changes):
-    solar_export.options.update(ev_price_limit_enabled=True, ev_max_import_price=.2)
+    solar_export.options.update(ev_price_limit_enabled=True, ev_max_import_price=0.2)
     slots = solar_export.ctx.slots
     slots[index] = replace(slots[index], **changes)
     assert not solar_export.plan()["charging_required_now"]
