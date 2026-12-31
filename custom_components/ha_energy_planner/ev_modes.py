@@ -80,9 +80,13 @@ def _confirmed_zero_export(context: DecisionContext) -> bool:
     export = context.export_limit or context.ev_evidence.get("green_export_feedback", {})
     feedback = export.get("feedback", {})
     ownership = export.get("ownership", {})
-    return bool(export.get("feedback_ready") and feedback.get("watts") == 0
-                and not feedback.get("pending") and not ownership.get("pending")
-                and owned_feedback_issue(ownership, feedback, None) is None)
+    return bool(
+        export.get("feedback_ready")
+        and feedback.get("watts") == 0
+        and not feedback.get("pending")
+        and not ownership.get("pending")
+        and owned_feedback_issue(ownership, feedback, None) is None
+    )
 
 
 def _local_start_window(context: DecisionContext, options: Mapping[str, Any]) -> timedelta:
@@ -90,7 +94,10 @@ def _local_start_window(context: DecisionContext, options: Mapping[str, Any]) ->
 
 
 def _forecast_intervals(
-    context: DecisionContext, minutes: int, end: datetime, initial_end: datetime | None,
+    context: DecisionContext,
+    minutes: int,
+    end: datetime,
+    initial_end: datetime | None,
 ) -> Iterator[tuple[DecisionSlot, datetime, datetime]]:
     """End measured allocations exactly at the initial window boundary."""
     for slot in context.slots:
@@ -105,7 +112,9 @@ def _forecast_intervals(
 
 
 def _surplus(
-    context: DecisionContext, options: Mapping[str, Any], end: datetime,
+    context: DecisionContext,
+    options: Mapping[str, Any],
+    end: datetime,
 ) -> list[tuple[datetime, datetime, float | None]]:
     """Allocate the battery's share chronologically, carrying unused capacity forward."""
     evidence = context.ev_evidence
@@ -128,8 +137,9 @@ def _surplus(
     rows: list[tuple[datetime, datetime, float | None]] = []
     taper = evidence["has_battery"] and priority == "battery_first" and battery is not None and battery < 0
     net_solar_kw = evidence.get("green_net_solar_kw")
-    verified_export = (not zero_export and evidence["has_battery"] and soc == 100
-                       and battery is not None and net_solar_kw is not None)
+    verified_export = (
+        not zero_export and evidence["has_battery"] and soc == 100 and battery is not None and net_solar_kw is not None
+    )
     initial_end = context.created_at + _local_start_window(context, options) if verified_export or taper else None
     for slot, start, stop in _forecast_intervals(context, options["planning_interval_minutes"], end, initial_end):
         initial = initial_end is not None and start < initial_end
@@ -181,7 +191,9 @@ def _surplus(
 
 
 def _minimum(
-    rows: list[tuple[datetime, datetime, float | None]], start: datetime, until: datetime,
+    rows: list[tuple[datetime, datetime, float | None]],
+    start: datetime,
+    until: datetime,
 ) -> float | None:
     """Prove elapsed coverage across partial, irregular and tariff-split slots."""
     cursor = start
@@ -226,8 +238,12 @@ def green_capacities(context: DecisionContext, options: Mapping[str, Any]) -> li
 
 
 def _green_rate(
-    context: DecisionContext, options: Mapping[str, Any], start: datetime,
-    available: float | None, previous: float | None, remaining: int,
+    context: DecisionContext,
+    options: Mapping[str, Any],
+    start: datetime,
+    available: float | None,
+    previous: float | None,
+    remaining: int,
 ) -> tuple[float, str]:
     evidence = context.ev_evidence
     cap: PowerCapability | None = evidence.get("power_capability")
@@ -260,8 +276,13 @@ def _green_rate(
 
 
 def mode_action(
-    context: DecisionContext, options: Mapping[str, Any], mode: str, *,
-    start: datetime | None = None, end: datetime | None = None, initial_soc: float | None = None,
+    context: DecisionContext,
+    options: Mapping[str, Any],
+    mode: str,
+    *,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    initial_soc: float | None = None,
 ) -> PlanAction:
     """Build an EV action with the same allocations, limits and leases as an ordinary schedule."""
     now = context.created_at
@@ -356,37 +377,63 @@ def mode_action(
                 soc = target
                 boundary = at + timedelta(hours=hours)
                 finish = boundary.isoformat()
-            allocations.append({
-                "valid_at": at.isoformat(), "interval_start": at.isoformat(), "interval_end": boundary.isoformat(),
-                "charge_kw": selected_kw, "physical_power_kw": selected_kw, "energy_kwh": selected_kw * hours,
-                "added_soc_percent": added, "import_price": slot.import_price, "allocation_source": mode,
-            })
+            allocations.append(
+                {
+                    "valid_at": at.isoformat(),
+                    "interval_start": at.isoformat(),
+                    "interval_end": boundary.isoformat(),
+                    "charge_kw": selected_kw,
+                    "physical_power_kw": selected_kw,
+                    "energy_kwh": selected_kw * hours,
+                    "added_soc_percent": added,
+                    "import_price": slot.import_price,
+                    "allocation_source": mode,
+                }
+            )
             at = boundary
     if keep:
         assert cap is not None
         current_kw = cap.power(min(cap.current * cap.kw_per_unit, max_kw))
         slots[0].project_load(ev_kw=max_kw, reserve_only=True)
     desired: dict[str, Any] = {
-        "vehicle_mode": mode, "vehicle_key": context.ev_vehicle_id or DEDICATED,
-        "charging_required_now": current_kw > 0, "charging_reason": reason, "charging_observed": context.ev_charging,
-        "projected_load_kw_now": max_kw if keep else current_kw, "target_soc_percent": context.ev_target_soc_percent,
-        "ready_by_utc": ready.isoformat(), "preserve_current": preserve,
-        "ready_by": context.ev_ready_by, "keep_charger_on": keep, "allocated_slots": allocations,
+        "vehicle_mode": mode,
+        "vehicle_key": context.ev_vehicle_id or DEDICATED,
+        "charging_required_now": current_kw > 0,
+        "charging_reason": reason,
+        "charging_observed": context.ev_charging,
+        "projected_load_kw_now": max_kw if keep else current_kw,
+        "target_soc_percent": context.ev_target_soc_percent,
+        "ready_by_utc": ready.isoformat(),
+        "preserve_current": preserve,
+        "ready_by": context.ev_ready_by,
+        "keep_charger_on": keep,
+        "allocated_slots": allocations,
         "max_attainable_soc_percent": round(departure_soc, 3) if context.current_ev_soc_percent is not None else None,
         "infeasible": mode != OFF and departure_soc + 1e-6 < target,
-        "soc_per_kwh": soc_per_kwh, "optimization": {"strategy": mode, "estimated_completion": finish,
+        "soc_per_kwh": soc_per_kwh,
+        "optimization": {
+            "strategy": mode,
+            "estimated_completion": finish,
             "green_priority": options.get("green_priority", "battery_first"),
-            "hold_until": evidence.get("green_hold_until"), "remaining_adjustments": evidence.get("green_remaining")},
-        "forecast_surplus_kw": surplus, "price_limit": normal_price_ceiling(options)
-        if mode == GREEN and options.get("ev_price_limit_enabled") else None,
+            "hold_until": evidence.get("green_hold_until"),
+            "remaining_adjustments": evidence.get("green_remaining"),
+        },
+        "forecast_surplus_kw": surplus,
+        "price_limit": normal_price_ceiling(options)
+        if mode == GREEN and options.get("ev_price_limit_enabled")
+        else None,
     }
     if current_kw and cap:
         desired["observed_amps"] = cap.current
         desired["enphase_restart"] = bool(
             begins == now and context.ev_charging and cap.setpoint(current_kw) != cap.current
         )
-        desired["power_limit"] = {"entity_id": cap.entity_id, "unit": cap.unit,
-                                  "value": cap.setpoint(current_kw), "physical_power_kw": current_kw}
+        desired["power_limit"] = {
+            "entity_id": cap.entity_id,
+            "unit": cap.unit,
+            "value": cap.setpoint(current_kw),
+            "physical_power_kw": current_kw,
+        }
     if keep:
         desired["allocation_run_end"] = slot_end(slots[0], minutes).isoformat()
     elif current_kw:
@@ -407,7 +454,15 @@ def mode_action(
                 run_end = min(run_end, held)
             desired["allocation_run_end"] = run_end.isoformat()
     return PlanAction(
-        f"{context.plan_id}-ev-{mode}-{begins.isoformat()}", context.plan_id, begins,
-        min(horizon, begins + timedelta(minutes=minutes)), ActionAsset.EV, ActionKind.EV_SCHEDULE,
-        desired, ["charger_connected", "grid_import_limit"], [reason], None, context.forecast_confidence,
+        f"{context.plan_id}-ev-{mode}-{begins.isoformat()}",
+        context.plan_id,
+        begins,
+        min(horizon, begins + timedelta(minutes=minutes)),
+        ActionAsset.EV,
+        ActionKind.EV_SCHEDULE,
+        desired,
+        ["charger_connected", "grid_import_limit"],
+        [reason],
+        None,
+        context.forecast_confidence,
     )
