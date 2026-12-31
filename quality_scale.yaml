@@ -660,6 +660,7 @@ rules:
         - custom_components/ha_energy_planner/config_flow.py
         - custom_components/ha_energy_planner/manifest.json
   test-coverage:
+    # tests/test_storage_runtime.py and tests/test_vehicle_options_runtime.py cover Core 2026.12 and 2027.1 storage and flow contracts.
     status: done
     # Release assets validate versions and packaged runtime independently of manual
     # operating acceptance, with manual repair for an existing tag.

@@ -20,6 +20,8 @@ faulthandler_timeout = 60
 # See docs/validation-warnings.md for ownership and removal criteria.
 filterwarnings = [
     "error",
+    # Keep the bundled ACME warning visible on Core 2027.1.
+    'default:^DSA is deprecated and support will be removed in a future release\. Use a more modern signature algorithm\.$:cryptography.utils.CryptographyDeprecationWarning:^acme\.crypto_util$',
     'ignore:^Inheritance class HomeAssistantApplication from web\.Application is discouraged$:DeprecationWarning:homeassistant\.components\.http\.server',
     'ignore:^It is recommended to use web\.AppKey instances for keys\.:aiohttp.web_exceptions.NotAppKeyWarning:homeassistant\.components\.http\.server',
 ]

@@ -13,12 +13,12 @@ from typing import Any
 import probatio as vol
 import pytest
 from homeassistant import loader
-from homeassistant.config_entries import ConfigEntries, ConfigEntry, ConfigEntryDisabler
+from homeassistant.config_entries import ConfigEntries, ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.ha_energy_planner.config_flow import INPUT_STEP_EV
+from custom_components.ha_energy_planner.config_flow import INPUT_STEP_EV, ConfigFlow
 from custom_components.ha_energy_planner.const import (
     CONF_EV_EARLIEST_START,
     CONF_EV_LOW_PRICE_CHARGING_ENABLED,
@@ -30,8 +30,11 @@ from custom_components.ha_energy_planner.const import (
 
 
 @asynccontextmanager
-async def _disabled_planner(
-    tmp_path: Path, options: dict[str, Any], *, data: dict[str, Any] | None = None,
+async def _planner_entry(
+    tmp_path: Path,
+    options: dict[str, Any],
+    *,
+    data: dict[str, Any] | None = None,
 ) -> AsyncIterator[tuple[HomeAssistant, ConfigEntry]]:
     """Load a real entry without starting device control."""
     root = Path(__file__).resolve().parents[1]
@@ -45,9 +48,17 @@ async def _disabled_planner(
         await dr.async_load(hass, load_empty=True)
         await asyncio.wait_for(er.async_load(hass, load_empty=True), timeout=10)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Disabled planner", data=data or {}, options=options,
-            source="user", unique_id=None, version=5, minor_version=2,
-            discovery_keys=MappingProxyType({}), subentries_data=[], disabled_by=ConfigEntryDisabler.USER,
+            domain=DOMAIN,
+            title="Planner",
+            data=data or {},
+            options=options,
+            source="user",
+            unique_id=None,
+            version=ConfigFlow.VERSION,
+            minor_version=ConfigFlow.MINOR_VERSION,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
+            disabled_by=None,
         )
         hass.config_entries._entries[entry.entry_id] = entry
         yield hass, entry
@@ -55,17 +66,21 @@ async def _disabled_planner(
         await hass.async_stop(force=True)
 
 
-@pytest.mark.parametrize("toggle,threshold", [
-    (CONF_EV_PRICE_LIMIT_ENABLED, CONF_EV_MAX_IMPORT_PRICE),
-    (CONF_EV_LOW_PRICE_CHARGING_ENABLED, CONF_EV_LOW_PRICE_THRESHOLD),
-])
+@pytest.mark.parametrize(
+    "toggle,threshold",
+    [
+        (CONF_EV_PRICE_LIMIT_ENABLED, CONF_EV_MAX_IMPORT_PRICE),
+        (CONF_EV_LOW_PRICE_CHARGING_ENABLED, CONF_EV_LOW_PRICE_THRESHOLD),
+    ],
+)
 def test_optional_prices_survive_validated_saves(tmp_path: Path, toggle: str, threshold: str) -> None:
     """A blank disables the rule and zero enables it through real HA options."""
 
     async def run() -> None:
-        async with _disabled_planner(tmp_path, {threshold: -0.05, toggle: True}) as (hass, entry):
+        async with _planner_entry(tmp_path, {threshold: -0.05, toggle: True}) as (hass, entry):
             for value in (-0.05, None, 0, 0.42):
                 menu = await hass.config_entries.options.async_init(entry.entry_id)
+                assert menu["type"] == "menu"
                 flow_id = menu["flow_id"]
                 form = await hass.config_entries.options.async_configure(flow_id, {"next_step_id": "settings"})
                 ev = next(
@@ -89,9 +104,10 @@ def test_departure_priority_prices_are_saved_only_when_visible(tmp_path: Path) -
     original = {policy: "departure_priority", price: 0.4, budget: 4.0}
 
     async def run() -> None:
-        async with _disabled_planner(tmp_path, original) as (hass, entry):
+        async with _planner_entry(tmp_path, original) as (hass, entry):
             for cap in (None, 0.0):
                 menu = await hass.config_entries.options.async_init(entry.entry_id)
+                assert menu["type"] == "menu"
                 flow_id = menu["flow_id"]
                 form = await hass.config_entries.options.async_configure(flow_id, {"next_step_id": "settings"})
                 payload = {marker.schema: {} for marker in form["data_schema"].schema}
@@ -108,7 +124,8 @@ def test_departure_priority_prices_are_saved_only_when_visible(tmp_path: Path) -
 
 @pytest.mark.parametrize("newer_settings", [None, "before", "same_amp", "options", "data"])
 def test_amp_confirmation_retry_preserves_a_complete_settings_submission(
-    tmp_path: Path, newer_settings: str | None,
+    tmp_path: Path,
+    newer_settings: str | None,
 ) -> None:
     """Use the real OptionsFlowManager to verify confirmation routing and persistence."""
 
@@ -119,12 +136,13 @@ def test_amp_confirmation_retry_preserves_a_complete_settings_submission(
         measured = "sensor.ev_power"
         bindings = {"ev_power_limit_entity": old_limit, "ev_charging_entity": charging, "ev_power_entity": measured}
         old_options = {"ev_limit_min": 0, "ev_limit_max": 4, "ev_voltage": 0, "ev_phases": 2}
-        async with _disabled_planner(tmp_path, old_options, data=bindings) as (hass, entry):
+        async with _planner_entry(tmp_path, old_options, data=bindings) as (hass, entry):
             hass.states.async_set(limit, "10", {"min": 6, "max": 16, "step": 1, "unit_of_measurement": "A"})
             hass.states.async_set(old_limit, "4", {"min": 0, "max": 6, "step": 0.5, "unit_of_measurement": "kW"})
             hass.states.async_set(charging, "off")
             hass.states.async_set(measured, "0", {"unit_of_measurement": "W"})
             menu = await hass.config_entries.options.async_init(entry.entry_id)
+            assert menu["type"] == "menu"
             flow_id = menu["flow_id"]
             configure = hass.config_entries.options.async_configure
             form = await configure(flow_id, {"next_step_id": "settings"})
@@ -134,7 +152,8 @@ def test_amp_confirmation_retry_preserves_a_complete_settings_submission(
             assert invalid_bounds["step_id"] == "settings"
             assert invalid_bounds["errors"] == {"base": "invalid_ev_policy"}
             ev = next(
-                group for marker, group in invalid_bounds["data_schema"].schema.items()
+                group
+                for marker, group in invalid_bounds["data_schema"].schema.items()
                 if marker.schema == INPUT_STEP_EV
             )
             proposed = next(marker for marker in ev.schema.schema if marker.schema == "ev_power_limit_entity")
@@ -142,11 +161,13 @@ def test_amp_confirmation_retry_preserves_a_complete_settings_submission(
             payload[INPUT_STEP_EV]["ev_limit_max"] = 16
             if newer_settings == "before":
                 hass.config_entries.async_update_entry(
-                    entry, options={**entry.options, CONF_EV_EARLIEST_START: "04:00"},
+                    entry,
+                    options={**entry.options, CONF_EV_EARLIEST_START: "04:00"},
                 )
             if newer_settings == "same_amp":
                 hass.config_entries.async_update_entry(
-                    entry, data={**entry.data, "ev_power_limit_entity": limit},
+                    entry,
+                    data={**entry.data, "ev_power_limit_entity": limit},
                     options={**entry.options, CONF_EV_EARLIEST_START: "04:00", "ev_voltage": 240, "ev_phases": 1},
                 )
             form = await configure(flow_id, payload)
@@ -161,11 +182,13 @@ def test_amp_confirmation_retry_preserves_a_complete_settings_submission(
                 await configure(flow_id, {"ev_voltage": 250, "ev_phases": "2"})
             if newer_settings == "options":
                 hass.config_entries.async_update_entry(
-                    entry, options={**entry.options, CONF_EV_EARLIEST_START: "04:00"},
+                    entry,
+                    options={**entry.options, CONF_EV_EARLIEST_START: "04:00"},
                 )
             if newer_settings == "data":
                 hass.config_entries.async_update_entry(
-                    entry, data={**entry.data, "person_entities": ["person.resident"]},
+                    entry,
+                    data={**entry.data, "person_entities": ["person.resident"]},
                 )
             saved = await configure(flow_id, {"ev_voltage": 250, "ev_phases": "3"})
             if newer_settings:

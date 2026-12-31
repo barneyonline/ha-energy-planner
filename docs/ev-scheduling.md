@@ -5,6 +5,10 @@ SOC target and next local ready-by time. It extends requested input coverage thr
 ready-by, up to 48 hours. Missing forecast values remain missing; they are never
 filled with an invented future tariff or solar prediction.
 
+From Home Assistant 2027.1, the planner entry must be enabled and migrated
+before you can edit EV settings or vehicle profiles. If Home Assistant blocks
+configuration after an upgrade, resolve any setup or migration issue first.
+
 ## Charging mode on the vehicle device
 
 For an Enphase EV charger, open **Configure → Planner settings → EV**. Check the
