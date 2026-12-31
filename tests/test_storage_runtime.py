@@ -33,18 +33,24 @@ def test_real_write_failure_blocks_dispatch_and_retries(tmp_path: Path, failure)
         original = Path(store._store.path).read_bytes()
         calls = []
         hass.states.async_set("select.enphase_profile", "AI Optimisation", {"options": PROFILE_OPTIONS})
+
         async def select(call):
             calls.append(call)
             hass.states.async_set(call.data["entity_id"], call.data["option"], {"options": PROFILE_OPTIONS})
+
         hass.services.async_register("select", "select_option", select)
+
         async def fail(self, data):
             raise failure("synthetic write failure")
+
         try:
             with patch.object(Store, "_async_write_data", fail):
-                with pytest.raises(HomeAssistantError):
+                with pytest.raises(HomeAssistantError) as caught:
                     await EnphaseControlTransaction(
                         store, EnphaseProfileAdapter(hass, _entry_data()), datetime.now(UTC)
                     ).async_execute(_action(ActionKind.SET_PROFILE, {"profile": "Full Backup"}))
+            assert caught.value.translation_key == "storage_write_failed"
+            assert isinstance(caught.value.__cause__, failure)
             assert calls == []
             assert store._is_dirty
             assert Path(store._store.path).read_bytes() == original
@@ -55,6 +61,7 @@ def test_real_write_failure_blocks_dispatch_and_retries(tmp_path: Path, failure)
             assert restarted.data["ownership"] == store.data["ownership"]
         finally:
             await hass.async_stop(force=True)
+
     asyncio.run(run())
 
 
@@ -73,21 +80,27 @@ def test_real_store_flushes_during_stopping_and_rejects_read_only(tmp_path: Path
         finally:
             hass.set_state(CoreState.running)
             await hass.async_stop(force=True)
+
     asyncio.run(run())
 
 
 def test_existing_enphase_restore_can_dispatch_when_storage_is_unwritable(tmp_path: Path) -> None:
     """The acquisition persistence guard must not gate mandatory compensation."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         store = PlannerStore(hass, "runtime")
         await store.async_save_ownership({"enphase_profile": "AI Optimisation"})
         hass.states.async_set("select.enphase_profile", "Full Backup", {"options": PROFILE_OPTIONS})
+
         async def select(call):
             hass.states.async_set(call.data["entity_id"], call.data["option"], {"options": PROFILE_OPTIONS})
+
         hass.services.async_register("select", "select_option", select)
+
         async def fail(self, data):
             raise WriteError("synthetic write failure")
+
         try:
             with patch.object(Store, "_async_write_data", fail):
                 with pytest.raises(HomeAssistantError):
@@ -101,6 +114,7 @@ def test_existing_enphase_restore_can_dispatch_when_storage_is_unwritable(tmp_pa
                 assert restarted.data["ownership"]["enphase_profile"] == "AI Optimisation"
         finally:
             await hass.async_stop(force=True)
+
     asyncio.run(run())
 
 
@@ -110,10 +124,12 @@ def test_cancelled_write_drains_before_next_generation(tmp_path: Path) -> None:
         store = PlannerStore(hass, "runtime")
         reached, release = asyncio.Event(), asyncio.Event()
         original = Store._async_write_data
+
         async def hold(self, data):
             reached.set()
             await release.wait()
             await original(self, data)
+
         try:
             with patch.object(Store, "_async_write_data", hold):
                 first = asyncio.create_task(store.async_save_ownership({"enphase_profile": "original"}))
@@ -134,23 +150,33 @@ def test_cancelled_write_drains_before_next_generation(tmp_path: Path) -> None:
             assert persisted["production"] == {"armed": False}
         finally:
             await hass.async_stop(force=True)
+
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("ownership,reservation,removed", [
-    ({}, {}, True), ({}, {"active": False}, True),
-    ({"enphase_profile": "original"}, {}, False),
-    ([], {}, False), ({}, [], False), ({}, {"active": True}, False),
-    ({}, {"load_kw": 7}, False),
-])
+@pytest.mark.parametrize(
+    "ownership,reservation,removed",
+    [
+        ({}, {}, True),
+        ({}, {"active": False}, True),
+        ({"enphase_profile": "original"}, {}, False),
+        ([], {}, False),
+        ({}, [], False),
+        ({}, {"active": True}, False),
+        ({}, {"load_kw": 7}, False),
+    ],
+)
 def test_entry_removal_preserves_uncertain_evidence(tmp_path: Path, ownership, reservation, removed) -> None:
     from types import SimpleNamespace
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         store = PlannerStore(hass, "runtime")
         alerts = {"ha_energy_planner_restore_safe_state_ev_runtime", "ha_energy_planner_ev_infeasible_other"}
+
         async def dismiss(call):
             alerts.discard(call.data["notification_id"])
+
         hass.services.async_register("persistent_notification", "dismiss", dismiss)
         try:
             await store._store.async_save({"ownership": ownership, "ev_grid_reservation": reservation})
@@ -163,4 +189,5 @@ def test_entry_removal_preserves_uncertain_evidence(tmp_path: Path, ownership, r
             assert await empty.async_remove_if_safe()
         finally:
             await hass.async_stop(force=True)
+
     asyncio.run(run())

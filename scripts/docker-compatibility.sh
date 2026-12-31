@@ -24,6 +24,7 @@ test_files=(
   tests/test_repairs.py
   tests/test_config_flow.py
   tests/test_conditional_ev_options_runtime.py
+  tests/test_vehicle_options_runtime.py
   tests/test_lifecycle.py
   tests/test_shutdown_resources.py
   tests/test_services.py

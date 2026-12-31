@@ -31,6 +31,24 @@ def log(logger, message, level="WARNING"):
 
 
 class SmokeWarningTests(unittest.TestCase):
+    def test_only_exact_acme_import_warning_is_expected(self):
+        warning = (
+            "/usr/local/lib/python3.14/site-packages/acme/crypto_util.py:80: "
+            "CryptographyDeprecationWarning: DSA is deprecated and support will be removed in a future release. "
+            "Use a more modern signature algorithm."
+        )
+        records = REPORTER.collect_diagnostics(
+            "\n".join(
+                [
+                    warning,
+                    warning.replace("acme/", "other/"),
+                    warning + " changed",
+                    log("example", warning),
+                ]
+            )
+        )
+        self.assertEqual([record["expected"] for record in records], [True, False, False, False])
+
     def test_low_severity_payloads_cannot_be_promoted_to_diagnostics(self):
         harmless = [
             log("example", "Captured RuntimeWarning: example text", "DEBUG"),

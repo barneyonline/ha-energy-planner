@@ -1,5 +1,16 @@
 # Requirements Audit
 
+## Home Assistant 2026.12 and 2027.1 compatibility
+
+- `durable_storage.py` translates write and serialization failures before Core can
+  log or propagate them. `tests/test_storage_runtime.py` checks dispatch blocking,
+  retries, shutdown writes, cancellation and recovery after restart.
+- `tests/test_vehicle_options_runtime.py` checks both Core versions' disabled and
+  pending migration behavior. Current entries exercise add, edit and removal.
+  `tests/test_conditional_ev_options_runtime.py` checks settings and retries.
+- See [validation warnings](validation-warnings.md) for the upstream ACME import
+  warning and `tests/scripts/test_smoke_warnings.py` for near misses.
+
 Release preparation: 1.4.0, 2026-10-18.
 
 The integration self-assesses at Platinum against the current Home Assistant

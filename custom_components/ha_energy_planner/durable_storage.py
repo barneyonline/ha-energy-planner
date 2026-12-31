@@ -1,8 +1,8 @@
 """Checked persistence for recovery evidence, including during Core shutdown.
 
-HA Store logs write failures instead of propagating them. This small adapter
-observes the actual write hook, then turns a missing acknowledgement into an
-error. The private hooks are covered against every supported runtime in CI.
+Core 2026.12 logs failed writes while 2027.1 propagates direct save errors.
+Normalize failures at the write hook and still reject missing acknowledgements.
+CI exercises the private hooks against each supported runtime.
 """
 
 from __future__ import annotations
@@ -23,11 +23,12 @@ from .const import DOMAIN
 class DurableStore(Store[dict[str, Any]]):
     """A save returns only after an acknowledged, atomic disk write."""
 
-    def __init__(
-        self, hass: HomeAssistant, version: int, key: str, *, serialize_in_event_loop: bool = False
-    ) -> None:
+    def __init__(self, hass: HomeAssistant, version: int, key: str, *, serialize_in_event_loop: bool = False) -> None:
         super().__init__(
-            hass, version, key, atomic_writes=True,
+            hass,
+            version,
+            key,
+            atomic_writes=True,
             serialize_in_event_loop=serialize_in_event_loop,
         )
         self._confirmation_lock = asyncio.Lock()
@@ -56,14 +57,12 @@ class DurableStore(Store[dict[str, Any]]):
                 write_pending: Callable[[], Awaitable[None]] = self._async_handle_write_data
                 await write_pending()
             if not self._write_succeeded:
-                raise HomeAssistantError(
-                    translation_domain=DOMAIN, translation_key="storage_write_failed"
-                )
+                raise HomeAssistantError(translation_domain=DOMAIN, translation_key="storage_write_failed")
 
     async def _async_write_data(self, data: dict[str, Any]) -> None:
         try:
             await super()._async_write_data(data)
-        except (WriteError, SerializationError):
+        except (WriteError, SerializationError) as err:
             self._write_succeeded = False
-            raise
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="storage_write_failed") from err
         self._write_succeeded = True

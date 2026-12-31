@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Retain and check smoke runtime diagnostics without hiding upstream messages.
 
-Only the two custom-integration loader notices and the exact Rich 10.16 syntax
-warning are accepted. These are external to the synthetic planner behavior;
+Only the two custom-integration loader notices and exact Rich and ACME
+warnings are accepted. These are external to the synthetic planner behavior;
 new messages, including slow entity writes, remain failures. No logger or
 Python warning filter is changed in the running Home Assistant instance.
 """
@@ -35,6 +35,13 @@ _RICH_MESSAGE = re.compile(
 )
 
 
+_ACME_WARNING = (
+    "/usr/local/lib/python3.14/site-packages/acme/crypto_util.py:80: "
+    "CryptographyDeprecationWarning: DSA is deprecated and support will be removed in a future release. "
+    "Use a more modern signature algorithm."
+)
+
+
 def known_warning(logger: str, message: str) -> tuple[str, str] | None:
     """Identify only documented upstream diagnostics with exact source matches."""
     if logger == "homeassistant.loader" and message in {
@@ -44,6 +51,8 @@ def known_warning(logger: str, message: str) -> tuple[str, str] | None:
             "custom_integration_loader",
             "Home Assistant warns for all custom integrations; retain this expected loader notice.",
         )
+    if logger == "python" and message == _ACME_WARNING:
+        return ("acme_dsa", "Core 2027.1 bundles ACME 5.7.0, which imports a deprecated DSA type.")
     if logger == "py.warnings" and _RICH_MESSAGE.fullmatch(message):
         return (
             "rich_10_16_syntax",
@@ -68,15 +77,17 @@ def collect_diagnostics(console: str) -> list[dict[str, str | int | bool]]:
             if level not in {"WARNING", "ERROR", "CRITICAL"}:
                 continue
         known = known_warning(logger, message) if level == "WARNING" else None
-        records.append({
-            "line": line_number,
-            "level": level,
-            "logger": logger,
-            "message": message,
-            "expected": known is not None,
-            "category": known[0] if known else "unexpected_runtime_diagnostic",
-            "reason": known[1] if known else "Resolve this diagnostic before accepting the smoke run.",
-        })
+        records.append(
+            {
+                "line": line_number,
+                "level": level,
+                "logger": logger,
+                "message": message,
+                "expected": known is not None,
+                "category": known[0] if known else "unexpected_runtime_diagnostic",
+                "reason": known[1] if known else "Resolve this diagnostic before accepting the smoke run.",
+            }
+        )
     return records
 
 
@@ -94,10 +105,12 @@ def report(console_path: Path, output_dir: Path) -> bool:
     text = [f"Expected upstream warnings: {summary['expected']}; unexpected diagnostics: {len(unexpected)}"]
     for record in records:
         disposition = "EXPECTED" if record["expected"] else "UNEXPECTED"
-        text.extend([
-            f"{disposition} line {record['line']} [{record['logger']}] {record['message']}",
-            f"  {record['reason']}",
-        ])
+        text.extend(
+            [
+                f"{disposition} line {record['line']} [{record['logger']}] {record['message']}",
+                f"  {record['reason']}",
+            ]
+        )
     (output_dir / "warnings.txt").write_text("\n".join(text) + "\n", encoding="utf-8")
     print(text[0])
     for record in unexpected:
