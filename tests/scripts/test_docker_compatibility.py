@@ -18,6 +18,7 @@ MODULES = {
     "test_upgrade_runtime.py",
     "test_config_flow.py",
     "test_conditional_ev_options_runtime.py",
+    "test_vehicle_options_runtime.py",
     "test_repairs.py",
     "test_lifecycle.py",
     "test_services.py",
