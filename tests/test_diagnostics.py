@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from custom_components.ha_energy_planner.diagnostics import _load_forecast_summary, async_get_config_entry_diagnostics
+from homeassistant.components.diagnostics import REDACTED, async_redact_data
+
+from custom_components.ha_energy_planner.diagnostics import (
+    ISSUE_KEYS_TO_REDACT,
+    _load_forecast_summary,
+    async_get_config_entry_diagnostics,
+)
 from custom_components.ha_energy_planner.models import (
     ActionAsset,
     ActionKind,
@@ -17,6 +23,15 @@ from custom_components.ha_energy_planner.models import (
     PlanAction,
     PlannerMode,
 )
+
+
+def test_repair_reason_redacted_only_in_diagnostics() -> None:
+    """Keep schedule times in the repair UI and out of exported placeholders."""
+    reason = "Recovery pending (CHARGE 01:00 – 03:00)"
+    placeholders = {"reason": reason, "status": "pending"}
+
+    assert async_redact_data(placeholders, ISSUE_KEYS_TO_REDACT) == {"reason": REDACTED, "status": "pending"}
+    assert placeholders["reason"] == reason
 
 
 @dataclass(slots=True)

@@ -35,6 +35,9 @@ from .storage import (
 from .thermal_learning import summary as thermal_learning_summary
 from .type_defs import EnergyPlannerConfigEntry
 
+# Core exports repair placeholders separately from the integration payload.
+ISSUE_KEYS_TO_REDACT = {"reason"}
+
 REDACT_KEYS = {
     "access_token",
     "address",

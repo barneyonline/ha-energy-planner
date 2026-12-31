@@ -10,6 +10,9 @@
   `tests/test_conditional_ev_options_runtime.py` checks settings and retries.
 - See [validation warnings](validation-warnings.md) for the upstream ACME import
   warning and `tests/scripts/test_smoke_warnings.py` for near misses.
+- On Home Assistant 2027.1 and later, diagnostics exports redact repair reasons
+  that can include battery schedule times. The Repairs UI retains the full reason.
+  See `diagnostics.py` and `tests/test_diagnostics.py`.
 
 Release preparation: 1.4.0, 2026-10-18.
 
