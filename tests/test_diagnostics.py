@@ -87,19 +87,32 @@ def test_diagnostics_redacts_sensitive_keys() -> None:
             store=FakeStore(
                 {
                     "ai_decisions": [{"summary": {"status": "ai_accepted", "response": "raw-ai-text"}}],
-                    "execution_audit": [{"decision_source": "ai", "plan_id": "plan-1", "reason": "ai_action_dwell",
-                                         "attempted_at": "2026-12-12T08:00:00+00:00", "occurrence_count": 2,
-                                         "last_attempted_at": "2026-12-12T08:05:00+00:00",
-                                         "planning_source": "local_tariff",
-                                         "command_sent": False, "pre_state": {"unneeded": 42}}],
+                    "execution_audit": [
+                        {
+                            "decision_source": "ai",
+                            "plan_id": "plan-1",
+                            "reason": "ai_action_dwell",
+                            "attempted_at": "2026-12-12T08:00:00+00:00",
+                            "occurrence_count": 2,
+                            "last_attempted_at": "2026-12-12T08:05:00+00:00",
+                            "planning_source": "local_tariff",
+                            "command_sent": False,
+                            "pre_state": {"unneeded": 42},
+                        }
+                    ],
                     "discovery": {"longitude": 145.1, "status": "ok"},
-                    "forecast_snapshots": [{"plan_id": "plan-1", "built_in_load_forecast": {
-                        "fallback_status": "active",
-                        "fallback_reason": "model_covering_outage",
-                        "fallback_remaining_seconds": 420,
-                        "fallback_summary": "The model is covering a temporary outage.",
-                        "api_token": "secret-value",
-                    }}],
+                    "forecast_snapshots": [
+                        {
+                            "plan_id": "plan-1",
+                            "built_in_load_forecast": {
+                                "fallback_status": "active",
+                                "fallback_reason": "model_covering_outage",
+                                "fallback_remaining_seconds": 420,
+                                "fallback_summary": "The model is covering a temporary outage.",
+                                "api_token": "secret-value",
+                            },
+                        }
+                    ],
                     "haeo_runs": [{"baseline": {"status": "stale"}}],
                     "production": {
                         "startup_auto_recovery": {
@@ -130,8 +143,13 @@ def test_diagnostics_redacts_sensitive_keys() -> None:
     )
 
     transitions = [
-        {"status": "pending", "reason": "awaiting_readback", "at": f"2026-12-22T08:00:{i:02d}+00:00",
-         "end": "2026-12-22T08:05:00+00:00"} for i in range(25)
+        {
+            "status": "pending",
+            "reason": "awaiting_readback",
+            "at": f"2026-12-22T08:00:{i:02d}+00:00",
+            "end": "2026-12-22T08:05:00+00:00",
+        }
+        for i in range(25)
     ]
     entry.runtime_data.store.data["battery_dispatch"] = {
         "history": [{**row, "command_id": "private-command", "site": "private-site"} for row in transitions],
@@ -144,7 +162,7 @@ def test_diagnostics_redacts_sensitive_keys() -> None:
     assert diagnostics["weather_forecast"]["last_successful_fetch_at"] == plan.created_at.isoformat()
     assert diagnostics["ai_decisions"][0]["summary"]["status"] == "ai_accepted"
     assert "raw-ai-text" not in str(diagnostics["ai_decisions"])
-    outcome, = diagnostics["ai_execution"]
+    (outcome,) = diagnostics["ai_execution"]
     assert outcome["planning_source"] == "local_tariff"
     assert outcome["reason"] == "ai_action_dwell" and outcome["command_sent"] is False
     assert outcome["occurrence_count"] == 2
@@ -325,14 +343,21 @@ def test_climate_diagnostics_distinguish_learning_from_failed_execution() -> Non
     rejection = {"asset": "daikin", "kind": "set_hvac", "reason": "manual_hvac_override_active"}
     store = {
         "climate_engine": {
-            "status": "learning", "modes": {"heat": {"blockers": ["history_days"]}},
-            "observations": [{"at": "2026-09-17T00:00:00", "provenance": "normal"},
-                             {"at": "2026-09-17T00:05:00", "provenance": "manual"}],
-            "model": {"trained_at": "2026-09-17", "validation": {
-                "heat": {"windows": 0, "residuals": [1] * 1000}}},
+            "status": "learning",
+            "modes": {"heat": {"blockers": ["history_days"]}},
+            "observations": [
+                {"at": "2026-09-17T00:00:00", "provenance": "normal"},
+                {"at": "2026-09-17T00:05:00", "provenance": "manual"},
+            ],
+            "model": {"trained_at": "2026-09-17", "validation": {"heat": {"windows": 0, "residuals": [1] * 1000}}},
         },
-        "ownership": {"hvac_control": {"required_evidence_lost": "hvac_release_failed", "zone_states": {},
-                                     "command_confirmation": {"entity_id": "climate.daikin", "deadline": "bounded"}}},
+        "ownership": {
+            "hvac_control": {
+                "required_evidence_lost": "hvac_release_failed",
+                "zone_states": {},
+                "command_confirmation": {"entity_id": "climate.daikin", "deadline": "bounded"},
+            }
+        },
         "execution_audit": [release, rejection],
     }
     plan = SimpleNamespace(device_plans={"climate": {"economics": {"status": "learning"}}})
@@ -353,12 +378,19 @@ def test_climate_cap_diagnostics_explain_allowance_and_settings(monkeypatch):
     from types import SimpleNamespace
 
     from custom_components.ha_energy_planner import diagnostics
+
     now = datetime(2026, 9, 20, tzinfo=UTC)
     monkeypatch.setattr(diagnostics.dt_util, "utcnow", lambda: now)
-    store = {"action_attempts": [{"asset": "daikin", "kind": "set_hvac", "result": "applied",
-                                 "attempted_at": now.isoformat()}],
-             "preconditioning_history": {"pending": {"last_outcome": {"plan_id": "p", "result": "skipped",
-                                                           "reason": "climate_daily_action_cap_reached"}}}}
+    store = {
+        "action_attempts": [
+            {"asset": "daikin", "kind": "set_hvac", "result": "applied", "attempted_at": now.isoformat()}
+        ],
+        "preconditioning_history": {
+            "pending": {
+                "last_outcome": {"plan_id": "p", "result": "skipped", "reason": "climate_daily_action_cap_reached"}
+            }
+        },
+    }
     plan = SimpleNamespace(plan_id="p", device_plans={})
     status = diagnostics.climate_diagnostics(store, plan, {"max_daily_climate_actions": 1})["preconditioning"]
     assert status["summary"] == "Climate action limit reached: 1 of 1 used."
@@ -370,10 +402,20 @@ def test_expired_climate_cap_message_requests_fresh_evaluation():
     from types import SimpleNamespace
 
     from custom_components.ha_energy_planner.diagnostics import climate_diagnostics
-    store = {"preconditioning_history": {"pending": {"last_outcome": {
-        "plan_id": "p", "result": "rejected", "reason": "climate_daily_action_cap_reached",
-    }}}}
-    status = climate_diagnostics(store, SimpleNamespace(plan_id="p", device_plans={}),
-                                 {"max_daily_climate_actions": 12})["preconditioning"]
+
+    store = {
+        "preconditioning_history": {
+            "pending": {
+                "last_outcome": {
+                    "plan_id": "p",
+                    "result": "rejected",
+                    "reason": "climate_daily_action_cap_reached",
+                }
+            }
+        }
+    }
+    status = climate_diagnostics(
+        store, SimpleNamespace(plan_id="p", device_plans={}), {"max_daily_climate_actions": 12}
+    )["preconditioning"]
     assert "now available" in status["summary"]
     assert "None" not in status["next_step"]

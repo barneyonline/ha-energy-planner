@@ -66,9 +66,7 @@ async def async_get_config_entry_diagnostics(
     plan = coordinator.data
     entry_data = combined_entry_data(entry)
     automatic_control_running = bool(getattr(coordinator, "effective_control", False))
-    automatic_control_requested = bool(
-        getattr(coordinator, "automatic_control_requested", automatic_control_running)
-    )
+    automatic_control_requested = bool(getattr(coordinator, "automatic_control_requested", automatic_control_running))
     data = {
         "entry": {
             "data": _redact(entry_data),
@@ -96,7 +94,8 @@ async def async_get_config_entry_diagnostics(
             "battery_export": getattr(plan, "decision_audit", {}).get("battery_export"),
             "battery_dispatch_history": dispatch_history(store_data.get("battery_dispatch", {}))[-20:],
             "battery_schedule": {
-                key: value for key, value in store_data.get("battery_schedule", {}).items()
+                key: value
+                for key, value in store_data.get("battery_schedule", {}).items()
                 if key in ("status", "reason", "operation", "sent")
             },
             "battery_export_history": store_data.get("battery_export_history", [])[-20:],
@@ -122,13 +121,14 @@ async def async_get_config_entry_diagnostics(
         "export_limit": _redact(export_limit_status(coordinator)),
         "refresh_performance": _redact(_refresh_performance(coordinator)),
         "load_forecast": _redact(built_in_load_forecast_attrs(coordinator)),
-        "weather_forecast": _redact(
-            dict(getattr(coordinator, "weather_forecast_diagnostics", {}) or {})
-        ),
+        "weather_forecast": _redact(dict(getattr(coordinator, "weather_forecast_diagnostics", {}) or {})),
         "climate": _redact(climate_diagnostics(store_data, plan, {**DEFAULT_OPTIONS, **entry.options})),
-        "action_budgets": {asset: action_budget(budget_history(store_data), {**DEFAULT_OPTIONS, **entry.options},
-                                                dt_util.utcnow(), asset)
-                           for asset in ("ev", "daikin", "enphase", "enphase_export_limit")},
+        "action_budgets": {
+            asset: action_budget(
+                budget_history(store_data), {**DEFAULT_OPTIONS, **entry.options}, dt_util.utcnow(), asset
+            )
+            for asset in ("ev", "daikin", "enphase", "enphase_export_limit")
+        },
         "automatic_control": {
             "requested": automatic_control_requested,
             "running": automatic_control_running,
@@ -138,16 +138,32 @@ async def async_get_config_entry_diagnostics(
             if isinstance(store_data.get("production"), dict)
             else {}
         ),
-        "ai_decisions": _redact(ai_decision_history(
-            _recent_items(store_data, "ai_decisions", limit=AI_DECISION_HISTORY_LIMIT),
-        )),
-        "ai_execution": _redact([
-            {key: row.get(key) for key in (
-                "attempted_at", "last_attempted_at", "occurrence_count", "plan_id",
-                "asset", "kind", "result", "reason", "command_sent", "planning_source",
-            )}
-            for row in audit_records(store_data)[-EXECUTION_AUDIT_LIMIT:] if row.get("decision_source") == "ai"
-        ]),
+        "ai_decisions": _redact(
+            ai_decision_history(
+                _recent_items(store_data, "ai_decisions", limit=AI_DECISION_HISTORY_LIMIT),
+            )
+        ),
+        "ai_execution": _redact(
+            [
+                {
+                    key: row.get(key)
+                    for key in (
+                        "attempted_at",
+                        "last_attempted_at",
+                        "occurrence_count",
+                        "plan_id",
+                        "asset",
+                        "kind",
+                        "result",
+                        "reason",
+                        "command_sent",
+                        "planning_source",
+                    )
+                }
+                for row in audit_records(store_data)[-EXECUTION_AUDIT_LIMIT:]
+                if row.get("decision_source") == "ai"
+            ]
+        ),
         "recent_outcomes": _redact(audit_records(store_data)[-10:]),
         "recent_audit": _redact(audit_records(store_data)[-20:]),
         "recent_dry_run_comparisons": _redact(_recent_items(store_data, "dry_run_comparisons", limit=10)),
@@ -173,7 +189,10 @@ def climate_diagnostics(store_data: dict[str, Any], plan: Any, options: dict[str
     control = control if isinstance(control, dict) else {}
     status = current_status(store_data, plan)
     budget = action_budget(
-        budget_history(store_data), {**DEFAULT_OPTIONS, **(options or {})}, dt_util.utcnow(), "daikin",
+        budget_history(store_data),
+        {**DEFAULT_OPTIONS, **(options or {})},
+        dt_util.utcnow(),
+        "daikin",
     )
     status["action_budget"] = budget
     if status.get("reason") == "climate_daily_action_cap_reached":
@@ -319,15 +338,16 @@ def _store_summary(store_data: dict[str, Any]) -> dict[str, Any]:
             store_data.get("control_pause", {}),
             dt_util.utcnow(),
         ),
-        "ev_charge_calibration": _ev_charge_calibration_summary(
-            store_data.get("ev_charge_calibration", {})
-        ),
+        "ev_charge_calibration": _ev_charge_calibration_summary(store_data.get("ev_charge_calibration", {})),
         "forecast_calibration": store_data.get("forecast_calibration", {}),
         "built_in_load_forecast": _load_forecast_summary(store_data.get("built_in_load_forecast", {})),
         "load_source_outage": store_data.get("load_source_outage", {}),
         "thermal_model": store_data.get("thermal_model", {}),
-        "climate_engine": {key: value for key, value in store_data.get("climate_engine", {}).items()
-                           if key not in {"observations", "model"}},
+        "climate_engine": {
+            key: value
+            for key, value in store_data.get("climate_engine", {}).items()
+            if key not in {"observations", "model"}
+        },
     }
 
 
