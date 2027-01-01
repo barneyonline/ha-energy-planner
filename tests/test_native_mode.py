@@ -65,7 +65,8 @@ def test_inconsistent_native_baseline_never_dispatches(charger, conflict):
 
 
 @pytest.mark.parametrize(
-    "change", ["session", "select", "receipt", "pending_amps", "mapping", "unplug", "target", "soc"],
+    "change",
+    ["session", "select", "receipt", "pending_amps", "mapping", "unplug", "target", "soc"],
 )
 def test_native_dispatch_rechecks_after_saving(charger, monkeypatch, change):
     hass, states, saved = charger
@@ -77,8 +78,9 @@ def test_native_dispatch_rechecks_after_saving(charger, monkeypatch, change):
         store=saved,
         entry_data=dict(DATA, ev_soc_entity="sensor.soc", ev_smart_charging_target_soc_entity="sensor.target"),
     )
-    adapter = SimpleNamespace(command_guard=Mock(return_value=True), async_execute=AsyncMock(),
-                              can_prepare_limit=lambda _: True)
+    adapter = SimpleNamespace(
+        command_guard=Mock(return_value=True), async_execute=AsyncMock(), can_prepare_limit=lambda _: True
+    )
     action = mode_action(context(NOW), _OPTIONS, NOW)
 
     async def intervene():

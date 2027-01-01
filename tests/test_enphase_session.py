@@ -20,8 +20,15 @@ from custom_components.ha_energy_planner.ev_modes import GREEN, mode_action
 from custom_components.ha_energy_planner.executor import Executor
 
 TRACE = json.loads((Path(__file__).parent / "fixtures/enphase_charger/session_current.json").read_text())
-OPTIONS = dict(DEFAULT_OPTIONS, ev_voltage=230, ev_phases=1, ev_limit_min=6, ev_limit_max=18,
-               ev_charge_rate_kw=4.14, grid_import_limit_kw=10)
+OPTIONS = dict(
+    DEFAULT_OPTIONS,
+    ev_voltage=230,
+    ev_phases=1,
+    ev_limit_min=6,
+    ev_limit_max=18,
+    ev_charge_rate_kw=4.14,
+    grid_import_limit_kw=10,
+)
 
 
 class Session:
@@ -30,10 +37,19 @@ class Session:
     def __init__(self):
         self.now = datetime(2027, 1, 1, 3, 31, 15, tzinfo=UTC)
         self.values = {}
-        self.hass = SimpleNamespace(states=SimpleNamespace(get=self.values.get), data={},
-                                    services=SimpleNamespace(async_call=AsyncMock(side_effect=self.call)))
-        self.adapter = EVChargerAdapter(self.hass, DATA, power_options=OPTIONS, power_limit_context=Context(),
-                                        start_guard=lambda: True, confirmation_timeout_seconds=2)
+        self.hass = SimpleNamespace(
+            states=SimpleNamespace(get=self.values.get),
+            data={},
+            services=SimpleNamespace(async_call=AsyncMock(side_effect=self.call)),
+        )
+        self.adapter = EVChargerAdapter(
+            self.hass,
+            DATA,
+            power_options=OPTIONS,
+            power_limit_context=Context(),
+            start_guard=lambda: True,
+            confirmation_timeout_seconds=2,
+        )
         self.adapter.reserve_correction = AsyncMock(return_value=True)
         self.set("ev_power_limit_entity", TRACE["requested"], TRACE["number"])
         self.set("ev_connected_entity", "on")
@@ -51,8 +67,9 @@ class Session:
 
     def set(self, key, value, attrs=None):
         entity = MAPPING[key]
-        self.values[entity] = State(entity, str(value), attrs or {}, last_reported=self.now,
-                                    last_changed=self.now, last_updated=self.now)
+        self.values[entity] = State(
+            entity, str(value), attrs or {}, last_reported=self.now, last_changed=self.now, last_updated=self.now
+        )
 
     def amps(self, value):
         self.set("session_amps", value, {"unit_of_measurement": "A"})
@@ -83,8 +100,9 @@ class Session:
         if service == "turn_on" and self.elapsed >= TRACE["start_pending_seconds"]:
             self.set("ev_charging_entity", "on")
             self.power(TRACE["initial_watts"])
-            self.amps({"lower": 10, "match": 18, "over": 18, "unknown": "unknown"}.get(
-                self.result, TRACE["session_amps"]))
+            self.amps(
+                {"lower": 10, "match": 18, "over": 18, "unknown": "unknown"}.get(self.result, TRACE["session_amps"])
+            )
             if self.result == "over":
                 self.power(TRACE["full_watts"])
             if self.result != "stuck" and (self.result != "pending" or self.elapsed >= 71):
@@ -167,15 +185,16 @@ def test_green_correction_uses_adjustment_ledger(session, monkeypatch, case):
     from custom_components.ha_energy_planner import executor as mod
 
     saved = store()
-    executor = Executor(saved, hass=session.hass, entry_id="ev", entry_data=DATA,
-                        options=dict(OPTIONS, green_daily_adjustments=1))
+    executor = Executor(
+        saved, hass=session.hass, entry_id="ev", entry_data=DATA, options=dict(OPTIONS, green_daily_adjustments=1)
+    )
     if case == "budget":
         saved.data["ev_green_runtime"] = {"changes": [session.now.isoformat()]}
     monkeypatch.setattr(mod, "acquire_manual", AsyncMock(return_value=lambda: True))
     monkeypatch.setattr(dt_util, "utcnow", lambda: session.now)
     ctx = context()
     for i, slot in enumerate(ctx.slots):
-        slot.valid_at = session.now + timedelta(minutes=5*i)
+        slot.valid_at = session.now + timedelta(minutes=5 * i)
     assert executor._reserve_ev_grid_capacity(session.action, ctx, session.now)[0] is None
     result = asyncio.run(executor._async_dispatch_ev(session.adapter, session.action, lambda: True, ctx))
     assert result.applied == (case == "allowed")
@@ -199,8 +218,15 @@ def test_untrusted_current(session, case):
     elif case in {"pending", "failed"}:
         session.set("update_status", case)
     else:
-        session.set("session_amps", 18, {"unit_of_measurement": "W" if case == "bad_unit" else "A",
-                                         "safe_limit_active": case == "unsafe", "restored": case == "restored"})
+        session.set(
+            "session_amps",
+            18,
+            {
+                "unit_of_measurement": "W" if case == "bad_unit" else "A",
+                "safe_limit_active": case == "unsafe",
+                "restored": case == "restored",
+            },
+        )
     assert native.session_amps(session.hass, MAPPING) is None
 
 

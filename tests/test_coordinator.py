@@ -17913,10 +17913,24 @@ def test_startup_meter_deadline(monkeypatch, case):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", [
-    "queued", "expired", "manual", "wrong_car", "wrong_amps", "no_export", "safety", "later", "deficit",
-    "no_lease", "unhealthy", "provider", "target",
-])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "queued",
+        "expired",
+        "manual",
+        "wrong_car",
+        "wrong_amps",
+        "no_export",
+        "safety",
+        "later",
+        "deficit",
+        "no_lease",
+        "unhealthy",
+        "provider",
+        "target",
+    ],
+)
 def test_green_wait_queued_during_meter_confirmation(monkeypatch, case):
     """Replay the 6 A receipt, then dispatch the wait captured 528 ms earlier."""
     from test_ev_modes import CAP, GREEN, context
@@ -17931,15 +17945,18 @@ def test_green_wait_queued_during_meter_confirmation(monkeypatch, case):
     monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
     held = {"key": "car", "entity": CAP.entity_id, "amps": 6, "until": (confirmed + timedelta(minutes=30)).isoformat()}
     owner = _coordinator_for_runtime_services(
-        entry_data={"ev_power_limit_entity": CAP.entity_id}, options={"green_hold_minutes": 30},
-        hass=FakeHass({CAP.entity_id: "6"}), store_data={"ev_green_runtime": held},
+        entry_data={"ev_power_limit_entity": CAP.entity_id},
+        options={"green_hold_minutes": 30},
+        hass=FakeHass({CAP.entity_id: "6"}),
+        store_data={"ev_green_runtime": held},
     )
     owner._ev_allocation_deadline = confirmed + timedelta(minutes=31)
     owner._schedule_debounced_refresh = Mock()
     plan = replace(_plan("queued-solar"), created_at=ctx.created_at)
     action = _coordinated_action(plan, "wait", ActionAsset.EV, ActionKind.EV_SCHEDULE)
-    action.desired_state.update(vehicle_mode=GREEN, vehicle_key="car", charging_required_now=False,
-                                charging_reason="green_waiting_for_solar")
+    action.desired_state.update(
+        vehicle_mode=GREEN, vehicle_key="car", charging_required_now=False, charging_reason="green_waiting_for_solar"
+    )
     plan.actions = [action]
     if case == "expired":
         held["until"] = now.isoformat()
@@ -17971,5 +17988,8 @@ def test_green_wait_queued_during_meter_confirmation(monkeypatch, case):
     assert evaluated.actions == ([] if case == "queued" else [action])
     if case == "queued":
         owner._schedule_debounced_refresh.assert_called_once_with(
-            "green_hold_confirmed", mode=coordinator_module._RefreshMode.IMMEDIATE, force=True, invalidate=False,
+            "green_hold_confirmed",
+            mode=coordinator_module._RefreshMode.IMMEDIATE,
+            force=True,
+            invalidate=False,
         )

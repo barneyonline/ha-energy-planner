@@ -324,9 +324,18 @@ def mode_action(
     preserve = False
     if manual and manual.reason == "manual_stop":
         allow, keep, reason = False, False, "ev_manual_stop_override"
-    elif (allow and mode == GREEN and context.ev_charging and soc < target and evidence.get("green_supported")
-          and evidence.get("startup_meter_gap") and not evidence.get("vehicle_suspended")
-          and not _battery_unavailable(context) and slots and not _price_blocked(slots[0].import_price, options)):
+    elif (
+        allow
+        and mode == GREEN
+        and context.ev_charging
+        and soc < target
+        and evidence.get("green_supported")
+        and evidence.get("startup_meter_gap")
+        and not evidence.get("vehicle_suspended")
+        and not _battery_unavailable(context)
+        and slots
+        and not _price_blocked(slots[0].import_price, options)
+    ):
         # Keep the original lease and reservation. A meter gap cannot establish
         # a new solar allocation or justify an amp change.
         allow, preserve, reason = False, True, "green_holding"
@@ -344,9 +353,16 @@ def mode_action(
         allow, reason = False, "ev_vehicle_suspended"
     elif keep:
         reason = "ev_keep_charger_on_for_preconditioning"
-    rows = _surplus(
-        context, options, horizon, export_window=start_window if begins == now and end is None else None,
-    ) if mode == GREEN and allow and not keep else []
+    rows = (
+        _surplus(
+            context,
+            options,
+            horizon,
+            export_window=start_window if begins == now and end is None else None,
+        )
+        if mode == GREEN and allow and not keep
+        else []
+    )
     prior_kw, remaining = _current_allocation(context, begins)
     selected_kw = 0.0
     until = begins

@@ -117,10 +117,17 @@ from custom_components.ha_energy_planner.planner import DryRunPlanner
 from custom_components.ha_energy_planner.preflight import production_evidence_fingerprint
 from custom_components.ha_energy_planner.storage import PlannerStore
 
-_PROFILE_ATTRIBUTES = {"options": [
-    "Original profile", "Operator profile", "Saved baseline", "AI Optimisation", "Self-Consumption",
-    "Self Consumption", "Full Backup",
-]}
+_PROFILE_ATTRIBUTES = {
+    "options": [
+        "Original profile",
+        "Operator profile",
+        "Saved baseline",
+        "AI Optimisation",
+        "Self-Consumption",
+        "Self Consumption",
+        "Full Backup",
+    ]
+}
 
 
 def _devices(hass: HomeAssistant) -> list[tuple[str, str, dict[str, Any]]]:
@@ -162,18 +169,27 @@ def _devices(hass: HomeAssistant) -> list[tuple[str, str, dict[str, Any]]]:
 
 def _executor(hass: HomeAssistant, store: PlannerStore) -> Executor:
     return Executor(
-        store, hass=hass, entry_id="runtime",
+        store,
+        hass=hass,
+        entry_id="runtime",
         entry_data={
-            CONF_ENPHASE_PROFILE: "select.profile", CONF_ENPHASE_AI_PROFILE: "AI Optimisation",
-            CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected",
-            CONF_DAIKIN_CLIMATE: "climate.home", CONF_CLIMATE_AUTOMATIONS: "automation.climate",
+            CONF_ENPHASE_PROFILE: "select.profile",
+            CONF_ENPHASE_AI_PROFILE: "AI Optimisation",
+            CONF_EV_CHARGER: "switch.charger",
+            CONF_EV_CONNECTED: "binary_sensor.connected",
+            CONF_DAIKIN_CLIMATE: "climate.home",
+            CONF_CLIMATE_AUTOMATIONS: "automation.climate",
             CONF_CLIMATE_ZONES: "switch.zone",
         },
         options={
             **DEFAULT_OPTIONS,
-            "planner_enabled": True, "dry_run": False,
-            "ev_control_enabled": True, "enphase_control_enabled": True, "climate_control_enabled": True,
-            "ev_charge_rate_kw": 7.0, "grid_import_limit_kw": 10.0,
+            "planner_enabled": True,
+            "dry_run": False,
+            "ev_control_enabled": True,
+            "enphase_control_enabled": True,
+            "climate_control_enabled": True,
+            "ev_charge_rate_kw": 7.0,
+            "grid_import_limit_kw": 10.0,
         },
     )
 
@@ -193,28 +209,56 @@ def _command(area: str) -> tuple[EnergyPlan, DecisionContext | None]:
     asset, kind, desired = {
         "enphase": (ActionAsset.ENPHASE, ActionKind.SET_PROFILE, {"profile": "Self Consumption"}),
         "ev": (ActionAsset.EV, ActionKind.EV_START, {"charging_required_now": True, "projected_load_kw_now": 7.0}),
-        "hvac": (ActionAsset.DAIKIN, ActionKind.SET_HVAC,
-                 {"hvac_mode": "heat", "target_temperature": 23.0, "enable_zones": True}),
+        "hvac": (
+            ActionAsset.DAIKIN,
+            ActionKind.SET_HVAC,
+            {"hvac_mode": "heat", "target_temperature": 23.0, "enable_zones": True},
+        ),
     }[area]
     action = PlanAction(
-        "command", "plan", now - timedelta(minutes=1), now + timedelta(minutes=5), asset, kind,
-        desired, [], [], None, 1.0,
+        "command",
+        "plan",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=5),
+        asset,
+        kind,
+        desired,
+        [],
+        [],
+        None,
+        1.0,
     )
     plan = EnergyPlan(
-        "plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "runtime", 1.0, None, [action], [],
+        "plan",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "runtime",
+        1.0,
+        None,
+        [action],
+        [],
     )
     context = DecisionContext(
-        created_at=now, plan_id="plan", slots=[DecisionSlot(now, 0.1, 0.05, 0, 1, projected_ev_load_kw=7)],
-        current_battery_soc_percent=50, current_ev_soc_percent=40,
-        occupancy_state=OccupancyState.OCCUPIED, input_health=InputHealth.HEALTHY, ev_connected=True,
+        created_at=now,
+        plan_id="plan",
+        slots=[DecisionSlot(now, 0.1, 0.05, 0, 1, projected_ev_load_kw=7)],
+        current_battery_soc_percent=50,
+        current_ev_soc_percent=40,
+        occupancy_state=OccupancyState.OCCUPIED,
+        input_health=InputHealth.HEALTHY,
+        ev_connected=True,
     )
     return plan, context if area == "ev" else None
 
 
 def _arm(store: PlannerStore, executor: Executor) -> None:
     store.data["production"] = {
-        "armed": True, "dry_run_ready_cycles": 3,
+        "armed": True,
+        "dry_run_ready_cycles": 3,
         "dry_run_evidence_fingerprint": production_evidence_fingerprint(executor.entry_data, executor.options),
     }
 
@@ -223,6 +267,7 @@ def _arm(store: PlannerStore, executor: Executor) -> None:
 @pytest.mark.parametrize("superseded", [False, True])
 def test_owned_ev_safety_stop_preserves_hvac_release_for_current_plan(tmp_path, hvac_action, superseded) -> None:
     """Recheck coordinated HVAC intent after a confirmed EV safety stop."""
+
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
@@ -241,11 +286,16 @@ def test_owned_ev_safety_stop_preserves_hvac_release_for_current_plan(tmp_path, 
         assert context is not None
         context = replace(context, ev_connected=False)
         if hvac_action == "release":
-            plan.actions = [replace(
-                plan.actions[0], kind=ActionKind.RELEASE_HVAC,
-                desired_state={"release_reason": "comfort",
-                               "released_until": (plan.created_at + timedelta(hours=1)).isoformat()},
-            )]
+            plan.actions = [
+                replace(
+                    plan.actions[0],
+                    kind=ActionKind.RELEASE_HVAC,
+                    desired_state={
+                        "release_reason": "comfort",
+                        "released_until": (plan.created_at + timedelta(hours=1)).isoformat(),
+                    },
+                )
+            ]
         elif hvac_action == "continuation":
             plan.actions[0].desired_state["phase"] = "peak_coast"
         else:
@@ -281,6 +331,7 @@ def test_owned_ev_safety_stop_preserves_hvac_release_for_current_plan(tmp_path, 
 @pytest.mark.parametrize("mode", ["review", "automatic", "superseded_during_save", "routine_refresh_pending"])
 def test_ai_ev_start_uses_durable_end_and_current_authority(tmp_path, monkeypatch, mode) -> None:
     """Reach real service dispatch only after recording an owned end condition."""
+
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
@@ -344,9 +395,9 @@ def test_ai_ev_start_uses_durable_end_and_current_authority(tmp_path, monkeypatc
         hass.services.async_register("switch", "turn_on", charge)
         try:
             await executor.async_evaluate(
-                plan, context, plan_is_current=lambda: (
-                    coordinator._ai_plan_current(plan) if coordinator is not None else current
-                ),
+                plan,
+                context,
+                plan_is_current=lambda: (coordinator._ai_plan_current(plan) if coordinator is not None else current),
             )
             if mode in {"automatic", "routine_refresh_pending"}:
                 assert [call[1] for call in calls] == ["turn_on"]
@@ -372,8 +423,13 @@ def test_due_ai_ev_start_reserves_the_tariff_covering_dispatch_time(tmp_path, mo
         try:
             store = PlannerStore(hass, "runtime")
             executor = _executor(hass, store)
-            executor.options.update(ev_price_limit_enabled=True, ev_price_policy="departure_priority",
-                                    ev_max_import_price=0.3, ev_emergency_price=1.0, ev_emergency_budget=20)
+            executor.options.update(
+                ev_price_limit_enabled=True,
+                ev_price_policy="departure_priority",
+                ev_max_import_price=0.3,
+                ev_emergency_price=1.0,
+                ev_emergency_budget=20,
+            )
             _arm(store, executor)
             plan, context = _command("ev")
             assert context is not None
@@ -407,8 +463,9 @@ def test_ai_hvac_guard_accounts_for_live_household_load_rise(tmp_path) -> None:
             _, context = _command("ev")
             assert context is not None
             context.ev_evidence["ai_load_at_capture_kw"] = 4.0
-            context.slots[0] = replace(context.slots[0], baseline_load_forecast_kw=4, projected_ev_load_kw=0,
-                                       projected_hvac_load_kw=2)
+            context.slots[0] = replace(
+                context.slots[0], baseline_load_forecast_kw=4, projected_ev_load_kw=0, projected_hvac_load_kw=2
+            )
             hass.states.async_set("sensor.load", "4000", {"unit_of_measurement": "W"})
             assert executor._ai_hvac_grid_available(context, context.created_at)
             hass.states.async_set("sensor.load", "4960", {"unit_of_measurement": "W"})
@@ -494,15 +551,20 @@ def test_ai_ev_continuation_extends_confirmed_session_without_a_device_write(tmp
             action = plan.actions[0]
             action.desired_state.update({AI_END: old_end.isoformat(), AI_WINDOW: action.execute_not_before.isoformat()})
             action.desired_state["power_limit"] = {
-                "entity_id": "number.limit", "value": 7, "unit": "kW", "physical_power_kw": 7,
+                "entity_id": "number.limit",
+                "value": 7,
+                "unit": "kW",
+                "physical_power_kw": 7,
             }
             executor._ev_grid_reservations()["runtime"] = {"load_kw": 7, "limit_kw": 10}
             assert await async_reserve_end(executor, action, now)
-            await store.async_save_ownership({
-                **store.data["ownership"],
-                "ev_smart_charging_command_entity_id": "switch.charger",
-                "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
-            })
+            await store.async_save_ownership(
+                {
+                    **store.data["ownership"],
+                    "ev_smart_charging_command_entity_id": "switch.charger",
+                    "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
+                }
+            )
             action.desired_state.update({AI_CONTINUATION: old_end.isoformat(), AI_END: new_end.isoformat()})
             hass.states.async_set("binary_sensor.charging", "off")
             assert await executor.async_evaluate(plan, context, plan_is_current=lambda: True) is action
@@ -535,16 +597,18 @@ def test_ai_hvac_continuation_requires_matching_live_zone_settings_and_thermal_n
             registration = SimpleNamespace(platform="daikin", config_entry_id="daikin", device_id="controller")
             registry = dict.fromkeys(["climate.home", *pairs, *pairs.values()], registration)
             monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
-            executor.entry_data.update({
-                CONF_CLIMATE_ZONES: [*pairs, *pairs.values()],
-                CONF_CLIMATE_TARGET_LOW: "input_number.comfort_low",
-                CONF_CLIMATE_TARGET_HIGH: "input_number.comfort_high",
-                CONF_HVAC_ZONE_MAPPINGS: {
-                    "switch.zone": {"temperature": "sensor.living"},
-                    "switch.bedroom": {"temperature": "sensor.bedroom"},
-                },
-                "hvac_zone_control": {"pairs": pairs, "safe_open_sets": [list(pairs), ["switch.zone"]]},
-            })
+            executor.entry_data.update(
+                {
+                    CONF_CLIMATE_ZONES: [*pairs, *pairs.values()],
+                    CONF_CLIMATE_TARGET_LOW: "input_number.comfort_low",
+                    CONF_CLIMATE_TARGET_HIGH: "input_number.comfort_high",
+                    CONF_HVAC_ZONE_MAPPINGS: {
+                        "switch.zone": {"temperature": "sensor.living"},
+                        "switch.bedroom": {"temperature": "sensor.bedroom"},
+                    },
+                    "hvac_zone_control": {"pairs": pairs, "safe_open_sets": [list(pairs), ["switch.zone"]]},
+                }
+            )
             _arm(store, executor)
             hass.states.async_set("input_number.comfort_low", "21")
             hass.states.async_set("input_number.comfort_high", "24")
@@ -565,19 +629,30 @@ def test_ai_hvac_continuation_requires_matching_live_zone_settings_and_thermal_n
             now = plan.created_at
             old_end, new_end = now + timedelta(minutes=30), now + timedelta(minutes=50)
             intent = {
-                "version": 1, "supported": True, "pairs": pairs,
+                "version": 1,
+                "supported": True,
+                "pairs": pairs,
                 "power": {"switch.zone": "on", "switch.bedroom": "off"},
                 "targets": {entity: 21 for entity in pairs.values()},
             }
             action.desired_state = {
-                AI_END: old_end.isoformat(), AI_WINDOW: action.execute_not_before.isoformat(),
-                "hvac_mode": "cool", "mode": "cool", "target_temperature": 21, "precondition_target": 21,
-                "phase": "preconditioning", "configured_zones_only": True, "zone_intent": intent,
+                AI_END: old_end.isoformat(),
+                AI_WINDOW: action.execute_not_before.isoformat(),
+                "hvac_mode": "cool",
+                "mode": "cool",
+                "target_temperature": 21,
+                "precondition_target": 21,
+                "phase": "preconditioning",
+                "configured_zones_only": True,
+                "zone_intent": intent,
             }
             assert await async_reserve_end(executor, action, now)
-            await store.async_save_ownership({
-                **store.data["ownership"], "hvac_control": {"main_state_committed": True, "zone_intent": intent},
-            })
+            await store.async_save_ownership(
+                {
+                    **store.data["ownership"],
+                    "hvac_control": {"main_state_committed": True, "zone_intent": intent},
+                }
+            )
             action.desired_state.update({AI_CONTINUATION: old_end.isoformat(), AI_END: new_end.isoformat()})
 
             for entity, state, attrs, expected, expected_attrs in (
@@ -623,8 +698,11 @@ def test_ai_profile_continuation_keeps_original_end_when_live_reserve_or_profile
             await async_confirm_enphase_end(executor, action, now)
             action.desired_state.update({AI_CONTINUATION: old_end.isoformat(), AI_END: new_end.isoformat()})
 
-            for soc, profile in [("unavailable", "Self Consumption"), ("5", "Self Consumption"),
-                                 ("60", "Operator profile")]:
+            for soc, profile in [
+                ("unavailable", "Self Consumption"),
+                ("5", "Self Consumption"),
+                ("60", "Operator profile"),
+            ]:
                 hass.states.async_set("sensor.battery_charge", soc)
                 hass.states.async_set("select.profile", profile, _PROFILE_ATTRIBUTES)
                 await executor.async_evaluate(plan, plan_is_current=lambda: True)
@@ -644,14 +722,21 @@ def test_ai_profile_continuation_keeps_original_end_when_live_reserve_or_profile
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("change", "reason"), [
-    ("none", None),
-    ("superseded", "plan_superseded_before_dispatch"),
-    ("expired", "action_outside_execution_window"),
-])
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("none", None),
+        ("superseded", "plan_superseded_before_dispatch"),
+        ("expired", "action_outside_execution_window"),
+    ],
+)
 @pytest.mark.parametrize("owned_safety_stop", [False, True])
 def test_ev_stop_rechecks_authority_after_refusal_evidence_save(
-    tmp_path, monkeypatch, change, reason, owned_safety_stop,
+    tmp_path,
+    monkeypatch,
+    change,
+    reason,
+    owned_safety_stop,
 ) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
@@ -667,12 +752,18 @@ def test_ev_stop_rechecks_authority_after_refusal_evidence_save(
         desired = {"charging_required_now": False, "charging_reason": "ev_outside_allocated_charging_window"}
         if owned_safety_stop:
             store.data["ownership"] = {"ev_smart_charging_state": {CONF_EV_CHARGER: "off"}}
-            desired = {"charging_required_now": False, "charging_reason": "ev_allocation_expired",
-                       "ev_safety_stop": True}
-        plan.actions = [replace(
-            plan.actions[0], kind=ActionKind.EV_STOP if owned_safety_stop else ActionKind.EV_SCHEDULE,
-            desired_state=desired,
-        )]
+            desired = {
+                "charging_required_now": False,
+                "charging_reason": "ev_allocation_expired",
+                "ev_safety_stop": True,
+            }
+        plan.actions = [
+            replace(
+                plan.actions[0],
+                kind=ActionKind.EV_STOP if owned_safety_stop else ActionKind.EV_SCHEDULE,
+                desired_state=desired,
+            )
+        ]
         current = True
         clock = plan.created_at
         monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
@@ -770,15 +861,23 @@ def test_hvac_rechecks_plan_at_first_actuator_dispatch(tmp_path, monkeypatch, fi
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("changed", "reason"), [
-    ("expired", "hvac_action_outside_execution_window"),
-    ("manual_hold", "manual_hvac_override_active"),
-    ("disarmed", "production_gate_not_armed"),
-])
+@pytest.mark.parametrize(
+    ("changed", "reason"),
+    [
+        ("expired", "hvac_action_outside_execution_window"),
+        ("manual_hold", "manual_hvac_override_active"),
+        ("disarmed", "production_gate_not_armed"),
+    ],
+)
 @pytest.mark.parametrize("during_command_intent", [False, True])
 @pytest.mark.parametrize("owned_baseline", [False, True])
 def test_hvac_rechecks_live_authority_after_save(
-    tmp_path, monkeypatch, changed, reason, during_command_intent, owned_baseline,
+    tmp_path,
+    monkeypatch,
+    changed,
+    reason,
+    during_command_intent,
+    owned_baseline,
 ) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
@@ -811,8 +910,11 @@ def test_hvac_rechecks_live_authority_after_save(
             nonlocal clock, changed_authority
             await save_ownership(ownership)
             hvac_control = ownership.get("hvac_control", {})
-            if (changed_authority or not hvac_control
-                    or bool(hvac_control.get("command_confirmation")) != during_command_intent):
+            if (
+                changed_authority
+                or not hvac_control
+                or bool(hvac_control.get("command_confirmation")) != during_command_intent
+            ):
                 return
             changed_authority = True
             assert calls == []
@@ -841,14 +943,25 @@ def test_hvac_rechecks_live_authority_after_save(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("expire_after", "zone", "fail_restore"), [
-    ("automation", False, False), ("automation", False, True), ("automation", True, False),
-    ("switch", True, False), (None, True, False),
-])
+@pytest.mark.parametrize(
+    ("expire_after", "zone", "fail_restore"),
+    [
+        ("automation", False, False),
+        ("automation", False, True),
+        ("automation", True, False),
+        ("switch", True, False),
+        (None, True, False),
+    ],
+)
 def test_hvac_phase_deadline_survives_automation_and_zone_writes(
-    tmp_path, monkeypatch, expire_after, zone, fail_restore,
+    tmp_path,
+    monkeypatch,
+    expire_after,
+    zone,
+    fail_restore,
 ):
     """Own feedback can change the generation, but cannot extend a preheat phase."""
+
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
@@ -904,7 +1017,9 @@ def test_hvac_phase_deadline_survives_automation_and_zone_writes(
 
 @pytest.mark.parametrize("revert_options_at", ["queue", "dispatch", None])
 def test_hvac_plan_honors_current_options_when_entry_reverts_before_listener(
-    tmp_path, monkeypatch, revert_options_at,
+    tmp_path,
+    monkeypatch,
+    revert_options_at,
 ) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
@@ -913,11 +1028,16 @@ def test_hvac_plan_honors_current_options_when_entry_reverts_before_listener(
         hass.config_entries = ConfigEntries(hass, {})
         await hass.config_entries.async_initialize()
         entry = ConfigEntry(
-            domain=DOMAIN, title="HVAC option authority", source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="HVAC option authority",
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
             data={CONF_DAIKIN_CLIMATE: "climate.home"},
-            options={**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-                     CONF_CLIMATE_CONTROL_ENABLED: False},
+            options={**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, CONF_CLIMATE_CONTROL_ENABLED: False},
         )
         hass.config_entries._entries[entry.entry_id] = entry
         store = PlannerStore(hass, entry.entry_id)
@@ -931,7 +1051,9 @@ def test_hvac_plan_honors_current_options_when_entry_reverts_before_listener(
         save_ownership = store.async_save_ownership
         refreshed = []
         monkeypatch.setattr(
-            owner, "_schedule_debounced_refresh", lambda trigger, **kwargs: refreshed.append((trigger, kwargs)),
+            owner,
+            "_schedule_debounced_refresh",
+            lambda trigger, **kwargs: refreshed.append((trigger, kwargs)),
         )
 
         def revert_options() -> None:
@@ -950,7 +1072,12 @@ def test_hvac_plan_honors_current_options_when_entry_reverts_before_listener(
         try:
             async with owner._command_lock:
                 owner.data = await owner._async_commit_plan_if_current(
-                    generation, plan, context, owner.planner_options, execute=False, entry_options=enabled,
+                    generation,
+                    plan,
+                    context,
+                    owner.planner_options,
+                    execute=False,
+                    entry_options=enabled,
                 )
                 assert owner.data is plan
                 owner._pending_plan_execution = owner._deferred_plan_execution
@@ -985,8 +1112,21 @@ def test_hvac_plan_honors_current_options_when_entry_reverts_before_listener(
 
 
 @pytest.mark.parametrize(
-    "change", ["mapping", "tariff", "own_feedback", "polled_feedback", "no_timer", "invalid_limit", "expired",
-               "cancelled", "pending_export", "superseded_export", "charger_switch_off", "charger_still_on"],
+    "change",
+    [
+        "mapping",
+        "tariff",
+        "own_feedback",
+        "polled_feedback",
+        "no_timer",
+        "invalid_limit",
+        "expired",
+        "cancelled",
+        "pending_export",
+        "superseded_export",
+        "charger_switch_off",
+        "charger_still_on",
+    ],
 )
 def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, change) -> None:
     async def run() -> None:
@@ -996,15 +1136,27 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
         start_sent, allow_start_to_complete = asyncio.Event(), asyncio.Event()
         hass.states.async_set("switch.replacement_charger", "off")
         hass.states.async_set("sensor.tariff", "0.10", {"forecast": [0.10, 0.20]})
-        data = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected",
-                CONF_AMBER_IMPORT_PRICE: "sensor.tariff"}
-        options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, "ev_control_enabled": True,
-                   "ev_charge_rate_kw": 7.0, "grid_import_limit_kw": 10.0}
+        data = {
+            CONF_EV_CHARGER: "switch.charger",
+            CONF_EV_CONNECTED: "binary_sensor.connected",
+            CONF_AMBER_IMPORT_PRICE: "sensor.tariff",
+        }
+        options = {
+            **DEFAULT_OPTIONS,
+            "planner_enabled": True,
+            "dry_run": False,
+            "ev_control_enabled": True,
+            "ev_charge_rate_kw": 7.0,
+            "grid_import_limit_kw": 10.0,
+        }
         if mapped_limit:
-            data.update({
-                CONF_EV_CHARGING: "binary_sensor.charging", "ev_power_limit_entity": "number.limit",
-                "ev_power_entity": "sensor.ev_power",
-            })
+            data.update(
+                {
+                    CONF_EV_CHARGING: "binary_sensor.charging",
+                    "ev_power_limit_entity": "number.limit",
+                    "ev_power_entity": "sensor.ev_power",
+                }
+            )
             options.update(ev_limit_min=1, ev_limit_max=6)
             attributes = {"unit_of_measurement": "kW", "min": 1, "max": 6, "step": 1}
             hass.states.async_set("binary_sensor.charging", "off")
@@ -1029,9 +1181,16 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
             hass.services.async_register("number", "set_value", set_limit)
             hass.services.async_register("switch", "turn_on", start_charging)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Automatic EV dispatch", source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
-            data=data, options=options,
+            domain=DOMAIN,
+            title="Automatic EV dispatch",
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
+            data=data,
+            options=options,
         )
         loader.async_setup(hass)
         hass.config_entries = ConfigEntries(hass, {})
@@ -1082,14 +1241,18 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
             assert tariff is not None
             if mapped_limit:
                 plan.next_action.desired_state["power_limit"] = {
-                    "entity_id": "number.limit", "value": "nan" if change == "invalid_limit" else 6,
-                    "unit": "kW", "physical_power_kw": 6,
+                    "entity_id": "number.limit",
+                    "value": "nan" if change == "invalid_limit" else 6,
+                    "unit": "kW",
+                    "physical_power_kw": 6,
                 }
                 owner.async_start_listeners()
             saved_generation = owner._refresh_generation
             refresh_requests = []
             monkeypatch.setattr(
-                owner, "_schedule_debounced_refresh", lambda trigger, **_: refresh_requests.append(trigger),
+                owner,
+                "_schedule_debounced_refresh",
+                lambda trigger, **_: refresh_requests.append(trigger),
             )
             flush = store.async_flush
             changed = False
@@ -1102,13 +1265,17 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
                 changed = True
                 if change == "mapping":
                     hass.config_entries.async_update_entry(
-                        entry, data={**entry.data, CONF_EV_CHARGER: "switch.replacement_charger"},
+                        entry,
+                        data={**entry.data, CONF_EV_CHARGER: "switch.replacement_charger"},
                     )
                 elif change == "tariff":
                     tariff.attributes["forecast"][0] = 0.95
-                    await store.async_save_ev_telemetry({
-                        **store.data["ev_telemetry"], "vehicle_suspended": False,
-                    })
+                    await store.async_save_ev_telemetry(
+                        {
+                            **store.data["ev_telemetry"],
+                            "vehicle_suspended": False,
+                        }
+                    )
                 if change == "pending_export":
                     owner._export_reconcile_pending = True
                 if change == "charger_switch_off":
@@ -1124,8 +1291,12 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
             async def execute():
                 async with owner._command_lock:
                     await owner._async_execute_plan_if_current(
-                        saved_generation, plan, context, owner.planner_options,
-                        mapped_entry_data=captured_mapping, tariffs_current=manager.tariff_inputs_current,
+                        saved_generation,
+                        plan,
+                        context,
+                        owner.planner_options,
+                        mapped_entry_data=captured_mapping,
+                        tariffs_current=manager.tariff_inputs_current,
                     )
 
             if change == "cancelled":
@@ -1168,7 +1339,8 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
             assert owner.executor.ev_start_feedback_expected_until == prior_deadline
             assert owner.executor.ev_start_limit_feedback is None
             reason = {
-                "invalid_limit": "ev_grid_projection_stale", "expired": "ev_allocation_expired",
+                "invalid_limit": "ev_grid_projection_stale",
+                "expired": "ev_allocation_expired",
                 "charger_switch_off": "ev_continuation_requires_start_comparison",
             }
             assert store.data["execution_audit"][-1]["reason"] == reason.get(change, "plan_superseded_before_dispatch")
@@ -1189,9 +1361,18 @@ def test_auto_ev_rechecks_plan_after_durable_preparation(tmp_path, monkeypatch, 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("cap_feedback", [
-    "restored", "restore_failed", "uncertain", "manual", "remapped", "save_draw", "binary",
-])
+@pytest.mark.parametrize(
+    "cap_feedback",
+    [
+        "restored",
+        "restore_failed",
+        "uncertain",
+        "manual",
+        "remapped",
+        "save_draw",
+        "binary",
+    ],
+)
 def test_expired_ev_lease_reconciles_native_cap_after_confirmed_stop(tmp_path, monkeypatch, cap_feedback):
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
@@ -1209,8 +1390,11 @@ def test_expired_ev_lease_reconciles_native_cap_after_confirmed_stop(tmp_path, m
             executor.entry_data.update(ev_power_limit_entity="number.limit", ev_power_entity="sensor.ev_power")
         executor.options.update(ev_limit_min=1, ev_limit_max=7)
         _arm(store, executor)
-        baseline = ({CONF_EV_CHARGER: "off"} if cap_feedback == "binary" else
-                    {"ev_power_limit_entity": "4", "ev_power_limit_unit": "kW"})
+        baseline = (
+            {CONF_EV_CHARGER: "off"}
+            if cap_feedback == "binary"
+            else {"ev_power_limit_entity": "4", "ev_power_limit_unit": "kW"}
+        )
         ownership = {"ev_smart_charging_state": baseline}
         if cap_feedback == "remapped":
             ownership["ev_smart_charging_control_topology"] = {"ev_power_limit_entity": "number.original_limit"}
@@ -1221,9 +1405,12 @@ def test_expired_ev_lease_reconciles_native_cap_after_confirmed_stop(tmp_path, m
         plan, context = _command("ev")
         assert plan.next_action is not None and context is not None
         context.slots[0].projected_ev_load_kw = 6
-        await store.async_save_ev_telemetry({
-            "version": 1, "command_exposure": {"at": plan.created_at.isoformat(), "cost_per_hour": 0.20},
-        })
+        await store.async_save_ev_telemetry(
+            {
+                "version": 1,
+                "command_exposure": {"at": plan.created_at.isoformat(), "cost_per_hour": 0.20},
+            }
+        )
         deadline = plan.created_at + timedelta(minutes=2)
         plan.next_action.desired_state.update(
             projected_load_kw_now=6,
@@ -1231,7 +1418,10 @@ def test_expired_ev_lease_reconciles_native_cap_after_confirmed_stop(tmp_path, m
         )
         if cap_feedback != "binary":
             plan.next_action.desired_state["power_limit"] = {
-                "entity_id": "number.limit", "value": 6, "unit": "kW", "physical_power_kw": 6,
+                "entity_id": "number.limit",
+                "value": 6,
+                "unit": "kW",
+                "physical_power_kw": 6,
             }
         lease_changes = []
         executor.ev_allocation_deadline_callback = lease_changes.append
@@ -1311,7 +1501,12 @@ def test_expired_ev_lease_reconciles_native_cap_after_confirmed_stop(tmp_path, m
             unresolved = cap_feedback in {"restore_failed", "uncertain", "remapped"}
             assert latest.data["ownership"] == (ownership if unresolved else {})
             expected_cap = {
-                "restored": 4, "restore_failed": 6, "uncertain": 5, "manual": 3, "remapped": 5, "binary": 5,
+                "restored": 4,
+                "restore_failed": 6,
+                "uncertain": 5,
+                "manual": 3,
+                "remapped": 5,
+                "binary": 5,
             }
             assert float(hass.states.get("number.limit").state) == expected_cap[cap_feedback]
             if cap_feedback == "remapped":
@@ -1331,6 +1526,7 @@ def test_real_disk_failure_blocks_device_dispatch_and_remains_retryable(tmp_path
         executor = _executor(hass, store)
         _arm(store, executor)
         try:
+
             def disk_failure(*args, **kwargs):
                 raise ha_storage.WriteError("injected write failure")
 
@@ -1392,7 +1588,8 @@ def test_profile_remap_during_ownership_flush_blocks_unsent_command(tmp_path, mo
         try:
             await batch_open.wait()
             await executor.async_evaluate(
-                *_command("enphase"), plan_is_current=lambda: live_entry_data == mapped_entry_data,
+                *_command("enphase"),
+                plan_is_current=lambda: live_entry_data == mapped_entry_data,
             )
 
             assert live_entry_data != mapped_entry_data
@@ -1462,11 +1659,14 @@ def test_first_device_write_rechecks_production_authority_after_save(tmp_path, m
             outcome = fresh.data["execution_audit"][-1]
             assert outcome["result"] == "rejected"
             assert outcome["command_sent"] is False
-            assert outcome["reason"] == {
-                "disarm": "production_gate_not_armed",
-                "pause": f"{area}_control_paused",
-                "window_expired": "action_outside_execution_window",
-            }[intervention]
+            assert (
+                outcome["reason"]
+                == {
+                    "disarm": "production_gate_not_armed",
+                    "pause": f"{area}_control_paused",
+                    "window_expired": "action_outside_execution_window",
+                }[intervention]
+            )
         finally:
             await hass.async_stop(force=True)
 
@@ -1489,11 +1689,17 @@ def test_observation_sequences_regenerate_plans_and_execute_commands(tmp_path, m
         executor = _executor(hass, store)
         leases = []
         executor.ev_allocation_deadline_callback = leases.append
-        executor.options.update({
-            "ev_charge_rate_kw": 6.0, "ev_soc_per_kwh": 10.0, "ev_continuous_charging": True,
-            "ev_earliest_start": "None", "ev_low_price_charging_enabled": False,
-            "command_rate_limit_seconds": 0, "max_daily_ev_actions": 50,
-        })
+        executor.options.update(
+            {
+                "ev_charge_rate_kw": 6.0,
+                "ev_soc_per_kwh": 10.0,
+                "ev_continuous_charging": True,
+                "ev_earliest_start": "None",
+                "ev_low_price_charging_enabled": False,
+                "command_rate_limit_seconds": 0,
+                "max_daily_ev_actions": 50,
+            }
+        )
         executor.options.update(fixture.get("options", {}))
         _arm(store, executor)
         try:
@@ -1501,27 +1707,35 @@ def test_observation_sequences_regenerate_plans_and_execute_commands(tmp_path, m
                 now = datetime.fromisoformat(step["at"])
                 monkeypatch.setattr(dt_util, "utcnow", lambda instant=now: instant)
                 context = DecisionContext(
-                    created_at=now, plan_id=f"replay-{index}",
-                    slots=[DecisionSlot(now + timedelta(minutes=5 * i), price, 0.05, 0, 1)
-                           for i, price in enumerate(step["prices"])],
-                    current_battery_soc_percent=50, current_ev_soc_percent=step["soc"],
+                    created_at=now,
+                    plan_id=f"replay-{index}",
+                    slots=[
+                        DecisionSlot(now + timedelta(minutes=5 * i), price, 0.05, 0, 1)
+                        for i, price in enumerate(step["prices"])
+                    ],
+                    current_battery_soc_percent=50,
+                    current_ev_soc_percent=step["soc"],
                     occupancy_state=OccupancyState.OCCUPIED,
                     input_health=InputHealth(step.get("health", "healthy")),
-                    ev_connected=True, ev_charging=hass.states.get("switch.charger").state == "on",
-                    ev_target_soc_percent=fixture["target_soc"], ev_ready_by=fixture["ready_by"],
+                    ev_connected=True,
+                    ev_charging=hass.states.get("switch.charger").state == "on",
+                    ev_target_soc_percent=fixture["target_soc"],
+                    ev_ready_by=fixture["ready_by"],
                     local_timezone=fixture["timezone"],
                     active_overrides=[
                         Override("manual_ev_charging", "service", now + timedelta(minutes=5), "manual_stop")
                     ]
-                    if step.get("manual_stop") else [],
+                    if step.get("manual_stop")
+                    else [],
                 )
                 for slot, load in zip(context.slots, step.get("loads", []), strict=False):
                     slot.baseline_load_forecast_upper_kw = load
                 plan = DryRunPlanner(executor.options).create_plan(context)
                 actions = [action for action in plan.actions if action.asset == ActionAsset.EV]
                 allocated = [slot for action in actions for slot in action.desired_state.get("allocated_slots", [])]
-                offsets = [int((datetime.fromisoformat(slot["valid_at"]) - now).total_seconds() / 60)
-                           for slot in allocated]
+                offsets = [
+                    int((datetime.fromisoformat(slot["valid_at"]) - now).total_seconds() / 60) for slot in allocated
+                ]
                 assert offsets == step["offsets"], (fixture["name"], index)
                 if "expected_evidence" in step:
                     evidence = actions[0].desired_state["optimization"]
@@ -1529,8 +1743,10 @@ def test_observation_sequences_regenerate_plans_and_execute_commands(tmp_path, m
                         assert evidence[key] == value
                 if "deadline" in step:
                     assert actions[0].desired_state["ready_by_utc"] == step["deadline"]
-                    assert all(datetime.fromisoformat(slot["valid_at"]) < datetime.fromisoformat(step["deadline"])
-                               for slot in allocated)
+                    assert all(
+                        datetime.fromisoformat(slot["valid_at"]) < datetime.fromisoformat(step["deadline"])
+                        for slot in allocated
+                    )
                 await store.async_save_plan(plan)
                 before = len(calls)
                 await executor.async_evaluate(plan, context)
@@ -1551,7 +1767,10 @@ def test_observation_sequences_regenerate_plans_and_execute_commands(tmp_path, m
 @pytest.mark.parametrize("failure", ["disk", "shutdown"])
 @pytest.mark.parametrize("restore_fails", [False, True])
 def test_operator_disarm_restores_hvac_before_failed_persistence(
-    tmp_path, monkeypatch, failure, restore_fails,
+    tmp_path,
+    monkeypatch,
+    failure,
+    restore_fails,
 ) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
@@ -1559,9 +1778,16 @@ def test_operator_disarm_restores_hvac_before_failed_persistence(
         store = PlannerStore(hass, "runtime")
         configured = _executor(hass, store)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Disarm persistence", data=configured.entry_data,
-            options=configured.options, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Disarm persistence",
+            data=configured.entry_data,
+            options=configured.options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         _arm(store, coordinator.executor)
@@ -1586,7 +1812,8 @@ def test_operator_disarm_restores_hvac_before_failed_persistence(
 
             with monkeypatch.context() as patch:
                 patch.setattr(
-                    "custom_components.ha_energy_planner.hvac_adapter.async_call_device_service", restore,
+                    "custom_components.ha_energy_planner.hvac_adapter.async_call_device_service",
+                    restore,
                 )
                 patch.setattr(ha_storage, "write_utf8_file_atomic", disk_failure)
                 if failure == "shutdown":
@@ -1717,6 +1944,7 @@ def test_interrupted_command_recovers_from_disk_in_a_fresh_runtime(tmp_path: Pat
         executor = _executor(first_hass, store)
         _arm(store, executor)
         target = {"ev": "switch.charger", "hvac": "climate.home", "enphase": "select.profile"}[area]
+
         async def accepted_then_interrupted(hass, domain, service, data, **kwargs):
             await adapter_helpers.async_call_device_service(hass, domain, service, data, **kwargs)
             if data.get("entity_id") == target:
@@ -1772,9 +2000,12 @@ def test_interrupted_command_recovers_from_disk_in_a_fresh_runtime(tmp_path: Pat
 
 @pytest.mark.parametrize("restore_feedback", ["restored", "wrong_unit", "lost_meter", "write_refused", "cap_changed"])
 def test_number_control_transaction_reserves_then_confirms_reduction_and_restores(
-    tmp_path, monkeypatch, restore_feedback,
+    tmp_path,
+    monkeypatch,
+    restore_feedback,
 ) -> None:
     """Real HA services and disk state cover the complete number-control transaction."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
@@ -1819,8 +2050,12 @@ def test_number_control_transaction_reserves_then_confirms_reduction_and_restore
 
         hass.services.async_register("number", "set_value", limit)
         plan, context = _command("ev")
-        plan.actions[0].desired_state.update({"projected_load_kw_now": 3, "power_limit": {
-            "entity_id": "number.limit", "value": 3, "unit": "kW", "physical_power_kw": 3}})
+        plan.actions[0].desired_state.update(
+            {
+                "projected_load_kw_now": 3,
+                "power_limit": {"entity_id": "number.limit", "value": 3, "unit": "kW", "physical_power_kw": 3},
+            }
+        )
         context.slots[0].projected_ev_load_kw = 3
         try:
             await executor.async_evaluate(plan, context)
@@ -1835,18 +2070,24 @@ def test_number_control_transaction_reserves_then_confirms_reduction_and_restore
             hass.states.async_set("number.limit", 3.0000001, attrs)
             assert executor._observed_conflict_reason(plan.actions[0], dt_util.utcnow()) is None
             hass.states.async_set("number.limit", 4, attrs)
-            assert executor._observed_conflict_reason(
-                plan.actions[0], dt_util.utcnow()) == "external_ev_power_limit_conflict"
-            store.data["execution_audit"][-1]["attempted_at"] = (dt_util.utcnow()-timedelta(hours=1)).isoformat()
-            assert executor._observed_conflict_reason(
-                plan.actions[0], dt_util.utcnow()) == "external_ev_power_limit_conflict"
+            assert (
+                executor._observed_conflict_reason(plan.actions[0], dt_util.utcnow())
+                == "external_ev_power_limit_conflict"
+            )
+            store.data["execution_audit"][-1]["attempted_at"] = (dt_util.utcnow() - timedelta(hours=1)).isoformat()
+            assert (
+                executor._observed_conflict_reason(plan.actions[0], dt_util.utcnow())
+                == "external_ev_power_limit_conflict"
+            )
             hass.states.async_set("number.limit", 3, attrs)
             plan.actions[0].kind = ActionKind.EV_SCHEDULE
             plan.plan_id = plan.actions[0].plan_id = "stop-plan"
             plan.actions[0].action_id = "stop-command"
             plan.actions[0].desired_state = {"charging_required_now": False}
-            store.data["ev_telemetry"] = {"version": 1, "command_exposure": {
-                "at": dt_util.utcnow().isoformat(), "cost_per_hour": 1}}
+            store.data["ev_telemetry"] = {
+                "version": 1,
+                "command_exposure": {"at": dt_util.utcnow().isoformat(), "cost_per_hour": 1},
+            }
             deadline_updates = []
             if restore_feedback != "restored":
                 executor.ev_allocation_deadline_callback = deadline_updates.append
@@ -1869,16 +2110,24 @@ def test_number_control_transaction_reserves_then_confirms_reduction_and_restore
             assert deadline_updates == ([] if restore_feedback in {"restored", "lost_meter"} else [None])
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("rollback", "lease_offset", "feedback"), [
-    ("cap_only", None, None), ("cap_only", None, "provisional_cap"),
-    ("cap_only", None, "measured_draw"), ("cap_only", None, "manual_cap"),
-    ("cap_only", None, "remapped_cap"),
-    ("stopped", None, None), ("unrestored_cap", None, None),
-    ("unconfirmed_stop", 1, None), ("unconfirmed_stop", -1, None),
-])
+@pytest.mark.parametrize(
+    ("rollback", "lease_offset", "feedback"),
+    [
+        ("cap_only", None, None),
+        ("cap_only", None, "provisional_cap"),
+        ("cap_only", None, "measured_draw"),
+        ("cap_only", None, "manual_cap"),
+        ("cap_only", None, "remapped_cap"),
+        ("stopped", None, None),
+        ("unrestored_cap", None, None),
+        ("unconfirmed_stop", 1, None),
+        ("unconfirmed_stop", -1, None),
+    ],
+)
 def test_superseded_automatic_ev_cap_rollback(tmp_path, rollback, lease_offset, feedback):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -1892,13 +2141,19 @@ def test_superseded_automatic_ev_cap_rollback(tmp_path, rollback, lease_offset, 
         executor = _executor(hass, store)
         executor.entry_data.update(ev_power_limit_entity="number.limit", ev_power_entity="sensor.ev_power")
         executor.options.update(
-            ev_limit_min=1, ev_limit_max=9, command_rate_limit_seconds=0,
-            ev_confirmation_timeout_seconds=0, ev_confirmation_retries=0,
+            ev_limit_min=1,
+            ev_limit_max=9,
+            command_rate_limit_seconds=0,
+            ev_confirmation_timeout_seconds=0,
+            ev_confirmation_retries=0,
         )
         plan, context = _command("ev")
         assert context is not None
         plan.actions[0].desired_state["power_limit"] = {
-            "entity_id": "number.limit", "value": 7, "unit": "kW", "physical_power_kw": 7,
+            "entity_id": "number.limit",
+            "value": 7,
+            "unit": "kW",
+            "physical_power_kw": 7,
         }
         prior_deadline = context.created_at + timedelta(minutes=2)
         deadlines = [prior_deadline]
@@ -1913,9 +2168,13 @@ def test_superseded_automatic_ev_cap_rollback(tmp_path, rollback, lease_offset, 
             }
         _arm(store, executor)
         exposure = {"at": context.created_at.isoformat(), "cost_per_hour": 2}
-        ownership = {"ev_smart_charging_state": {
-            CONF_EV_CHARGER: "off", "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-        }}
+        ownership = {
+            "ev_smart_charging_state": {
+                CONF_EV_CHARGER: "off",
+                "ev_power_limit_entity": "9",
+                "ev_power_limit_unit": "kW",
+            }
+        }
         reservation = {"load_kw": previous_cap, "limit_kw": 10, "reserved_at": context.created_at.isoformat()}
         if rollback == "cap_only":
             reservation.update(confirmed_power_limit=True, confirmed_power_at=reservation["reserved_at"])
@@ -1945,9 +2204,13 @@ def test_superseded_automatic_ev_cap_rollback(tmp_path, rollback, lease_offset, 
         hass.services.async_register("number", "set_value", write_limit)
         try:
             await store.async_save_ownership(ownership)
-            await store.async_save_ev_telemetry({
-                "version": 1, "command_exposure": exposure, "lease_until": prior_deadline.isoformat(),
-            })
+            await store.async_save_ev_telemetry(
+                {
+                    "version": 1,
+                    "command_exposure": exposure,
+                    "lease_until": prior_deadline.isoformat(),
+                }
+            )
             await executor.async_evaluate(plan, context, plan_is_current=plan_is_current)
             services = [service for _, service, _ in calls]
             assert "turn_on" not in services
@@ -1998,6 +2261,7 @@ def test_superseded_automatic_ev_cap_rollback(tmp_path, rollback, lease_offset, 
 @pytest.mark.parametrize("intervention", ["save", "cap", "previous_cap_confirmation", "pause_during_cap", None])
 def test_automatic_ev_rechecks_shared_headroom_at_dispatch(tmp_path, monkeypatch, intervention):
     """Headroom and production authority can change while a start prepares."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
@@ -2016,7 +2280,10 @@ def test_automatic_ev_rechecks_shared_headroom_at_dispatch(tmp_path, monkeypatch
         assert context is not None
         action = plan.actions[0]
         action.desired_state["power_limit"] = {
-            "entity_id": "number.limit", "value": 7, "unit": "kW", "physical_power_kw": 7,
+            "entity_id": "number.limit",
+            "value": 7,
+            "unit": "kW",
+            "physical_power_kw": 7,
         }
         prior_deadline = context.created_at + timedelta(minutes=2)
         deadlines = [prior_deadline]
@@ -2029,16 +2296,24 @@ def test_automatic_ev_rechecks_shared_headroom_at_dispatch(tmp_path, monkeypatch
         if intervention == "previous_cap_confirmation":
             context.slots[0].projected_ev_load_kw = 6
             original_reservation["pending_power_limit"] = {
-                "at": context.created_at.isoformat(), "version": 1, "entity_id": "number.limit",
-                "unit": "kW", "value": 6, "physical_power_kw": 6,
+                "at": context.created_at.isoformat(),
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": 6,
+                "physical_power_kw": 6,
             }
         reservations["runtime"] = original_reservation
         other_entry_id = "second_ev"
         reservations[other_entry_id] = {
-            "load_kw": 2, "limit_kw": 10, "reserved_at": context.created_at.isoformat(),
+            "load_kw": 2,
+            "limit_kw": 10,
+            "reserved_at": context.created_at.isoformat(),
         }
         other = Executor(
-            PlannerStore(hass, other_entry_id), hass=hass, entry_id=other_entry_id,
+            PlannerStore(hass, other_entry_id),
+            hass=hass,
+            entry_id=other_entry_id,
             entry_data={"ev_power_entity": "sensor.second_ev_power"},
             options={"ev_charge_rate_kw": 2, "grid_import_limit_kw": 10},
         )
@@ -2095,12 +2370,22 @@ def test_automatic_ev_rechecks_shared_headroom_at_dispatch(tmp_path, monkeypatch
                 pending_limit = expected_reservation.pop("pending_power_limit")
                 expected_reservation.pop("observed_limit_kw", None)
                 expected_reservation.update(
-                    load_kw=6, observed_load_kw=6, observed_report_kw=6,
-                    observed_load_at=confirmed_at, confirmed_power_at=confirmed_at,
-                    confirmed_power_limit=True, confirmed_cap_kw=6,
-                    cap_reduction={"prior_load_kw": 6, "retained_load_kw": 6, "cap_kw": 6, "confirmed_at": confirmed_at,
-                                   "prior_confirmation_at": None, "prior_confirmed_cap_kw": None,
-                                   "pending_limit": pending_limit},
+                    load_kw=6,
+                    observed_load_kw=6,
+                    observed_report_kw=6,
+                    observed_load_at=confirmed_at,
+                    confirmed_power_at=confirmed_at,
+                    confirmed_power_limit=True,
+                    confirmed_cap_kw=6,
+                    cap_reduction={
+                        "prior_load_kw": 6,
+                        "retained_load_kw": 6,
+                        "cap_kw": 6,
+                        "confirmed_at": confirmed_at,
+                        "prior_confirmation_at": None,
+                        "prior_confirmed_cap_kw": None,
+                        "pending_limit": pending_limit,
+                    },
                 )
             assert reservations["runtime"] == expected_reservation
             expected_other_load = {"previous_cap_confirmation": 3, "pause_during_cap": 2}.get(intervention, 4)
@@ -2133,7 +2418,10 @@ def test_automatic_ev_rechecks_shared_headroom_at_dispatch(tmp_path, monkeypatch
 @pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
 def test_automatic_ev_reverts_unsent_claim_when_provisional_flush_is_interrupted(
-    tmp_path, monkeypatch, owned, failure,
+    tmp_path,
+    monkeypatch,
+    owned,
+    failure,
 ):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -2189,6 +2477,7 @@ def test_automatic_ev_reverts_unsent_claim_when_provisional_flush_is_interrupted
 @pytest.mark.parametrize("interleave", ["notification", "command_ledger"])
 def test_new_power_after_confirmation_survives_execution_bookkeeping(tmp_path, monkeypatch, interleave):
     """Post-confirmation device evidence must survive asynchronous bookkeeping."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         _devices(hass)
@@ -2206,8 +2495,11 @@ def test_new_power_after_confirmation_survives_execution_bookkeeping(tmp_path, m
             hass.states.async_set("number.limit", call.data["value"], attrs)
             hass.states.async_set("sensor.ev_power", call.data["value"], power_attrs)
 
-        method = ("_async_dismiss_plan_fallback_notification" if interleave == "notification"
-                  else "_async_record_command_attempt")
+        method = (
+            "_async_dismiss_plan_fallback_notification"
+            if interleave == "notification"
+            else "_async_record_command_attempt"
+        )
         original = getattr(executor, method)
         observations = []
 
@@ -2224,8 +2516,12 @@ def test_new_power_after_confirmation_survives_execution_bookkeeping(tmp_path, m
         monkeypatch.setattr(executor, method, bookkeeping)
         hass.services.async_register("number", "set_value", limit)
         plan, context = _command("ev")
-        plan.actions[0].desired_state.update({"projected_load_kw_now": 3, "power_limit": {
-            "entity_id": "number.limit", "value": 3, "unit": "kW", "physical_power_kw": 3}})
+        plan.actions[0].desired_state.update(
+            {
+                "projected_load_kw_now": 3,
+                "power_limit": {"entity_id": "number.limit", "value": 3, "unit": "kW", "physical_power_kw": 3},
+            }
+        )
         context.slots[0].projected_ev_load_kw = 3
         try:
             await executor.async_evaluate(plan, context)
@@ -2241,6 +2537,7 @@ def test_new_power_after_confirmation_survives_execution_bookkeeping(tmp_path, m
             assert reloaded.data["ev_grid_reservation"]["load_kw"] == 9
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
@@ -2251,17 +2548,24 @@ def test_premium_commands_require_durable_spending_and_timer(tmp_path, monkeypat
         calls = _devices(hass)
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
-        executor.options.update({"ev_price_limit_enabled": True, "ev_max_import_price": .2,
-                                "ev_price_policy": "departure_priority", "ev_emergency_price": .6,
-                                "ev_emergency_budget": .3, "command_rate_limit_seconds": 0})
+        executor.options.update(
+            {
+                "ev_price_limit_enabled": True,
+                "ev_max_import_price": 0.2,
+                "ev_price_policy": "departure_priority",
+                "ev_emergency_price": 0.6,
+                "ev_emergency_budget": 0.3,
+                "command_rate_limit_seconds": 0,
+            }
+        )
         leases = []
         if failure != "no_timer":
             executor.ev_allocation_deadline_callback = leases.append
         if failure == "budget":
-            executor.options["ev_emergency_budget"] = .001
+            executor.options["ev_emergency_budget"] = 0.001
         _arm(store, executor)
         plan, context = _command("ev")
-        context.slots[0].import_price = .7 if failure == "price" else .4
+        context.slots[0].import_price = 0.7 if failure == "price" else 0.4
         try:
             await executor.async_evaluate(plan, context)
             if failure:
@@ -2283,11 +2587,13 @@ def test_premium_commands_require_durable_spending_and_timer(tmp_path, monkeypat
                 assert store.data["ev_telemetry"]["emergency_spend"] > 0
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("premium,number_mapped,timer", [(False, True, True), (True, True, True),
-                                                       (True, False, False), (False, False, True)])
+@pytest.mark.parametrize(
+    "premium,number_mapped,timer", [(False, True, True), (True, True, True), (True, False, False), (False, False, True)]
+)
 def test_manual_ev_preserves_limits_and_durable_cost_authority(tmp_path, premium, number_mapped, timer):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -2297,8 +2603,13 @@ def test_manual_ev_preserves_limits_and_durable_cost_authority(tmp_path, premium
         leases = []
         if timer:
             executor.ev_allocation_deadline_callback = leases.append
-        executor.options.update(ev_price_limit_enabled=premium, ev_max_import_price=0.1,
-                                ev_price_policy="departure_priority", ev_emergency_price=0.5, ev_emergency_budget=1)
+        executor.options.update(
+            ev_price_limit_enabled=premium,
+            ev_max_import_price=0.1,
+            ev_price_policy="departure_priority",
+            ev_emergency_price=0.5,
+            ev_emergency_budget=1,
+        )
         if number_mapped:
             attrs = {"unit_of_measurement": "kW", "min": 1, "max": 6, "step": 1}
             hass.states.async_set("number.limit", 6, attrs)
@@ -2360,8 +2671,11 @@ def test_confirmed_power_does_not_recreate_a_released_reservation(tmp_path):
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         plan, _ = _command("ev")
-        executor._reconcile_ev_grid_reservation(plan.actions[0], SimpleNamespace(
-            applied=True, post_state={"confirmed_power_kw": 3}, command_sent=True), None)
+        executor._reconcile_ev_grid_reservation(
+            plan.actions[0],
+            SimpleNamespace(applied=True, post_state={"confirmed_power_kw": 3}, command_sent=True),
+            None,
+        )
         assert executor._ev_grid_reservations() == {}
 
     asyncio.run(run())
@@ -2380,10 +2694,12 @@ def test_native_cap_confirmation_does_not_publish_headroom_from_a_replayed_sampl
         executor = _executor(hass, store)
         executor.entry_data.update(ev_power_limit_entity="number.limit", ev_power_entity="sensor.ev_power")
         executor.options.update(ev_limit_min=1, ev_limit_max=6, ev_charge_rate_kw=6)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "6", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": executor.entry_data,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "6", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": executor.entry_data,
+            }
+        )
         reservations = executor._ev_grid_reservations()
         reservations[executor.entry_id] = {"load_kw": 6, "limit_kw": 10, "reserved_at": start.isoformat()}
         rejected = (start + timedelta(seconds=2)).isoformat()
@@ -2399,15 +2715,26 @@ def test_native_cap_confirmation_does_not_publish_headroom_from_a_replayed_sampl
         hass.services.async_register("number", "set_value", limit)
         plan, context = _command("ev")
         action = plan.actions[0]
-        action.desired_state.update(projected_load_kw_now=3, power_limit={
-            "entity_id": "number.limit", "value": 3, "unit": "kW", "physical_power_kw": 3,
-        })
+        action.desired_state.update(
+            projected_load_kw_now=3,
+            power_limit={
+                "entity_id": "number.limit",
+                "value": 3,
+                "unit": "kW",
+                "physical_power_kw": 3,
+            },
+        )
         context.slots[0].projected_ev_load_kw = 3
         try:
             reason, previous = executor._reserve_ev_grid_capacity(action, context, clock)
             assert reason is None
-            adapter = EVChargerAdapter(hass, executor.entry_data, power_options=executor.options,
-                                       confirmation_timeout_seconds=0, confirmation_retries=0)
+            adapter = EVChargerAdapter(
+                hass,
+                executor.entry_data,
+                power_options=executor.options,
+                confirmation_timeout_seconds=0,
+                confirmation_retries=0,
+            )
             with ExitStack() as observations:
                 executor._observe_native_ev_adapter(observations, adapter, executor.entry_data)
                 result = await adapter.async_execute(action)
@@ -2426,10 +2753,20 @@ def test_native_cap_confirmation_does_not_publish_headroom_from_a_replayed_sampl
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("feedback", [
-    None, "cached", "out_of_order", "same_timestamp", "fresh", "higher_after_cap", "completed_during_save",
-    "clock_invalidated", "distinct_while_pending",
-])
+@pytest.mark.parametrize(
+    "feedback",
+    [
+        None,
+        "cached",
+        "out_of_order",
+        "same_timestamp",
+        "fresh",
+        "higher_after_cap",
+        "completed_during_save",
+        "clock_invalidated",
+        "distinct_while_pending",
+    ],
+)
 def test_delayed_power_confirmation_releases_only_the_confirmed_reduction(tmp_path, feedback):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -2447,35 +2784,57 @@ def test_delayed_power_confirmation_releases_only_the_confirmed_reduction(tmp_pa
         async def limit(call):
             hass.states.async_set("number.limit", call.data["value"], attrs)
             if feedback == "cached":
-                hass.states.async_set("sensor.ev_power", 3, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": old_sample,
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    3,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": old_sample,
+                    },
+                )
             elif feedback in {"out_of_order", "same_timestamp", "fresh"}:
                 low_sample = dt_util.utcnow()
                 await asyncio.sleep(0)
                 peak_sample = dt_util.utcnow()
-                hass.states.async_set("sensor.ev_power", 6, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": peak_sample.isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    6,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": peak_sample.isoformat(),
+                    },
+                )
                 assert not executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
                 sample = {"out_of_order": low_sample, "same_timestamp": peak_sample}.get(feedback, dt_util.utcnow())
-                hass.states.async_set("sensor.ev_power", 3, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": sample.isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    3,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": sample.isoformat(),
+                    },
+                )
                 if feedback == "fresh":
                     assert not executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
 
         hass.services.async_register("number", "set_value", limit)
         plan, context = _command("ev")
-        plan.actions[0].desired_state.update(projected_load_kw_now=3, power_limit={
-            "entity_id": "number.limit", "value": 3, "unit": "kW", "physical_power_kw": 3})
+        plan.actions[0].desired_state.update(
+            projected_load_kw_now=3,
+            power_limit={"entity_id": "number.limit", "value": 3, "unit": "kW", "physical_power_kw": 3},
+        )
         context.slots[0].projected_ev_load_kw = 3
         executor._ev_grid_reservations()[executor.entry_id] = {"load_kw": 6, "limit_kw": 10}
         try:
             reason, previous = executor._reserve_ev_grid_capacity(plan.actions[0], context, dt_util.utcnow())
             assert reason is None
-            adapter = EVChargerAdapter(hass, executor.entry_data, power_options=executor.options,
-                                       confirmation_timeout_seconds=0, confirmation_retries=0)
+            adapter = EVChargerAdapter(
+                hass,
+                executor.entry_data,
+                power_options=executor.options,
+                confirmation_timeout_seconds=0,
+                confirmation_retries=0,
+            )
             result = await adapter.async_execute(plan.actions[0])
             assert result.applied
             if feedback in {"out_of_order", "same_timestamp", "fresh"}:
@@ -2535,9 +2894,15 @@ def test_delayed_power_confirmation_releases_only_the_confirmed_reduction(tmp_pa
                 # fresh physical confirmation without a duplicate write.
                 retained = reservation["load_kw"]
                 hass.states.async_set("number.limit", 2, attrs)
-                plan.actions[0].desired_state.update(projected_load_kw_now=2, power_limit={
-                    "entity_id": "number.limit", "value": 2, "unit": "kW", "physical_power_kw": 2,
-                })
+                plan.actions[0].desired_state.update(
+                    projected_load_kw_now=2,
+                    power_limit={
+                        "entity_id": "number.limit",
+                        "value": 2,
+                        "unit": "kW",
+                        "physical_power_kw": 2,
+                    },
+                )
                 context.slots[0].projected_ev_load_kw = 2
                 reason, previous = executor._reserve_ev_grid_capacity(plan.actions[0], context, dt_util.utcnow())
                 assert reason is None and previous is not None
@@ -2556,24 +2921,39 @@ def test_delayed_power_confirmation_releases_only_the_confirmed_reduction(tmp_pa
             now = dt_util.utcnow()
             reservation["pending_power_limit"]["at"] = (now - timedelta(seconds=3)).isoformat()
             peak_at = now
-            hass.states.async_set("sensor.ev_power", 6, {
-                "unit_of_measurement": "kW", "sampled_at_utc": peak_at.isoformat(),
-            })
+            hass.states.async_set(
+                "sensor.ev_power",
+                6,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": peak_at.isoformat(),
+                },
+            )
             assert not executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
             reason, renewed_previous = executor._reserve_ev_grid_capacity(plan.actions[0], context, dt_util.utcnow())
             assert reason is None and renewed_previous is not None
             reservation = executor._ev_grid_reservations()[executor.entry_id]
             assert reservation["observed_load_at"] == peak_at.isoformat()
             for sample in (peak_at - timedelta(seconds=1), peak_at):
-                hass.states.async_set("sensor.ev_power", 3, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": sample.isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    3,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": sample.isoformat(),
+                    },
+                )
                 assert not executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
                 assert reservation["load_kw"] == 6
                 assert "pending_power_limit" in reservation
-            hass.states.async_set("sensor.ev_power", 3, {
-                "unit_of_measurement": "kW", "sampled_at_utc": dt_util.utcnow().isoformat(),
-            })
+            hass.states.async_set(
+                "sensor.ev_power",
+                3,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": dt_util.utcnow().isoformat(),
+                },
+            )
             executor.sync_ev_grid_reservation()
             if feedback == "higher_after_cap":
                 executor.options["ev_charge_rate_kw"] = 5
@@ -2591,23 +2971,32 @@ def test_delayed_power_confirmation_releases_only_the_confirmed_reduction(tmp_pa
                 plan.actions[0].desired_state["projected_load_kw_now"] = 7
                 context.slots[0].projected_ev_load_kw = 7
                 reason, before_large_start = executor._reserve_ev_grid_capacity(
-                    plan.actions[0], context, dt_util.utcnow(),
+                    plan.actions[0],
+                    context,
+                    dt_util.utcnow(),
                 )
                 assert reason is None and before_large_start is not None
-                hass.states.async_set("sensor.ev_power", 6, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": peak_at.isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    6,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": peak_at.isoformat(),
+                    },
+                )
                 assert not executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
                 executor._restore_ev_grid_reservation(before_large_start)
                 assert executor._ev_grid_reservations()[executor.entry_id]["load_kw"] == 3
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("confirmed_limit", [False, True])
 def test_observed_ev_draw_raises_retained_capacity_and_enforces_grid_limit(tmp_path, confirmed_limit):
     """A 7 kW setting cannot conceal an observed 7.36 kW physical load."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         _devices(hass)
@@ -2618,9 +3007,16 @@ def test_observed_ev_draw_raises_retained_capacity_and_enforces_grid_limit(tmp_p
         executor.options["grid_import_limit_kw"] = 14.2
         reservation = {"load_kw": 7.0, "limit_kw": 14.2}
         if confirmed_limit:
-            hass.states.async_set("number.limit", 7, {
-                "unit_of_measurement": "kW", "min": 1, "max": 7, "step": 1,
-            })
+            hass.states.async_set(
+                "number.limit",
+                7,
+                {
+                    "unit_of_measurement": "kW",
+                    "min": 1,
+                    "max": 7,
+                    "step": 1,
+                },
+            )
             executor.entry_data["ev_power_limit_entity"] = "number.limit"
             executor.options.update(ev_limit_min=1, ev_limit_max=7)
             reservation["confirmed_power_limit"] = True
@@ -2645,6 +3041,7 @@ def test_observed_ev_draw_raises_retained_capacity_and_enforces_grid_limit(tmp_p
             assert recovered.data["ev_grid_reservation"]["load_kw"] == 7.36
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
@@ -2653,9 +3050,14 @@ def test_observed_ev_draw_raises_retained_capacity_and_enforces_grid_limit(tmp_p
     [(3, 7, None, 3), (3, 7, 6, 6), (7, 7, 7.36, 7.36), (3, 7, 9, 9)],
 )
 def test_rejected_start_retains_concurrent_physical_evidence(
-    tmp_path, previous_kw, requested_kw, observed_kw, expected_kw,
+    tmp_path,
+    previous_kw,
+    requested_kw,
+    observed_kw,
+    expected_kw,
 ):
     """Rollback must keep actual draw, without reserving an unissued increase."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         _devices(hass)
@@ -2683,7 +3085,9 @@ def test_rejected_start_retains_concurrent_physical_evidence(
                     hass.states.async_set("sensor.ev_power", reading, {"unit_of_measurement": "kW"})
                     executor.sync_ev_grid_reservation()
             executor._reconcile_ev_grid_reservation(
-                action, EVCommandResult(False, "ev_control_unavailable", {}, {}), previous,
+                action,
+                EVCommandResult(False, "ev_control_unavailable", {}, {}),
+                previous,
             )
             restored = reservations[executor.entry_id]
             assert restored["load_kw"] == expected_kw
@@ -2696,18 +3100,27 @@ def test_rejected_start_retains_concurrent_physical_evidence(
             assert recovered.data["ev_grid_reservation"]["load_kw"] == expected_kw
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("confirmation", ["delayed_sample", "adapter_outcome"])
 def test_confirmed_reduction_retires_old_observed_capacity(tmp_path, confirmation):
     """A previous physical peak must not reappear after a proven reduction."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         _devices(hass)
-        hass.states.async_set("number.limit", 3, {
-            "unit_of_measurement": "kW", "min": 1, "max": 6, "step": 1,
-        })
+        hass.states.async_set(
+            "number.limit",
+            3,
+            {
+                "unit_of_measurement": "kW",
+                "min": 1,
+                "max": 6,
+                "step": 1,
+            },
+        )
         hass.states.async_set("sensor.ev_power", 3, {"unit_of_measurement": "kW"})
         executor = _executor(hass, PlannerStore(hass, "runtime"))
         executor.entry_data.update(ev_power_entity="sensor.ev_power", ev_power_limit_entity="number.limit")
@@ -2721,23 +3134,38 @@ def test_confirmed_reduction_retires_old_observed_capacity(tmp_path, confirmatio
         try:
             if confirmation == "delayed_sample":
                 reservation["pending_power_limit"] = {
-                    "version": 1, "at": (dt_util.utcnow() - timedelta(seconds=1)).isoformat(),
-                    "entity_id": "number.limit", "value": 3, "unit": "kW", "physical_power_kw": 3,
+                    "version": 1,
+                    "at": (dt_util.utcnow() - timedelta(seconds=1)).isoformat(),
+                    "entity_id": "number.limit",
+                    "value": 3,
+                    "unit": "kW",
+                    "physical_power_kw": 3,
                 }
                 executor.sync_ev_grid_reservation()
             else:
-                executor._reconcile_ev_grid_reservation(action, EVCommandResult(
-                    True, "ev_power_limit_confirmed", {}, {"confirmed_power_kw": 3}, command_sent=True,
-                ), None)
+                executor._reconcile_ev_grid_reservation(
+                    action,
+                    EVCommandResult(
+                        True,
+                        "ev_power_limit_confirmed",
+                        {},
+                        {"confirmed_power_kw": 3},
+                        command_sent=True,
+                    ),
+                    None,
+                )
             assert reservation["load_kw"] == reservation["observed_load_kw"] == 3
             reason, previous = executor._reserve_ev_grid_capacity(action, context, dt_util.utcnow())
             assert reason is None
             executor._reconcile_ev_grid_reservation(
-                action, EVCommandResult(False, "ev_control_unavailable", {}, {}), previous,
+                action,
+                EVCommandResult(False, "ev_control_unavailable", {}, {}),
+                previous,
             )
             assert reservations[executor.entry_id]["load_kw"] == 3
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
@@ -2745,6 +3173,7 @@ def test_confirmed_reduction_retires_old_observed_capacity(tmp_path, confirmatio
 @pytest.mark.parametrize("feedback", ["power", "limit"])
 def test_queued_ev_capacity_event_preserves_peak_but_not_superseded_evidence(tmp_path, monkeypatch, later, feedback):
     """Real HA queues both reports before the capacity listener can run."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         _devices(hass)
@@ -2757,9 +3186,16 @@ def test_queued_ev_capacity_event_preserves_peak_but_not_superseded_evidence(tmp
         configured.entry_data.update(ev_power_entity="sensor.ev_power", ev_power_limit_entity="number.limit")
         configured.options.update(ev_limit_min=1, ev_limit_max=9)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Queued capacity", data=configured.entry_data,
-            options=configured.options, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Queued capacity",
+            data=configured.entry_data,
+            options=configured.options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         executor = coordinator.executor
@@ -2790,17 +3226,27 @@ def test_queued_ev_capacity_event_preserves_peak_but_not_superseded_evidence(tmp
             elif later in {"confirmed_reduction", "renewed_start"}:
                 hass.states.async_set("number.limit", 3, limit_attrs)
                 hass.states.async_set("sensor.ev_power", 3, power_attrs)
-                executor._reconcile_ev_grid_reservation(plan.actions[0], EVCommandResult(
-                    True, "ev_power_limit_confirmed", {}, {
-                        "confirmed_power_kw": 3,
-                        "confirmed_power_at": hass.states.get("sensor.ev_power").last_reported.isoformat(),
-                    }, command_sent=True,
-                ), None)
+                executor._reconcile_ev_grid_reservation(
+                    plan.actions[0],
+                    EVCommandResult(
+                        True,
+                        "ev_power_limit_confirmed",
+                        {},
+                        {
+                            "confirmed_power_kw": 3,
+                            "confirmed_power_at": hass.states.get("sensor.ev_power").last_reported.isoformat(),
+                        },
+                        command_sent=True,
+                    ),
+                    None,
+                )
                 if later == "renewed_start":
                     plan.actions[0].desired_state["projected_load_kw_now"] = 3
                     context.slots[0].projected_ev_load_kw = 3
                     reason, _previous = executor._reserve_ev_grid_capacity(
-                        plan.actions[0], context, dt_util.utcnow(),
+                        plan.actions[0],
+                        context,
+                        dt_util.utcnow(),
                     )
                     assert reason is None
             else:
@@ -2832,6 +3278,7 @@ def test_queued_ev_capacity_event_preserves_peak_but_not_superseded_evidence(tmp
             unsubscribe()
             await coordinator.async_shutdown()
             await hass.async_stop()
+
     asyncio.run(run())
 
 
@@ -2855,9 +3302,16 @@ def test_delayed_zone_clamp_keeps_real_hvac_ownership_then_honors_user(tmp_path,
         configured = _executor(hass, store)
         configured.entry_data[CONF_CLIMATE_ZONES] = "climate.zone"
         entry = ConfigEntry(
-            domain=DOMAIN, title="Delayed zone feedback", data=configured.entry_data,
-            options=configured.options, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Delayed zone feedback",
+            data=configured.entry_data,
+            options=configured.options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         _arm(store, coordinator.executor)
@@ -2868,8 +3322,9 @@ def test_delayed_zone_clamp_keeps_real_hvac_ownership_then_honors_user(tmp_path,
         async def temperature(call):
             calls.append((call.domain, call.service, dict(call.data)))
             clock[0] = datetime.fromisoformat(payload["confirmed_at"])
-            hass.states.async_set(call.data["entity_id"], "heat", {"temperature": call.data["temperature"]},
-                                  context=call.context)
+            hass.states.async_set(
+                call.data["entity_id"], "heat", {"temperature": call.data["temperature"]}, context=call.context
+            )
 
         hass.services.async_register("climate", "set_temperature", temperature)
         plan, context = _command("hvac")
@@ -2887,8 +3342,9 @@ def test_delayed_zone_clamp_keeps_real_hvac_ownership_then_honors_user(tmp_path,
             if scenario == "jitter":
                 clock[0] += timedelta(seconds=1)
             if scenario in {"lost_target", "unavailable"}:
-                hass.states.async_set("climate.zone", "unavailable" if scenario == "unavailable" else "heat",
-                                      {"temperature": None})
+                hass.states.async_set(
+                    "climate.zone", "unavailable" if scenario == "unavailable" else "heat", {"temperature": None}
+                )
                 await hass.async_block_till_done()
                 manual.assert_not_awaited()
                 clock[0] += timedelta(seconds=1)
@@ -2906,6 +3362,7 @@ def test_delayed_zone_clamp_keeps_real_hvac_ownership_then_honors_user(tmp_path,
         finally:
             await coordinator.async_shutdown()
             await hass.async_stop(force=True)
+
     asyncio.run(run())
 
 
@@ -2920,8 +3377,13 @@ def test_manual_stop_keeps_original_limit_after_restore_failure_and_restart(tmp_
         executor = _executor(hass, store)
         executor.entry_data.update(ev_power_limit_entity="number.limit")
         _arm(store, executor)
-        store.data["ownership"] = {"ev_smart_charging_state": {
-            "ev_power_limit_entity": "6", "ev_power_limit_unit": "kW", "ev_power_ownership_version": 1}}
+        store.data["ownership"] = {
+            "ev_smart_charging_state": {
+                "ev_power_limit_entity": "6",
+                "ev_power_limit_unit": "kW",
+                "ev_power_ownership_version": 1,
+            }
+        }
         fail = True
 
         async def limit(call):
@@ -2947,6 +3409,7 @@ def test_manual_stop_keeps_original_limit_after_restore_failure_and_restart(tmp_
             assert "ev_smart_charging_state" not in fresh.data["ownership"]
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
@@ -2958,8 +3421,10 @@ def test_expired_ev_allocation_stops_a_previously_on_baseline(tmp_path):
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         store.data["ownership"] = {"ev_smart_charging_state": {CONF_EV_CHARGER: "on"}}
-        store.data["ev_telemetry"] = {"version": 1, "command_exposure": {
-            "at": (dt_util.utcnow()-timedelta(minutes=5)).isoformat(), "cost_per_hour": 3}}
+        store.data["ev_telemetry"] = {
+            "version": 1,
+            "command_exposure": {"at": (dt_util.utcnow() - timedelta(minutes=5)).isoformat(), "cost_per_hour": 3},
+        }
         try:
             await executor.async_restore_device_control("ev", "ev_allocation_expired")
             assert hass.states.get("switch.charger").state == "off"
@@ -2967,6 +3432,7 @@ def test_expired_ev_allocation_stops_a_previously_on_baseline(tmp_path):
             assert "ev_smart_charging_state" not in store.data["ownership"]
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
@@ -2979,10 +3445,13 @@ def test_failed_limit_restoration_does_not_accrue_spending_after_confirmed_stop(
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         executor.entry_data["ev_power_limit_entity"] = "number.limit"
-        store.data["ownership"] = {"ev_smart_charging_state": {
-            "ev_power_limit_entity": "6", "ev_power_limit_unit": "kW"}}
-        store.data["ev_telemetry"] = {"version": 1, "command_exposure": {
-            "at": (dt_util.utcnow()-timedelta(minutes=5)).isoformat(), "cost_per_hour": 3}}
+        store.data["ownership"] = {
+            "ev_smart_charging_state": {"ev_power_limit_entity": "6", "ev_power_limit_unit": "kW"}
+        }
+        store.data["ev_telemetry"] = {
+            "version": 1,
+            "command_exposure": {"at": (dt_util.utcnow() - timedelta(minutes=5)).isoformat(), "cost_per_hour": 3},
+        }
 
         async def fail_limit(call):
             raise RuntimeError("number offline")
@@ -2995,6 +3464,7 @@ def test_failed_limit_restoration_does_not_accrue_spending_after_confirmed_stop(
             assert store.data["ownership"]["ev_smart_charging_state"]["ev_power_limit_entity"] == "6"
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
@@ -3008,23 +3478,39 @@ def test_confirmed_stop_is_not_billed_again_on_the_next_telemetry_update(tmp_pat
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         start = dt_util.utcnow() - timedelta(minutes=5)
-        sample = {"identity": [None]*5+[6, 1, 6, 250, 1], "at": start.isoformat(),
-                  "soc": 40, "connected": True, "charging": True, "reserved_kw": 6,
-                  "price": 0.4, "normal_ceiling": 0.2}
+        sample = {
+            "identity": [None] * 5 + [6, 1, 6, 250, 1],
+            "at": start.isoformat(),
+            "soc": 40,
+            "connected": True,
+            "charging": True,
+            "reserved_kw": 6,
+            "price": 0.4,
+            "normal_ceiling": 0.2,
+        }
         store.data["ownership"] = {"ev_smart_charging_state": {CONF_EV_CHARGER: "off"}}
-        store.data["ev_telemetry"] = {"version": 1, "identity": sample["identity"], "last_sample": sample,
-                                    "command_exposure": {"at": start.isoformat(), "cost_per_hour": 1.2}}
+        store.data["ev_telemetry"] = {
+            "version": 1,
+            "identity": sample["identity"],
+            "last_sample": sample,
+            "command_exposure": {"at": start.isoformat(), "cost_per_hour": 1.2},
+        }
         try:
             await executor.async_restore_device_control("ev", "ev_allocation_expired")
             settled = store.data["ev_telemetry"]["emergency_spend"]
-            record = update_ev_telemetry(store.data["ev_telemetry"],
-                {**sample, "at": (start+timedelta(minutes=10)).isoformat(), "charging": False}, reserved_kw=6)
+            record = update_ev_telemetry(
+                store.data["ev_telemetry"],
+                {**sample, "at": (start + timedelta(minutes=10)).isoformat(), "charging": False},
+                reserved_kw=6,
+            )
             assert record["emergency_spend"] == settled
-            record = update_ev_telemetry(record,
-                {**sample, "at": (start+timedelta(minutes=15)).isoformat(), "charging": False}, reserved_kw=6)
+            record = update_ev_telemetry(
+                record, {**sample, "at": (start + timedelta(minutes=15)).isoformat(), "charging": False}, reserved_kw=6
+            )
             assert record["emergency_spend"] == settled
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
@@ -3035,9 +3521,14 @@ def test_vehicle_policy_release_closes_old_spending_and_resets_only_on_unplug(tm
         calls = _devices(hass)
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
-        store.data["ev_telemetry"] = {"version": 1, "emergency_spend": 0.5, "budget_uncertain": True,
-            "pending": {"aggregate": {"energy": 1}}, "last_sample": {"reserved_kw": 7},
-            "command_exposure": {"at": dt_util.utcnow().isoformat(), "cost_per_hour": 1}}
+        store.data["ev_telemetry"] = {
+            "version": 1,
+            "emergency_spend": 0.5,
+            "budget_uncertain": True,
+            "pending": {"aggregate": {"energy": 1}},
+            "last_sample": {"reserved_kw": 7},
+            "command_exposure": {"at": dt_util.utcnow().isoformat(), "cost_per_hour": 1},
+        }
         deadlines = []
         executor.ev_allocation_deadline_callback = deadlines.append
         try:
@@ -3056,12 +3547,14 @@ def test_vehicle_policy_release_closes_old_spending_and_resets_only_on_unplug(tm
                 assert telemetry["budget_uncertain"]
         finally:
             await hass.async_stop()
+
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("climate_limit", [1, 12])
 def test_climate_policy_update_and_resume_preserve_real_runtime_safety(tmp_path, monkeypatch, climate_limit):
     """Real HA events, commands and durable ownership across policy saves and resume."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
@@ -3071,29 +3564,44 @@ def test_climate_policy_update_and_resume_preserve_real_runtime_safety(tmp_path,
         configured.options["max_daily_climate_actions"] = climate_limit
         configured.entry_data["climate_manual_override_entity"] = "input_boolean.manual"
         entry = ConfigEntry(
-            domain=DOMAIN, title="Climate lifecycle", data=configured.entry_data,
-            options=configured.options, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Climate lifecycle",
+            data=configured.entry_data,
+            options=configured.options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         _arm(store, coordinator.executor)
         plan, context = _command("hvac")
-        plan.actions[0].desired_state.update({
-            "phase": "preconditioning", "precondition_end": (dt_util.utcnow() + timedelta(minutes=5)).isoformat(),
-        })
+        plan.actions[0].desired_state.update(
+            {
+                "phase": "preconditioning",
+                "precondition_end": (dt_util.utcnow() + timedelta(minutes=5)).isoformat(),
+            }
+        )
         plan.device_plans["climate"] = {"preconditioning": {"status": "scheduled"}}
         await store.async_save_plan(plan)
         coordinator.async_set_updated_data(plan)
+
         async def replan():
             coordinator.async_set_updated_data(plan)
             await store.async_save_plan(plan)
             await coordinator.executor.async_evaluate(plan, context)
+
         monkeypatch.setattr(coordinator, "async_request_replan", replan)
         monkeypatch.setattr(coordinator, "async_refresh", replan)
         monkeypatch.setattr(coordinator, "_schedule_debounced_refresh", lambda *a, **kw: None)
+
         async def helper_off(call):
-            hass.states.async_set("input_boolean.manual", "on" if call.service == "turn_on" else "off",
-                                  context=call.context)
+            hass.states.async_set(
+                "input_boolean.manual", "on" if call.service == "turn_on" else "off", context=call.context
+            )
+
         hass.services.async_register("input_boolean", "turn_off", helper_off)
         hass.services.async_register("input_boolean", "turn_on", helper_off)
         hass.states.async_set("input_boolean.manual", "off")
@@ -3140,11 +3648,13 @@ def test_climate_policy_update_and_resume_preserve_real_runtime_safety(tmp_path,
         finally:
             await coordinator.async_shutdown()
             await hass.async_stop(force=True)
+
     asyncio.run(run())
 
 
 def test_delayed_main_shutdown_feedback_does_not_leave_runtime_manual_hold(tmp_path, monkeypatch):
     """Publish Daikin's fresh-context zone shutdown through actual HA listeners."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         _devices(hass)
@@ -3154,24 +3664,36 @@ def test_delayed_main_shutdown_feedback_does_not_leave_runtime_manual_hold(tmp_p
         configured = _executor(hass, store)
         configured.entry_data[CONF_CLIMATE_ZONES] = ["climate.room"]
         entry = ConfigEntry(
-            domain=DOMAIN, title="Delayed climate feedback", data=configured.entry_data,
-            options=configured.options, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Delayed climate feedback",
+            data=configured.entry_data,
+            options=configured.options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         _arm(store, coordinator.executor)
+
         async def no_replan():
             pass
+
         monkeypatch.setattr(coordinator, "async_request_replan", no_replan)
         monkeypatch.setattr(coordinator, "_schedule_debounced_refresh", lambda *a, **kw: None)
+
         async def shutdown(call):
             await asyncio.sleep(0.01)
             hass.states.async_set("climate.room", "off", {"temperature": None})
             await asyncio.sleep(0)
             hass.states.async_set("climate.home", "off", {"temperature": 20}, context=call.context)
+
         async def startup(call):
             previous = hass.states.get(call.data["entity_id"])
             hass.states.async_set(call.data["entity_id"], "heat", dict(previous.attributes), context=call.context)
+
         hass.services.async_register("climate", "turn_on", startup)
         hass.services.async_register("climate", "turn_off", shutdown)
         # Seed device states before subscribing, as in an already-running HA instance.
@@ -3192,6 +3714,7 @@ def test_delayed_main_shutdown_feedback_does_not_leave_runtime_manual_hold(tmp_p
         finally:
             await coordinator.async_shutdown()
             await hass.async_stop(force=True)
+
     asyncio.run(run())
 
 
@@ -3201,9 +3724,16 @@ def test_superseded_first_plan_asks_home_assistant_to_retry_setup(tmp_path, monk
         loader.async_setup(hass)
         hass.config_entries = ConfigEntries(hass, {})
         entry = ConfigEntry(
-            domain=DOMAIN, title="Superseded first refresh", data={}, options=DEFAULT_OPTIONS,
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Superseded first refresh",
+            data={},
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         entry._async_set_state(hass, ConfigEntryState.SETUP_IN_PROGRESS, None)
         coordinator = EnergyPlannerCoordinator(hass, entry, PlannerStore(hass, entry.entry_id))
@@ -3228,10 +3758,18 @@ def test_superseded_first_plan_asks_home_assistant_to_retry_setup(tmp_path, monk
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("scenario", [
-    "refresh", "shutdown", "shutdown_retry", "cancel_unload", "resume_after_save",
-    "confirmed_reduction", "confirmed_reduction_report",
-])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "refresh",
+        "shutdown",
+        "shutdown_retry",
+        "cancel_unload",
+        "resume_after_save",
+        "confirmed_reduction",
+        "confirmed_reduction_report",
+    ],
+)
 def test_ev_capacity_is_durable_during_refresh_and_unload(tmp_path, monkeypatch, scenario):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -3243,13 +3781,27 @@ def test_ev_capacity_is_durable_during_refresh_and_unload(tmp_path, monkeypatch,
         if confirmed_reduction:
             entry_data["ev_power_limit_entity"] = "number.limit"
             options.update(ev_limit_min=1, ev_limit_max=7)
-            hass.states.async_set("number.limit", "7", {
-                "unit_of_measurement": "kW", "min": 1, "max": 7, "step": 1,
-            })
+            hass.states.async_set(
+                "number.limit",
+                "7",
+                {
+                    "unit_of_measurement": "kW",
+                    "min": 1,
+                    "max": 7,
+                    "step": 1,
+                },
+            )
         entry = ConfigEntry(
-            domain=DOMAIN, title="EV capacity feedback", data=entry_data,
-            options=options, source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="EV capacity feedback",
+            data=entry_data,
+            options=options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
@@ -3332,8 +3884,12 @@ def test_ev_capacity_is_durable_during_refresh_and_unload(tmp_path, monkeypatch,
                     await asyncio.sleep(0)
                     assert reservation["load_kw"] == pytest.approx(7.1)
                 reservation["pending_power_limit"] = {
-                    "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 7,
-                    "physical_power_kw": 7, "at": dt_util.utcnow().isoformat(),
+                    "version": 1,
+                    "entity_id": "number.limit",
+                    "unit": "kW",
+                    "value": 7,
+                    "physical_power_kw": 7,
+                    "at": dt_util.utcnow().isoformat(),
                 }
                 hass.states.async_set(entity, "7000", attributes)
                 await asyncio.sleep(0)
@@ -3382,18 +3938,32 @@ def test_ev_capacity_is_durable_during_refresh_and_unload(tmp_path, monkeypatch,
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("abort_phase", [
-    "core_debounce", "command_lock", "stale_inputs", "stale_after_evaluation", "startup_validation",
-])
+@pytest.mark.parametrize(
+    "abort_phase",
+    [
+        "core_debounce",
+        "command_lock",
+        "stale_inputs",
+        "stale_after_evaluation",
+        "startup_validation",
+    ],
+)
 def test_ev_capacity_refresh_survives_aborted_unload(tmp_path, monkeypatch, abort_phase):
     async def run():
         hass = HomeAssistant(str(tmp_path))
         entity = "sensor.ev_power"
         attributes = {"unit_of_measurement": "W"}
         entry = ConfigEntry(
-            domain=DOMAIN, title="EV capacity debounce", data={"ev_power_entity": entity},
-            options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 7}, source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="EV capacity debounce",
+            data={"ev_power_entity": entity},
+            options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 7},
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, PlannerStore(hass, entry.entry_id))
         coordinator.data, context = _command("ev")
@@ -3404,10 +3974,16 @@ def test_ev_capacity_refresh_survives_aborted_unload(tmp_path, monkeypatch, abor
 
         async def plan(**_kwargs):
             planned.append(coordinator.executor._ev_grid_reservations()[entry.entry_id]["load_kw"])
-            if (abort_phase != "core_debounce" and len(planned) > 1
-                    and not coordinator._startup_auto_recovery_validation_active):
+            if (
+                abort_phase != "core_debounce"
+                and len(planned) > 1
+                and not coordinator._startup_auto_recovery_validation_active
+            ):
                 coordinator._deferred_plan_execution = _PlanExecution(
-                    coordinator._refresh_generation, coordinator.data, context, coordinator.options,
+                    coordinator._refresh_generation,
+                    coordinator.data,
+                    context,
+                    coordinator.options,
                 )
             return coordinator.data
 
@@ -3479,9 +4055,14 @@ def test_ev_capacity_refresh_survives_aborted_unload(tmp_path, monkeypatch, abor
             # A later unrelated execution needs no extra EV feedback work.
             if abort_phase == "command_lock":
                 async with coordinator._command_lock:
-                    coordinator._schedule_plan_execution(_PlanExecution(
-                        coordinator._refresh_generation, coordinator.data, context, coordinator.options,
-                    ))
+                    coordinator._schedule_plan_execution(
+                        _PlanExecution(
+                            coordinator._refresh_generation,
+                            coordinator.data,
+                            context,
+                            coordinator.options,
+                        )
+                    )
                     await asyncio.sleep(0)
                     coordinator._begin_shutdown()
                 await coordinator.async_wait_for_plan_execution()
@@ -3497,19 +4078,35 @@ def test_ev_capacity_refresh_survives_aborted_unload(tmp_path, monkeypatch, abor
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", [
-    "ordinary_drain", "deferred_startup_save", "persistent_reconcile_failure", "cancel_during_reconcile",
-    "cancel_after_terminal_disarm", "deferred_startup_disarm", "deferred_disarmed_failure",
-    "owned_restore_after_retry", "orphan_reservation_restore_after_retry",
-])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ordinary_drain",
+        "deferred_startup_save",
+        "persistent_reconcile_failure",
+        "cancel_during_reconcile",
+        "cancel_after_terminal_disarm",
+        "deferred_startup_disarm",
+        "deferred_disarmed_failure",
+        "owned_restore_after_retry",
+        "orphan_reservation_restore_after_retry",
+    ],
+)
 def test_aborted_unload_recovers_only_with_durable_startup_evidence(tmp_path, monkeypatch, case):
     async def run():
         hass = HomeAssistant(str(tmp_path))
         hass.state = CoreState.running
         entry = ConfigEntry(
-            domain=DOMAIN, title="Startup recovery during unload", data={},
-            options={**DEFAULT_OPTIONS, "dry_run": False, "planner_enabled": True}, source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Startup recovery during unload",
+            data={},
+            options={**DEFAULT_OPTIONS, "dry_run": False, "planner_enabled": True},
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
@@ -3553,13 +4150,15 @@ def test_aborted_unload_recovers_only_with_durable_startup_evidence(tmp_path, mo
             if case == "cancel_during_reconcile" and status == "waiting_for_home_assistant":
                 reconcile_writing.set()
                 await finish_reconcile.wait()
-            if (persistent_failure and production["armed"]) or (
-                (case == "deferred_startup_save" or restore_after_retry)
-                and status == "waiting_for_safe" and not failed_writes
-            ) or (
-                deferred_failure and status == recovery_status
-            ) or (
-                deferred_failure and status == "failed" and "failed" not in failed_writes
+            if (
+                (persistent_failure and production["armed"])
+                or (
+                    (case == "deferred_startup_save" or restore_after_retry)
+                    and status == "waiting_for_safe"
+                    and not failed_writes
+                )
+                or (deferred_failure and status == recovery_status)
+                or (deferred_failure and status == "failed" and "failed" not in failed_writes)
             ):
                 failed_writes.append(status)
                 raise OSError("simulated recovery evidence write failure")
@@ -3676,7 +4275,11 @@ def test_equal_timestamp_conflicts_preserve_reservation_in_either_order(tmp_path
             hass.states.async_set("number.limit", 3, {"unit_of_measurement": "kW", "min": 1, "max": 9, "step": 1})
             sampled_at = dt_util.utcnow() - timedelta(seconds=2)
             pending = {
-                "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": 3,
+                "physical_power_kw": 3,
                 "at": (sampled_at - timedelta(seconds=1)).isoformat(),
             }
             executor._ev_grid_reservations()[executor.entry_id] = {"load_kw": 9, "pending_power_limit": pending}
@@ -3684,9 +4287,14 @@ def test_equal_timestamp_conflicts_preserve_reservation_in_either_order(tmp_path
             samples.extend((draw, sampled_at + timedelta(seconds=1)) for draw in intervening_draws)
             samples.append((draws[1], sampled_at))
             for draw, source_time in samples:
-                hass.states.async_set("sensor.ev_power", draw, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": source_time.isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    draw,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": source_time.isoformat(),
+                    },
+                )
                 executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
                 await executor.async_persist_ev_grid_reservation()
             saved = PlannerStore(hass, "runtime")
@@ -3694,9 +4302,14 @@ def test_equal_timestamp_conflicts_preserve_reservation_in_either_order(tmp_path
             assert saved.data["ev_grid_reservation"]["load_kw"] == 9
             assert saved.data["ev_grid_reservation"]["pending_power_limit"] == pending
 
-            hass.states.async_set("sensor.ev_power", 3, {
-                "unit_of_measurement": "kW", "sampled_at_utc": dt_util.utcnow().isoformat(),
-            })
+            hass.states.async_set(
+                "sensor.ev_power",
+                3,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": dt_util.utcnow().isoformat(),
+                },
+            )
             executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
             assert executor._ev_grid_reservations()[executor.entry_id]["load_kw"] == 3
         finally:
@@ -3705,10 +4318,20 @@ def test_equal_timestamp_conflicts_preserve_reservation_in_either_order(tmp_path
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("restart", "prior_cap"), [
-    ("none", 3), ("external", 3), ("owned", 3), ("remapped", 3), ("missing_report", 3), ("malformed", 3),
-    ("none", 7), ("external", 7), ("oversized", 7),
-])
+@pytest.mark.parametrize(
+    ("restart", "prior_cap"),
+    [
+        ("none", 3),
+        ("external", 3),
+        ("owned", 3),
+        ("remapped", 3),
+        ("missing_report", 3),
+        ("malformed", 3),
+        ("none", 7),
+        ("external", 7),
+        ("oversized", 7),
+    ],
+)
 def test_ev_adapter_confirmation_preserves_prior_peak_from_same_report(tmp_path, restart, prior_cap):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -3723,14 +4346,18 @@ def test_ev_adapter_confirmation_preserves_prior_peak_from_same_report(tmp_path,
         hass.states.async_set("sensor.ev_power", 9, power_attrs)
         cap = {"entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3}
         earlier = {
-            **cap, "value": prior_cap, "physical_power_kw": prior_cap,
-            "version": 1, "at": (dt_util.utcnow() - timedelta(seconds=1)).isoformat(),
+            **cap,
+            "value": prior_cap,
+            "physical_power_kw": prior_cap,
+            "version": 1,
+            "at": (dt_util.utcnow() - timedelta(seconds=1)).isoformat(),
         }
         reservations = executor._ev_grid_reservations()
         reservations["runtime"] = {"load_kw": 9, "pending_power_limit": earlier}
         if restart == "owned":
             reservations["runtime"].update(
-                confirmed_power_at=(dt_util.utcnow() - timedelta(seconds=2)).isoformat(), confirmed_cap_kw=9,
+                confirmed_power_at=(dt_util.utcnow() - timedelta(seconds=2)).isoformat(),
+                confirmed_cap_kw=9,
             )
         plan, context = _command("ev")
         action = plan.actions[0]
@@ -3750,8 +4377,13 @@ def test_ev_adapter_confirmation_preserves_prior_peak_from_same_report(tmp_path,
         try:
             reason, previous = executor._reserve_ev_grid_capacity(action, context, dt_util.utcnow())
             assert reason is None and previous is not None
-            adapter = EVChargerAdapter(hass, executor.entry_data, power_options=executor.options,
-                                       confirmation_timeout_seconds=0, confirmation_retries=0)
+            adapter = EVChargerAdapter(
+                hass,
+                executor.entry_data,
+                power_options=executor.options,
+                confirmation_timeout_seconds=0,
+                confirmation_retries=0,
+            )
             result = await adapter.async_execute(action)
             assert result.applied and result.power_limit_written
             reported = result.post_state["confirmed_power_at"]
@@ -3760,12 +4392,15 @@ def test_ev_adapter_confirmation_preserves_prior_peak_from_same_report(tmp_path,
                 if restart == "external":
                     executor._retain_external_ev_grid_reservation()
                 elif restart == "remapped":
-                    await store.async_save_ownership({
-                        "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
-                        "ev_smart_charging_control_topology": {
-                            "ev_power_entity": "sensor.ev_power", "ev_power_limit_entity": "number.limit",
-                        },
-                    })
+                    await store.async_save_ownership(
+                        {
+                            "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
+                            "ev_smart_charging_control_topology": {
+                                "ev_power_entity": "sensor.ev_power",
+                                "ev_power_limit_entity": "number.limit",
+                            },
+                        }
+                    )
                     executor.entry_data["ev_power_entity"] = "sensor.replacement"
                 await executor.async_persist_ev_grid_reservation()
                 saved = PlannerStore(hass, "runtime")
@@ -3822,18 +4457,28 @@ def test_two_disputed_ev_caps_restore_the_original_peak(tmp_path, older_first, b
         evidence_changed = []
 
         def report(draw, at):
-            hass.states.async_set("sensor.ev_power", draw, {
-                "unit_of_measurement": "kW", "sampled_at_utc": at.isoformat(),
-            })
+            hass.states.async_set(
+                "sensor.ev_power",
+                draw,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": at.isoformat(),
+                },
+            )
             executor.note_ev_grid_power_report(
-                hass.states.get("sensor.ev_power"), on_evidence_changed=lambda: evidence_changed.append(at),
+                hass.states.get("sensor.ev_power"),
+                on_evidence_changed=lambda: evidence_changed.append(at),
             )
 
         try:
             for cap, at in ((7, older), (3, newer)):
                 hass.states.async_set("number.limit", cap, {"unit_of_measurement": "kW", "min": 1, "max": 9, "step": 1})
                 reservations["runtime"]["pending_power_limit"] = {
-                    "version": 1, "entity_id": "number.limit", "unit": "kW", "value": cap, "physical_power_kw": cap,
+                    "version": 1,
+                    "entity_id": "number.limit",
+                    "unit": "kW",
+                    "value": cap,
+                    "physical_power_kw": cap,
                     "at": (at - timedelta(milliseconds=1)).isoformat(),
                 }
                 report(cap, at)
@@ -3857,7 +4502,9 @@ def test_two_disputed_ev_caps_restore_the_original_peak(tmp_path, older_first, b
                 await saved.async_load()
                 reservations.clear()
                 _rehydrate_ev_grid_reservation(
-                    hass, SimpleNamespace(entry_id="runtime", options=executor.options), saved.data,
+                    hass,
+                    SimpleNamespace(entry_id="runtime", options=executor.options),
+                    saved.data,
                 )
             elif boundary == "rollback_after_first":
                 await executor._async_rollback_ev_start(previous, {})
@@ -3890,15 +4537,24 @@ def test_ev_draw_between_cap_proofs_is_available_if_later_proof_is_disputed(tmp_
         trailing = last + timedelta(milliseconds=500)
 
         def report(draw, at):
-            hass.states.async_set("sensor.ev_power", draw, {
-                "unit_of_measurement": "kW", "sampled_at_utc": at.isoformat(),
-            })
+            hass.states.async_set(
+                "sensor.ev_power",
+                draw,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": at.isoformat(),
+                },
+            )
             executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
 
         def confirm(cap, at):
             hass.states.async_set("number.limit", cap, {"unit_of_measurement": "kW", "min": 1, "max": 12, "step": 1})
             reservation["pending_power_limit"] = {
-                "version": 1, "entity_id": "number.limit", "unit": "kW", "value": cap, "physical_power_kw": cap,
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": cap,
+                "physical_power_kw": cap,
                 "at": (at - timedelta(milliseconds=1)).isoformat(),
             }
             report(cap, at)
@@ -3932,25 +4588,40 @@ def test_owned_original_ev_meter_remains_watched_until_ownership_is_released(tmp
         original = "sensor.ev_original"
         replacement = "sensor.ev_replacement"
         entry = ConfigEntry(
-            domain=DOMAIN, title="Keep watching the owned EV meter",
-            data={CONF_EV_CHARGER: "switch.charger",
-                  "ev_power_entity": replacement if remap_phase == "before_attach" else original,
-                  "ev_power_limit_entity": "number.limit"},
+            domain=DOMAIN,
+            title="Keep watching the owned EV meter",
+            data={
+                CONF_EV_CHARGER: "switch.charger",
+                "ev_power_entity": replacement if remap_phase == "before_attach" else original,
+                "ev_power_limit_entity": "number.limit",
+            },
             options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 5, "ev_limit_min": 1, "ev_limit_max": 12},
-            source="user", unique_id=None, version=5, minor_version=1, discovery_keys=MappingProxyType({}),
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
             subentries_data=[],
         )
         caller = PlannerStore(hass, entry.entry_id)
-        await caller.async_save_ownership({
-            "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
-            "ev_smart_charging_control_topology": {
-                CONF_EV_CHARGER: "switch.charger", "ev_power_entity": original, "ev_power_limit_entity": "number.limit",
-            },
-        })
+        await caller.async_save_ownership(
+            {
+                "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
+                "ev_smart_charging_control_topology": {
+                    CONF_EV_CHARGER: "switch.charger",
+                    "ev_power_entity": original,
+                    "ev_power_limit_entity": "number.limit",
+                },
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, caller)
         reservations = coordinator.executor._ev_grid_reservations()
         pending = {
-            "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
+            "version": 1,
+            "entity_id": "number.limit",
+            "unit": "kW",
+            "value": 3,
+            "physical_power_kw": 3,
             "at": (dt_util.utcnow() - timedelta(seconds=2)).isoformat(),
         }
         reservations[entry.entry_id] = {"load_kw": 9, "pending_power_limit": pending}
@@ -4000,7 +4671,11 @@ def test_ev_cap_history_keeps_a_conservative_floor_when_trimmed():
         cap = 19 - index
         reported = now + timedelta(seconds=index)
         reservation["pending_power_limit"] = {
-            "version": 1, "entity_id": "number.limit", "unit": "kW", "value": cap, "physical_power_kw": cap,
+            "version": 1,
+            "entity_id": "number.limit",
+            "unit": "kW",
+            "value": cap,
+            "physical_power_kw": cap,
             "at": reported.isoformat(),
         }
         _record_ev_cap_confirmation(reservation, cap, reported)
@@ -4008,7 +4683,7 @@ def test_ev_cap_history_keeps_a_conservative_floor_when_trimmed():
     assert len(proof["history"]) == MAX_EV_CAP_HISTORY
     for entry in [proof, *proof["history"]]:
         reported = datetime.fromisoformat(entry["confirmed_at"])
-        assert _retain_ev_cap_readback(reservation, entry["cap_kw"] + .5, reported)
+        assert _retain_ev_cap_readback(reservation, entry["cap_kw"] + 0.5, reported)
     assert reservation["load_kw"] == 20
     assert "cap_reduction" not in reservation
 
@@ -4018,7 +4693,11 @@ def test_ev_cap_correction_revokes_every_confirmation_from_one_sample():
     reservation = {"load_kw": 9}
     for cap in (7, 5, 3):
         reservation["pending_power_limit"] = {
-            "version": 1, "entity_id": "number.limit", "unit": "kW", "value": cap, "physical_power_kw": cap,
+            "version": 1,
+            "entity_id": "number.limit",
+            "unit": "kW",
+            "value": cap,
+            "physical_power_kw": cap,
             "at": sampled_at.isoformat(),
         }
         _record_ev_cap_confirmation(reservation, cap, sampled_at)
@@ -4043,7 +4722,11 @@ def test_ev_start_rollback_keeps_disputed_reduction_evidence(tmp_path, earlier_c
             sampled_at = dt_util.utcnow() - timedelta(seconds=2)
             command_at = sampled_at - timedelta(seconds=1)
             pending = {
-                "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": 3,
+                "physical_power_kw": 3,
                 "at": command_at.isoformat(),
             }
             reservation = {"load_kw": 9, "pending_power_limit": pending}
@@ -4054,9 +4737,14 @@ def test_ev_start_rollback_keeps_disputed_reduction_evidence(tmp_path, earlier_c
             reservations["runtime"] = reservation
 
             def report(draw, source_time):
-                hass.states.async_set("sensor.ev_power", draw, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": source_time.isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    draw,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": source_time.isoformat(),
+                    },
+                )
                 executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
 
             report(3, sampled_at)
@@ -4096,8 +4784,16 @@ def test_ordinary_unload_disarms_an_entry_without_pending_startup_recovery(tmp_p
         hass = HomeAssistant(str(tmp_path))
         hass.config_entries = ConfigEntries(hass, {})
         entry = ConfigEntry(
-            domain=DOMAIN, title="Ordinary unload", data={}, options=DEFAULT_OPTIONS, source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Ordinary unload",
+            data={},
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
@@ -4122,11 +4818,21 @@ def test_ordinary_unload_disarms_an_entry_without_pending_startup_recovery(tmp_p
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("fault", [
-    "terminal_save_succeeds", "terminal_save_fails", "ev_bookkeeping_fails_once", "terminal_during_shutdown",
-    "restart", "restart_unavailable", "restart_available_during_restore", "restart_missing_profile_option",
-    "ownership_ack_once", "ownership_ack_on_unload",
-])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "terminal_save_succeeds",
+        "terminal_save_fails",
+        "ev_bookkeeping_fails_once",
+        "terminal_during_shutdown",
+        "restart",
+        "restart_unavailable",
+        "restart_available_during_restore",
+        "restart_missing_profile_option",
+        "ownership_ack_once",
+        "ownership_ack_on_unload",
+    ],
+)
 def test_terminal_startup_failure_restores_owned_enphase_profile(tmp_path, monkeypatch, fault):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -4141,27 +4847,42 @@ def test_terminal_startup_failure_restores_owned_enphase_profile(tmp_path, monke
             "select.profile",
             "unavailable" if waiting_for_entity and not missing_profile_option else "Self Consumption",
             {"options": ["AI Optimisation", "Self Consumption", "Full Backup"]}
-            if missing_profile_option else _PROFILE_ATTRIBUTES,
+            if missing_profile_option
+            else _PROFILE_ATTRIBUTES,
         )
         devices = {CONF_ENPHASE_PROFILE: "select.profile"}
         if combined_ownership:
             devices[CONF_EV_CHARGER] = "switch.charger"
             hass.states.async_set("switch.charger", "on")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Restore profile after startup failure",
+            domain=DOMAIN,
+            title="Restore profile after startup failure",
             data=devices,
-            options={**DEFAULT_OPTIONS, "dry_run": False, "planner_enabled": True,
-                     "enphase_control_enabled": True, "ev_control_enabled": combined_ownership},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            options={
+                **DEFAULT_OPTIONS,
+                "dry_run": False,
+                "planner_enabled": True,
+                "enphase_control_enabled": True,
+                "ev_control_enabled": combined_ownership,
+            },
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         restarting = waiting_for_entity or fault == "restart"
         if restarting:
-            store.data["production"] = {"armed": False, "startup_auto_recovery": {
-                "status": "failed", "last_reason": "startup_recovery_save_failed",
-            }}
+            store.data["production"] = {
+                "armed": False,
+                "startup_auto_recovery": {
+                    "status": "failed",
+                    "last_reason": "startup_recovery_save_failed",
+                },
+            }
         else:
             _arm(store, coordinator.executor)
             coordinator._startup_auto_recovery_authorized = True
@@ -4185,8 +4906,11 @@ def test_terminal_startup_failure_restores_owned_enphase_profile(tmp_path, monke
                 raise OSError("simulated startup Store failure")
             if shutting_down and status == "failed":
                 coordinator._tearing_down = True
-            if (fault == "ev_bookkeeping_fails_once" and not failed_ev_write
-                    and "command_exposure" not in data["ev_telemetry"]):
+            if (
+                fault == "ev_bookkeeping_fails_once"
+                and not failed_ev_write
+                and "command_exposure" not in data["ev_telemetry"]
+            ):
                 failed_ev_write = True
                 raise OSError("simulated EV bookkeeping failure")
             if status == "failed" and not data["ownership"] and failed_ownership_writes < ownership_write_failures:
@@ -4220,9 +4944,13 @@ def test_terminal_startup_failure_restores_owned_enphase_profile(tmp_path, monke
                         await hass.async_block_till_done()
                     assert calls == []
                     if missing_profile_option:
-                        hass.states.async_set("select.profile", "Self Consumption", {
-                            "options": ["AI Optimisation", "Self Consumption", "Full Backup", "Other profile"],
-                        })
+                        hass.states.async_set(
+                            "select.profile",
+                            "Self Consumption",
+                            {
+                                "options": ["AI Optimisation", "Self Consumption", "Full Backup", "Other profile"],
+                            },
+                        )
                         await hass.async_block_till_done()
                         assert calls == []
                     hass.states.async_set("select.profile", "Self Consumption", _PROFILE_ATTRIBUTES)
@@ -4278,15 +5006,25 @@ def test_terminal_startup_restore_watches_charger_used_by_restoration(tmp_path, 
         reservation_only = restore_target in {"reservation_only", "legacy_empty_state"}
         mapped_charger = "switch.charger" if reservation_only else "switch.replacement"
         entry = ConfigEntry(
-            domain=DOMAIN, title="Restore original charger after startup failure",
+            domain=DOMAIN,
+            title="Restore original charger after startup failure",
             data={CONF_EV_CHARGER: mapped_charger},
-            options={**DEFAULT_OPTIONS, "ev_control_enabled": True}, source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            options={**DEFAULT_OPTIONS, "ev_control_enabled": True},
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        store.data["production"] = {"armed": False, "startup_auto_recovery": {
-            "status": "failed", "last_reason": "startup_recovery_save_failed",
-        }}
+        store.data["production"] = {
+            "armed": False,
+            "startup_auto_recovery": {
+                "status": "failed",
+                "last_reason": "startup_recovery_save_failed",
+            },
+        }
         if reservation_only:
             await store.async_save_ev_grid_reservation({"active": True, "load_kw": 7, "limit_kw": 10})
             if restore_target == "legacy_empty_state":
@@ -4329,9 +5067,15 @@ def test_shutdown_drains_dispatched_terminal_startup_restore(tmp_path, monkeypat
         _devices(hass)
         hass.states.async_set("select.profile", "Self Consumption", _PROFILE_ATTRIBUTES)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Drain terminal startup restore", data={CONF_ENPHASE_PROFILE: "select.profile"},
+            domain=DOMAIN,
+            title="Drain terminal startup restore",
+            data={CONF_ENPHASE_PROFILE: "select.profile"},
             options={**DEFAULT_OPTIONS, "dry_run": False, "planner_enabled": True, "enphase_control_enabled": True},
-            source="user", unique_id=None, version=5, minor_version=1, discovery_keys=MappingProxyType({}),
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
             subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
@@ -4352,7 +5096,10 @@ def test_shutdown_drains_dispatched_terminal_startup_restore(tmp_path, monkeypat
         async def restore_profile(call):
             if not direct_shutdown:
                 hass.states.async_set(
-                    call.data["entity_id"], call.data["option"], _PROFILE_ATTRIBUTES, context=call.context,
+                    call.data["entity_id"],
+                    call.data["option"],
+                    _PROFILE_ATTRIBUTES,
+                    context=call.context,
                 )
             dispatched.set()
             await finish_service.wait()
@@ -4418,19 +5165,40 @@ def test_terminal_ev_restore_retries_when_native_limit_readiness_arrives(tmp_pat
         hass.states.async_set("number.limit", 3, {key: value for key, value in attributes.items() if key != missing})
         hass.states.async_set("sensor.household", "unavailable")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Restore charger cap after unit feedback",
-            data={CONF_EV_CHARGER: "switch.charger", "ev_power_limit_entity": "number.limit",
-                  CONF_HOUSEHOLD_LOAD: "sensor.household"},
-            options=DEFAULT_OPTIONS, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Restore charger cap after unit feedback",
+            data={
+                CONF_EV_CHARGER: "switch.charger",
+                "ev_power_limit_entity": "number.limit",
+                CONF_HOUSEHOLD_LOAD: "sensor.household",
+            },
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_production({"armed": False, "startup_auto_recovery": {
-            "status": "failed", "last_reason": "startup_recovery_save_failed",
-        }})
-        await store.async_save_ownership({"ev_smart_charging_state": {
-            CONF_EV_CHARGER: "off", "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-        }})
+        await store.async_save_production(
+            {
+                "armed": False,
+                "startup_auto_recovery": {
+                    "status": "failed",
+                    "last_reason": "startup_recovery_save_failed",
+                },
+            }
+        )
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {
+                    CONF_EV_CHARGER: "off",
+                    "ev_power_limit_entity": "9",
+                    "ev_power_limit_unit": "kW",
+                }
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
 
         async def set_limit(call):
@@ -4468,20 +5236,38 @@ def test_terminal_partial_release_ignores_feedback_from_the_released_asset(tmp_p
         hass.states.async_set("select.profile", "unavailable", _PROFILE_ATTRIBUTES)
         hass.states.async_set("number.limit", "unavailable")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Ignore readiness of a released asset", data={
-                CONF_EV_CHARGER: "switch.charger", "ev_power_limit_entity": "number.limit",
+            domain=DOMAIN,
+            title="Ignore readiness of a released asset",
+            data={
+                CONF_EV_CHARGER: "switch.charger",
+                "ev_power_limit_entity": "number.limit",
                 CONF_ENPHASE_PROFILE: "select.profile",
-            }, options=DEFAULT_OPTIONS, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            },
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_production({"armed": False, "startup_auto_recovery": {
-            "status": "failed", "last_reason": "startup_recovery_save_failed",
-        }})
+        await store.async_save_production(
+            {
+                "armed": False,
+                "startup_auto_recovery": {
+                    "status": "failed",
+                    "last_reason": "startup_recovery_save_failed",
+                },
+            }
+        )
         ev_baseline = {CONF_EV_CHARGER: "off", "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"}
-        await store.async_save_ownership({
-            "ev_smart_charging_state": ev_baseline, "enphase_profile": "Original profile",
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": ev_baseline,
+                "enphase_profile": "Original profile",
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         try:
             coordinator.async_start_listeners()
@@ -4504,10 +5290,19 @@ def test_terminal_partial_release_ignores_feedback_from_the_released_asset(tmp_p
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("feedback", "capacity_saved"), [
-    ("idle", False), ("finishing", True), ("unplugged", True), ("switch_off", True), ("charging_resumed", True),
-    ("shared_feedback", True), ("valid_clock", True), ("implicit_clock", True),
-])
+@pytest.mark.parametrize(
+    ("feedback", "capacity_saved"),
+    [
+        ("idle", False),
+        ("finishing", True),
+        ("unplugged", True),
+        ("switch_off", True),
+        ("charging_resumed", True),
+        ("shared_feedback", True),
+        ("valid_clock", True),
+        ("implicit_clock", True),
+    ],
+)
 def test_terminal_ev_restore_retries_when_stop_feedback_arrives(tmp_path, monkeypatch, feedback, capacity_saved):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -4527,28 +5322,51 @@ def test_terminal_ev_restore_retries_when_stop_feedback_arrives(tmp_path, monkey
         hass.states.async_set("number.limit", 3, attributes)
         hass.states.async_set("binary_sensor.replacement", "on")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Restore cap after delayed charger stop",
-            data={CONF_EV_CHARGER: control, CONF_EV_CHARGING: charging,
-                  CONF_EV_CONNECTED: "binary_sensor.replacement", "ev_power_limit_entity": "number.limit"},
+            domain=DOMAIN,
+            title="Restore cap after delayed charger stop",
+            data={
+                CONF_EV_CHARGER: control,
+                CONF_EV_CHARGING: charging,
+                CONF_EV_CONNECTED: "binary_sensor.replacement",
+                "ev_power_limit_entity": "number.limit",
+            },
             options={**DEFAULT_OPTIONS, "ev_confirmation_timeout_seconds": 0, "ev_confirmation_retries": 0},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_production({"armed": False, "startup_auto_recovery": {
-            "status": "failed", "last_reason": "startup_recovery_save_failed",
-        }})
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {
-                CONF_EV_CHARGER: "off", "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-            },
-            "ev_smart_charging_control_topology": {
-                CONF_EV_CHARGER: control, CONF_EV_CHARGING: charging, "ev_power_limit_entity": "number.limit",
-            },
-            "ev_smart_charging_capacity_inputs": {
-                CONF_EV_CONNECTED: charging if feedback == "shared_feedback" else connected,
-            } if capacity_saved else None,
-        })
+        await store.async_save_production(
+            {
+                "armed": False,
+                "startup_auto_recovery": {
+                    "status": "failed",
+                    "last_reason": "startup_recovery_save_failed",
+                },
+            }
+        )
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {
+                    CONF_EV_CHARGER: "off",
+                    "ev_power_limit_entity": "9",
+                    "ev_power_limit_unit": "kW",
+                },
+                "ev_smart_charging_control_topology": {
+                    CONF_EV_CHARGER: control,
+                    CONF_EV_CHARGING: charging,
+                    "ev_power_limit_entity": "number.limit",
+                },
+                "ev_smart_charging_capacity_inputs": {
+                    CONF_EV_CONNECTED: charging if feedback == "shared_feedback" else connected,
+                }
+                if capacity_saved
+                else None,
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         reservations = coordinator.executor._ev_grid_reservations()
         reservations[entry.entry_id] = {"load_kw": 3}
@@ -4586,7 +5404,9 @@ def test_terminal_ev_restore_retries_when_stop_feedback_arrives(tmp_path, monkey
             coordinator.async_start_listeners()
             await hass.async_block_till_done()
             assert store.data["ownership"] and hass.states.get("number.limit").state == "3", (
-                calls, hass.states.get(control), store.data["execution_audit"],
+                calls,
+                hass.states.get(control),
+                store.data["execution_audit"],
             )
             assert reservations[entry.entry_id]["load_kw"] == 3
             assert coordinator._failed_startup_restore_watch_cancel is not None
@@ -4599,8 +5419,10 @@ def test_terminal_ev_restore_retries_when_stop_feedback_arrives(tmp_path, monkey
                 await hass.async_block_till_done()
                 assert calls == before and store.data["ownership"] and hass.states.get("number.limit").state == "3"
             entity_id, state = {
-                "idle": (charging, "idle"), "finishing": (charging, "finishing"),
-                "unplugged": (connected, "unplugged"), "switch_off": (control, "off"),
+                "idle": (charging, "idle"),
+                "finishing": (charging, "finishing"),
+                "unplugged": (connected, "unplugged"),
+                "switch_off": (control, "off"),
                 "charging_resumed": (charging, "idle"),
                 "shared_feedback": (charging, "finishing"),
                 "valid_clock": (charging, "idle"),
@@ -4622,12 +5444,28 @@ def test_terminal_ev_restore_retries_when_stop_feedback_arrives(tmp_path, monkey
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("readback_order", [
-    "delayed", "native_write", "release_save", "active_baseline", "meter_only", "meter_lost", "stale_stop",
-    "future_stop", "implicit_transition", "cap_changed", "unit_changed", "exposure_conflict", "cap_then_draw",
-])
+@pytest.mark.parametrize(
+    "readback_order",
+    [
+        "delayed",
+        "native_write",
+        "release_save",
+        "active_baseline",
+        "meter_only",
+        "meter_lost",
+        "stale_stop",
+        "future_stop",
+        "implicit_transition",
+        "cap_changed",
+        "unit_changed",
+        "exposure_conflict",
+        "cap_then_draw",
+    ],
+)
 def test_terminal_ev_restore_reconciles_delayed_cap_readback_without_another_write(
-    tmp_path, monkeypatch, readback_order,
+    tmp_path,
+    monkeypatch,
+    readback_order,
 ):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -4639,23 +5477,46 @@ def test_terminal_ev_restore_reconciles_delayed_cap_readback_without_another_wri
         hass.states.async_set("sensor.charging", "idle")
         hass.states.async_set("sensor.ev_power", 0, {"unit_of_measurement": "kW"})
         entry = ConfigEntry(
-            domain=DOMAIN, title="Confirm delayed cap restoration", data={
-                CONF_EV_CHARGER: "switch.charger", CONF_EV_CHARGING: "sensor.charging",
+            domain=DOMAIN,
+            title="Confirm delayed cap restoration",
+            data={
+                CONF_EV_CHARGER: "switch.charger",
+                CONF_EV_CHARGING: "sensor.charging",
                 CONF_EV_CONNECTED: "binary_sensor.connected",
-                "ev_power_limit_entity": "number.limit", "ev_power_entity": "sensor.ev_power",
-            }, options={
-                **DEFAULT_OPTIONS, "ev_confirmation_timeout_seconds": 0, "ev_confirmation_retries": 0,
-            }, source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+                "ev_power_limit_entity": "number.limit",
+                "ev_power_entity": "sensor.ev_power",
+            },
+            options={
+                **DEFAULT_OPTIONS,
+                "ev_confirmation_timeout_seconds": 0,
+                "ev_confirmation_retries": 0,
+            },
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_production({"armed": False, "startup_auto_recovery": {
-            "status": "failed", "last_reason": "startup_recovery_save_failed",
-        }})
-        await store.async_save_ownership({"ev_smart_charging_state": {
-            CONF_EV_CHARGER: "on" if readback_order == "active_baseline" else "off",
-            "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-        }})
+        await store.async_save_production(
+            {
+                "armed": False,
+                "startup_auto_recovery": {
+                    "status": "failed",
+                    "last_reason": "startup_recovery_save_failed",
+                },
+            }
+        )
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {
+                    CONF_EV_CHARGER: "on" if readback_order == "active_baseline" else "off",
+                    "ev_power_limit_entity": "9",
+                    "ev_power_limit_unit": "kW",
+                }
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
 
         async def no_refresh():
@@ -4696,10 +5557,12 @@ def test_terminal_ev_restore_reconciles_delayed_cap_readback_without_another_wri
                 if proposal and readback_order == "exposure_conflict" and exposure_changes < 2:
                     exposure_changes += 1
                     with store.defer_save():
-                        await store.async_save_ev_telemetry({
-                            "command_exposure": exposure,
-                            "last_sample": {"reserved_kw": 7, "power_kw": exposure_changes},
-                        })
+                        await store.async_save_ev_telemetry(
+                            {
+                                "command_exposure": exposure,
+                                "last_sample": {"reserved_kw": 7, "power_kw": exposure_changes},
+                            }
+                        )
                 if proposal and not interrupted:
                     interrupted = True
                     assert proposal.get("ev_grid_reservation") == (
@@ -4713,7 +5576,11 @@ def test_terminal_ev_restore_reconciles_delayed_cap_readback_without_another_wri
                     elif readback_order == "unit_changed":
                         hass.states.async_set("number.limit", 9, {**attributes, "unit_of_measurement": "A"})
                     elif readback_order in {
-                        "meter_only", "meter_lost", "stale_stop", "future_stop", "implicit_transition",
+                        "meter_only",
+                        "meter_lost",
+                        "stale_stop",
+                        "future_stop",
+                        "implicit_transition",
                     }:
                         hass.states.async_set("sensor.ev_power", 8, {"unit_of_measurement": "kW"})
                         await asyncio.sleep(0)
@@ -4723,7 +5590,9 @@ def test_terminal_ev_restore_reconciles_delayed_cap_readback_without_another_wri
                             offset = 1 if readback_order == "future_stop" else -1
                             source_stamp = dt_util.utcnow() + timedelta(minutes=offset)
                             hass.states.async_set(
-                                "sensor.charging", "idle", {"sampled_at_utc": source_stamp.isoformat()},
+                                "sensor.charging",
+                                "idle",
+                                {"sampled_at_utc": source_stamp.isoformat()},
                             )
                     elif readback_order != "exposure_conflict":
                         restart_charging()
@@ -4797,14 +5666,39 @@ def test_terminal_ev_restore_reconciles_delayed_cap_readback_without_another_wri
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("source", [
-    "during_shutdown", "shutdown_drain", "inactive_shutdown_drain", "interrupted_drain", "cancelled_drain",
-    "reload_interrupted", "reload_platforms", "reload_save_failure", "reload_save_cancelled", "reload_later_draw",
-    "reload_store_outage", "reload_cancel_platforms", "shutdown_platforms", "binary_handoff", "cap_handoff",
-    "cap_late_draw_handoff", "cap_zero_handoff", "external_activation", "regular_meter", "direct_resume",
-    "retained_meter", "canonical_shutdown", "rehydrated", "during_manual", "canonical_manual", "manual_rehydrated",
-    "before_stage_manual", "active_shutdown_drain",
-])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "during_shutdown",
+        "shutdown_drain",
+        "inactive_shutdown_drain",
+        "interrupted_drain",
+        "cancelled_drain",
+        "reload_interrupted",
+        "reload_platforms",
+        "reload_save_failure",
+        "reload_save_cancelled",
+        "reload_later_draw",
+        "reload_store_outage",
+        "reload_cancel_platforms",
+        "shutdown_platforms",
+        "binary_handoff",
+        "cap_handoff",
+        "cap_late_draw_handoff",
+        "cap_zero_handoff",
+        "external_activation",
+        "regular_meter",
+        "direct_resume",
+        "retained_meter",
+        "canonical_shutdown",
+        "rehydrated",
+        "during_manual",
+        "canonical_manual",
+        "manual_rehydrated",
+        "before_stage_manual",
+        "active_shutdown_drain",
+    ],
+)
 def test_native_release_retains_latest_draw_during_unload_and_manual_stop(tmp_path, monkeypatch, source):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -4827,32 +5721,50 @@ def test_native_release_retains_latest_draw_during_unload_and_manual_stop(tmp_pa
         if source in {"cap_handoff", "external_activation"} or cap_proof_handoff:
             options.update(ev_limit_min=1, ev_limit_max=12)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Retain late draw during unload", data={
-                CONF_EV_CHARGER: "switch.charger", "ev_power_entity": power_entity,
+            domain=DOMAIN,
+            title="Retain late draw during unload",
+            data={
+                CONF_EV_CHARGER: "switch.charger",
+                "ev_power_entity": power_entity,
                 **({} if source == "binary_handoff" else {"ev_power_limit_entity": limit_entity}),
-            }, options=options, source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            },
+            options=options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        ownership = {"ev_smart_charging_state": {
-            CONF_EV_CHARGER: "off", "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-        }}
+        ownership = {
+            "ev_smart_charging_state": {
+                CONF_EV_CHARGER: "off",
+                "ev_power_limit_entity": "9",
+                "ev_power_limit_unit": "kW",
+            }
+        }
         if source == "binary_handoff":
             ownership["ev_smart_charging_state"] = {CONF_EV_CHARGER: "off"}
         if source == "external_activation":
             ownership = {}
         if source == "retained_meter":
             ownership["ev_smart_charging_control_topology"] = {
-                CONF_EV_CHARGER: "switch.charger", "ev_power_limit_entity": "number.limit",
+                CONF_EV_CHARGER: "switch.charger",
+                "ev_power_limit_entity": "number.limit",
                 "ev_power_entity": "sensor.ev_power",
             }
         await store.async_save_ownership(ownership)
         rehydrated = source in {"rehydrated", "manual_rehydrated"}
         if rehydrated:
             hass.states.async_set("sensor.ev_power", "unavailable")
-            await store.async_save_ev_grid_reservation({
-                "active": True, "load_kw": 11, "observed_load_at": dt_util.utcnow().isoformat(),
-            })
+            await store.async_save_ev_grid_reservation(
+                {
+                    "active": True,
+                    "load_kw": 11,
+                    "observed_load_at": dt_util.utcnow().isoformat(),
+                }
+            )
             store = PlannerStore(hass, entry.entry_id)
             await store.async_load()
             _rehydrate_ev_grid_reservation(hass, entry, store.data)
@@ -4862,7 +5774,9 @@ def test_native_release_retains_latest_draw_during_unload_and_manual_stop(tmp_pa
         reservations = coordinator.executor._ev_grid_reservations()
         if source == "external_activation":
             reservations[entry.entry_id] = {
-                "load_kw": 3, "reserved_at": dt_util.utcnow().isoformat(), EV_RESERVATION_EXTERNAL_BASELINE: True,
+                "load_kw": 3,
+                "reserved_at": dt_util.utcnow().isoformat(),
+                EV_RESERVATION_EXTERNAL_BASELINE: True,
                 "external_topology": {**entry.data, CONF_EV_CONNECTED: "binary_sensor.connected"},
                 "external_power_options": {"ev_limit_min": 1, "ev_limit_max": 12},
             }
@@ -4877,7 +5791,11 @@ def test_native_release_retains_latest_draw_during_unload_and_manual_stop(tmp_pa
         if cap_proof_handoff:
             cap_reservation = reservations[entry.entry_id]
             cap_reservation["pending_power_limit"] = {
-                "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": 3,
+                "physical_power_kw": 3,
                 "at": (cap_confirmed_at - timedelta(seconds=1)).isoformat(),
             }
             if source == "cap_late_draw_handoff":
@@ -4887,9 +5805,17 @@ def test_native_release_retains_latest_draw_during_unload_and_manual_stop(tmp_pa
         save = store._store.async_save
         assert coordinator.executor._ev_unload_draw is None
         reload_platforms = source in {
-            "reload_platforms", "reload_save_failure", "reload_save_cancelled", "reload_later_draw",
-            "reload_store_outage", "reload_cancel_platforms", "binary_handoff", "cap_handoff", "cap_late_draw_handoff",
-            "cap_zero_handoff", "external_activation",
+            "reload_platforms",
+            "reload_save_failure",
+            "reload_save_cancelled",
+            "reload_later_draw",
+            "reload_store_outage",
+            "reload_cancel_platforms",
+            "binary_handoff",
+            "cap_handoff",
+            "cap_late_draw_handoff",
+            "cap_zero_handoff",
+            "external_activation",
         }
         preserve_platforms = reload_platforms or source == "shutdown_platforms"
         platforms_unloaded = write_interrupted = False
@@ -4937,7 +5863,11 @@ def test_native_release_retains_latest_draw_during_unload_and_manual_stop(tmp_pa
             await save(data)
 
         drain_observation = source in {
-            "shutdown_drain", "inactive_shutdown_drain", "interrupted_drain", "cancelled_drain", "reload_interrupted",
+            "shutdown_drain",
+            "inactive_shutdown_drain",
+            "interrupted_drain",
+            "cancelled_drain",
+            "reload_interrupted",
             "active_shutdown_drain",
         }
         active_at = None
@@ -5095,9 +6025,17 @@ def test_native_release_retains_latest_draw_during_unload_and_manual_stop(tmp_pa
             if active_at is not None:
                 assert saved.data["ev_grid_reservation"]["observed_activity_at"] == active_at
             expected = [("number", "set_value", {"entity_id": "number.limit", "value": 9})]
-            no_writes = rehydrated or drain_observation or preserve_platforms or source in {
-                "regular_meter", "retained_meter", "direct_resume",
-            }
+            no_writes = (
+                rehydrated
+                or drain_observation
+                or preserve_platforms
+                or source
+                in {
+                    "regular_meter",
+                    "retained_meter",
+                    "direct_resume",
+                }
+            )
             assert calls == ([] if no_writes else expected)
             if source == "inactive_shutdown_drain":
                 retry = await coordinator.async_cancel_charge_now()
@@ -5121,16 +6059,30 @@ def test_below_reservation_draw_persists_without_a_replan(tmp_path, monkeypatch)
         hass.state = CoreState.running
         _devices(hass)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Persist native stop evidence", data={
-                CONF_EV_CHARGER: "switch.charger", "ev_power_limit_entity": "number.limit",
+            domain=DOMAIN,
+            title="Persist native stop evidence",
+            data={
+                CONF_EV_CHARGER: "switch.charger",
+                "ev_power_limit_entity": "number.limit",
                 "ev_power_entity": "sensor.ev_power",
-            }, options=DEFAULT_OPTIONS, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            },
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_ownership({"ev_smart_charging_state": {
-            "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-        }})
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {
+                    "ev_power_limit_entity": "9",
+                    "ev_power_limit_unit": "kW",
+                }
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         coordinator.executor._ev_grid_reservations()[entry.entry_id] = {"load_kw": 7}
         persisted = []
@@ -5167,14 +6119,33 @@ def test_below_reservation_draw_persists_without_a_replan(tmp_path, monkeypatch)
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("during", [
-    "cap_write", "cap_write_controls", "reservation", "equal_reservation", "proposal", "promotion",
-    "promotion_controls", "promotion_poll", "promotion_controls_repeat", "promotion_meter_repeat",
-    "promotion_meter_control_refresh", "promotion_outage", "promotion_controls_previous_draw",
-    "cap_write_controls_previous_draw", "promotion_meter_delayed", "promotion_controls_delayed",
-    "promotion_late_activation", "promotion_nested_meter", "promotion_meter_outage",
-    "promotion_late_activation_before_initial", "promotion_nested_meter_overflow", "promotion_late_activation_overflow",
-])
+@pytest.mark.parametrize(
+    "during",
+    [
+        "cap_write",
+        "cap_write_controls",
+        "reservation",
+        "equal_reservation",
+        "proposal",
+        "promotion",
+        "promotion_controls",
+        "promotion_poll",
+        "promotion_controls_repeat",
+        "promotion_meter_repeat",
+        "promotion_meter_control_refresh",
+        "promotion_outage",
+        "promotion_controls_previous_draw",
+        "cap_write_controls_previous_draw",
+        "promotion_meter_delayed",
+        "promotion_controls_delayed",
+        "promotion_late_activation",
+        "promotion_nested_meter",
+        "promotion_meter_outage",
+        "promotion_late_activation_before_initial",
+        "promotion_nested_meter_overflow",
+        "promotion_late_activation_overflow",
+    ],
+)
 def test_native_release_prices_through_new_stop_after_intervening_draw(tmp_path, monkeypatch, during):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -5185,7 +6156,8 @@ def test_native_release_prices_through_new_stop_after_intervening_draw(tmp_path,
         retained_draw = during.endswith("_previous_draw")
         delayed_source = during.endswith("_delayed")
         activation_before_initial = during in {
-            "promotion_late_activation_before_initial", "promotion_late_activation_overflow",
+            "promotion_late_activation_before_initial",
+            "promotion_late_activation_overflow",
         }
         phase_to_interrupt = (
             "promotion" if during.startswith("promotion") else "cap_write" if during.startswith("cap_write") else during
@@ -5199,20 +6171,38 @@ def test_native_release_prices_through_new_stop_after_intervening_draw(tmp_path,
         power_attributes = {"unit_of_measurement": "kW"}
         no_meter = (control_feedback and not retained_draw) or during == "promotion_poll"
         initial_feedback_at = (first_stop - timedelta(seconds=5)) if activation_before_initial else first_stop
-        hass.states.async_set("sensor.ev_power", "unavailable" if no_meter else 0,
-                              power_attributes, timestamp=initial_feedback_at.timestamp())
+        hass.states.async_set(
+            "sensor.ev_power",
+            "unavailable" if no_meter else 0,
+            power_attributes,
+            timestamp=initial_feedback_at.timestamp(),
+        )
         if activation_before_initial:
-            hass.states.async_set("switch.charger", "off", {"sampled_at_utc": initial_feedback_at.isoformat()},
-                                  timestamp=clock.timestamp())
+            hass.states.async_set(
+                "switch.charger",
+                "off",
+                {"sampled_at_utc": initial_feedback_at.isoformat()},
+                timestamp=clock.timestamp(),
+            )
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         executor.entry_data.update(ev_power_limit_entity="number.limit", ev_power_entity="sensor.ev_power")
-        await store.async_save_ownership({"ev_smart_charging_state": {
-            "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-        }})
-        await store.async_save_ev_telemetry({"command_exposure": {
-            "at": (first_stop - timedelta(minutes=1)).isoformat(), "cost_per_hour": 60,
-        }})
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {
+                    "ev_power_limit_entity": "9",
+                    "ev_power_limit_unit": "kW",
+                }
+            }
+        )
+        await store.async_save_ev_telemetry(
+            {
+                "command_exposure": {
+                    "at": (first_stop - timedelta(minutes=1)).isoformat(),
+                    "cost_per_hour": 60,
+                }
+            }
+        )
         await store.async_save_command_rate_limits({"ev_safety_stop_failed_at": first_stop.isoformat()})
         reservation = {"load_kw": 7}
         if retained_draw:
@@ -5226,8 +6216,11 @@ def test_native_release_prices_through_new_stop_after_intervening_draw(tmp_path,
             nonlocal clock, intervened
             intervened = True
             if during == "promotion_late_activation" or activation_before_initial:
-                offsets = (range(MAX_NATIVE_STOP_SAMPLES + 2) if during == "promotion_late_activation_overflow"
-                           else (0, 100, 200))
+                offsets = (
+                    range(MAX_NATIVE_STOP_SAMPLES + 2)
+                    if during == "promotion_late_activation_overflow"
+                    else (0, 100, 200)
+                )
                 for tenths in offsets:
                     clock = renewed_stop + timedelta(milliseconds=100 * tenths)
                     attrs = {**power_attributes, "sampled_at_utc": clock.isoformat()}
@@ -5235,8 +6228,9 @@ def test_native_release_prices_through_new_stop_after_intervening_draw(tmp_path,
                     await asyncio.sleep(0)
                 clock += timedelta(seconds=5)
                 activation_stamp = (first_stop + timedelta(seconds=-1 if activation_before_initial else 1)).isoformat()
-                hass.states.async_set("switch.charger", "on", {"sampled_at_utc": activation_stamp},
-                                      timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "switch.charger", "on", {"sampled_at_utc": activation_stamp}, timestamp=clock.timestamp()
+                )
                 await asyncio.sleep(0)
                 clock += timedelta(seconds=5)
                 hass.states.async_set("switch.charger", "off", timestamp=clock.timestamp())
@@ -5250,11 +6244,15 @@ def test_native_release_prices_through_new_stop_after_intervening_draw(tmp_path,
                 hass.states.async_set("sensor.ev_power", 8, power_attributes, timestamp=clock.timestamp())
             await asyncio.sleep(0)
             if during in {"promotion_nested_meter", "promotion_nested_meter_overflow"}:
+
                 @callback
                 def report_queued_zeros(_event):
                     nonlocal clock
-                    offsets = (range(MAX_NATIVE_STOP_SAMPLES + 1) if during == "promotion_nested_meter_overflow"
-                               else (0, 50, 100))
+                    offsets = (
+                        range(MAX_NATIVE_STOP_SAMPLES + 1)
+                        if during == "promotion_nested_meter_overflow"
+                        else (0, 50, 100)
+                    )
                     for tenths in offsets:
                         clock = renewed_stop + timedelta(milliseconds=100 * tenths)
                         hass.states.async_set("sensor.ev_power", 0, power_attributes, timestamp=clock.timestamp())
@@ -5265,21 +6263,28 @@ def test_native_release_prices_through_new_stop_after_intervening_draw(tmp_path,
                 return
             clock = renewed_stop + timedelta(seconds=10 if delayed_source else 0)
             if control_feedback or no_new_activity:
-                hass.states.async_set("switch.charger", "off", {"sampled_at_utc": renewed_stop.isoformat()},
-                                      timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "switch.charger", "off", {"sampled_at_utc": renewed_stop.isoformat()}, timestamp=clock.timestamp()
+                )
             else:
-                zero_attrs = ({**power_attributes, "sampled_at_utc": renewed_stop.isoformat()}
-                              if delayed_source else power_attributes)
+                zero_attrs = (
+                    {**power_attributes, "sampled_at_utc": renewed_stop.isoformat()}
+                    if delayed_source
+                    else power_attributes
+                )
                 hass.states.async_set("sensor.ev_power", 0, zero_attrs, timestamp=clock.timestamp())
             if during == "promotion_meter_outage":
                 await asyncio.sleep(0)
                 clock += timedelta(seconds=10)
                 hass.states.async_set("sensor.ev_power", "unavailable", timestamp=clock.timestamp())
                 clock += timedelta(seconds=20)
-                hass.states.async_set("switch.charger", "off", {"sampled_at_utc": clock.isoformat()},
-                                      timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "switch.charger", "off", {"sampled_at_utc": clock.isoformat()}, timestamp=clock.timestamp()
+                )
             if delayed_source or during in {
-                "promotion_controls_repeat", "promotion_meter_repeat", "promotion_meter_control_refresh",
+                "promotion_controls_repeat",
+                "promotion_meter_repeat",
+                "promotion_meter_control_refresh",
             }:
                 await asyncio.sleep(0)
                 clock += timedelta(seconds=30)
@@ -5292,8 +6297,9 @@ def test_native_release_prices_through_new_stop_after_intervening_draw(tmp_path,
                     if during == "promotion_meter_control_refresh":
                         hass.states.async_set("switch.charger", "unavailable", timestamp=clock.timestamp())
                         clock += timedelta(seconds=1)
-                    hass.states.async_set("switch.charger", "off", {"sampled_at_utc": clock.isoformat()},
-                                          timestamp=clock.timestamp())
+                    hass.states.async_set(
+                        "switch.charger", "off", {"sampled_at_utc": clock.isoformat()}, timestamp=clock.timestamp()
+                    )
             clock += timedelta(minutes=1)
 
         async def resume_then_stop(payload):
@@ -5350,12 +6356,22 @@ def test_initial_native_stop_settles_at_source_time(tmp_path, monkeypatch, feedb
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         executor.entry_data.update(ev_power_limit_entity="number.limit", ev_power_entity="sensor.ev_power")
-        await store.async_save_ownership({"ev_smart_charging_state": {
-            "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-        }})
-        await store.async_save_ev_telemetry({"command_exposure": {
-            "at": (started - timedelta(minutes=1)).isoformat(), "cost_per_hour": 60,
-        }})
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {
+                    "ev_power_limit_entity": "9",
+                    "ev_power_limit_unit": "kW",
+                }
+            }
+        )
+        await store.async_save_ev_telemetry(
+            {
+                "command_exposure": {
+                    "at": (started - timedelta(minutes=1)).isoformat(),
+                    "cost_per_hour": 60,
+                }
+            }
+        )
         await store.async_save_command_rate_limits({"ev_safety_stop_failed_at": started.isoformat()})
         executor._ev_grid_reservations()["runtime"] = {"load_kw": 7}
 
@@ -5364,11 +6380,13 @@ def test_initial_native_stop_settles_at_source_time(tmp_path, monkeypatch, feedb
             calls.append((call.domain, call.service, dict(call.data)))
             clock = started + timedelta(seconds=50)
             stamp = {"sampled_at_utc": stopped_at.isoformat()}
-            hass.states.async_set("switch.charger", "off", stamp if feedback == "switch" else {},
-                                  timestamp=clock.timestamp())
+            hass.states.async_set(
+                "switch.charger", "off", stamp if feedback == "switch" else {}, timestamp=clock.timestamp()
+            )
             if feedback == "meter":
-                hass.states.async_set("sensor.ev_power", 0, {"unit_of_measurement": "kW", **stamp},
-                                      timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "sensor.ev_power", 0, {"unit_of_measurement": "kW", **stamp}, timestamp=clock.timestamp()
+                )
             else:
                 hass.states.async_set("sensor.ev_power", "unavailable", timestamp=clock.timestamp())
 
@@ -5394,16 +6412,22 @@ def test_native_release_rejects_old_stop_after_newer_explicit_active_report(tmp_
         calls = _devices(hass)
         clock = started = dt_util.utcnow()
         monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
-        hass.states.async_set("number.limit", 3 if during == "initial" else 9,
-                              {"unit_of_measurement": "kW", "min": 1, "max": 10})
+        hass.states.async_set(
+            "number.limit", 3 if during == "initial" else 9, {"unit_of_measurement": "kW", "min": 1, "max": 10}
+        )
         hass.states.async_set("sensor.ev_power", "unavailable")
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         executor.entry_data.update(ev_power_limit_entity="number.limit", ev_power_entity="sensor.ev_power")
         executor.options.update(ev_confirmation_timeout_seconds=0, ev_confirmation_retries=0)
-        await store.async_save_ownership({"ev_smart_charging_state": {
-            "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-        }})
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {
+                    "ev_power_limit_entity": "9",
+                    "ev_power_limit_unit": "kW",
+                }
+            }
+        )
         await store.async_save_ev_telemetry({"command_exposure": {"at": started.isoformat(), "cost_per_hour": 1}})
         executor._ev_grid_reservations()["runtime"] = {"load_kw": 7}
         save = store._store.async_save
@@ -5436,17 +6460,19 @@ def test_native_release_rejects_old_stop_after_newer_explicit_active_report(tmp_
             latest = PlannerStore(hass, "runtime")
             await latest.async_load()
             assert latest.data["ownership"] and latest.data["ev_grid_reservation"]["active"]
-            assert latest.data["ev_grid_reservation"]["observed_activity_at"] == (
-                started + timedelta(seconds=3)
-            ).isoformat()
+            assert (
+                latest.data["ev_grid_reservation"]["observed_activity_at"]
+                == (started + timedelta(seconds=3)).isoformat()
+            )
             assert "command_exposure" in latest.data["ev_telemetry"]
             retry = await executor.async_restore_device_control("ev", "native_release")
             assert retry.result == OutcomeResult.FAILED and "ev_stop_not_confirmed" in retry.reason
             executor._ev_grid_reservations().clear()
             entry = SimpleNamespace(entry_id="runtime", options=executor.options)
             _rehydrate_ev_grid_reservation(hass, entry, latest.data)
-            restarted = Executor(latest, hass=hass, entry_id="runtime", entry_data=executor.entry_data,
-                                 options=executor.options)
+            restarted = Executor(
+                latest, hass=hass, entry_id="runtime", entry_data=executor.entry_data, options=executor.options
+            )
             retry_after_restart = await restarted.async_restore_device_control("ev", "native_release")
             assert retry_after_restart.result == OutcomeResult.FAILED
             assert "ev_stop_not_confirmed" in retry_after_restart.reason
@@ -5466,19 +6492,31 @@ def test_owned_native_activity_between_restores_survives_store_reload(tmp_path, 
         monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
         hass.states.async_set("number.limit", 3, {"unit_of_measurement": "kW", "min": 1, "max": 10})
         hass.states.async_set("sensor.ev_power", "unavailable")
-        original = {CONF_EV_CHARGER: "switch.charger", "ev_power_limit_entity": "number.limit",
-                    "ev_power_entity": "sensor.ev_power"}
+        original = {
+            CONF_EV_CHARGER: "switch.charger",
+            "ev_power_limit_entity": "number.limit",
+            "ev_power_entity": "sensor.ev_power",
+        }
         new = {**original, CONF_EV_CHARGER: "switch.replacement"} if remapped else original
         entry = ConfigEntry(
-            domain=DOMAIN, title="Native EV activity across restores", data=new, source="user", unique_id=None,
+            domain=DOMAIN,
+            title="Native EV activity across restores",
+            data=new,
+            source="user",
+            unique_id=None,
             options={**DEFAULT_OPTIONS, "ev_confirmation_timeout_seconds": 0, "ev_confirmation_retries": 0},
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": original,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": original,
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         reservations = coordinator.executor._ev_grid_reservations()
 
@@ -5486,8 +6524,9 @@ def test_owned_native_activity_between_restores_survives_store_reload(tmp_path, 
             nonlocal clock
             clock = started + timedelta(seconds=received)
             sample_at = started + timedelta(seconds=sampled)
-            hass.states.async_set("switch.charger", state, {"sampled_at_utc": sample_at.isoformat()},
-                                  timestamp=clock.timestamp())
+            hass.states.async_set(
+                "switch.charger", state, {"sampled_at_utc": sample_at.isoformat()}, timestamp=clock.timestamp()
+            )
 
         async def refresh():
             pass
@@ -5508,9 +6547,10 @@ def test_owned_native_activity_between_restores_survives_store_reload(tmp_path, 
             await hass.async_block_till_done()
             latest = PlannerStore(hass, entry.entry_id)
             await latest.async_load()
-            assert latest.data["ev_grid_reservation"]["observed_activity_at"] == (
-                started + timedelta(seconds=6)
-            ).isoformat()
+            assert (
+                latest.data["ev_grid_reservation"]["observed_activity_at"]
+                == (started + timedelta(seconds=6)).isoformat()
+            )
             assert latest.data["ownership"] and latest.data["ev_grid_reservation"]["active"]
             reservations.clear()
             _rehydrate_ev_grid_reservation(hass, entry, latest.data)
@@ -5527,7 +6567,9 @@ def test_owned_native_activity_between_restores_survives_store_reload(tmp_path, 
 
 @pytest.mark.parametrize("interruption", ["on", "unavailable", "removed", "invalid_clock_change", "valid_clock_change"])
 def test_native_stop_uses_only_eligible_receipts_before_two_confirmation_cutoffs(
-    tmp_path, monkeypatch, interruption,
+    tmp_path,
+    monkeypatch,
+    interruption,
 ):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -5536,13 +6578,18 @@ def test_native_stop_uses_only_eligible_receipts_before_two_confirmation_cutoffs
         clock = start
         elapsed = 0.0
         monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
-        topology = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CHARGING: "binary_sensor.charging",
-                    "ev_power_limit_entity": "number.limit"}
+        topology = {
+            CONF_EV_CHARGER: "switch.charger",
+            CONF_EV_CHARGING: "binary_sensor.charging",
+            "ev_power_limit_entity": "number.limit",
+        }
         store = PlannerStore(hass, "runtime")
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": topology,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": topology,
+            }
+        )
         executor = _executor(hass, store)
         charger = EVChargerAdapter(hass, topology, confirmation_timeout_seconds=0.5, confirmation_retries=0)
 
@@ -5561,14 +6608,14 @@ def test_native_stop_uses_only_eligible_receipts_before_two_confirmation_cutoffs
                 report("switch.charger", "on", 0.2)
                 clock = start + timedelta(seconds=0.45)
                 sample = "invalid" if interruption == "invalid_clock_change" else clock.isoformat()
-                hass.states.async_set("binary_sensor.charging", "off", {"sampled_at_utc": sample},
-                                      timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "binary_sensor.charging", "off", {"sampled_at_utc": sample}, timestamp=clock.timestamp()
+                )
                 report("switch.charger", "off", 0.75)
                 clock = start + timedelta(seconds=1.05)
                 hass.states.async_set("binary_sensor.charging", "off", timestamp=clock.timestamp())
                 clock = start + timedelta(seconds=1.1)
-                hass.states.async_set("binary_sensor.charging", "off", {"name": "Charger"},
-                                      timestamp=clock.timestamp())
+                hass.states.async_set("binary_sensor.charging", "off", {"name": "Charger"}, timestamp=clock.timestamp())
             else:
                 if interruption == "removed":
                     hass.states.async_remove("switch.charger")
@@ -5579,14 +6626,20 @@ def test_native_stop_uses_only_eligible_receipts_before_two_confirmation_cutoffs
             elapsed = 1.2
             clock = start + timedelta(seconds=elapsed)
 
-        monkeypatch.setattr(ev_adapter, "asyncio", SimpleNamespace(
-            get_running_loop=lambda: SimpleNamespace(time=lambda: elapsed), sleep=delayed_wake,
-        ))
+        monkeypatch.setattr(
+            ev_adapter,
+            "asyncio",
+            SimpleNamespace(
+                get_running_loop=lambda: SimpleNamespace(time=lambda: elapsed),
+                sleep=delayed_wake,
+            ),
+        )
         try:
             with ExitStack() as observations:
                 executor._observe_native_ev_adapter(observations, charger, topology)
-                outcome = await charger._async_confirm_stop("switch.charger", "binary_sensor.charging",
-                                                            extend_for_control=True, ordered_stop=True)
+                outcome = await charger._async_confirm_stop(
+                    "switch.charger", "binary_sensor.charging", extend_for_control=True, ordered_stop=True
+                )
                 expected = "confirmed" if interruption == "valid_clock_change" else "timeout"
                 assert outcome == expected and not calls
                 assert charger.native_restore_stop_is_current()
@@ -5596,10 +6649,16 @@ def test_native_stop_uses_only_eligible_receipts_before_two_confirmation_cutoffs
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("source", "unverified"), [
-    ("switch.charger", False), ("binary_sensor.charging", False), ("sensor.ev_power", False),
-    ("sensor.ev_power", True), ("number.limit", False),
-])
+@pytest.mark.parametrize(
+    ("source", "unverified"),
+    [
+        ("switch.charger", False),
+        ("binary_sensor.charging", False),
+        ("sensor.ev_power", False),
+        ("sensor.ev_power", True),
+        ("number.limit", False),
+    ],
+)
 def test_setup_retains_original_native_activity_during_first_refresh(tmp_path, monkeypatch, source, unverified):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -5608,20 +6667,37 @@ def test_setup_retains_original_native_activity_during_first_refresh(tmp_path, m
         calls = _devices(hass)
         start = clock = dt_util.utcnow()
         monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
-        topology = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CHARGING: "binary_sensor.charging",
-                    "ev_power_entity": "sensor.ev_power", "ev_power_limit_entity": "number.limit"}
+        topology = {
+            CONF_EV_CHARGER: "switch.charger",
+            CONF_EV_CHARGING: "binary_sensor.charging",
+            "ev_power_entity": "sensor.ev_power",
+            "ev_power_limit_entity": "number.limit",
+        }
         entry = ConfigEntry(
-            domain=DOMAIN, title="Owned EV feedback during setup", data={**topology, CONF_EV_CHARGER: "switch.new"},
-            options={**DEFAULT_OPTIONS, "ev_confirmation_timeout_seconds": 0, "ev_confirmation_retries": 0,
-                     "ev_limit_min": 1, "ev_limit_max": 12},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Owned EV feedback during setup",
+            data={**topology, CONF_EV_CHARGER: "switch.new"},
+            options={
+                **DEFAULT_OPTIONS,
+                "ev_confirmation_timeout_seconds": 0,
+                "ev_confirmation_retries": 0,
+                "ev_limit_min": 1,
+                "ev_limit_max": 12,
+            },
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": topology,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": topology,
+            }
+        )
         await store.async_save_ev_grid_reservation({"active": True, "load_kw": 8})
 
         def report(entity, state, sampled, received):
@@ -5637,9 +6713,16 @@ def test_setup_retains_original_native_activity_during_first_refresh(tmp_path, m
         report("binary_sensor.charging", "on" if initial_cap else "off", 0, 0)
         if source != "sensor.ev_power":
             hass.states.async_set("sensor.ev_power", "unavailable")
-        hass.states.async_set("number.limit", 11 if initial_cap else 3, {
-            "unit_of_measurement": "kW", "min": 1, "max": 12, "step": 1,
-        })
+        hass.states.async_set(
+            "number.limit",
+            11 if initial_cap else 3,
+            {
+                "unit_of_measurement": "kW",
+                "min": 1,
+                "max": 12,
+                "step": 1,
+            },
+        )
         entering_refresh = asyncio.Event()
         finish_refresh = asyncio.Event()
 
@@ -5704,15 +6787,22 @@ def test_native_implicit_clock_change_records_same_state_charging_as_activity(tm
         monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
         attrs = {"unit_of_measurement": "kW", "min": 1, "max": 10, "step": 1}
         hass.states.async_set("number.limit", 3, attrs)
-        topology = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CHARGING: "binary_sensor.charging",
-                    CONF_EV_CONNECTED: "binary_sensor.connected", "ev_power_limit_entity": "number.limit"}
+        topology = {
+            CONF_EV_CHARGER: "switch.charger",
+            CONF_EV_CHARGING: "binary_sensor.charging",
+            CONF_EV_CONNECTED: "binary_sensor.connected",
+            "ev_power_limit_entity": "number.limit",
+        }
         hass.states.async_set("switch.charger", "off", timestamp=start.timestamp())
         hass.states.async_set("binary_sensor.connected", "off", timestamp=start.timestamp())
         saved = {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"}
         store = PlannerStore(hass, "runtime")
-        await store.async_save_ownership({
-            "ev_smart_charging_state": saved, "ev_smart_charging_control_topology": topology,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": saved,
+                "ev_smart_charging_control_topology": topology,
+            }
+        )
         executor = _executor(hass, store)
         charger = EVChargerAdapter(hass, topology, confirmation_timeout_seconds=0, confirmation_retries=0)
 
@@ -5725,8 +6815,9 @@ def test_native_implicit_clock_change_records_same_state_charging_as_activity(tm
             with ExitStack() as observations:
                 executor._observe_native_ev_adapter(observations, charger, topology)
                 clock += timedelta(seconds=1)
-                hass.states.async_set("binary_sensor.charging", "on", {"sampled_at_utc": "invalid"},
-                                      timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "binary_sensor.charging", "on", {"sampled_at_utc": "invalid"}, timestamp=clock.timestamp()
+                )
                 clock += timedelta(seconds=1)
                 hass.states.async_set("binary_sensor.charging", "on", timestamp=clock.timestamp())
                 result = await charger.async_restore(saved)
@@ -5740,17 +6831,43 @@ def test_native_implicit_clock_change_records_same_state_charging_as_activity(tm
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("handoff", [
-    "setup_retry", "reload", "unobserved_report", "replayed_report_metadata", "clock_rewind", "raw_clock_rewind",
-    "unobserved_rewind_update", "missing_report", "unobserved_missing_report", "recovered_raw_change",
-    "unobserved_newer_raw_report", "unobserved_implicit_transition", "backwards_heartbeat", "raw_backwards_heartbeat",
-    "explicit_backwards_heartbeat", "regular_backwards_heartbeat",
-    "gap_backwards_heartbeat", "gap_explicit_backwards_heartbeat", "gap_updated_stop", "recycled_explicit_timestamp",
-    "recycled_explicit_force_update", "recycled_explicit_after_removal", "recycled_meter_timestamp",
-    "entry_removed_before_retry", "failed_setup_retry", "failed_setup_drain",
-    "gap_charging_activity", "gap_meter_draw", "gap_cap_and_signal", "gap_charging_new_claim",
-    "gap_future_meter_draw", "unload_future_meter_draw",
-])
+@pytest.mark.parametrize(
+    "handoff",
+    [
+        "setup_retry",
+        "reload",
+        "unobserved_report",
+        "replayed_report_metadata",
+        "clock_rewind",
+        "raw_clock_rewind",
+        "unobserved_rewind_update",
+        "missing_report",
+        "unobserved_missing_report",
+        "recovered_raw_change",
+        "unobserved_newer_raw_report",
+        "unobserved_implicit_transition",
+        "backwards_heartbeat",
+        "raw_backwards_heartbeat",
+        "explicit_backwards_heartbeat",
+        "regular_backwards_heartbeat",
+        "gap_backwards_heartbeat",
+        "gap_explicit_backwards_heartbeat",
+        "gap_updated_stop",
+        "recycled_explicit_timestamp",
+        "recycled_explicit_force_update",
+        "recycled_explicit_after_removal",
+        "recycled_meter_timestamp",
+        "entry_removed_before_retry",
+        "failed_setup_retry",
+        "failed_setup_drain",
+        "gap_charging_activity",
+        "gap_meter_draw",
+        "gap_cap_and_signal",
+        "gap_charging_new_claim",
+        "gap_future_meter_draw",
+        "unload_future_meter_draw",
+    ],
+)
 def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replacement(tmp_path, monkeypatch, handoff):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -5760,11 +6877,18 @@ def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replace
         calls = _devices(hass)
         start = clock = dt_util.utcnow()
         monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
-        topology = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected",
-                    "ev_power_limit_entity": "number.limit"}
+        topology = {
+            CONF_EV_CHARGER: "switch.charger",
+            CONF_EV_CONNECTED: "binary_sensor.connected",
+            "ev_power_limit_entity": "number.limit",
+        }
         gap_evidence = handoff in {
-            "gap_charging_activity", "gap_meter_draw", "gap_cap_and_signal", "gap_charging_new_claim",
-            "gap_future_meter_draw", "unload_future_meter_draw",
+            "gap_charging_activity",
+            "gap_meter_draw",
+            "gap_cap_and_signal",
+            "gap_charging_new_claim",
+            "gap_future_meter_draw",
+            "unload_future_meter_draw",
         }
         if gap_evidence or handoff == "recycled_meter_timestamp":
             topology["ev_power_entity"] = "sensor.ev_power"
@@ -5774,15 +6898,22 @@ def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replace
         if gap_evidence:
             options.update(ev_limit_min=1, ev_limit_max=12)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Native stop clock across runtime replacement", data=topology,
+            domain=DOMAIN,
+            title="Native stop clock across runtime replacement",
+            data=topology,
             options=options,
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         hass.config_entries._entries[entry.entry_id] = entry
         hass.states.async_set("switch.charger", "off", timestamp=start.timestamp())
-        hass.states.async_set("binary_sensor.connected", "off", {"sampled_at_utc": "invalid"},
-                              timestamp=start.timestamp())
+        hass.states.async_set(
+            "binary_sensor.connected", "off", {"sampled_at_utc": "invalid"}, timestamp=start.timestamp()
+        )
         attrs = {"unit_of_measurement": "kW", "min": 1, "max": 12, "step": 1}
         hass.states.async_set("number.limit", 3 if gap_evidence or handoff == "failed_setup_drain" else 9, attrs)
         if gap_evidence:
@@ -5794,10 +6925,12 @@ def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replace
 
         hass.services.async_register("number", "set_value", set_limit)
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": topology,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": topology,
+            }
+        )
         reservation = {"active": True, "load_kw": 7, "observed_activity_at": (start + timedelta(seconds=1)).isoformat()}
         if handoff == "gap_charging_new_claim":
             reservation = {"active": False}
@@ -5832,9 +6965,14 @@ def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replace
                 hass.states.async_set("sensor.ev_power", 8, meter, timestamp=clock.timestamp())
             else:
                 hass.states.async_set("binary_sensor.charging", "on", timestamp=clock.timestamp())
-                hass.states.async_set("binary_sensor.charging", "on", {
-                    "sampled_at_utc": (clock - timedelta(seconds=1)).isoformat(),
-                }, timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "binary_sensor.charging",
+                    "on",
+                    {
+                        "sampled_at_utc": (clock - timedelta(seconds=1)).isoformat(),
+                    },
+                    timestamp=clock.timestamp(),
+                )
             if handoff == "gap_cap_and_signal":
                 hass.states.async_set("number.limit", 10, attrs, timestamp=clock.timestamp())
             clock = start + timedelta(seconds=5)
@@ -5858,12 +6996,18 @@ def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replace
                 return True
             raw_rewind = handoff in {"raw_clock_rewind", "unobserved_rewind_update", "recovered_raw_change"}
             if raw_rewind or handoff in {
-                "unobserved_newer_raw_report", "unobserved_implicit_transition", "raw_backwards_heartbeat",
-                "explicit_backwards_heartbeat", "gap_explicit_backwards_heartbeat", "gap_updated_stop",
+                "unobserved_newer_raw_report",
+                "unobserved_implicit_transition",
+                "raw_backwards_heartbeat",
+                "explicit_backwards_heartbeat",
+                "gap_explicit_backwards_heartbeat",
+                "gap_updated_stop",
             }:
                 hass.states.async_set(connected, "on", {"sampled_at_utc": "invalid"}, timestamp=clock.timestamp())
             if handoff in {
-                "unobserved_implicit_transition", "explicit_backwards_heartbeat", "gap_explicit_backwards_heartbeat",
+                "unobserved_implicit_transition",
+                "explicit_backwards_heartbeat",
+                "gap_explicit_backwards_heartbeat",
                 "gap_updated_stop",
             }:
                 clock = start + timedelta(seconds=2)
@@ -5880,12 +7024,14 @@ def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replace
                 adapter = EVChargerAdapter(hass, topology)
                 adapter.stop_observations.active_at = start + timedelta(seconds=1)
                 adapter.stop_observations.implicit_signal_clocks[connected] = EVImplicitSignalClock(
-                    hass.states.get(connected).last_changed, start + timedelta(seconds=2),
+                    hass.states.get(connected).last_changed,
+                    start + timedelta(seconds=2),
                 )
                 assert adapter.native_restore_stop_evidence() is None
                 if handoff != "unobserved_rewind_update":
-                    hass.states.async_set(connected, "off", {"name": "Charger after clock change"},
-                                          timestamp=clock.timestamp())
+                    hass.states.async_set(
+                        connected, "off", {"name": "Charger after clock change"}, timestamp=clock.timestamp()
+                    )
                 assert entry.runtime_data.executor._native_ev_signal_clocks[connected].started_at is None
             if handoff == "unload_future_meter_draw":
                 record_handoff_feedback()
@@ -5929,8 +7075,13 @@ def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replace
                         attrs = {"sampled_at_utc": sampled.isoformat(), "name": str(receipt)}
                         if receipt == 7 and handoff == "recycled_explicit_after_removal":
                             hass.states.async_remove(connected)
-                        hass.states.async_set(connected, "off", attrs, timestamp=clock.timestamp(),
-                                              force_update=receipt == 7 and handoff == "recycled_explicit_force_update")
+                        hass.states.async_set(
+                            connected,
+                            "off",
+                            attrs,
+                            timestamp=clock.timestamp(),
+                            force_update=receipt == 7 and handoff == "recycled_explicit_force_update",
+                        )
                 elif handoff == "recycled_meter_timestamp":
                     sampled = (start + timedelta(seconds=5)).isoformat()
                     for receipt in (2, 7):
@@ -5961,17 +7112,24 @@ def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replace
             if gap_evidence and handoff != "unload_future_meter_draw":
                 record_handoff_feedback()
             unobserved_report = handoff in {
-                "unobserved_report", "replayed_report_metadata", "unobserved_rewind_update",
-                "unobserved_newer_raw_report", "unobserved_implicit_transition",
+                "unobserved_report",
+                "replayed_report_metadata",
+                "unobserved_rewind_update",
+                "unobserved_newer_raw_report",
+                "unobserved_implicit_transition",
             }
             if unobserved_report:
                 retained_handoff.close()
                 old_report = hass.states.get("binary_sensor.connected")
                 clock = start + timedelta(seconds=3)
                 replayed_metadata = handoff == "replayed_report_metadata"
-                hass.states.async_set("binary_sensor.connected", "off", {"name": "Charger after listeners detached"},
-                                      timestamp=(old_report.last_updated if replayed_metadata else clock).timestamp(),
-                                      context=old_report.context if replayed_metadata else None)
+                hass.states.async_set(
+                    "binary_sensor.connected",
+                    "off",
+                    {"name": "Charger after listeners detached"},
+                    timestamp=(old_report.last_updated if replayed_metadata else clock).timestamp(),
+                    context=old_report.context if replayed_metadata else None,
+                )
                 assert hass.states.get("binary_sensor.connected") is not old_report
             elif handoff in {"missing_report", "unobserved_missing_report"}:
                 if handoff == "unobserved_missing_report":
@@ -5999,8 +7157,9 @@ def test_native_signal_clock_is_reused_for_the_same_report_after_runtime_replace
                     assert "observed_load_at" not in latest.data["ev_grid_reservation"]
             if handoff.startswith("recycled_explicit"):
                 clock = start + timedelta(seconds=8)
-                hass.states.async_set(connected, "off", {"sampled_at_utc": clock.isoformat()},
-                                      timestamp=clock.timestamp())
+                hass.states.async_set(
+                    connected, "off", {"sampled_at_utc": clock.isoformat()}, timestamp=clock.timestamp()
+                )
                 retried = await entry.runtime_data.executor.async_restore_device_control("ev", "native_release")
                 assert retried.result == OutcomeResult.RESTORED and not calls
         finally:
@@ -6025,12 +7184,15 @@ def test_native_signal_clock_retention_follows_original_topology_across_acquisit
 
         try:
             for original in ("switch.first", "switch.second"):
-                await store.async_save_ownership({
-                    "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-                    "ev_smart_charging_control_topology": {
-                        CONF_EV_CHARGER: original, CONF_EV_CONNECTED: "binary_sensor.connected",
-                    },
-                })
+                await store.async_save_ownership(
+                    {
+                        "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                        "ev_smart_charging_control_topology": {
+                            CONF_EV_CHARGER: original,
+                            CONF_EV_CONNECTED: "binary_sensor.connected",
+                        },
+                    }
+                )
                 assert executor.note_native_ev_signal_report(original, *reports(original)) is None
             assert executor.note_native_ev_signal_report("switch.first", *reports("switch.first")) is None
             retired_report, _explicit = reports("switch.first")
@@ -6067,7 +7229,10 @@ def test_native_signal_clock_retention_follows_original_topology_across_acquisit
 @pytest.mark.parametrize("clock_state", ["normal", "rewound", "rewound_zero", "rewound_limit"])
 @pytest.mark.parametrize("handoff", [False, True])
 def test_handoff_keeps_late_draw_as_fallback_without_reopening_confirmed_capacity(
-    tmp_path, monkeypatch, clock_state, handoff,
+    tmp_path,
+    monkeypatch,
+    clock_state,
+    handoff,
 ):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -6077,16 +7242,26 @@ def test_handoff_keeps_late_draw_as_fallback_without_reopening_confirmed_capacit
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         executor.options.update(ev_limit_min=1, ev_limit_max=9)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": {
-                "ev_power_entity": "sensor.ev_power", "ev_power_limit_entity": "number.limit",
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": {
+                    "ev_power_entity": "sensor.ev_power",
+                    "ev_power_limit_entity": "number.limit",
+                },
+            }
+        )
+        reservation = {
+            "load_kw": 7,
+            "pending_power_limit": {
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": 3,
+                "physical_power_kw": 3,
+                "at": (start - timedelta(seconds=3)).isoformat(),
             },
-        })
-        reservation = {"load_kw": 7, "pending_power_limit": {
-            "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
-            "at": (start - timedelta(seconds=3)).isoformat(),
-        }}
+        }
         confirmed_at = start + timedelta(seconds=20) if clock_rewound else start
         _record_ev_cap_confirmation(reservation, 3, confirmed_at)
         executor._ev_grid_reservations()["runtime"] = reservation
@@ -6110,7 +7285,9 @@ def test_handoff_keeps_late_draw_as_fallback_without_reopening_confirmed_capacit
                 if not handoff:
                     evidence = []
                     executor.note_ev_grid_power_report(
-                        before, received_at=now, on_evidence_changed=lambda: evidence.append(True),
+                        before,
+                        received_at=now,
+                        on_evidence_changed=lambda: evidence.append(True),
                     )
                     assert evidence == [True]
                 assert reservation["load_kw"] == 3 and reservation["cap_reduction"]["feedback_clock_invalid"] is True
@@ -6125,9 +7302,15 @@ def test_handoff_keeps_late_draw_as_fallback_without_reopening_confirmed_capacit
                 now = confirmed_at
             for draw in (7, 8):
                 now = confirmed_at + timedelta(seconds=1) if clock_rewound and draw == 8 else now + timedelta(seconds=1)
-                hass.states.async_set(power_id, draw, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": (start - timedelta(seconds=1)).isoformat(),
-                }, timestamp=now.timestamp())
+                hass.states.async_set(
+                    power_id,
+                    draw,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": (start - timedelta(seconds=1)).isoformat(),
+                    },
+                    timestamp=now.timestamp(),
+                )
                 if not handoff:
                     executor.note_ev_grid_power_report(hass.states.get(power_id))
                 assert reservation["load_kw"] == (draw if clock_rewound else 3)
@@ -6155,17 +7338,24 @@ def test_future_restored_ev_cap_proof_cannot_suppress_current_draw(tmp_path, mon
         store = PlannerStore(hass, "runtime")
         executor = _executor(hass, store)
         executor.options.update(ev_charge_rate_kw=5, ev_limit_min=1, ev_limit_max=9)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": {
-                "ev_power_entity": "sensor.ev_power", "ev_power_limit_entity": "number.limit",
-            },
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": {
+                    "ev_power_entity": "sensor.ev_power",
+                    "ev_power_limit_entity": "number.limit",
+                },
+            }
+        )
         previous_epoch = now + timedelta(seconds=20)
         reservation = {"load_kw": 7}
         for cap, confirmed_at in ((4, now + timedelta(seconds=10)), (3, previous_epoch)):
             reservation["pending_power_limit"] = {
-                "version": 1, "entity_id": "number.limit", "unit": "kW", "value": cap, "physical_power_kw": cap,
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": cap,
+                "physical_power_kw": cap,
                 "at": (confirmed_at - timedelta(seconds=1)).isoformat(),
             }
             _record_ev_cap_confirmation(reservation, cap, confirmed_at)
@@ -6187,9 +7377,15 @@ def test_future_restored_ev_cap_proof_cannot_suppress_current_draw(tmp_path, mon
                 observer = hass.data[DOMAIN][EV_SIGNAL_CLOCK_HANDOFFS]["runtime"]
 
             def report(draw, sampled_at):
-                hass.states.async_set("sensor.ev_power", draw, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": sampled_at.isoformat(),
-                }, timestamp=now.timestamp())
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    draw,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": sampled_at.isoformat(),
+                    },
+                    timestamp=now.timestamp(),
+                )
                 if not handoff:
                     executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
 
@@ -6212,7 +7408,11 @@ def test_future_restored_ev_cap_proof_cannot_suppress_current_draw(tmp_path, mon
                 peak_at = start + timedelta(seconds=1)
                 hass.states.async_set("number.limit", 2, {"unit_of_measurement": "kW", "min": 1, "max": 9, "step": 1})
                 current["pending_power_limit"] = {
-                    "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 2, "physical_power_kw": 2,
+                    "version": 1,
+                    "entity_id": "number.limit",
+                    "unit": "kW",
+                    "value": 2,
+                    "physical_power_kw": 2,
                     "at": peak_at.isoformat(),
                 }
                 now = fresh_cap
@@ -6250,21 +7450,37 @@ def test_initial_setup_persists_invalid_cap_clock_without_meter_feedback(tmp_pat
         hass.config_entries = ConfigEntries(hass, {})
         topology = {"ev_power_entity": "sensor.ev_power", "ev_power_limit_entity": "number.limit"}
         entry = ConfigEntry(
-            domain=DOMAIN, title="Cap clock recovery", data=topology,
+            domain=DOMAIN,
+            title="Cap clock recovery",
+            data=topology,
             options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 5},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": topology,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": topology,
+            }
+        )
         original = start + timedelta(seconds=20)
-        reservation = {"active": True, "load_kw": 8, "pending_power_limit": {
-            "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
-            "at": (original - timedelta(seconds=1)).isoformat(),
-        }}
+        reservation = {
+            "active": True,
+            "load_kw": 8,
+            "pending_power_limit": {
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": 3,
+                "physical_power_kw": 3,
+                "at": (original - timedelta(seconds=1)).isoformat(),
+            },
+        }
         _record_ev_cap_confirmation(reservation, 3, original)
         if not already_hydrated:
             reservation.pop("confirmed_cap_kw")
@@ -6298,9 +7514,15 @@ def test_initial_setup_persists_invalid_cap_clock_without_meter_feedback(tmp_pat
             await stored.async_load()
             assert not _rehydrate_ev_grid_reservation(restarted, entry, stored.data)
             executor = EnergyPlannerCoordinator(restarted, entry, stored).executor
-            restarted.states.async_set("sensor.ev_power", 8, {
-                "unit_of_measurement": "kW", "sampled_at_utc": start.isoformat(),
-            }, timestamp=now.timestamp())
+            restarted.states.async_set(
+                "sensor.ev_power",
+                8,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": start.isoformat(),
+                },
+                timestamp=now.timestamp(),
+            )
             assert executor.note_ev_grid_power_report(restarted.states.get("sensor.ev_power"))
             assert executor._ev_grid_reservations()[entry.entry_id]["load_kw"] == 8
         finally:
@@ -6324,7 +7546,11 @@ def test_ev_clock_rollback_retires_a_reopened_pending_cap(tmp_path, monkeypatch)
         for cap, offset in ((4, 10), (3, 20)):
             confirmed_at = start + timedelta(seconds=offset)
             reservation["pending_power_limit"] = {
-                "version": 1, "entity_id": "number.limit", "unit": "kW", "value": cap, "physical_power_kw": cap,
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": cap,
+                "physical_power_kw": cap,
                 "at": (confirmed_at - timedelta(seconds=1)).isoformat(),
             }
             _record_ev_cap_confirmation(reservation, cap, confirmed_at)
@@ -6333,9 +7559,15 @@ def test_ev_clock_rollback_retires_a_reopened_pending_cap(tmp_path, monkeypatch)
         def report(drawn_kw, received, sampled):
             nonlocal now
             now = start + timedelta(seconds=received)
-            hass.states.async_set("sensor.ev_power", drawn_kw, {
-                "unit_of_measurement": "kW", "sampled_at_utc": (start + timedelta(seconds=sampled)).isoformat(),
-            }, timestamp=now.timestamp())
+            hass.states.async_set(
+                "sensor.ev_power",
+                drawn_kw,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": (start + timedelta(seconds=sampled)).isoformat(),
+                },
+                timestamp=now.timestamp(),
+            )
             executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
 
         try:
@@ -6352,9 +7584,16 @@ def test_ev_clock_rollback_retires_a_reopened_pending_cap(tmp_path, monkeypatch)
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("scenario", [
-    "rejected_start", "cold_pending", "cold_past_pending", "cold_pending_with_write", "cold_dispute",
-])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "rejected_start",
+        "cold_pending",
+        "cold_past_pending",
+        "cold_pending_with_write",
+        "cold_dispute",
+    ],
+)
 def test_ev_pending_clock_retirement_survives_acquisition_or_startup(tmp_path, monkeypatch, scenario):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -6370,7 +7609,11 @@ def test_ev_pending_clock_retirement_survives_acquisition_or_startup(tmp_path, m
         executor.options.update(ev_charge_rate_kw=5, ev_limit_min=1, ev_limit_max=9, grid_import_limit_kw=20)
         hass.states.async_set("number.limit", 3, {"unit_of_measurement": "kW", "min": 1, "max": 9, "step": 1})
         pending = {
-            "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
+            "version": 1,
+            "entity_id": "number.limit",
+            "unit": "kW",
+            "value": 3,
+            "physical_power_kw": 3,
             "at": (start + timedelta(seconds=9)).isoformat(),
         }
         reservations = executor._ev_grid_reservations()
@@ -6378,7 +7621,10 @@ def test_ev_pending_clock_retirement_survives_acquisition_or_startup(tmp_path, m
         if scenario == "cold_dispute":
             earlier = start + timedelta(seconds=5)
             reservation["pending_power_limit"] = {
-                **pending, "value": 4, "physical_power_kw": 4, "at": earlier.isoformat(),
+                **pending,
+                "value": 4,
+                "physical_power_kw": 4,
+                "at": earlier.isoformat(),
             }
             _record_ev_cap_confirmation(reservation, 4, earlier)
         reservation["pending_power_limit"] = dict(pending)
@@ -6387,9 +7633,15 @@ def test_ev_pending_clock_retirement_survives_acquisition_or_startup(tmp_path, m
         reservations["runtime"] = reservation
 
         def report(draw):
-            hass.states.async_set("sensor.ev_power", draw, {
-                "unit_of_measurement": "kW", "sampled_at_utc": now.isoformat(),
-            }, timestamp=now.timestamp())
+            hass.states.async_set(
+                "sensor.ev_power",
+                draw,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": now.isoformat(),
+                },
+                timestamp=now.timestamp(),
+            )
             executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
 
         try:
@@ -6421,12 +7673,16 @@ def test_ev_pending_clock_retirement_survives_acquisition_or_startup(tmp_path, m
             fresh_pending = None
             if scenario == "cold_pending_with_write":
                 fresh_pending = {**pending, "value": 2, "physical_power_kw": 2, "at": now.isoformat()}
-                written = EVCommandResult(True, "ev_started", {}, {"pending_power_limit": fresh_pending},
-                                          power_limit_written=True)
+                written = EVCommandResult(
+                    True, "ev_started", {}, {"pending_power_limit": fresh_pending}, power_limit_written=True
+                )
                 executor._reconcile_ev_grid_reservation(action, written, None)
             if scenario != "rejected_start":
                 unchanged = EVCommandResult(
-                    True, "ev_already_charging", {}, {"pending_power_limit": {**pending, "at": now.isoformat()}},
+                    True,
+                    "ev_already_charging",
+                    {},
+                    {"pending_power_limit": {**pending, "at": now.isoformat()}},
                 )
                 executor._reconcile_ev_grid_reservation(action, unchanged, None)
             report(0)
@@ -6451,7 +7707,11 @@ def test_ev_rejected_acquisition_keeps_only_current_cap_timing(tmp_path, monkeyp
         attrs = {"unit_of_measurement": "kW", "min": 1, "max": 9, "step": 1}
         hass.states.async_set("number.limit", 3, attrs)
         pending = {
-            "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
+            "version": 1,
+            "entity_id": "number.limit",
+            "unit": "kW",
+            "value": 3,
+            "physical_power_kw": 3,
             "at": (start + timedelta(seconds=19)).isoformat(),
         }
         reservation = {"load_kw": 8, "limit_kw": 20, "pending_power_limit": pending}
@@ -6460,9 +7720,15 @@ def test_ev_rejected_acquisition_keeps_only_current_cap_timing(tmp_path, monkeyp
         reservations["runtime"] = reservation
 
         def report(draw):
-            hass.states.async_set("sensor.ev_power", draw, {
-                "unit_of_measurement": "kW", "sampled_at_utc": now.isoformat(),
-            }, timestamp=now.timestamp())
+            hass.states.async_set(
+                "sensor.ev_power",
+                draw,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": now.isoformat(),
+                },
+                timestamp=now.timestamp(),
+            )
             executor.note_ev_grid_power_report(hass.states.get("sensor.ev_power"))
 
         try:
@@ -6486,8 +7752,7 @@ def test_ev_rejected_acquisition_keeps_only_current_cap_timing(tmp_path, monkeyp
             action = plan.actions[0]
             action.desired_state.update(projected_load_kw_now=7, power_limit=fresh)
             context.slots[0].projected_ev_load_kw = 7
-            written = EVCommandResult(True, "ev_started", {}, {"pending_power_limit": fresh},
-                                      power_limit_written=True)
+            written = EVCommandResult(True, "ev_started", {}, {"pending_power_limit": fresh}, power_limit_written=True)
             executor._reconcile_ev_grid_reservation(action, written, None)
             reason, previous = executor._reserve_ev_grid_capacity(action, context, now)
             assert reason is None and previous["pending_power_limit"] == fresh
@@ -6520,9 +7785,15 @@ def test_ev_cap_result_from_future_clock_cannot_grant_headroom(tmp_path, monkeyp
         power_id = "sensor.ev_power"
 
         def publish(draw):
-            hass.states.async_set(power_id, draw, {
-                "unit_of_measurement": "kW", "sampled_at_utc": now.isoformat(),
-            }, timestamp=now.timestamp())
+            hass.states.async_set(
+                power_id,
+                draw,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": now.isoformat(),
+                },
+                timestamp=now.timestamp(),
+            )
 
         async def set_limit(call):
             nonlocal now
@@ -6545,12 +7816,24 @@ def test_ev_cap_result_from_future_clock_cannot_grant_headroom(tmp_path, monkeyp
             if immediate_confirmation:
                 hass.states.async_set("number.limit", 3, attrs, timestamp=now.timestamp())
                 now = start
-                result = EVCommandResult(True, "ev_started", {}, {
-                    "confirmed_power_kw": 3, "confirmed_power_at": written_at.isoformat(),
-                }, power_limit_written=True)
+                result = EVCommandResult(
+                    True,
+                    "ev_started",
+                    {},
+                    {
+                        "confirmed_power_kw": 3,
+                        "confirmed_power_at": written_at.isoformat(),
+                    },
+                    power_limit_written=True,
+                )
             else:
-                adapter = EVChargerAdapter(hass, executor.entry_data, power_options=executor.options,
-                                           confirmation_timeout_seconds=0, confirmation_retries=0)
+                adapter = EVChargerAdapter(
+                    hass,
+                    executor.entry_data,
+                    power_options=executor.options,
+                    confirmation_timeout_seconds=0,
+                    confirmation_retries=0,
+                )
                 result = await adapter.async_execute(action)
                 assert result.applied and result.power_limit_written
                 assert result.post_state["pending_power_limit"]["at"] == written_at.isoformat()
@@ -6577,22 +7860,37 @@ def test_native_control_heartbeat_retires_future_cap_clock_without_meter(tmp_pat
         monkeypatch.setattr(dt_util, "utcnow", lambda: now)
         topology = {CONF_EV_CHARGER: "switch.charger", "ev_power_limit_entity": "number.limit"}
         entry = ConfigEntry(
-            domain=DOMAIN, title="Native cap clock without meter", data=topology,
+            domain=DOMAIN,
+            title="Native cap clock without meter",
+            data=topology,
             options={**DEFAULT_OPTIONS, "ev_limit_min": 1, "ev_limit_max": 9},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": topology,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": topology,
+            }
+        )
         owner = EnergyPlannerCoordinator(hass, entry, store)
         reservations = owner.executor._ev_grid_reservations()
-        reservations[entry.entry_id] = reservation = {"load_kw": 8, "pending_power_limit": {
-            "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
-            "at": (now - timedelta(seconds=1)).isoformat(),
-        }}
+        reservations[entry.entry_id] = reservation = {
+            "load_kw": 8,
+            "pending_power_limit": {
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": 3,
+                "physical_power_kw": 3,
+                "at": (now - timedelta(seconds=1)).isoformat(),
+            },
+        }
         _record_ev_cap_confirmation(reservation, 3, now)
         hass.states.async_set("number.limit", 3, {"unit_of_measurement": "kW", "min": 1, "max": 9, "step": 1})
         hass.states.async_set("switch.charger", "off", timestamp=now.timestamp())
@@ -6629,10 +7927,12 @@ def test_handoff_observer_replaces_and_closes_obsolete_bindings(tmp_path):
         executor = _executor(hass, store)
 
         async def own(limit):
-            await store.async_save_ownership({
-                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-                "ev_smart_charging_control_topology": {"ev_power_limit_entity": limit},
-            })
+            await store.async_save_ownership(
+                {
+                    "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                    "ev_smart_charging_control_topology": {"ev_power_limit_entity": limit},
+                }
+            )
 
         await own("number.first")
         domain = executor._ev_grid_domain_data()
@@ -6676,15 +7976,24 @@ def test_native_ev_watch_subscribes_only_to_relevant_report_and_change_sources(t
             original.update({CONF_EV_CHARGER: control, CONF_EV_CHARGING: control})
         configured = original if binding == "regular_control" else {"ev_power_limit_entity": "number.replacement"}
         entry = ConfigEntry(
-            domain=DOMAIN, title="Native feedback listener coverage", data=configured, options={**DEFAULT_OPTIONS},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Native feedback listener coverage",
+            data=configured,
+            options={**DEFAULT_OPTIONS},
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": original,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": original,
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         changes, reports = [], []
         register_changes = coordinator_module.async_track_state_change_event
@@ -6719,10 +8028,17 @@ def test_native_ev_watch_subscribes_only_to_relevant_report_and_change_sources(t
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("feedback", [
-    "meter_draw", "activity_heartbeat", "activity_meter", "activity_control",
-    "implicit_control", "implicit_remapped_connection",
-])
+@pytest.mark.parametrize(
+    "feedback",
+    [
+        "meter_draw",
+        "activity_heartbeat",
+        "activity_meter",
+        "activity_control",
+        "implicit_control",
+        "implicit_remapped_connection",
+    ],
+)
 def test_terminal_ev_restore_retries_advanced_stop_feedback(tmp_path, monkeypatch, feedback):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -6736,34 +8052,53 @@ def test_terminal_ev_restore_retries_advanced_stop_feedback(tmp_path, monkeypatc
         clock = activity_at
         monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
         control_source = "binary_sensor.connected" if feedback == "implicit_remapped_connection" else "switch.charger"
-        hass.states.async_set("switch.charger", "off", {"sampled_at_utc": initial_at.isoformat()},
-                              timestamp=initial_at.timestamp())
+        hass.states.async_set(
+            "switch.charger", "off", {"sampled_at_utc": initial_at.isoformat()}, timestamp=initial_at.timestamp()
+        )
         if feedback.startswith("implicit"):
-            hass.states.async_set(control_source, "off", {"sampled_at_utc": "invalid"},
-                                  timestamp=initial_at.timestamp())
+            hass.states.async_set(
+                control_source, "off", {"sampled_at_utc": "invalid"}, timestamp=initial_at.timestamp()
+            )
         if feedback == "activity_meter":
             power_attributes["sampled_at_utc"] = initial_at.isoformat()
         hass.states.async_set("sensor.ev_power", 0, power_attributes, timestamp=initial_at.timestamp())
-        original = {CONF_EV_CHARGER: "switch.charger", "ev_power_limit_entity": "number.limit",
-                    "ev_power_entity": "sensor.ev_power"}
+        original = {
+            CONF_EV_CHARGER: "switch.charger",
+            "ev_power_limit_entity": "number.limit",
+            "ev_power_entity": "sensor.ev_power",
+        }
         configured = original
         if feedback == "implicit_remapped_connection":
             original = {**original, CONF_EV_CONNECTED: control_source}
             configured = {**original, CONF_EV_CONNECTED: "binary_sensor.new"}
         entry = ConfigEntry(
-            domain=DOMAIN, title="Reconcile fresh stop evidence", data=configured,
+            domain=DOMAIN,
+            title="Reconcile fresh stop evidence",
+            data=configured,
             options={**DEFAULT_OPTIONS, "ev_confirmation_timeout_seconds": 0},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_production({"armed": False, "startup_auto_recovery": {
-            "status": "failed", "last_reason": "startup_recovery_save_failed",
-        }})
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": original,
-        })
+        await store.async_save_production(
+            {
+                "armed": False,
+                "startup_auto_recovery": {
+                    "status": "failed",
+                    "last_reason": "startup_recovery_save_failed",
+                },
+            }
+        )
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": original,
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         reservation = {"load_kw": 8}
         if feedback == "meter_draw":
@@ -6781,8 +8116,9 @@ def test_terminal_ev_restore_retries_advanced_stop_feedback(tmp_path, monkeypatc
                 clock += timedelta(seconds=1)
                 hass.states.async_set(control_source, "off", {"name": "Charger"}, timestamp=clock.timestamp())
             elif feedback == "activity_control":
-                hass.states.async_set("switch.charger", "off", {"sampled_at_utc": clock.isoformat()},
-                                      timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "switch.charger", "off", {"sampled_at_utc": clock.isoformat()}, timestamp=clock.timestamp()
+                )
             else:
                 old_state = hass.states.get("sensor.ev_power")
                 if feedback == "activity_meter":
@@ -6819,7 +8155,8 @@ def test_terminal_power_heartbeat_ignores_existing_or_nonstop_evidence(feedback)
         _queue_failed_startup_restore=lambda: retries.append(state),
     )
     startup_recovery._observe_failed_startup_power_report(
-        coordinator, SimpleNamespace(data={"new_state": state, "old_last_reported": old_report, "last_reported": now}),
+        coordinator,
+        SimpleNamespace(data={"new_state": state, "old_last_reported": old_report, "last_reported": now}),
     )
     assert not retries
 
@@ -6835,10 +8172,15 @@ def test_native_stop_store_failure_keeps_recovery_evidence(tmp_path, monkeypatch
         executor = _executor(hass, store)
         executor.entry_data.update(ev_power_limit_entity="number.limit", ev_power_entity="sensor.ev_power")
         executor._ev_grid_reservations()["runtime"] = {"load_kw": 7}
-        await store.async_save_ownership({"ev_smart_charging_state": {
-            CONF_EV_CHARGER: "on" if write == "external" else "off",
-            "ev_power_limit_entity": "9", "ev_power_limit_unit": "kW",
-        }})
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {
+                    CONF_EV_CHARGER: "on" if write == "external" else "off",
+                    "ev_power_limit_entity": "9",
+                    "ev_power_limit_unit": "kW",
+                }
+            }
+        )
         await store.async_save_command_rate_limits({"ev_safety_stop_failed_at": dt_util.utcnow().isoformat()})
         exposure = {"at": (dt_util.utcnow() - timedelta(minutes=1)).isoformat(), "cost_per_hour": 3}
         await store.async_save_ev_telemetry({"command_exposure": exposure})
@@ -6897,10 +8239,12 @@ def test_native_stop_preserves_other_ownership_edits(tmp_path, monkeypatch, entr
         executor.entry_data["ev_power_limit_entity"] = "number.limit"
         executor._ev_grid_reservations()["runtime"] = {"load_kw": 7}
         owned = {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"}
-        await store.async_save_ownership({
-            "ev_smart_charging_state": owned,
-            "manual_hvac_override_expires_at": (dt_util.utcnow() + timedelta(minutes=15)).isoformat(),
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": owned,
+                "manual_hvac_override_expires_at": (dt_util.utcnow() + timedelta(minutes=15)).isoformat(),
+            }
+        )
         await executor.async_persist_ev_grid_reservation()
         awaiting_store = asyncio.Event()
         publish = store.async_publish_ev_release
@@ -6911,7 +8255,8 @@ def test_native_stop_preserves_other_ownership_edits(tmp_path, monkeypatch, entr
 
         monkeypatch.setattr(store, "async_publish_ev_release", publish_after_wait)
         operation = (
-            executor.async_manual_ev_charging(False, None) if entrypoint == "manual"
+            executor.async_manual_ev_charging(False, None)
+            if entrypoint == "manual"
             else executor.async_restore_device_control("ev", "startup_recovery_save_failed")
         )
         task = None
@@ -6958,9 +8303,16 @@ def test_shutdown_persists_terminal_disarm_without_owned_devices(tmp_path, monke
         hass.config_entries = ConfigEntries(hass, {})
         hass.state = CoreState.running
         entry = ConfigEntry(
-            domain=DOMAIN, title="Durable startup disarm", data={},
-            options={**DEFAULT_OPTIONS, "dry_run": False, "planner_enabled": True}, source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Durable startup disarm",
+            data={},
+            options={**DEFAULT_OPTIONS, "dry_run": False, "planner_enabled": True},
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
@@ -7009,8 +8361,15 @@ def test_operator_disarm_supersedes_queued_terminal_startup_cleanup(tmp_path, mo
     async def run():
         hass = HomeAssistant(str(tmp_path))
         entry = ConfigEntry(
-            domain=DOMAIN, title="Supersede terminal startup write", data={}, options=DEFAULT_OPTIONS,
-            source="user", unique_id=None, version=5, minor_version=1, discovery_keys=MappingProxyType({}),
+            domain=DOMAIN,
+            title="Supersede terminal startup write",
+            data={},
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
             subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
@@ -7038,10 +8397,19 @@ def test_operator_disarm_supersedes_queued_terminal_startup_cleanup(tmp_path, mo
 
 
 @pytest.mark.parametrize("remapped", [False, True])
-@pytest.mark.parametrize(("cold", "intent_kind"), [
-    (False, "none"), (False, "fresh"), (True, "none"), (True, "fresh"), (True, "inherited"),
-    (True, "earlier_sentinel"), (True, "fresh_after_sentinels"), (True, "before_watch"),
-])
+@pytest.mark.parametrize(
+    ("cold", "intent_kind"),
+    [
+        (False, "none"),
+        (False, "fresh"),
+        (True, "none"),
+        (True, "fresh"),
+        (True, "inherited"),
+        (True, "earlier_sentinel"),
+        (True, "fresh_after_sentinels"),
+        (True, "before_watch"),
+    ],
+)
 def test_terminal_restore_observes_manual_zone_off_before_retrying(tmp_path, monkeypatch, remapped, cold, intent_kind):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -7053,10 +8421,15 @@ def test_terminal_restore_observes_manual_zone_off_before_retrying(tmp_path, mon
         hass.states.async_set("switch.zone", "unavailable" if cold else "on", context=inherited)
         zone = "switch.new_zone" if remapped else "switch.zone"
         entry = ConfigEntry(
-            domain=DOMAIN, title="Preserve manual off during retained recovery",
+            domain=DOMAIN,
+            title="Preserve manual off during retained recovery",
             data={CONF_DAIKIN_CLIMATE: "climate.home", CONF_CLIMATE_ZONES: zone},
             options=DEFAULT_OPTIONS,
-            source="user", unique_id=None, version=5, minor_version=1, discovery_keys=MappingProxyType({}),
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
             subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
@@ -7079,9 +8452,15 @@ def test_terminal_restore_observes_manual_zone_off_before_retrying(tmp_path, mon
                 hass.states.async_set("switch.zone", "unknown", context=prior_intent)
                 hass.states.async_set("switch.zone", "unavailable", context=Context())
                 await hass.async_block_till_done()
-            await store.async_save_production({"armed": False, "startup_auto_recovery": {
-                "status": "failed", "last_reason": "startup_recovery_save_failed",
-            }})
+            await store.async_save_production(
+                {
+                    "armed": False,
+                    "startup_auto_recovery": {
+                        "status": "failed",
+                        "last_reason": "startup_recovery_save_failed",
+                    },
+                }
+            )
             if intent_kind == "before_watch":
                 hass.states.async_set("switch.zone", "off", context=intent)
                 await hass.async_block_till_done()
@@ -7106,26 +8485,45 @@ def test_terminal_restore_observes_manual_zone_off_before_retrying(tmp_path, mon
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("saved_target", "superseded"), [
-    (None, False), ({"target_temperature": 22}, False), ({"target_temperature": 24}, True),
-    ({"hvac_mode": "cool"}, True),
-])
+@pytest.mark.parametrize(
+    ("saved_target", "superseded"),
+    [
+        (None, False),
+        ({"target_temperature": 22}, False),
+        ({"target_temperature": 24}, True),
+        ({"hvac_mode": "cool"}, True),
+    ],
+)
 def test_first_observed_climate_report_supersedes_conflicting_saved_controls(saved_target, superseded):
     coordinator = object.__new__(EnergyPlannerCoordinator)
     coordinator._failed_startup_restore_watch_cancel = lambda: None
-    coordinator.store = SimpleNamespace(data={
-        "production": {"armed": False, "startup_auto_recovery": {
-            "status": "failed", "last_reason": "startup_recovery_save_failed",
-        }},
-        "ownership": {"hvac_control": {"zone_states": {"climate.zone": saved_target}}},
-    })
-    event = SimpleNamespace(data={
-        "old_state": None,
-        "new_state": State("climate.zone", "heat", {"temperature": 22}, context=Context(user_id="a" * 32)),
-    })
-    assert coordinator._manual_edit_before_first_hvac_observation(
-        event, "climate.zone", _HvacOutageFeedback(None, set()), _HvacOutages(),
-    ) is superseded
+    coordinator.store = SimpleNamespace(
+        data={
+            "production": {
+                "armed": False,
+                "startup_auto_recovery": {
+                    "status": "failed",
+                    "last_reason": "startup_recovery_save_failed",
+                },
+            },
+            "ownership": {"hvac_control": {"zone_states": {"climate.zone": saved_target}}},
+        }
+    )
+    event = SimpleNamespace(
+        data={
+            "old_state": None,
+            "new_state": State("climate.zone", "heat", {"temperature": 22}, context=Context(user_id="a" * 32)),
+        }
+    )
+    assert (
+        coordinator._manual_edit_before_first_hvac_observation(
+            event,
+            "climate.zone",
+            _HvacOutageFeedback(None, set()),
+            _HvacOutages(),
+        )
+        is superseded
+    )
 
 
 @pytest.mark.parametrize(("device", "before_listeners"), [("zone", True), ("main", True), ("main", False)])
@@ -7140,21 +8538,37 @@ def test_terminal_restore_tracks_first_hvac_edit_during_ev_restore(tmp_path, dev
         edited, baseline = ("heat", "off") if device == "main" else ("off", "on")
         hass.states.async_set(target, "unavailable")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Keep operator intent during initial device restoration",
+            domain=DOMAIN,
+            title="Keep operator intent during initial device restoration",
             data={
-                CONF_DAIKIN_CLIMATE: "climate.home", CONF_CLIMATE_ZONES: "switch.new_zone",
+                CONF_DAIKIN_CLIMATE: "climate.home",
+                CONF_CLIMATE_ZONES: "switch.new_zone",
                 CONF_EV_CHARGER: "switch.charger",
             },
-            options=DEFAULT_OPTIONS, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        hvac_control = {"main_state": {"hvac_mode": baseline}} if device == "main" else {"zone_states": {
-            target: baseline,
-        }}
-        await store.async_save_ownership({
-            "hvac_control": hvac_control, "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
-        })
+        hvac_control = (
+            {"main_state": {"hvac_mode": baseline}}
+            if device == "main"
+            else {
+                "zone_states": {
+                    target: baseline,
+                }
+            }
+        )
+        await store.async_save_ownership(
+            {
+                "hvac_control": hvac_control,
+                "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
+            }
+        )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         dispatched, finish = asyncio.Event(), asyncio.Event()
         reconcile = None
@@ -7169,9 +8583,15 @@ def test_terminal_restore_tracks_first_hvac_edit_during_ev_restore(tmp_path, dev
         try:
             if not before_listeners:
                 coordinator.async_start_listeners()
-            await store.async_save_production({"armed": False, "startup_auto_recovery": {
-                "status": "failed", "last_reason": "startup_recovery_save_failed",
-            }})
+            await store.async_save_production(
+                {
+                    "armed": False,
+                    "startup_auto_recovery": {
+                        "status": "failed",
+                        "last_reason": "startup_recovery_save_failed",
+                    },
+                }
+            )
             reconcile = asyncio.create_task(coordinator.async_reconcile_production_evidence_contract())
             await asyncio.wait_for(dispatched.wait(), 5)
             context = Context(user_id="a" * 32) if attributed else None
@@ -7206,16 +8626,28 @@ def test_durable_export_readback_retires_terminal_restore_watcher(tmp_path, monk
         hass = HomeAssistant(str(tmp_path))
         hass.state = CoreState.starting
         entry = ConfigEntry(
-            domain=DOMAIN, title="Retire completed startup restoration",
-            data={CONF_ENPHASE_EXPORT_LIMIT_ENTITY: mapped_target}, options=DEFAULT_OPTIONS,
-            source="user", unique_id=None, version=5, minor_version=1, discovery_keys=MappingProxyType({}),
+            domain=DOMAIN,
+            title="Retire completed startup restoration",
+            data={CONF_ENPHASE_EXPORT_LIMIT_ENTITY: mapped_target},
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
             subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
-        await store.async_save_production({"armed": False, "startup_auto_recovery": {
-            "status": "failed", "last_reason": "startup_recovery_save_failed",
-        }})
+        await store.async_save_production(
+            {
+                "armed": False,
+                "startup_auto_recovery": {
+                    "status": "failed",
+                    "last_reason": "startup_recovery_save_failed",
+                },
+            }
+        )
         ownership = {"enphase_export_limit": {"baseline": {"watts": 5000}, "restoring": True}}
         if mapped_target is None:
             ownership["enphase_profile"] = "Original profile"
@@ -7228,7 +8660,8 @@ def test_durable_export_readback_retires_terminal_restore_watcher(tmp_path, monk
         monkeypatch.setattr(ExportLimitControl, "restore", confirm_export_restore)
         readback = "sensor.export_readback" if mapped_target == "select.export_limit" else None
         monkeypatch.setattr(
-            "custom_components.ha_energy_planner.coordinator.export_limit_feedback_entity_id", lambda *_: readback,
+            "custom_components.ha_energy_planner.coordinator.export_limit_feedback_entity_id",
+            lambda *_: readback,
         )
         monkeypatch.setattr(startup_recovery, "feedback_entity_id", lambda *_: readback)
         try:
@@ -7264,10 +8697,15 @@ def test_released_zone_feedback_retires_extra_listener(tmp_path, monkeypatch):
         hass.state = CoreState.running
         calls = _devices(hass)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Release old zone listener",
+            domain=DOMAIN,
+            title="Release old zone listener",
             data={CONF_DAIKIN_CLIMATE: "climate.home", CONF_CLIMATE_ZONES: "switch.new_zone"},
             options=DEFAULT_OPTIONS,
-            source="user", unique_id=None, version=5, minor_version=1, discovery_keys=MappingProxyType({}),
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
             subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
@@ -7306,34 +8744,53 @@ def test_terminal_hvac_restore_retries_when_target_step_appears():
     assert not adapter._memory_target_available(entity, 24)
     current = State(entity, "off", {**attributes, "current_temperature": 23})
     startup_recovery._observe_failed_startup_availability(
-        coordinator, SimpleNamespace(data={"old_state": before, "new_state": current}),
+        coordinator,
+        SimpleNamespace(data={"old_state": before, "new_state": current}),
     )
     assert not retries
     before = current
     current = State(entity, "off", {**before.attributes, "target_temp_step": 0.5})
     startup_recovery._observe_failed_startup_availability(
-        coordinator, SimpleNamespace(data={"old_state": before, "new_state": current}),
+        coordinator,
+        SimpleNamespace(data={"old_state": before, "new_state": current}),
     )
     assert retries == [True]
 
 
-@pytest.mark.parametrize("ready_target", [
-    "automation", "scheduler_timer", "scheduler_timer_paused", "scheduler_timer_missing_end",
-    "saved_zone", "zone_target", "zone_bounds", "zone_assumed", "manual_restore", "shutdown",
-])
+@pytest.mark.parametrize(
+    "ready_target",
+    [
+        "automation",
+        "scheduler_timer",
+        "scheduler_timer_paused",
+        "scheduler_timer_missing_end",
+        "saved_zone",
+        "zone_target",
+        "zone_bounds",
+        "zone_assumed",
+        "manual_restore",
+        "shutdown",
+    ],
+)
 def test_terminal_startup_retries_pending_hvac_restoration_on_availability(tmp_path, ready_target):
     async def run():
         hass = HomeAssistant(str(tmp_path))
         hass.state = CoreState.running
         calls = _devices(hass)
         data = {
-            CONF_DAIKIN_CLIMATE: "climate.home", CONF_CLIMATE_AUTOMATIONS: "automation.climate",
-            CONF_ENPHASE_PROFILE: "select.profile", CONF_ENPHASE_AI_PROFILE: "AI Optimisation",
+            CONF_DAIKIN_CLIMATE: "climate.home",
+            CONF_CLIMATE_AUTOMATIONS: "automation.climate",
+            CONF_ENPHASE_PROFILE: "select.profile",
+            CONF_ENPHASE_AI_PROFILE: "AI Optimisation",
         }
         ownership = {"climate_automations": {"automation.climate": "on"}}
         if ready_target.startswith("scheduler_timer"):
-            data.update({CONF_CLIMATE_CHANGE_FROM_SCHEDULER: "input_boolean.scheduler_guard",
-                         CONF_CLIMATE_SCHEDULER_GUARD_TIMER: "timer.scheduler_guard"})
+            data.update(
+                {
+                    CONF_CLIMATE_CHANGE_FROM_SCHEDULER: "input_boolean.scheduler_guard",
+                    CONF_CLIMATE_SCHEDULER_GUARD_TIMER: "timer.scheduler_guard",
+                }
+            )
             hass.states.async_set("input_boolean.scheduler_guard", "on")
             timer_state = {"scheduler_timer_paused": "paused", "scheduler_timer_missing_end": "active"}
             hass.states.async_set("timer.scheduler_guard", timer_state.get(ready_target, "unavailable"))
@@ -7358,15 +8815,25 @@ def test_terminal_startup_retries_pending_hvac_restoration_on_availability(tmp_p
         else:
             hass.states.async_set("automation.climate", "unavailable")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Restore held HVAC controls", data=data,
+            domain=DOMAIN,
+            title="Restore held HVAC controls",
+            data=data,
             options={**DEFAULT_OPTIONS, "enphase_control_enabled": ready_target != "manual_restore"},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        store.data["production"] = {"armed": False, "startup_auto_recovery": {
-            "status": "failed", "last_reason": "startup_recovery_save_failed",
-        }}
+        store.data["production"] = {
+            "armed": False,
+            "startup_auto_recovery": {
+                "status": "failed",
+                "last_reason": "startup_recovery_save_failed",
+            },
+        }
         await store.async_save_ownership(ownership)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         try:
@@ -7395,15 +8862,27 @@ def test_terminal_startup_retries_pending_hvac_restoration_on_availability(tmp_p
             elif ready_target.startswith("zone_"):
                 observed = hass.states.get("climate.old_zone")
                 audit_size = len(store.data["execution_audit"])
-                hass.states.async_set("climate.old_zone", observed.state, {
-                    **observed.attributes, "current_temperature": 22,
-                })
+                hass.states.async_set(
+                    "climate.old_zone",
+                    observed.state,
+                    {
+                        **observed.attributes,
+                        "current_temperature": 22,
+                    },
+                )
                 await hass.async_block_till_done()
                 assert len(store.data["execution_audit"]) == audit_size
-                hass.states.async_set("climate.old_zone", observed.state, {
-                    "temperature": 22 if ready_target == "zone_bounds" else 24, "min_temp": 16, "max_temp": 30,
-                })
+                hass.states.async_set(
+                    "climate.old_zone",
+                    observed.state,
+                    {
+                        "temperature": 22 if ready_target == "zone_bounds" else 24,
+                        "min_temp": 16,
+                        "max_temp": 30,
+                    },
+                )
             elif ready_target == "manual_restore":
+
                 async def restore(call):
                     calls.append((call.domain, call.service, dict(call.data)))
                     hass.states.async_set(call.data["entity_id"], "on", context=call.context)
@@ -7438,9 +8917,16 @@ def test_operator_disarm_wins_over_concurrent_recovery_writes(tmp_path, monkeypa
         hass = HomeAssistant(str(tmp_path))
         hass.state = CoreState.running
         entry = ConfigEntry(
-            domain=DOMAIN, title="Disarm during startup", data={},
-            options={**DEFAULT_OPTIONS, "dry_run": False, "planner_enabled": True}, source="user", unique_id=None,
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Disarm during startup",
+            data={},
+            options={**DEFAULT_OPTIONS, "dry_run": False, "planner_enabled": True},
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
@@ -7521,9 +9007,16 @@ def test_force_replan_waits_for_an_inflight_core_refresh(tmp_path, monkeypatch):
     async def run():
         hass = HomeAssistant(str(tmp_path))
         entry = ConfigEntry(
-            domain=DOMAIN, title="Force Replan", data={}, options=DEFAULT_OPTIONS,
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Force Replan",
+            data={},
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, PlannerStore(hass, entry.entry_id))
         started, release = asyncio.Event(), asyncio.Event()
@@ -7561,13 +9054,21 @@ def test_force_replan_waits_for_an_inflight_core_refresh(tmp_path, monkeypatch):
 @pytest.mark.parametrize("refresh_outcome", ["fresh", "failed", "superseded"])
 def test_resume_refreshes_during_home_assistant_debounce_cooldown(tmp_path, monkeypatch, refresh_outcome):
     """Resume must publish fresh gate evidence even after a recent refresh."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         store = PlannerStore(hass, "runtime")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Resume debounce", data={}, options=DEFAULT_OPTIONS,
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Resume debounce",
+            data={},
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         plan, _ = _command("hvac")
@@ -7581,10 +9082,15 @@ def test_resume_refreshes_during_home_assistant_debounce_cooldown(tmp_path, monk
             if refresh_outcome == "superseded" and refreshes == 2:
                 coordinator.last_refresh_metadata = {"succeeded": False}
                 return plan
-            store.data["preconditioning_history"] = {"pending": {"last_outcome": {
-                "plan_id": plan.plan_id, "result": "rejected",
-                "reason": "manual_hvac_override" if refreshes == 1 else "device_control_paused",
-            }}}
+            store.data["preconditioning_history"] = {
+                "pending": {
+                    "last_outcome": {
+                        "plan_id": plan.plan_id,
+                        "result": "rejected",
+                        "reason": "manual_hvac_override" if refreshes == 1 else "device_control_paused",
+                    }
+                }
+            }
             return plan
 
         async def clear():
@@ -7606,6 +9112,7 @@ def test_resume_refreshes_during_home_assistant_debounce_cooldown(tmp_path, monk
         finally:
             await coordinator.async_shutdown()
             await hass.async_stop(force=True)
+
     asyncio.run(run())
 
 
@@ -7618,9 +9125,16 @@ def test_charge_now_requires_fresh_evidence_during_debounce_cooldown(tmp_path, m
         hass = HomeAssistant(str(tmp_path))
         store = PlannerStore(hass, "runtime")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Charge now freshness", data={}, options=DEFAULT_OPTIONS,
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Charge now freshness",
+            data={},
+            options=DEFAULT_OPTIONS,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         plan, context = _command("ev")
@@ -7674,6 +9188,7 @@ def test_charge_now_requires_fresh_evidence_during_debounce_cooldown(tmp_path, m
         finally:
             await coordinator.async_shutdown()
             await hass.async_stop(force=True)
+
     asyncio.run(run())
 
 
@@ -7686,12 +9201,26 @@ def test_charge_now_start_confirmation_loss_requires_stop_proof(tmp_path, monkey
         hass.states.async_set("switch.charger", initial_control)
         hass.states.async_set("binary_sensor.charging", "off")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Charge now lost feedback", source="user", unique_id=None,
-            data={CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected",
-                  CONF_EV_CHARGING: "binary_sensor.charging"},
-            options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 7, "grid_import_limit_kw": 10,
-                     "ev_confirmation_timeout_seconds": 0, "ev_confirmation_retries": 1},
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Charge now lost feedback",
+            source="user",
+            unique_id=None,
+            data={
+                CONF_EV_CHARGER: "switch.charger",
+                CONF_EV_CONNECTED: "binary_sensor.connected",
+                CONF_EV_CHARGING: "binary_sensor.charging",
+            },
+            options={
+                **DEFAULT_OPTIONS,
+                "ev_charge_rate_kw": 7,
+                "grid_import_limit_kw": 10,
+                "ev_confirmation_timeout_seconds": 0,
+                "ev_confirmation_retries": 1,
+            },
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
@@ -7745,9 +9274,16 @@ def test_charge_now_start_confirmation_loss_requires_stop_proof(tmp_path, monkey
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("interruption", [
-    "pending_save", "canonical_save", "save_error", "save_error_twice", "shutdown",
-])
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        "pending_save",
+        "canonical_save",
+        "save_error",
+        "save_error_twice",
+        "shutdown",
+    ],
+)
 def test_charge_now_retains_native_recovery_when_draw_supersedes_compensation(tmp_path, monkeypatch, interruption):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -7757,22 +9293,44 @@ def test_charge_now_retains_native_recovery_when_draw_supersedes_compensation(tm
         hass.states.async_set("number.limit", 6, attrs)
         hass.states.async_set("sensor.ev_power", 0, {"unit_of_measurement": "kW"})
         entry = ConfigEntry(
-            domain=DOMAIN, title="Charge now compensation", source="user", unique_id=None,
-            data={CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected",
-                  CONF_EV_CHARGING: "binary_sensor.charging", "ev_power_limit_entity": "number.limit",
-                  "ev_power_entity": "sensor.ev_power"},
-            options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 5, "ev_limit_min": 1, "ev_limit_max": 6,
-                     "grid_import_limit_kw": 10, "ev_confirmation_timeout_seconds": 0, "ev_confirmation_retries": 1},
-            version=5, minor_version=1, discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Charge now compensation",
+            source="user",
+            unique_id=None,
+            data={
+                CONF_EV_CHARGER: "switch.charger",
+                CONF_EV_CONNECTED: "binary_sensor.connected",
+                CONF_EV_CHARGING: "binary_sensor.charging",
+                "ev_power_limit_entity": "number.limit",
+                "ev_power_entity": "sensor.ev_power",
+            },
+            options={
+                **DEFAULT_OPTIONS,
+                "ev_charge_rate_kw": 5,
+                "ev_limit_min": 1,
+                "ev_limit_max": 6,
+                "grid_import_limit_kw": 10,
+                "ev_confirmation_timeout_seconds": 0,
+                "ev_confirmation_retries": 1,
+            },
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         plan, context = _command("ev")
         assert context is not None
         context.ev_target_soc_percent = 80
-        await store.async_save_ev_telemetry({"command_exposure": {
-            "at": context.created_at.isoformat(), "cost_per_hour": 1,
-        }})
+        await store.async_save_ev_telemetry(
+            {
+                "command_exposure": {
+                    "at": context.created_at.isoformat(),
+                    "cost_per_hour": 1,
+                }
+            }
+        )
 
         async def refresh():
             coordinator._last_decision_context = context
@@ -7841,7 +9399,10 @@ def test_charge_now_retains_native_recovery_when_draw_supersedes_compensation(tm
                 assert not result.applied and result.command_sent and result.safe_state_confirmed is False
                 assert not result.rollback_succeeded
             assert [service for _, service, _ in calls] == [
-                "set_value", "turn_on", "turn_off", *([] if interruption == "shutdown" else ["set_value"]),
+                "set_value",
+                "turn_on",
+                "turn_off",
+                *([] if interruption == "shutdown" else ["set_value"]),
             ]
             assert coordinator._ev_allocation_deadline is not None
             latest = PlannerStore(hass, entry.entry_id)
@@ -7858,35 +9419,64 @@ def test_charge_now_retains_native_recovery_when_draw_supersedes_compensation(tm
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("interruption", "prior_exposure", "power_mapped"), [
-    (None, False, False), (None, True, False), ("generation", True, False),
-    (None, False, True), ("power_feedback", True, True), ("batched", False, False), ("before_start", False, False),
-    ("before_start", False, True), ("generation", True, True), ("owned", True, False),
-    ("owned_power_feedback", True, True), ("unload", False, False), ("age", False, False),
-    ("confirmed_stop", True, False), ("confirmed_stop", True, True),
-    ("confirmed_first_stop", True, True),
-    ("confirmed_stop_incompatible_limit", True, True),
-    ("uncertain_stop", True, False), ("cancelled", True, False), ("manual_cancelled", False, True),
-    ("restore_higher_limit", True, True), ("restore_limit_error", True, True),
-    ("paused", False, False), ("shared_capacity", False, False), ("cancelled_unsent", False, False),
-    ("soc_reaches_target", False, False), ("target_reaches_soc", False, False),
-    ("soc_unavailable", False, False), ("target_unavailable", False, False),
-    ("connection_mapping_changed", False, True), ("grid_limit_changed", False, False),
-    ("unrelated_option_changed", False, False),
-    ("missing_capacity_registry", False, False), ("missing_capacity_reservation", False, False),
-    ("manual_cancelled_unsent", False, False),
-    ("disconnected", False, True), ("unknown_connection", False, True),
-    ("disconnect_before_limit", False, True), ("disconnect_before_retry", False, False),
-    ("limit_transient_mismatch", False, True), ("limit_transient_unavailable", False, True),
-    ("limit_polled_feedback", False, True), ("limit_linked_feedback", False, True),
-    ("limit_competing_user", False, True), ("limit_competing_parent", False, True),
-    ("limit_invalid_before_dispatch", True, True),
-    ("manual_limit_edit", False, True),
-    ("manual_limit_during_save", True, True), ("manual_limit_during_save_then_unavailable", True, True),
-    ("queued_manual_limit_during_save", True, True),
-])
+@pytest.mark.parametrize(
+    ("interruption", "prior_exposure", "power_mapped"),
+    [
+        (None, False, False),
+        (None, True, False),
+        ("generation", True, False),
+        (None, False, True),
+        ("power_feedback", True, True),
+        ("batched", False, False),
+        ("before_start", False, False),
+        ("before_start", False, True),
+        ("generation", True, True),
+        ("owned", True, False),
+        ("owned_power_feedback", True, True),
+        ("unload", False, False),
+        ("age", False, False),
+        ("confirmed_stop", True, False),
+        ("confirmed_stop", True, True),
+        ("confirmed_first_stop", True, True),
+        ("confirmed_stop_incompatible_limit", True, True),
+        ("uncertain_stop", True, False),
+        ("cancelled", True, False),
+        ("manual_cancelled", False, True),
+        ("restore_higher_limit", True, True),
+        ("restore_limit_error", True, True),
+        ("paused", False, False),
+        ("shared_capacity", False, False),
+        ("cancelled_unsent", False, False),
+        ("soc_reaches_target", False, False),
+        ("target_reaches_soc", False, False),
+        ("soc_unavailable", False, False),
+        ("target_unavailable", False, False),
+        ("connection_mapping_changed", False, True),
+        ("grid_limit_changed", False, False),
+        ("unrelated_option_changed", False, False),
+        ("missing_capacity_registry", False, False),
+        ("missing_capacity_reservation", False, False),
+        ("manual_cancelled_unsent", False, False),
+        ("disconnected", False, True),
+        ("unknown_connection", False, True),
+        ("disconnect_before_limit", False, True),
+        ("disconnect_before_retry", False, False),
+        ("limit_transient_mismatch", False, True),
+        ("limit_transient_unavailable", False, True),
+        ("limit_polled_feedback", False, True),
+        ("limit_linked_feedback", False, True),
+        ("limit_competing_user", False, True),
+        ("limit_competing_parent", False, True),
+        ("limit_invalid_before_dispatch", True, True),
+        ("manual_limit_edit", False, True),
+        ("manual_limit_during_save", True, True),
+        ("manual_limit_during_save_then_unavailable", True, True),
+        ("queued_manual_limit_during_save", True, True),
+    ],
+)
 def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interruption, prior_exposure, power_mapped):
     """Pause durable preparation after the refresh and command-lock checks."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
@@ -7905,13 +9495,19 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
             hass.states.async_set("sensor.ev_soc", "79")
             hass.states.async_set("number.ev_target", "80")
         manual_limit_during_save = interruption in {
-            "manual_limit_during_save", "manual_limit_during_save_then_unavailable", "queued_manual_limit_during_save",
+            "manual_limit_during_save",
+            "manual_limit_during_save_then_unavailable",
+            "queued_manual_limit_during_save",
         }
         start_sent = asyncio.Event()
         start_finished = asyncio.Event()
         cancelled = interruption in {"cancelled", "manual_cancelled"}
         if cancelled or interruption in {
-            "confirmed_stop", "confirmed_first_stop", "uncertain_stop", "manual_limit_edit", "disconnect_before_retry",
+            "confirmed_stop",
+            "confirmed_first_stop",
+            "uncertain_stop",
+            "manual_limit_edit",
+            "disconnect_before_retry",
             "confirmed_stop_incompatible_limit",
         }:
             data[CONF_EV_CHARGING] = "binary_sensor.charging"
@@ -7949,8 +9545,9 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
             if manual_limit_during_save:
                 initial_limit, requested_limit = 3, 5
             hass.states.async_set("number.limit", initial_limit, attrs)
-            hass.states.async_set("sensor.ev_power", 2 if manual_limit_during_save else 0,
-                                  {"unit_of_measurement": "kW"})
+            hass.states.async_set(
+                "sensor.ev_power", 2 if manual_limit_during_save else 0, {"unit_of_measurement": "kW"}
+            )
             data.update(ev_power_limit_entity="number.limit", ev_power_entity="sensor.ev_power")
             options.update(ev_limit_min=1, ev_limit_max=6)
             if restoring_higher_limit or manual_limit_during_save or interruption == "limit_invalid_before_dispatch":
@@ -7978,8 +9575,11 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
                 if transient_limit is not None and call.data["value"] == requested_limit:
                     hass.states.async_set("number.limit", transient_limit, attrs, context=call.context)
                     hass.states.async_set("number.limit", requested_limit, attrs, context=call.context)
-                if (interruption in {"power_feedback", "owned_power_feedback", "restore_higher_limit",
-                                     "restore_limit_error"} and call.data["value"] == requested_limit):
+                if (
+                    interruption
+                    in {"power_feedback", "owned_power_feedback", "restore_higher_limit", "restore_limit_error"}
+                    and call.data["value"] == requested_limit
+                ):
                     hass.states.async_set("sensor.ev_power", 8, {"unit_of_measurement": "kW"})
                 if interruption in {"disconnected", "unknown_connection"} and call.data["value"] == requested_limit:
                     connection = "off" if interruption == "disconnected" else "unknown"
@@ -7988,9 +9588,16 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
 
             hass.services.async_register("number", "set_value", limit)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Charge now dispatch", data=data, options=options,
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Charge now dispatch",
+            data=data,
+            options=options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         if interruption in {"connection_mapping_changed", "grid_limit_changed", "unrelated_option_changed"}:
             loader.async_setup(hass)
@@ -8015,11 +9622,18 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
         if interruption == "shared_capacity":
             reservations["second_ev"] = {"load_kw": 1.0, "limit_kw": 10.0}
         charger_on = manual_limit_during_save or interruption in {
-            "owned", "owned_power_feedback", "restore_higher_limit", "restore_limit_error",
+            "owned",
+            "owned_power_feedback",
+            "restore_higher_limit",
+            "restore_limit_error",
             "limit_invalid_before_dispatch",
         }
-        if charger_on or interruption in {"confirmed_stop", "uncertain_stop", "cancelled",
-                                          "confirmed_stop_incompatible_limit"}:
+        if charger_on or interruption in {
+            "confirmed_stop",
+            "uncertain_stop",
+            "cancelled",
+            "confirmed_stop_incompatible_limit",
+        }:
             previous_ownership = {"ev_smart_charging_state": {CONF_EV_CHARGER: "off"}}
             await store.async_save_ownership(previous_ownership)
             reservations[entry.entry_id] = {"load_kw": previous_load, "limit_kw": 10.0}
@@ -8077,6 +9691,7 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
             elif manual_limit_during_save:
                 generation = coordinator._refresh_generation
                 if interruption == "queued_manual_limit_during_save":
+
                     @callback
                     def publish(_event):
                         hass.states.async_set("number.limit", 6, attrs)
@@ -8099,12 +9714,21 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
             elif interruption in {"connection_mapping_changed", "grid_limit_changed", "unrelated_option_changed"}:
                 generation = coordinator._refresh_generation
                 if interruption == "connection_mapping_changed":
-                    hass.config_entries.async_update_entry(entry, data={
-                        **entry.data, CONF_EV_CONNECTED: "binary_sensor.replacement_connected",
-                    })
+                    hass.config_entries.async_update_entry(
+                        entry,
+                        data={
+                            **entry.data,
+                            CONF_EV_CONNECTED: "binary_sensor.replacement_connected",
+                        },
+                    )
                 else:
-                    key, value = ("grid_import_limit_kw", 2) if interruption == "grid_limit_changed" else (
-                        "manual_hvac_override_minutes", 45,
+                    key, value = (
+                        ("grid_import_limit_kw", 2)
+                        if interruption == "grid_limit_changed"
+                        else (
+                            "manual_hvac_override_minutes",
+                            45,
+                        )
                     )
                     hass.config_entries.async_update_entry(entry, options={**entry.options, key: value})
                 assert coordinator._refresh_generation == generation
@@ -8167,7 +9791,10 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
                 if prior_exposure:
                     assert store.data["ev_telemetry"]["command_exposure"]["cost_per_hour"] == 0
             elif interruption in {
-                "confirmed_stop", "confirmed_first_stop", "uncertain_stop", "disconnect_before_retry",
+                "confirmed_stop",
+                "confirmed_first_stop",
+                "uncertain_stop",
+                "disconnect_before_retry",
             }:
                 assert not result.applied and result.command_sent
                 assert result.reason == "ev_grid_projection_stale"
@@ -8207,8 +9834,9 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
                 assert hass.states.get("switch.charger").state == "off"
                 assert hass.states.get("number.limit").state == str(float(initial_limit))
                 assert [service for _, service, _ in calls] == (
-                    ["set_value", "turn_off", "set_value"] if restoring_higher_limit else
-                    ["set_value", "set_value", "turn_off", "set_value"]
+                    ["set_value", "turn_off", "set_value"]
+                    if restoring_higher_limit
+                    else ["set_value", "set_value", "turn_off", "set_value"]
                 )
             elif interruption == "manual_limit_edit":
                 assert result.reason == "ev_grid_projection_stale"
@@ -8218,12 +9846,20 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
                 assert hass.states.get("switch.charger").state == "off"
                 assert hass.states.get("number.limit").state == "4"
                 assert [service for _, service, _ in calls] == ["set_value", "turn_on", "turn_off"]
-            elif interruption in {"power_feedback", "owned_power_feedback", "disconnected", "unknown_connection",
-                                  "limit_transient_mismatch", "limit_transient_unavailable", "limit_competing_user",
-                                  "limit_competing_parent"}:
+            elif interruption in {
+                "power_feedback",
+                "owned_power_feedback",
+                "disconnected",
+                "unknown_connection",
+                "limit_transient_mismatch",
+                "limit_transient_unavailable",
+                "limit_competing_user",
+                "limit_competing_parent",
+            }:
                 assert not result.applied and result.rollback_succeeded
                 assert result.reason == {
-                    "disconnected": "ev_not_connected", "unknown_connection": "ev_connected_state_unavailable",
+                    "disconnected": "ev_not_connected",
+                    "unknown_connection": "ev_connected_state_unavailable",
                 }.get(interruption, "ev_grid_projection_stale")
                 assert calls == [
                     ("number", "set_value", {"entity_id": "number.limit", "value": 6.0}),
@@ -8283,14 +9919,24 @@ def test_charge_now_rechecks_context_at_dispatch(tmp_path, monkeypatch, interrup
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("feedback", "retained_kw"), [
-    ("measured_draw", 8), ("measured_draw_then_stop", 0), ("measured_draw_stale_stop", 8),
-    ("unverified_draw_old_zero", 8), ("unverified_draw_new_zero", 0),
-    ("live_enabled_cap", 5),
-    ("live_enabled_cap_unchanged_zero", 5),
-    ("queued_charging_cap", 8), ("idle_cap", 0), ("disconnected", 8), ("remapped_draw", 8),
-    ("remapped_amp_limit", 3.75), ("remapped_after_limit_write", 3.75),
-])
+@pytest.mark.parametrize(
+    ("feedback", "retained_kw"),
+    [
+        ("measured_draw", 8),
+        ("measured_draw_then_stop", 0),
+        ("measured_draw_stale_stop", 8),
+        ("unverified_draw_old_zero", 8),
+        ("unverified_draw_new_zero", 0),
+        ("live_enabled_cap", 5),
+        ("live_enabled_cap_unchanged_zero", 5),
+        ("queued_charging_cap", 8),
+        ("idle_cap", 0),
+        ("disconnected", 8),
+        ("remapped_draw", 8),
+        ("remapped_amp_limit", 3.75),
+        ("remapped_after_limit_write", 3.75),
+    ],
+)
 def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatch, feedback, retained_kw):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -8301,7 +9947,9 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
             monkeypatch.setattr(dt_util, "utcnow", lambda: clock)
         if feedback == "measured_draw_stale_stop":
             hass.states.async_set(
-                "switch.charger", "off", timestamp=(dt_util.utcnow() - timedelta(minutes=11)).timestamp(),
+                "switch.charger",
+                "off",
+                timestamp=(dt_util.utcnow() - timedelta(minutes=11)).timestamp(),
             )
         data = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected"}
         remapped = feedback.startswith("remapped_")
@@ -8312,7 +9960,11 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
         data["ev_power_entity"] = "sensor.ev_power"
         hass.states.async_set("sensor.ev_power", 0, {"unit_of_measurement": "kW"})
         measured_feedback = feedback in {
-            "measured_draw", "measured_draw_then_stop", "measured_draw_stale_stop", "disconnected", "remapped_draw",
+            "measured_draw",
+            "measured_draw_then_stop",
+            "measured_draw_stale_stop",
+            "disconnected",
+            "remapped_draw",
         }
         if not measured_feedback:
             data["ev_power_limit_entity"] = "number.limit"
@@ -8330,11 +9982,24 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
             data[CONF_EV_CHARGING] = "binary_sensor.charging"
             hass.states.async_set("binary_sensor.charging", "off")
         entry = ConfigEntry(
-            domain=DOMAIN, title="Charge Now external load", data=data,
-            options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 7, "grid_import_limit_kw": 10,
-                     "ev_limit_min": 1, "ev_limit_max": 9, "ev_voltage": 250, "ev_phases": 3},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Charge Now external load",
+            data=data,
+            options={
+                **DEFAULT_OPTIONS,
+                "ev_charge_rate_kw": 7,
+                "grid_import_limit_kw": 10,
+                "ev_limit_min": 1,
+                "ev_limit_max": 9,
+                "ev_voltage": 250,
+                "ev_phases": 3,
+            },
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
@@ -8344,7 +10009,8 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
             hass.states.async_set("switch.replacement_charger", "off")
             hass.states.async_set("sensor.replacement_power", 0, {"unit_of_measurement": "kW"})
             coordinator.executor.entry_data = {
-                CONF_EV_CHARGER: "switch.replacement_charger", "ev_power_entity": "sensor.replacement_power",
+                CONF_EV_CHARGER: "switch.replacement_charger",
+                "ev_power_entity": "sensor.replacement_power",
             }
             coordinator.executor.options = {**coordinator.executor.options, "ev_voltage": 200, "ev_phases": 1}
 
@@ -8379,14 +10045,26 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
             # charging. Physical draw is evidence even without either signal.
             if unverified:
                 clock = start + timedelta(seconds=2)
-                hass.states.async_set("sensor.ev_power", 8, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": (start + timedelta(seconds=60)).isoformat(),
-                }, timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    8,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": (start + timedelta(seconds=60)).isoformat(),
+                    },
+                    timestamp=clock.timestamp(),
+                )
                 clock = start + timedelta(seconds=3)
                 zero_source = start + timedelta(seconds=1) if feedback == "unverified_draw_old_zero" else clock
-                hass.states.async_set("sensor.ev_power", 0, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": zero_source.isoformat(),
-                }, timestamp=clock.timestamp())
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    0,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": zero_source.isoformat(),
+                    },
+                    timestamp=clock.timestamp(),
+                )
             elif measured_feedback:
                 hass.states.async_set("sensor.ev_power", 8, {"unit_of_measurement": "kW"})
                 if feedback == "disconnected":
@@ -8436,15 +10114,23 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
                 assert reservation["external_topology"] == data
                 if amp_limit:
                     assert reservation["external_power_options"] == {
-                        "ev_limit_min": 1, "ev_limit_max": 9, "ev_voltage": 250, "ev_phases": 3,
+                        "ev_limit_min": 1,
+                        "ev_limit_max": 9,
+                        "ev_voltage": 250,
+                        "ev_phases": 3,
                     }
                 hass.states.async_set("sensor.replacement_power", 0, {"unit_of_measurement": "kW"})
                 await hass.async_block_till_done()
                 assert store.data["ev_grid_reservation"]["load_kw"] == retained_kw
                 hass.states.async_set("switch.charger", "off")
-                hass.states.async_set("sensor.ev_power", 0, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": dt_util.utcnow().isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    0,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": dt_util.utcnow().isoformat(),
+                    },
+                )
                 await hass.async_block_till_done()
                 assert store.data["ev_grid_reservation"] == {"active": False}
             if feedback == "measured_draw":
@@ -8456,9 +10142,14 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
                 try:
                     await asyncio.wait_for(saving.wait(), 2)
                     latest_positive = dt_util.utcnow()
-                    hass.states.async_set("sensor.ev_power", 8, {
-                        "unit_of_measurement": "kW", "sampled_at_utc": latest_positive.isoformat(),
-                    })
+                    hass.states.async_set(
+                        "sensor.ev_power",
+                        8,
+                        {
+                            "unit_of_measurement": "kW",
+                            "sampled_at_utc": latest_positive.isoformat(),
+                        },
+                    )
                     await asyncio.sleep(0)
                     coordinator._mark_replan_requested()
                 finally:
@@ -8466,9 +10157,14 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
                     rejected_retry = await retry
                 assert not rejected_retry.applied and not rejected_retry.command_sent
                 stale_report = initial_report + (latest_positive - initial_report) / 2
-                hass.states.async_set("sensor.ev_power", 0, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": stale_report.isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    0,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": stale_report.isoformat(),
+                    },
+                )
                 await hass.async_block_till_done()
                 assert store.data["ev_grid_reservation"]["active"]
             if feedback == "measured_draw_stale_stop":
@@ -8490,9 +10186,14 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
                 stale_report = initial_report + (latest_positive - initial_report) / 2
                 assert initial_report < stale_report < latest_positive
                 await hass.async_block_till_done()
-                hass.states.async_set("sensor.ev_power", 0, {
-                    "unit_of_measurement": "kW", "sampled_at_utc": stale_report.isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    0,
+                    {
+                        "unit_of_measurement": "kW",
+                        "sampled_at_utc": stale_report.isoformat(),
+                    },
+                )
                 await hass.async_block_till_done()
                 assert store.data["ev_grid_reservation"]["active"]
             if feedback in {"measured_draw", "disconnected"} or feedback.startswith("live_enabled_cap"):
@@ -8516,7 +10217,8 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
                 )
             if sent_limit:
                 assert [(domain, service, data["value"]) for domain, service, data in calls] == [
-                    ("number", "set_value", 9), ("number", "set_value", 5),
+                    ("number", "set_value", 9),
+                    ("number", "set_value", 5),
                 ]
             else:
                 assert not calls
@@ -8529,14 +10231,24 @@ def test_rejected_first_charge_now_keeps_only_external_load(tmp_path, monkeypatc
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("last_signal", "mapped_signals", "intervening"), [
-    ("control", "all", None), ("charging", "all", None), ("power", "all", "restart"),
-    ("power", "all", "teardown"), ("power", "all", "removed"), ("power", "all", "unload_drain"),
-    ("control", "control", None), ("charging", "charging", None), ("power", "power", None),
-    ("charging", "button", None),
-])
+@pytest.mark.parametrize(
+    ("last_signal", "mapped_signals", "intervening"),
+    [
+        ("control", "all", None),
+        ("charging", "all", None),
+        ("power", "all", "restart"),
+        ("power", "all", "teardown"),
+        ("power", "all", "removed"),
+        ("power", "all", "unload_drain"),
+        ("control", "control", None),
+        ("charging", "charging", None),
+        ("power", "power", None),
+        ("charging", "button", None),
+    ],
+)
 def test_confirmed_external_ev_stop_releases_shared_grid_capacity(tmp_path, last_signal, mapped_signals, intervening):
     """Retire observed external load through HA state feedback while still plugged in."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
@@ -8544,36 +10256,55 @@ def test_confirmed_external_ev_stop_releases_shared_grid_capacity(tmp_path, last
         hass.states.async_set("binary_sensor.charging", "on")
         power_attributes = {"unit_of_measurement": "kW"}
         hass.states.async_set("sensor.ev_power", 8, power_attributes)
-        hass.states.async_set("number.limit", 8, {
-            **power_attributes, "min": 1, "max": 9, "step": 1,
-        })
+        hass.states.async_set(
+            "number.limit",
+            8,
+            {
+                **power_attributes,
+                "min": 1,
+                "max": 9,
+                "step": 1,
+            },
+        )
         stop_entities = {
             "control": (CONF_EV_CHARGER, "switch.charger", "off", {}),
             "charging": (CONF_EV_CHARGING, "binary_sensor.charging", "off", {}),
             "power": ("ev_power_entity", "sensor.ev_power", 0, power_attributes),
         }
-        feedback = {
-            signal: config for signal, config in stop_entities.items() if mapped_signals in {signal, "all"}
-        }
+        feedback = {signal: config for signal, config in stop_entities.items() if mapped_signals in {signal, "all"}}
         if mapped_signals == "button":
             feedback["control"] = (CONF_EV_CHARGER, "button.charger", "unknown", {})
             feedback["charging"] = stop_entities["charging"]
         entry = ConfigEntry(
-            domain=DOMAIN, title="External EV stop",
-            data={"ev_power_limit_entity": "number.limit",
-                  **({CONF_EV_CONNECTED: "binary_sensor.connected"} if mapped_signals == "all" else {}),
-                  **{key: entity_id for key, entity_id, _, _ in feedback.values()}},
-            options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 7, "grid_import_limit_kw": 10,
-                     "ev_limit_min": 1, "ev_limit_max": 9},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="External EV stop",
+            data={
+                "ev_power_limit_entity": "number.limit",
+                **({CONF_EV_CONNECTED: "binary_sensor.connected"} if mapped_signals == "all" else {}),
+                **{key: entity_id for key, entity_id, _, _ in feedback.values()},
+            },
+            options={
+                **DEFAULT_OPTIONS,
+                "ev_charge_rate_kw": 7,
+                "grid_import_limit_kw": 10,
+                "ev_limit_min": 1,
+                "ev_limit_max": 9,
+            },
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         reservations = coordinator.executor._ev_grid_reservations()
         now = dt_util.utcnow()
         reservations[entry.entry_id] = {
-            "load_kw": 8, "limit_kw": 10, "reserved_at": (now - timedelta(seconds=30)).isoformat(),
+            "load_kw": 8,
+            "limit_kw": 10,
+            "reserved_at": (now - timedelta(seconds=30)).isoformat(),
         }
         coordinator.executor._retain_external_ev_grid_reservation()
         await coordinator.executor.async_persist_ev_grid_reservation()
@@ -8583,18 +10314,30 @@ def test_confirmed_external_ev_stop_releases_shared_grid_capacity(tmp_path, last
         try:
             for seconds in (10, 15):
                 # A late positive sample must not move the ordering boundary back.
-                hass.states.async_set("sensor.ev_power", 8, {
-                    **power_attributes, "sampled_at_utc": (now - timedelta(seconds=seconds)).isoformat(),
-                })
+                hass.states.async_set(
+                    "sensor.ev_power",
+                    8,
+                    {
+                        **power_attributes,
+                        "sampled_at_utc": (now - timedelta(seconds=seconds)).isoformat(),
+                    },
+                )
                 await hass.async_block_till_done()
             for signal, (_, entity_id, value, attributes) in feedback.items():
                 if signal != last_signal:
                     hass.states.async_set(entity_id, value, attributes)
                     await hass.async_block_till_done()
             assert store.data["ev_grid_reservation"]["active"]
-            assert ev_grid_headroom_reason(
-                reservations, "second_ev", context, 7, 10,
-            ) == "multi_ev_grid_import_limit_exceeded"
+            assert (
+                ev_grid_headroom_reason(
+                    reservations,
+                    "second_ev",
+                    context,
+                    7,
+                    10,
+                )
+                == "multi_ev_grid_import_limit_exceeded"
+            )
             _, entity_id, value, attributes = feedback[last_signal]
             unavailable = "faulted" if last_signal == "charging" else "unavailable"
             hass.states.async_set(entity_id, unavailable, attributes)
@@ -8602,13 +10345,20 @@ def test_confirmed_external_ev_stop_releases_shared_grid_capacity(tmp_path, last
             assert store.data["ev_grid_reservation"]["active"]
             # HA just received this value, but its source sample was superseded.
             stale_age = (
-                timedelta(seconds=12) if last_signal == "power"
-                else timedelta(minutes=11) if mapped_signals == "all"
+                timedelta(seconds=12)
+                if last_signal == "power"
+                else timedelta(minutes=11)
+                if mapped_signals == "all"
                 else timedelta(seconds=35)
             )
-            hass.states.async_set(entity_id, value, {
-                **attributes, "sampled_at_utc": (now - stale_age).isoformat(),
-            })
+            hass.states.async_set(
+                entity_id,
+                value,
+                {
+                    **attributes,
+                    "sampled_at_utc": (now - stale_age).isoformat(),
+                },
+            )
             await hass.async_block_till_done()
             assert store.data["ev_grid_reservation"]["active"]
             if intervening:
@@ -8651,9 +10401,16 @@ def test_confirmed_external_ev_stop_releases_shared_grid_capacity(tmp_path, last
             await reloaded.async_load()
             if mapped_signals == "power":
                 assert reloaded.data["ev_grid_reservation"]["active"]
-                assert ev_grid_headroom_reason(
-                    reservations, "second_ev", context, 7, 10,
-                ) == "multi_ev_grid_import_limit_exceeded"
+                assert (
+                    ev_grid_headroom_reason(
+                        reservations,
+                        "second_ev",
+                        context,
+                        7,
+                        10,
+                    )
+                    == "multi_ev_grid_import_limit_exceeded"
+                )
             else:
                 assert reloaded.data["ev_grid_reservation"] == {"active": False}
                 assert ev_grid_headroom_reason(reservations, "second_ev", context, 7, 10) is None
@@ -8703,16 +10460,24 @@ def test_releasing_ev_ownership_after_remap_retains_original_capacity_inputs(tmp
             store = PlannerStore(hass, "runtime")
             await store.async_load()
             replacement = _executor(hass, store)
-            replacement.entry_data.update({
-                CONF_EV_CHARGER: "switch.replacement", CONF_EV_CONNECTED: "binary_sensor.new_connected",
-                "ev_power_limit_entity": "number.replacement_limit", "ev_power_entity": "sensor.replacement_power",
-            })
+            replacement.entry_data.update(
+                {
+                    CONF_EV_CHARGER: "switch.replacement",
+                    CONF_EV_CONNECTED: "binary_sensor.new_connected",
+                    "ev_power_limit_entity": "number.replacement_limit",
+                    "ev_power_entity": "sensor.replacement_power",
+                }
+            )
             replacement.options.update(ev_limit_min=1, ev_limit_max=8, ev_voltage=200, ev_phases=1)
             await replacement.async_release_ev_policy()
             assert not store.data["ownership"]
 
             assert replacement.external_ev_watch_inputs() == (
-                "switch.charger", None, "sensor.orig_power", "number.orig_limit", "binary_sensor.connected",
+                "switch.charger",
+                None,
+                "sensor.orig_power",
+                "number.orig_limit",
+                "binary_sensor.connected",
             )
             hass.states.async_set("sensor.orig_power", "unavailable", {"unit_of_measurement": "kW"})
             hass.states.async_set("binary_sensor.connected", "off")
@@ -8725,9 +10490,16 @@ def test_releasing_ev_ownership_after_remap_retains_original_capacity_inputs(tmp
             assert replacement.sync_ev_grid_reservation()
             await replacement.async_persist_ev_grid_reservation()
             assert store.data["ev_grid_reservation"]["load_kw"] == 9
-            assert ev_grid_headroom_reason(
-                reservations, "second_ev", peer_context, 1, 10,
-            ) == "multi_ev_grid_import_limit_exceeded"
+            assert (
+                ev_grid_headroom_reason(
+                    reservations,
+                    "second_ev",
+                    peer_context,
+                    1,
+                    10,
+                )
+                == "multi_ev_grid_import_limit_exceeded"
+            )
             assert not calls
         finally:
             await hass.async_stop(force=True)
@@ -8753,29 +10525,55 @@ def test_reloaded_external_ev_reservation_uses_original_stop_evidence(tmp_path, 
 
         def entry_for(control, connected, power, limit, *, original):
             return ConfigEntry(
-                entry_id="external_ev_reconfigure", domain=DOMAIN, title="External EV remap",
-                data={CONF_EV_CHARGER: control, CONF_EV_CONNECTED: connected,
-                      "ev_power_entity": power, "ev_power_limit_entity": limit},
-                options={**DEFAULT_OPTIONS, "grid_import_limit_kw": 10, "ev_limit_min": 1,
-                         "ev_charge_rate_kw": 7 if original else 9, "ev_limit_max": 16 if original else 5,
-                         "ev_voltage": 250 if original else 200, "ev_phases": 3 if original else 1},
-                source="user", unique_id=None, version=5, minor_version=1,
-                discovery_keys=MappingProxyType({}), subentries_data=[],
+                entry_id="external_ev_reconfigure",
+                domain=DOMAIN,
+                title="External EV remap",
+                data={
+                    CONF_EV_CHARGER: control,
+                    CONF_EV_CONNECTED: connected,
+                    "ev_power_entity": power,
+                    "ev_power_limit_entity": limit,
+                },
+                options={
+                    **DEFAULT_OPTIONS,
+                    "grid_import_limit_kw": 10,
+                    "ev_limit_min": 1,
+                    "ev_charge_rate_kw": 7 if original else 9,
+                    "ev_limit_max": 16 if original else 5,
+                    "ev_voltage": 250 if original else 200,
+                    "ev_phases": 3 if original else 1,
+                },
+                source="user",
+                unique_id=None,
+                version=5,
+                minor_version=1,
+                discovery_keys=MappingProxyType({}),
+                subentries_data=[],
             )
 
         original = entry_for(
-            "switch.old_charger", "binary_sensor.old_connected", "sensor.old_ev_power", "number.old_ev_limit",
+            "switch.old_charger",
+            "binary_sensor.old_connected",
+            "sensor.old_ev_power",
+            "number.old_ev_limit",
             original=True,
         )
         replacement = entry_for(
-            "switch.charger", "binary_sensor.connected", "sensor.ev_power", "number.ev_limit", original=False,
+            "switch.charger",
+            "binary_sensor.connected",
+            "sensor.ev_power",
+            "number.ev_limit",
+            original=False,
         )
         store = PlannerStore(hass, original.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, original, store)
         executor = coordinator.executor
         reservations = executor._ev_grid_reservations()
         reservations[original.entry_id] = {
-            "load_kw": 2, "observed_load_kw": 2, "limit_kw": 10, "reserved_at": dt_util.utcnow().isoformat(),
+            "load_kw": 2,
+            "observed_load_kw": 2,
+            "limit_kw": 10,
+            "reserved_at": dt_util.utcnow().isoformat(),
         }
         if case == "unknown_settings":
             replacement_coordinator = EnergyPlannerCoordinator(hass, replacement, store)
@@ -8845,13 +10643,26 @@ def test_reloaded_external_ev_reservation_uses_original_stop_evidence(tmp_path, 
                 await hass.async_block_till_done()
                 hass.states.async_set("number.ev_limit", 15, limit_attrs)
                 await hass.async_block_till_done()
-                assert new_store.data["ev_grid_reservation"]["load_kw"] == {
-                    "original_kw": 4, "original_amps": 6, "unknown_settings": 3, "corrupt_settings": 3,
-                }[case]
+                assert (
+                    new_store.data["ev_grid_reservation"]["load_kw"]
+                    == {
+                        "original_kw": 4,
+                        "original_amps": 6,
+                        "unknown_settings": 3,
+                        "corrupt_settings": 3,
+                    }[case]
+                )
 
-            assert ev_grid_headroom_reason(
-                reservations, "second_ev", context, 7, 10,
-            ) == "multi_ev_grid_import_limit_exceeded"
+            assert (
+                ev_grid_headroom_reason(
+                    reservations,
+                    "second_ev",
+                    context,
+                    7,
+                    10,
+                )
+                == "multi_ev_grid_import_limit_exceeded"
+            )
             async with coordinator._command_lock:
                 hass.states.async_set("sensor.ev_power", 1, attrs)
                 hass.states.async_set("switch.old_charger", "off")
@@ -8878,27 +10689,40 @@ def test_reloaded_external_ev_reservation_uses_original_stop_evidence(tmp_path, 
 @pytest.mark.parametrize("feedback", ["power_at_attach", "cap_at_attach", "unchanged_power_report"])
 def test_external_ev_watch_accounts_for_already_published_load(tmp_path, monkeypatch, feedback):
     """Fresh original-charger feedback still raises capacity after a remap or reload."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         now = dt_util.utcnow()
         monkeypatch.setattr(dt_util, "utcnow", lambda: now)
         entry = ConfigEntry(
-            domain=DOMAIN, title="External EV watch after reload",
+            domain=DOMAIN,
+            title="External EV watch after reload",
             data={CONF_EV_CHARGER: "switch.replacement", "ev_power_entity": "sensor.replacement_power"},
             options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 9, "grid_import_limit_kw": 10},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         previous = PlannerStore(hass, entry.entry_id)
-        await previous.async_save_ev_grid_reservation({
-            "active": True, "external_baseline": True, "load_kw": 3, "observed_load_kw": 3,
-            "limit_kw": 10, "reserved_at": now.isoformat(),
-            "external_topology": {
-                CONF_EV_CHARGER: "switch.original", "ev_power_entity": "sensor.original_power",
-                "ev_power_limit_entity": "number.original_cap",
-            },
-            "external_power_options": {"ev_limit_min": 1, "ev_limit_max": 10},
-        })
+        await previous.async_save_ev_grid_reservation(
+            {
+                "active": True,
+                "external_baseline": True,
+                "load_kw": 3,
+                "observed_load_kw": 3,
+                "limit_kw": 10,
+                "reserved_at": now.isoformat(),
+                "external_topology": {
+                    CONF_EV_CHARGER: "switch.original",
+                    "ev_power_entity": "sensor.original_power",
+                    "ev_power_limit_entity": "number.original_cap",
+                },
+                "external_power_options": {"ev_limit_min": 1, "ev_limit_max": 10},
+            }
+        )
         store = PlannerStore(hass, entry.entry_id)
         await store.async_load()
         _rehydrate_ev_grid_reservation(hass, entry, store.data)
@@ -8931,9 +10755,16 @@ def test_external_ev_watch_accounts_for_already_published_load(tmp_path, monkeyp
                 now += timedelta(seconds=1)
                 hass.states.async_set("sensor.original_power", 7, power_attributes)
             assert reservations[entry.entry_id]["load_kw"] == 7
-            assert ev_grid_headroom_reason(
-                reservations, "another_charger", context, 7, 10,
-            ) == "multi_ev_grid_import_limit_exceeded"
+            assert (
+                ev_grid_headroom_reason(
+                    reservations,
+                    "another_charger",
+                    context,
+                    7,
+                    10,
+                )
+                == "multi_ev_grid_import_limit_exceeded"
+            )
             await hass.async_block_till_done()
             restored = PlannerStore(hass, entry.entry_id)
             await restored.async_load()
@@ -8953,11 +10784,20 @@ def test_external_ev_watch_accounts_for_already_published_load(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("external", [False, True])
-@pytest.mark.parametrize("replay_kind", [
-    "same_explicit", "changed_explicit", "backwards_implicit", "backwards_implicit_attributes",
-])
+@pytest.mark.parametrize(
+    "replay_kind",
+    [
+        "same_explicit",
+        "changed_explicit",
+        "backwards_implicit",
+        "backwards_implicit_attributes",
+    ],
+)
 def test_invalid_meter_clock_does_not_release_capacity_on_replayed_report(
-    tmp_path, monkeypatch, external, replay_kind,
+    tmp_path,
+    monkeypatch,
+    external,
+    replay_kind,
 ):
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -8971,18 +10811,30 @@ def test_invalid_meter_clock_does_not_release_capacity_on_replayed_report(
         executor.options.update(ev_limit_min=1, ev_limit_max=9)
         reservation = {"load_kw": 7, "reserved_at": prior}
         if external:
-            reservation.update({EV_RESERVATION_EXTERNAL_BASELINE: True, "external_topology": {
-                CONF_EV_CHARGER: "switch.charger", "ev_power_entity": "sensor.ev_power",
-            }})
+            reservation.update(
+                {
+                    EV_RESERVATION_EXTERNAL_BASELINE: True,
+                    "external_topology": {
+                        CONF_EV_CHARGER: "switch.charger",
+                        "ev_power_entity": "sensor.ev_power",
+                    },
+                }
+            )
         else:
             reservation["pending_power_limit"] = {
-                "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
+                "version": 1,
+                "entity_id": "number.limit",
+                "unit": "kW",
+                "value": 3,
+                "physical_power_kw": 3,
                 "at": prior,
             }
-            await store.async_save_ownership({
-                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-                "ev_smart_charging_control_topology": executor.entry_data,
-            })
+            await store.async_save_ownership(
+                {
+                    "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                    "ev_smart_charging_control_topology": executor.entry_data,
+                }
+            )
         reservations = executor._ev_grid_reservations()
         reservations["runtime"] = reservation
         hass.states.async_set("number.limit", 3, {"unit_of_measurement": "kW", "min": 1, "max": 9, "step": 1})
@@ -9014,9 +10866,15 @@ def test_invalid_meter_clock_does_not_release_capacity_on_replayed_report(
             assert reservations["runtime"]["load_kw"] == 7
 
             now += timedelta(seconds=3)
-            hass.states.async_set("sensor.ev_power", value, {
-                "unit_of_measurement": "kW", "sampled_at_utc": now.isoformat(),
-            }, timestamp=now.timestamp())
+            hass.states.async_set(
+                "sensor.ev_power",
+                value,
+                {
+                    "unit_of_measurement": "kW",
+                    "sampled_at_utc": now.isoformat(),
+                },
+                timestamp=now.timestamp(),
+            )
             if external:
                 assert executor.release_stopped_external_ev_grid_capacity()
             else:
@@ -9039,12 +10897,18 @@ def test_unverified_positive_ev_power_requires_a_later_sample_to_reduce_capacity
         executor = _executor(hass, store)
         executor.entry_data.update(ev_power_limit_entity="number.limit", ev_power_entity="sensor.ev_power")
         executor.options.update(ev_limit_min=1, ev_limit_max=9)
-        await store.async_save_ownership({
-            "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
-            "ev_smart_charging_control_topology": executor.entry_data,
-        })
+        await store.async_save_ownership(
+            {
+                "ev_smart_charging_state": {"ev_power_limit_entity": "9", "ev_power_limit_unit": "kW"},
+                "ev_smart_charging_control_topology": executor.entry_data,
+            }
+        )
         pending = {
-            "version": 1, "entity_id": "number.limit", "unit": "kW", "value": 3, "physical_power_kw": 3,
+            "version": 1,
+            "entity_id": "number.limit",
+            "unit": "kW",
+            "value": 3,
+            "physical_power_kw": 3,
             "at": (start - timedelta(seconds=1)).isoformat(),
         }
         reservation = {"load_kw": 6, "pending_power_limit": pending}
@@ -9074,7 +10938,10 @@ def test_unverified_positive_ev_power_requires_a_later_sample_to_reduce_capacity
 
             now += timedelta(seconds=1)
             hass.states.async_set(
-                power_id, 3, {**attrs, "sampled_at_utc": start.isoformat()}, timestamp=now.timestamp(),
+                power_id,
+                3,
+                {**attrs, "sampled_at_utc": start.isoformat()},
+                timestamp=now.timestamp(),
             )
             executor.note_ev_grid_power_report(hass.states.get(power_id))
             assert reservation["load_kw"] == 8 and reservation["pending_power_limit"] == pending
@@ -9101,7 +10968,9 @@ def test_external_ev_stop_signals_require_a_fresh_source_sample_after_rejection(
         executor = _executor(hass, store)
         reservations = executor._ev_grid_reservations()
         reservations["runtime"] = {
-            "load_kw": 7, "reserved_at": start.isoformat(), EV_RESERVATION_EXTERNAL_BASELINE: True,
+            "load_kw": 7,
+            "reserved_at": start.isoformat(),
+            EV_RESERVATION_EXTERNAL_BASELINE: True,
             "external_topology": {CONF_EV_CHARGER: "switch.charger", CONF_EV_CHARGING: "binary_sensor.charging"},
         }
         rejected = (start + timedelta(seconds=2)).isoformat()
@@ -9115,8 +10984,9 @@ def test_external_ev_stop_signals_require_a_fresh_source_sample_after_rejection(
             hass.states.async_set(entity_id, "off", {"sampled_at_utc": rejected}, timestamp=clock.timestamp())
             assert not executor.release_stopped_external_ev_grid_capacity()
             clock += timedelta(seconds=3)
-            hass.states.async_set(entity_id, "off", {"sampled_at_utc": rejected, "name": "Charger"},
-                                  timestamp=clock.timestamp())
+            hass.states.async_set(
+                entity_id, "off", {"sampled_at_utc": rejected, "name": "Charger"}, timestamp=clock.timestamp()
+            )
             assert not executor.release_stopped_external_ev_grid_capacity()
             clock += timedelta(seconds=1)
             hass.states.async_set(entity_id, "off", {"sampled_at_utc": clock.isoformat()}, timestamp=clock.timestamp())
@@ -9128,35 +10998,61 @@ def test_external_ev_stop_signals_require_a_fresh_source_sample_after_rejection(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("activation", "handoff"), [
-    ("switch", False), ("charging", False), ("connected", False), ("meter", False), ("meter_report", False),
-    ("switch_report", False),
-    ("switch", True), ("charging", True), ("connected", True), ("cap", True), ("meter", True), ("retired", True),
-])
+@pytest.mark.parametrize(
+    ("activation", "handoff"),
+    [
+        ("switch", False),
+        ("charging", False),
+        ("connected", False),
+        ("meter", False),
+        ("meter_report", False),
+        ("switch_report", False),
+        ("switch", True),
+        ("charging", True),
+        ("connected", True),
+        ("cap", True),
+        ("meter", True),
+        ("retired", True),
+    ],
+)
 def test_external_ev_watch_adopts_cap_when_original_charger_activates(tmp_path, monkeypatch, activation, handoff):
     """Original activity makes a previously idle cap usable after a control remap."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         now = dt_util.utcnow()
         monkeypatch.setattr(dt_util, "utcnow", lambda: now)
         entry = ConfigEntry(
-            domain=DOMAIN, title="External EV activation after remap",
+            domain=DOMAIN,
+            title="External EV activation after remap",
             data={CONF_EV_CHARGER: "switch.replacement"},
             options={**DEFAULT_OPTIONS, "grid_import_limit_kw": 10},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
-        await store.async_save_ev_grid_reservation({
-            "active": True, "external_baseline": True, "load_kw": 3, "observed_load_kw": 3,
-            "limit_kw": 10, "reserved_at": now.isoformat(),
-            "external_topology": {
-                CONF_EV_CHARGER: "switch.original", CONF_EV_CHARGING: "binary_sensor.original_charging",
-                CONF_EV_CONNECTED: "binary_sensor.original_connected", "ev_power_entity": "sensor.original_power",
-                "ev_power_limit_entity": "number.original_cap",
-            },
-            "external_power_options": {"ev_limit_min": 1, "ev_limit_max": 10},
-        })
+        await store.async_save_ev_grid_reservation(
+            {
+                "active": True,
+                "external_baseline": True,
+                "load_kw": 3,
+                "observed_load_kw": 3,
+                "limit_kw": 10,
+                "reserved_at": now.isoformat(),
+                "external_topology": {
+                    CONF_EV_CHARGER: "switch.original",
+                    CONF_EV_CHARGING: "binary_sensor.original_charging",
+                    CONF_EV_CONNECTED: "binary_sensor.original_connected",
+                    "ev_power_entity": "sensor.original_power",
+                    "ev_power_limit_entity": "number.original_cap",
+                },
+                "external_power_options": {"ev_limit_min": 1, "ev_limit_max": 10},
+            }
+        )
         _rehydrate_ev_grid_reservation(hass, entry, store.data)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         reservations = coordinator.executor._ev_grid_reservations()
@@ -9246,9 +11142,16 @@ def test_external_ev_watch_adopts_cap_when_original_charger_activates(tmp_path, 
                 hass.states.async_set(evidence_ids[activation], "on")
             await hass.async_block_till_done()
             assert reservations[entry.entry_id]["load_kw"] == 7
-            assert ev_grid_headroom_reason(
-                reservations, "another_charger", context, 6, 10,
-            ) == "multi_ev_grid_import_limit_exceeded"
+            assert (
+                ev_grid_headroom_reason(
+                    reservations,
+                    "another_charger",
+                    context,
+                    6,
+                    10,
+                )
+                == "multi_ev_grid_import_limit_exceeded"
+            )
             if handoff:
                 assert not requests and not writes
                 hass.states.async_set(cap_id, "unavailable")
@@ -9277,22 +11180,36 @@ def test_external_ev_watch_adopts_cap_when_original_charger_activates(tmp_path, 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("initial_power", "feedback"), [
-    (3, "transient_draw"), (7, "transient_draw"), (3, "failed_drain"), (7, "replayed_meter"), (7, "replayed_switch"),
-    (7, "resumed_during_setup"), (7, "resumed_after_setup"),
-    (7, "unverified_below_reserve"), (7, "unverified_after_setup"),
-])
+@pytest.mark.parametrize(
+    ("initial_power", "feedback"),
+    [
+        (3, "transient_draw"),
+        (7, "transient_draw"),
+        (3, "failed_drain"),
+        (7, "replayed_meter"),
+        (7, "replayed_switch"),
+        (7, "resumed_during_setup"),
+        (7, "resumed_after_setup"),
+        (7, "unverified_below_reserve"),
+        (7, "unverified_after_setup"),
+    ],
+)
 def test_entry_accounts_for_external_ev_load_before_first_refresh(tmp_path, monkeypatch, initial_power, feedback):
     async def run():
         hass = HomeAssistant(str(tmp_path))
         loader.async_setup(hass)
         hass.config_entries = ConfigEntries(hass, {})
         entry = ConfigEntry(
-            domain=DOMAIN, title="External EV entry setup",
+            domain=DOMAIN,
+            title="External EV entry setup",
             data={CONF_EV_CHARGER: "switch.replacement"},
             options={**DEFAULT_OPTIONS, "grid_import_limit_kw": 10},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         power_id = "sensor.original_power"
         control_id = "switch.original"
@@ -9301,13 +11218,21 @@ def test_entry_accounts_for_external_ev_load_before_first_refresh(tmp_path, monk
         monkeypatch.setattr(dt_util, "utcnow", lambda: now)
         attrs = {"unit_of_measurement": "kW"}
         previous = PlannerStore(hass, entry.entry_id)
-        await previous.async_save_ev_grid_reservation({
-            "active": True, "external_baseline": True, "load_kw": 3, "observed_load_kw": 3,
-            "limit_kw": 10, "reserved_at": dt_util.utcnow().isoformat(),
-            "external_topology": {
-                CONF_EV_CHARGER: control_id, CONF_EV_CHARGING: charging_id, "ev_power_entity": power_id,
-            },
-        })
+        await previous.async_save_ev_grid_reservation(
+            {
+                "active": True,
+                "external_baseline": True,
+                "load_kw": 3,
+                "observed_load_kw": 3,
+                "limit_kw": 10,
+                "reserved_at": dt_util.utcnow().isoformat(),
+                "external_topology": {
+                    CONF_EV_CHARGER: control_id,
+                    CONF_EV_CHARGING: charging_id,
+                    "ev_power_entity": power_id,
+                },
+            }
+        )
         hass.states.async_set(control_id, "on", timestamp=now.timestamp())
         hass.states.async_set(charging_id, "off", timestamp=now.timestamp())
         hass.states.async_set(power_id, initial_power, attrs, timestamp=now.timestamp())
@@ -9448,11 +11373,16 @@ def test_charge_now_releases_only_provisional_capacity_when_store_flush_fails(tm
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Charge now Store failure",
+            domain=DOMAIN,
+            title="Charge now Store failure",
             data={CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected"},
             options={**DEFAULT_OPTIONS, "ev_charge_rate_kw": 7, "grid_import_limit_kw": 10},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         store = PlannerStore(hass, entry.entry_id)
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
@@ -9506,6 +11436,7 @@ def test_charge_now_releases_only_provisional_capacity_when_store_flush_fails(tm
 @pytest.mark.parametrize("base", [240, 360])
 def test_extended_preconditioning_options_survive_home_assistant_restart(tmp_path, base):
     """Use HA's entry persistence rather than writing integration or Core storage ourselves."""
+
     async def prepare():
         hass = HomeAssistant(str(tmp_path))
         loader.async_setup(hass)
@@ -9516,18 +11447,30 @@ def test_extended_preconditioning_options_survive_home_assistant_restart(tmp_pat
     async def run():
         hass = await prepare()
         entry = ConfigEntry(
-            domain=DOMAIN, title="Lead persistence", data={},
-            options={"hvac_precondition_lead_minutes": 120, "hvac_precondition_max_lead_minutes": 240,
-                     "ev_charge_rate_kw": 5.5},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Lead persistence",
+            data={},
+            options={
+                "hvac_precondition_lead_minutes": 120,
+                "hvac_precondition_max_lead_minutes": 240,
+                "ev_charge_rate_kw": 5.5,
+            },
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         hass.config_entries._entries[entry.entry_id] = entry
         try:
             flow = OptionsFlow(entry)
             flow.hass = hass
-            climate = next(validator for marker, validator in flow._settings_schema().schema.items()
-                           if marker.schema == INPUT_STEP_CLIMATE)
+            climate = next(
+                validator
+                for marker, validator in flow._settings_schema().schema.items()
+                if marker.schema == INPUT_STEP_CLIMATE
+            )
             submitted = climate({"preconditioning_timing": "adaptive", "hvac_precondition_lead_minutes": base})
             result = await flow.async_step_settings({INPUT_STEP_CLIMATE: submitted})
             assert result["type"] == "create_entry"
@@ -9542,11 +11485,15 @@ def test_extended_preconditioning_options_survive_home_assistant_restart(tmp_pat
             assert restored.options["hvac_precondition_max_lead_minutes"] == max(240, base)
             assert restored.options["ev_charge_rate_kw"] == 5.5
             flow = OptionsFlow(restored)
-            climate = next(validator for marker, validator in flow._settings_schema().schema.items()
-                           if marker.schema == INPUT_STEP_CLIMATE)
+            climate = next(
+                validator
+                for marker, validator in flow._settings_schema().schema.items()
+                if marker.schema == INPUT_STEP_CLIMATE
+            )
             assert climate({})["hvac_precondition_lead_minutes"] == base
         finally:
             await restarted.async_stop(force=True)
+
     asyncio.run(run())
 
 
@@ -9572,9 +11519,16 @@ def test_real_user_stop_after_outage_aborts_pending_hvac(tmp_path, monkeypatch, 
         configured = _executor(hass, store)
         configured.entry_data[CONF_CLIMATE_ZONES] = ["climate.zone", "switch.zone"]
         entry = ConfigEntry(
-            domain=DOMAIN, title="Outage user control", data=configured.entry_data,
-            options=configured.options, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Outage user control",
+            data=configured.entry_data,
+            options=configured.options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         manual = AsyncMock()
@@ -9588,7 +11542,9 @@ def test_real_user_stop_after_outage_aborts_pending_hvac(tmp_path, monkeypatch, 
         coordinator.async_start_listeners()
         try:
             hass.states.async_set(
-                entity, "unknown" if feedback == "intermediate" else "unavailable", attrs,
+                entity,
+                "unknown" if feedback == "intermediate" else "unavailable",
+                attrs,
                 context=user_context if feedback == "user_loss" else Context(),
             )
             await hass.async_block_till_done()
@@ -9643,18 +11599,33 @@ def test_owned_release_recalls_disabled_zone_without_manual_override(tmp_path, m
         configured = _executor(hass, store)
         configured.entry_data[CONF_CLIMATE_ZONES] = ["climate.bedrooms", "climate.main_zone", "switch.zone"]
         entry = ConfigEntry(
-            domain=DOMAIN, title="Disabled zone restoration feedback", data=configured.entry_data,
-            options=configured.options, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Disabled zone restoration feedback",
+            data=configured.entry_data,
+            options=configured.options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         _arm(store, coordinator.executor)
-        baseline = {"phase": "restoration", "lifecycle_id": "owned-release",
-                    "main_state": {"hvac_mode": "off", "target_temperature": 19,
-                                   "rollback_active_hvac_mode": "heat", "rollback_hvac_mode_changed": True},
-                    "zone_states": {"switch.zone": "off", "climate.main_zone": {"target_temperature": 17}}}
-        await store.async_save_ownership({"hvac_control": deepcopy(baseline),
-                                          "climate_automations": {"automation.climate": "on"}})
+        baseline = {
+            "phase": "restoration",
+            "lifecycle_id": "owned-release",
+            "main_state": {
+                "hvac_mode": "off",
+                "target_temperature": 19,
+                "rollback_active_hvac_mode": "heat",
+                "rollback_hvac_mode_changed": True,
+            },
+            "zone_states": {"switch.zone": "off", "climate.main_zone": {"target_temperature": 17}},
+        }
+        await store.async_save_ownership(
+            {"hvac_control": deepcopy(baseline), "climate_automations": {"automation.climate": "on"}}
+        )
         manual = AsyncMock()
         monkeypatch.setattr(coordinator, "_async_handle_manual_hvac_change", manual)
         monkeypatch.setattr(coordinator, "_schedule_debounced_refresh", lambda *args, **kwargs: None)
@@ -9693,25 +11664,33 @@ def test_owned_release_recalls_disabled_zone_without_manual_override(tmp_path, m
                 assert control["zone_states"] == baseline["zone_states"]
                 if intervention != "none":
                     entity = "climate.home" if intervention == "head_target" else "climate.bedrooms"
-                    hass.states.async_set(entity, "cool" if intervention == "zone_mode" else
-                                          "heat" if intervention == "head_target" else "off",
-                                          {"temperature": 21}, context=Context(
-                                              parent_id="external-automation" if intervention == "automation" else None,
-                                              user_id=None if intervention == "automation" else "operator"))
+                    hass.states.async_set(
+                        entity,
+                        "cool" if intervention == "zone_mode" else "heat" if intervention == "head_target" else "off",
+                        {"temperature": 21},
+                        context=Context(
+                            parent_id="external-automation" if intervention == "automation" else None,
+                            user_id=None if intervention == "automation" else "operator",
+                        ),
+                    )
                     await hass.async_block_till_done()
             if entity == "climate.home" and call.service == "turn_off":
                 hass.states.async_set("climate.bedrooms", "off", {"temperature": None})
                 hass.states.async_set("climate.main_zone", "off", {"temperature": None})
 
-        for domain, services in {"climate": ("set_hvac_mode", "set_temperature", "turn_off"),
-                                 "switch": ("turn_off",), "automation": ("turn_on",)}.items():
+        for domain, services in {
+            "climate": ("set_hvac_mode", "set_temperature", "turn_off"),
+            "switch": ("turn_off",),
+            "automation": ("turn_on",),
+        }.items():
             for service in services:
                 hass.services.async_register(domain, service, actuate)
         await hass.async_block_till_done()
         coordinator.async_start_listeners()
         try:
             outcome = await coordinator.executor.async_release_hvac_control(
-                "hvac_expensive_period_ended", plan_id="scheduled-release")
+                "hvac_expensive_period_ended", plan_id="scheduled-release"
+            )
             await hass.async_block_till_done()
             assert captured, (outcome, calls, store.data.get("climate_audit"))
             assert not coordinator.overrides
@@ -9737,7 +11716,8 @@ def test_owned_release_recalls_disabled_zone_without_manual_override(tmp_path, m
                 )
                 assert not coordinator.executor.hvac_feedback_commands or all(
                     item["context_id"] != captured[0]["context_id"]
-                    for item in coordinator.executor.hvac_feedback_commands)
+                    for item in coordinator.executor.hvac_feedback_commands
+                )
         finally:
             await coordinator.async_shutdown()
             await hass.async_stop(force=True)
@@ -9830,11 +11810,28 @@ def test_off_start_owned_mapping_keeps_manual_feedback_after_reconfiguration(tmp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("intervention", [
-    "none", "head", "zone", "release_head", "release_zone", "read_head", "read_zone", "flush_head", "flush_zone",
-    "read_match", "flush_match",
-    "read_helper", "flush_helper", "read_expired", "flush_expired", "read_disarm", "flush_disarm",
-])
+@pytest.mark.parametrize(
+    "intervention",
+    [
+        "none",
+        "head",
+        "zone",
+        "release_head",
+        "release_zone",
+        "read_head",
+        "read_zone",
+        "flush_head",
+        "flush_zone",
+        "read_match",
+        "flush_match",
+        "read_helper",
+        "flush_helper",
+        "read_expired",
+        "flush_expired",
+        "read_disarm",
+        "flush_disarm",
+    ],
+)
 def test_off_dry_acquisition_and_release_with_real_feedback(tmp_path, monkeypatch, intervention):
     """Full HA event path: a damper wakes Dry, then cooling and Dry null aliases."""
     from copy import deepcopy
@@ -9879,7 +11876,9 @@ def test_off_dry_acquisition_and_release_with_real_feedback(tmp_path, monkeypatc
                 control["stemp"] = str(target)
                 head = hass.states.get("climate.head")
                 hass.states.async_set(
-                    "climate.head", "off", {**head.attributes, "temperature": target},
+                    "climate.head",
+                    "off",
+                    {**head.attributes, "temperature": target},
                     context=Context(user_id="operator"),
                 )
             elif not injected and intervention == f"{phase}_zone":
@@ -9901,11 +11900,15 @@ def test_off_dry_acquisition_and_release_with_real_feedback(tmp_path, monkeypatc
             await intervene("read")
 
         vendor = SimpleNamespace(values=Values(), update_status=update, mac="controller")
-        config = {**data(), CONF_CLIMATE_AUTOMATIONS: "automation.climate",
-                  CONF_CLIMATE_MANUAL_OVERRIDE: "input_boolean.operator_hold"}
+        config = {
+            **data(),
+            CONF_CLIMATE_AUTOMATIONS: "automation.climate",
+            CONF_CLIMATE_MANUAL_OVERRIDE: "input_boolean.operator_hold",
+        }
         hass.states.async_set("input_boolean.operator_hold", "off")
         monkeypatch.setattr(
-            daikin_memory, "provider",
+            daikin_memory,
+            "provider",
             lambda *args, **kwargs: (vendor, {MAIN_CLIMATE: 0, BED_CLIMATE: 1}, "core-daikin"),
         )
         monkeypatch.setattr(daikin_memory, "read_topology", lambda *args: zone_control.topology(config))
@@ -9940,8 +11943,11 @@ def test_off_dry_acquisition_and_release_with_real_feedback(tmp_path, monkeypatc
                     entity,
                     mode if power == "1" else "off",
                     {
-                        "zone_id": index, "temperature": value, "min_temp": target - 2,
-                        "max_temp": target + 2, "target_temp_step": 1,
+                        "zone_id": index,
+                        "temperature": value,
+                        "min_temp": target - 2,
+                        "max_temp": target + 2,
+                        "target_temp_step": 1,
                     },
                 )
 
@@ -10020,8 +12026,12 @@ def test_off_dry_acquisition_and_release_with_real_feedback(tmp_path, monkeypatc
                 control["stemp"] = "20"
                 hass.states.async_set("climate.head", "dry", {"temperature": 20}, context=Context(user_id="operator"))
                 await hass.async_block_till_done()
-            elif (not injected and intervention == "release_head" and call.service == "set_hvac_mode"
-                  and control["mode"] == "7"):
+            elif (
+                not injected
+                and intervention == "release_head"
+                and call.service == "set_hvac_mode"
+                and control["mode"] == "7"
+            ):
                 injected = True
                 control["pow"] = "0"
                 head = hass.states.get("climate.head")
@@ -10071,10 +12081,13 @@ def test_off_dry_acquisition_and_release_with_real_feedback(tmp_path, monkeypatc
                 assert not store.data.get("ownership", {}).get("hvac_control")
                 assert coordinator.executor.pending_hvac_desired_state is None
                 reason = (
-                    "manual_hvac_override_active" if intervention.endswith("helper") else
-                    "hvac_action_outside_execution_window" if intervention.endswith("expired") else
-                    "production_gate_not_armed" if intervention.endswith("disarm") else
-                    "manual_hvac_override_detected"
+                    "manual_hvac_override_active"
+                    if intervention.endswith("helper")
+                    else "hvac_action_outside_execution_window"
+                    if intervention.endswith("expired")
+                    else "production_gate_not_armed"
+                    if intervention.endswith("disarm")
+                    else "manual_hvac_override_detected"
                 )
                 assert store.data["action_attempts"] == []
                 outcome = store.data["execution_audit"][-1]
@@ -10083,8 +12096,11 @@ def test_off_dry_acquisition_and_release_with_real_feedback(tmp_path, monkeypatc
                 assert outcome["command_sent"] is False
             elif intervention in {"none", "release_head", "release_zone"}:
                 assert hass.states.get("climate.head").state == "cool", (
-                    [(row.get("stage"), row.get("entity_id"), row.get("expected"), row.get("observed"))
-                     for row in store.data.get("climate_audit", []) if row.get("stage") == "unmatched_feedback"],
+                    [
+                        (row.get("stage"), row.get("entity_id"), row.get("expected"), row.get("observed"))
+                        for row in store.data.get("climate_audit", [])
+                        if row.get("stage") == "unmatched_feedback"
+                    ],
                     manual.await_args_list,
                 )
                 if intervention == "release_zone":
@@ -10093,14 +12109,18 @@ def test_off_dry_acquisition_and_release_with_real_feedback(tmp_path, monkeypatc
                     # direct thermostat writes from release ownership.
                     zones["lztemp_c"][0] = "20"
                     hass.states.async_set(
-                        MAIN_CLIMATE, "cool", {"temperature": 20}, context=Context(user_id="operator"),
+                        MAIN_CLIMATE,
+                        "cool",
+                        {"temperature": 20},
+                        context=Context(user_id="operator"),
                     )
                     await hass.async_block_till_done()
                     # The manual callback is mocked so this test can drive the
                     # AirBase adapter release itself. Commit its accepted scope.
                     await coordinator._async_persist_runtime_hvac_supersessions()
                 result = await coordinator.executor.async_release_hvac_control(
-                    "period_ended", preserve_zone_entity_id=MAIN_CLIMATE if intervention == "release_zone" else None,
+                    "period_ended",
+                    preserve_zone_entity_id=MAIN_CLIMATE if intervention == "release_zone" else None,
                 )
                 if intervention == "release_head":
                     assert injected and control["pow"] == "0" and float(control["stemp"]) == 17
@@ -10134,7 +12154,9 @@ def test_off_dry_acquisition_and_release_with_real_feedback(tmp_path, monkeypatc
 
 
 def test_oversized_zone_feedback_preserves_automation_recovery_on_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def run() -> None:
         hass = HomeAssistant(str(tmp_path))
@@ -10145,11 +12167,16 @@ def test_oversized_zone_feedback_preserves_automation_recovery_on_disk(
         store = PlannerStore(hass, "runtime")
         configured = _executor(hass, store)
         entry = ConfigEntry(
-            domain=DOMAIN, title="HVAC feedback",
+            domain=DOMAIN,
+            title="HVAC feedback",
             data={**configured.entry_data, CONF_CLIMATE_ZONES: [zone]},
             options={**configured.options, CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: True},
-            source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         _arm(store, coordinator.executor)
@@ -10176,7 +12203,8 @@ def test_oversized_zone_feedback_preserves_automation_recovery_on_disk(
             await hass.async_block_till_done()
             assert injected
             assert [(domain, service) for domain, service, _ in calls] == [
-                ("automation", "turn_off"), ("automation", "turn_on"),
+                ("automation", "turn_off"),
+                ("automation", "turn_on"),
             ]
             hvac = CapabilityDiscovery(hass, coordinator.entry_data, coordinator.options).inspect().hvac
             assert hvac.issues == ["climate_zone_target_unavailable"]
@@ -10199,22 +12227,37 @@ def test_oversized_zone_feedback_preserves_automation_recovery_on_disk(
 @pytest.mark.parametrize("later", ["unavailable", "0", "confirmed_reduction", "renewed_start", "confirmed_stop"])
 def test_queued_power_event_preserves_peak_but_not_superseded_evidence(tmp_path, monkeypatch, later):
     """Real HA queues both reports before the capacity listener can run."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         _devices(hass)
         power_attrs = {"unit_of_measurement": "kW"}
         hass.states.async_set("sensor.ev_power", 7, power_attrs)
-        hass.states.async_set("number.limit", 3, {
-            "unit_of_measurement": "kW", "min": 1, "max": 7, "step": 1,
-        })
+        hass.states.async_set(
+            "number.limit",
+            3,
+            {
+                "unit_of_measurement": "kW",
+                "min": 1,
+                "max": 7,
+                "step": 1,
+            },
+        )
         store = PlannerStore(hass, "runtime")
         configured = _executor(hass, store)
         configured.entry_data.update(ev_power_entity="sensor.ev_power", ev_power_limit_entity="number.limit")
         configured.options.update(ev_limit_min=1, ev_limit_max=7)
         entry = ConfigEntry(
-            domain=DOMAIN, title="Queued capacity", data=configured.entry_data,
-            options=configured.options, source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[],
+            domain=DOMAIN,
+            title="Queued capacity",
+            data=configured.entry_data,
+            options=configured.options,
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
         )
         coordinator = EnergyPlannerCoordinator(hass, entry, store)
         executor = coordinator.executor
@@ -10241,17 +12284,27 @@ def test_queued_power_event_preserves_peak_but_not_superseded_evidence(tmp_path,
                 executor._release_ev_grid_reservation()
             elif later in {"confirmed_reduction", "renewed_start"}:
                 hass.states.async_set("sensor.ev_power", 3, power_attrs)
-                executor._reconcile_ev_grid_reservation(plan.actions[0], EVCommandResult(
-                    True, "ev_power_limit_confirmed", {}, {
-                        "confirmed_power_kw": 3,
-                        "confirmed_power_at": hass.states.get("sensor.ev_power").last_reported.isoformat(),
-                    }, command_sent=True,
-                ), None)
+                executor._reconcile_ev_grid_reservation(
+                    plan.actions[0],
+                    EVCommandResult(
+                        True,
+                        "ev_power_limit_confirmed",
+                        {},
+                        {
+                            "confirmed_power_kw": 3,
+                            "confirmed_power_at": hass.states.get("sensor.ev_power").last_reported.isoformat(),
+                        },
+                        command_sent=True,
+                    ),
+                    None,
+                )
                 if later == "renewed_start":
                     plan.actions[0].desired_state["projected_load_kw_now"] = 3
                     context.slots[0].projected_ev_load_kw = 3
                     reason, _previous = executor._reserve_ev_grid_capacity(
-                        plan.actions[0], context, dt_util.utcnow(),
+                        plan.actions[0],
+                        context,
+                        dt_util.utcnow(),
                     )
                     assert reason is None
             else:
@@ -10283,6 +12336,7 @@ def test_queued_power_event_preserves_peak_but_not_superseded_evidence(tmp_path,
             unsubscribe()
             await coordinator.async_shutdown()
             await hass.async_stop()
+
     asyncio.run(run())
 
 
@@ -10323,7 +12377,10 @@ def test_mixed_running_zones_precondition_and_restore(tmp_path, hidden, synchron
             executor.options.update(options)
             _arm(store, executor)
             plan, projected = project(
-                DryRunPlanner(options), context, Schedule((), "no_opportunity"), status="ai_accepted",
+                DryRunPlanner(options),
+                context,
+                Schedule((), "no_opportunity"),
+                status="ai_accepted",
             )
             assert plan.actions[0].desired_state["estimated_preconditioning"]
             result = await executor.async_evaluate(plan, projected, plan_is_current=lambda: True)
@@ -10345,8 +12402,7 @@ def test_mixed_running_zones_precondition_and_restore(tmp_path, hidden, synchron
             assert hass.states.get("climate.home").attributes["temperature"] == 24
             assert hass.states.get("climate.zone").attributes["temperature"] == 23
             assert hass.states.get("automation.climate").state == "on"
-            assert not any(data["entity_id"] in {"switch.zone", "switch.bed", "climate.bed"}
-                           for _, _, data in calls)
+            assert not any(data["entity_id"] in {"switch.zone", "switch.bed", "climate.bed"} for _, _, data in calls)
             assert hass.states.get("switch.bed").state == "off"
             assert "hvac_control" not in store.data["ownership"]
         finally:
@@ -10363,9 +12419,15 @@ def test_ai_joint_dispatch_does_not_count_synchronised_ev_rise_twice(tmp_path) -
             executor.entry_data.update({CONF_HOUSEHOLD_LOAD: "sensor.load", "ev_power_entity": "sensor.ev"})
             executor.options["grid_import_limit_kw"] = 11
             _, context = _command("ev")
-            context.slots[0] = replace(context.slots[0], baseline_load_forecast_kw=1,
-                                       baseline_load_forecast_upper_kw=1.5, projected_ev_load_kw=7,
-                                       projected_hvac_load_kw=2, pv_forecast_kw=0, pv_forecast_lower_kw=0)
+            context.slots[0] = replace(
+                context.slots[0],
+                baseline_load_forecast_kw=1,
+                baseline_load_forecast_upper_kw=1.5,
+                projected_ev_load_kw=7,
+                projected_hvac_load_kw=2,
+                pv_forecast_kw=0,
+                pv_forecast_lower_kw=0,
+            )
             context.ev_evidence.update(ai_load_at_capture_kw=1, ai_ev_at_capture_kw=0)
             attrs = {"unit_of_measurement": "W", "sampled_at_utc": context.created_at.isoformat()}
             hass.states.async_set("sensor.ev", "7000", attrs)
@@ -10384,24 +12446,27 @@ def test_ai_joint_dispatch_does_not_count_synchronised_ev_rise_twice(tmp_path) -
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("before", "after", "unplug", "should_start"), [
-    pytest.param({}, None, False, True, id="before"),
-    pytest.param(None, {}, False, True, id="after"),
-    pytest.param({}, {}, False, True, id="both"),
-    pytest.param(None, None, False, True, id="quiet"),
-    pytest.param(None, {"watts": 3500}, False, False, id="draw"),
-    pytest.param(None, {"watts": "unavailable"}, False, False, id="unavailable"),
-    pytest.param(None, {"age_minutes": 11}, False, False, id="stale"),
-    pytest.param(None, {"restored": True}, False, False, id="restored"),
-    pytest.param(None, {"actual_charging": True}, False, False, id="active"),
-    pytest.param(None, {}, True, False, id="unplug"),
-    pytest.param(None, {"conflict": "amps"}, False, False, id="wrong-current"),
-    pytest.param(None, {"conflict": "idle"}, False, True, id="default-only"),
-    pytest.param(None, {"conflict": "receipt"}, False, True, id="pending-export-receipt"),
-    pytest.param(None, {"conflict": "receipt", "draw": True}, False, False, id="pending-export-draw"),
-    pytest.param(None, {"conflict": "user"}, False, False, id="user-current"),
-    pytest.param(None, {"conflict": "bounds"}, False, False, id="new-bounds"),
-])
+@pytest.mark.parametrize(
+    ("before", "after", "unplug", "should_start"),
+    [
+        pytest.param({}, None, False, True, id="before"),
+        pytest.param(None, {}, False, True, id="after"),
+        pytest.param({}, {}, False, True, id="both"),
+        pytest.param(None, None, False, True, id="quiet"),
+        pytest.param(None, {"watts": 3500}, False, False, id="draw"),
+        pytest.param(None, {"watts": "unavailable"}, False, False, id="unavailable"),
+        pytest.param(None, {"age_minutes": 11}, False, False, id="stale"),
+        pytest.param(None, {"restored": True}, False, False, id="restored"),
+        pytest.param(None, {"actual_charging": True}, False, False, id="active"),
+        pytest.param(None, {}, True, False, id="unplug"),
+        pytest.param(None, {"conflict": "amps"}, False, False, id="wrong-current"),
+        pytest.param(None, {"conflict": "idle"}, False, True, id="default-only"),
+        pytest.param(None, {"conflict": "receipt"}, False, True, id="pending-export-receipt"),
+        pytest.param(None, {"conflict": "receipt", "draw": True}, False, False, id="pending-export-draw"),
+        pytest.param(None, {"conflict": "user"}, False, False, id="user-current"),
+        pytest.param(None, {"conflict": "bounds"}, False, False, id="new-bounds"),
+    ],
+)
 @pytest.mark.parametrize("mode", [GREEN, AUTO])
 def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, unplug, should_start):
     """A fresh idle meter sample while Enphase lowers the current must not restore 32 A."""
@@ -10413,22 +12478,46 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
     async def run():
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
-        data = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected",
-                CONF_EV_CHARGING: "binary_sensor.charging", "ev_power_limit_entity": "number.amps",
-                "ev_power_entity": "sensor.ev_power"}
+        data = {
+            CONF_EV_CHARGER: "switch.charger",
+            CONF_EV_CONNECTED: "binary_sensor.connected",
+            CONF_EV_CHARGING: "binary_sensor.charging",
+            "ev_power_limit_entity": "number.amps",
+            "ev_power_entity": "sensor.ev_power",
+        }
         data["hvac_zone_mappings"] = {"bedroom": {"temperature": "sensor.room"}}
-        mapping = dict(data, mode_select="select.mode", mode_sensor="sensor.mode",
-                       update_status="sensor.update", session_amps="sensor.session_amps")
+        mapping = dict(
+            data,
+            mode_select="select.mode",
+            mode_sensor="sensor.mode",
+            update_status="sensor.update",
+            session_amps="sensor.session_amps",
+        )
         monkeypatch.setattr(native, "charger_entities", lambda *_: mapping)
-        options = dict(DEFAULT_OPTIONS, planner_enabled=True, dry_run=False, ev_control_enabled=True,
-                       ev_charge_rate_kw=7.68, grid_import_limit_kw=10, ev_voltage=240, ev_phases=1,
-                       ev_confirmation_timeout_seconds=0, ev_confirmation_retries=0,
-                       ev_limit_min=6, ev_limit_max=32)
+        options = dict(
+            DEFAULT_OPTIONS,
+            planner_enabled=True,
+            dry_run=False,
+            ev_control_enabled=True,
+            ev_charge_rate_kw=7.68,
+            grid_import_limit_kw=10,
+            ev_voltage=240,
+            ev_phases=1,
+            ev_confirmation_timeout_seconds=0,
+            ev_confirmation_retries=0,
+            ev_limit_min=6,
+            ev_limit_max=32,
+        )
         attributes = {"min": 6, "max": 32, "step": 1, "unit_of_measurement": "A"}
         hass.states.async_set("number.amps", 20 if receipt else 32, attributes)
-        hass.states.async_set("sensor.ev_power", 0, {
-            "unit_of_measurement": "W", "sampled_at_utc": (dt_util.utcnow() - timedelta(seconds=15)).isoformat(),
-        })
+        hass.states.async_set(
+            "sensor.ev_power",
+            0,
+            {
+                "unit_of_measurement": "W",
+                "sampled_at_utc": (dt_util.utcnow() - timedelta(seconds=15)).isoformat(),
+            },
+        )
         hass.states.async_set("binary_sensor.charging", "off")
         hass.states.async_set("sensor.mode", native.MANUAL)
         hass.states.async_set("select.mode", "Manual", {"options": ["Green", "Manual"]})
@@ -10439,10 +12528,16 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
 
         def report_power(*, watts=0, age_minutes=0, restored=False, actual_charging=False):
             stamp = dt_util.utcnow() - timedelta(minutes=age_minutes)
-            hass.states.async_set("sensor.ev_power", watts, {
-                "unit_of_measurement": "W", "sampled_at_utc": stamp.isoformat(), "restored": restored,
-                "actual_charging": actual_charging,
-            })
+            hass.states.async_set(
+                "sensor.ev_power",
+                watts,
+                {
+                    "unit_of_measurement": "W",
+                    "sampled_at_utc": stamp.isoformat(),
+                    "restored": restored,
+                    "actual_charging": actual_charging,
+                },
+            )
 
         async def set_limit(call):
             value = call.data["value"]
@@ -10469,7 +12564,9 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
                     attrs["default_charge_level"] = "14.0"
                 reading = 32 if receipt or conflict == "idle" else amps + 1 if conflict == "amps" else amps
                 hass.states.async_set(
-                    "sensor.session_amps", reading, attrs,
+                    "sensor.session_amps",
+                    reading,
+                    attrs,
                     context=Context(user_id="driver") if conflict == "user" else None,
                 )
             if value == amps and after is not None and not conflict:
@@ -10493,8 +12590,16 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
         hass.services.async_register("number", "set_value", set_limit)
         hass.services.async_register("switch", "turn_on", start)
         entry = ConfigEntry(
-            domain=DOMAIN, title="EV", source="user", unique_id=None, version=5, minor_version=1,
-            discovery_keys=MappingProxyType({}), subentries_data=[], data=data, options=options,
+            domain=DOMAIN,
+            title="EV",
+            source="user",
+            unique_id=None,
+            version=5,
+            minor_version=1,
+            discovery_keys=MappingProxyType({}),
+            subentries_data=[],
+            data=data,
+            options=options,
         )
         loader.async_setup(hass)
         hass.config_entries = ConfigEntries(hass, {})
@@ -10513,8 +12618,9 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
                 from custom_components.ha_energy_planner import coordinator as coordinator_module
 
                 owner.pending_areas = ("enphase_export_limit",)
-                monkeypatch.setattr(coordinator_module, "evaluate_preflight",
-                                    lambda *_: SimpleNamespace(authorized_areas={"ev"}))
+                monkeypatch.setattr(
+                    coordinator_module, "evaluate_preflight", lambda *_: SimpleNamespace(authorized_areas={"ev"})
+                )
                 plan.actions[0].hard_constraints.append("ev_current_export_projection")
 
                 async def admit_refresh():
@@ -10525,14 +12631,17 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
             ctx.ev_evidence.update(vehicle_mode=mode)
             if mode == GREEN:
                 plan.actions[0].desired_state.update(
-                    vehicle_mode=GREEN, vehicle_key="dedicated", observed_amps=20 if receipt else 32,
+                    vehicle_mode=GREEN,
+                    vehicle_key="dedicated",
+                    observed_amps=20 if receipt else 32,
                     green_adjustment=False,
                 )
             else:
                 plan.actions[0].kind = ActionKind.EV_SCHEDULE
             plan.actions[0].desired_state.update(
-                power_limit={"entity_id": "number.amps", "unit": "A", "value": amps, "physical_power_kw": amps * .24},
-                projected_load_kw_now=amps * .24, allocation_run_end=(ctx.created_at + timedelta(hours=1)).isoformat(),
+                power_limit={"entity_id": "number.amps", "unit": "A", "value": amps, "physical_power_kw": amps * 0.24},
+                projected_load_kw_now=amps * 0.24,
+                allocation_run_end=(ctx.created_at + timedelta(hours=1)).isoformat(),
             )
             async with owner._command_lock:
                 await owner._async_execute_plan_if_current(owner._refresh_generation, plan, ctx, owner.planner_options)

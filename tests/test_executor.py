@@ -378,8 +378,16 @@ class FakeStates:
             return value
         attributes = {"temperature": 21.0} if entity_id.startswith("climate.") else None
         if entity_id.startswith(("select.enphase", "input_select.enphase")):
-            attributes = {"options": ["AI Optimisation", "Self-Consumption", "Full Backup", "Savings",
-                                      "Self Consumption", "Custom Baseline"]}
+            attributes = {
+                "options": [
+                    "AI Optimisation",
+                    "Self-Consumption",
+                    "Full Backup",
+                    "Savings",
+                    "Self Consumption",
+                    "Custom Baseline",
+                ]
+            }
         return FakeState(value, attributes)
 
 
@@ -394,8 +402,13 @@ class FakeServices:
         return True
 
     async def async_call(
-        self, domain: str, service: str, data: dict[str, Any], blocking: bool = False,
-        *, context: Context | None = None,
+        self,
+        domain: str,
+        service: str,
+        data: dict[str, Any],
+        blocking: bool = False,
+        *,
+        context: Context | None = None,
     ) -> None:
         self.calls.append((domain, service, data))
         entity_id = data.get("entity_id")
@@ -420,10 +433,14 @@ class FakeHass:
 
 def _without_ev_restore_dismissals(hass: FakeHass) -> list[tuple[str, str, dict[str, Any]]]:
     """Keep dispatch assertions independent of recovered-alert cleanup."""
-    return [call for call in hass.services.calls if not (
-        call[:2] == ("persistent_notification", "dismiss")
-        and call[2]["notification_id"].startswith("ha_energy_planner_restore_safe_state_ev")
-    )]
+    return [
+        call
+        for call in hass.services.calls
+        if not (
+            call[:2] == ("persistent_notification", "dismiss")
+            and call[2]["notification_id"].startswith("ha_energy_planner_restore_safe_state_ev")
+        )
+    ]
 
 
 def _context(now: datetime) -> DecisionContext:
@@ -705,14 +722,17 @@ def _capture_startup_callbacks(hass: FakeHass, monkeypatch: Any) -> list[Any]:
     hass.state = CoreState.starting
     hass.data = {}
     started = []
-    monkeypatch.setattr("custom_components.ha_energy_planner.notifications.async_at_started",
-                        lambda hass, callback: started.append(callback) or (lambda: None))
+    monkeypatch.setattr(
+        "custom_components.ha_energy_planner.notifications.async_at_started",
+        lambda hass, callback: started.append(callback) or (lambda: None),
+    )
     return started
 
 
 @pytest.mark.parametrize("scope", [None, "enphase"])
 def test_failed_restore_notification_waits_for_home_assistant_startup(
-    monkeypatch: object, scope: str | None,
+    monkeypatch: object,
+    scope: str | None,
 ) -> None:
     hass = FakeHass()
     start_callbacks = _capture_startup_callbacks(hass, monkeypatch)
@@ -785,9 +805,17 @@ def test_restore_safe_state_respects_unowned_enphase_control(profile_control: bo
     assert outcome.post_state["ownership"] == "cleared"
     assert hass.states.values["select.enphase"] == ("AI Optimisation" if profile_control else "Self Consumption")
     profile_calls = [call for call in hass.services.calls if call[0] == "select"]
-    assert profile_calls == ([(
-        "select", "select_option", {"entity_id": "select.enphase", "option": "AI Optimisation"},
-    )] if profile_control else [])
+    assert profile_calls == (
+        [
+            (
+                "select",
+                "select_option",
+                {"entity_id": "select.enphase", "option": "AI Optimisation"},
+            )
+        ]
+        if profile_control
+        else []
+    )
 
 
 @pytest.mark.parametrize("available", [False, True])
@@ -797,7 +825,8 @@ def test_disabled_profile_control_still_restores_owned_baseline(available: bool)
     store.data["ownership"] = dict(baseline)
     hass = FakeHass({"select.enphase": "Full Backup"} if available else {})
     executor = Executor(
-        store, hass=hass,
+        store,
+        hass=hass,
         entry_data={CONF_ENPHASE_PROFILE: "select.enphase", CONF_ENPHASE_AI_PROFILE: "AI Optimisation"},
         options={CONF_ENPHASE_CONTROL_ENABLED: False},
     )
@@ -816,20 +845,27 @@ def test_disabled_profile_control_still_restores_owned_baseline(available: bool)
     "restore_reason",
     ["production_evidence_contract_changed", "startup_auto_recovery", "startup_control_paused"],
 )
-@pytest.mark.parametrize(("profile_options", "fallback_reason"), [
-    (None, "enphase_profile_entity_unavailable"),
-    (["Self Consumption", "AI Optimisation"], "enphase_profile_roles_invalid"),
-    (["Self Consumption", "Full Backup"], "enphase_profile_no_longer_offered"),
-])
+@pytest.mark.parametrize(
+    ("profile_options", "fallback_reason"),
+    [
+        (None, "enphase_profile_entity_unavailable"),
+        (["Self Consumption", "AI Optimisation"], "enphase_profile_roles_invalid"),
+        (["Self Consumption", "Full Backup"], "enphase_profile_no_longer_offered"),
+    ],
+)
 def test_restore_safe_state_ignores_unavailable_unowned_enphase_fallback(
     restore_reason: str,
     profile_options: list[str] | None,
     fallback_reason: str,
 ) -> None:
     store = FakeStore()
-    hass = FakeHass({
-        "select.enphase": FakeState("Self Consumption", {"options": profile_options}),
-    } if profile_options is not None else {})
+    hass = FakeHass(
+        {
+            "select.enphase": FakeState("Self Consumption", {"options": profile_options}),
+        }
+        if profile_options is not None
+        else {}
+    )
     executor = Executor(
         store,
         hass=hass,
@@ -1170,27 +1206,46 @@ def test_stale_cool_fault_does_not_notify_after_switching_to_dry(monkeypatch: py
     monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
     hass = FakeHass({head: FakeState("dry", {"temperature": 21}), zone: FakeState("dry", {"zone_id": 0})})
     executor = Executor(
-        FakeStore(), hass=hass, entry_data={CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone]},
+        FakeStore(),
+        hass=hass,
+        entry_data={CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone]},
         options={CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: True},
     )
     plan = EnergyPlan(
-        "stale-cool-plan", datetime.now(UTC), 24, 5, "unsafe", InputHealth.UNSAFE, PlannerMode.ACTIVE_DEGRADED,
-        "test", 0.0, None, [], [], input_issues=["climate_zone_target_unavailable"],
+        "stale-cool-plan",
+        datetime.now(UTC),
+        24,
+        5,
+        "unsafe",
+        InputHealth.UNSAFE,
+        PlannerMode.ACTIVE_DEGRADED,
+        "test",
+        0.0,
+        None,
+        [],
+        [],
+        input_issues=["climate_zone_target_unavailable"],
     )
 
     asyncio.run(executor.async_notify_plan_fallback(plan, ["input_health_unsafe"]))
 
-    assert not any(domain == "persistent_notification" and service == "create"
-                   for domain, service, _ in hass.services.calls)
+    assert not any(
+        domain == "persistent_notification" and service == "create" for domain, service, _ in hass.services.calls
+    )
     assert (
-        "persistent_notification", "dismiss", {"notification_id": "ha_energy_planner_hvac_capability"},
+        "persistent_notification",
+        "dismiss",
+        {"notification_id": "ha_energy_planner_hvac_capability"},
     ) in hass.services.calls
 
 
 @pytest.mark.parametrize("recover_to_cool", [False, True], ids=["off", "cool"])
 @pytest.mark.parametrize("independent_zones", [False, True])
 def test_daikin_dry_mode_replay(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, recover_to_cool: bool, independent_zones: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    recover_to_cool: bool,
+    independent_zones: bool,
 ) -> None:
     fixture = json.loads((Path(__file__).parent / "fixtures/hvac/daikin_dry_mode.json").read_text())
     ids = fixture["entity_ids"]
@@ -1200,8 +1255,11 @@ def test_daikin_dry_mode_replay(
     registry = {
         **dict.fromkeys(ids.values(), daikin),
         export_entity: SimpleNamespace(
-            platform="enphase_ev", domain="sensor", config_entry_id="enphase",
-            unique_id="site_export_limit", device_id="gateway",
+            platform="enphase_ev",
+            domain="sensor",
+            config_entry_id="enphase",
+            unique_id="site_export_limit",
+            device_id="gateway",
         ),
     }
     monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
@@ -1214,20 +1272,41 @@ def test_daikin_dry_mode_replay(
     now = datetime(2026, 6, 27, 12, 0, tzinfo=UTC)
     monkeypatch.setattr(dt_util, "utcnow", lambda: now)
     action = PlanAction(
-        "queued-hvac", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-        ActionAsset.DAIKIN, ActionKind.SET_HVAC, {"hvac_mode": "cool", "target_temperature": 21},
-        [], [], None, 1.0,
+        "queued-hvac",
+        "plan-1",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+        ActionAsset.DAIKIN,
+        ActionKind.SET_HVAC,
+        {"hvac_mode": "cool", "target_temperature": 21},
+        [],
+        [],
+        None,
+        1.0,
     )
     plan = EnergyPlan(
-        "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "test", 1.0, None, [action], [],
+        "plan-1",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "test",
+        1.0,
+        None,
+        [action],
+        [],
     )
-    hass = FakeHass({
-        "switch.ev": "off",
-        export_entity: FakeState(
-            "disabled", {"last_successful_readback": now.timestamp(), "slew_rate": 1, "pending": False},
-        ),
-    })
+    hass = FakeHass(
+        {
+            "switch.ev": "off",
+            export_entity: FakeState(
+                "disabled",
+                {"last_successful_readback": now.timestamp(), "slew_rate": 1, "pending": False},
+            ),
+        }
+    )
     entry_data = {
         CONF_DAIKIN_CLIMATE: ids["head"],
         CONF_CLIMATE_ZONES: zones,
@@ -1244,7 +1323,8 @@ def test_daikin_dry_mode_replay(
         switches = ["switch.daikin_main", "switch.daikin_bedrooms"]
         entry_data[CONF_CLIMATE_ZONES] = [*zones, *switches]
         entry_data["hvac_zone_control"] = {
-            "pairs": dict(zip(switches, zones, strict=True)), "safe_open_sets": [switches],
+            "pairs": dict(zip(switches, zones, strict=True)),
+            "safe_open_sets": [switches],
         }
         hass.states.values.update(dict.fromkeys(switches, "on"))
         registry.update(dict.fromkeys(switches, daikin))
@@ -1257,7 +1337,8 @@ def test_daikin_dry_mode_replay(
 
     def notification_calls(service: str) -> list[dict[str, Any]]:
         return [
-            data for domain, action, data in hass.services.calls
+            data
+            for domain, action, data in hass.services.calls
             if (domain, action) == ("persistent_notification", service)
             and data["notification_id"] == "ha_energy_planner_hvac_capability"
         ]
@@ -1266,7 +1347,13 @@ def test_daikin_dry_mode_replay(
         for role, entity in ids.items():
             hass.states.values[entity] = FakeState(sample["mode"], sample[f"{role}_attributes"])
         areas, discovery = _runtime_control_area_report(
-            hass, entry_data, options, plan=plan, pause={}, now=now, export_ownership={},
+            hass,
+            entry_data,
+            options,
+            plan=plan,
+            pause={},
+            now=now,
+            export_ownership={},
         )
         hvac = discovery["hvac"]
         executor.log_dry_takeover_transition(HVAC_DRY_ZONE_TARGETS_ABSENT in hvac["issues"])
@@ -1302,11 +1389,17 @@ def test_daikin_dry_mode_replay(
             hass.states.values[automation] = FakeState("off", {})
             store.data["ownership"] = {"climate_automations": {automation: "on"}}
             release = replace(
-                action, kind=ActionKind.RELEASE_HVAC, desired_state={"release_reason": "hvac_required_evidence_lost"},
+                action,
+                kind=ActionKind.RELEASE_HVAC,
+                desired_state={"release_reason": "hvac_required_evidence_lost"},
             )
-            released = await executor.async_evaluate(replace(
-                plan, actions=[action, release], input_issues=[HVAC_DRY_ZONE_TARGETS_ABSENT],
-            ))
+            released = await executor.async_evaluate(
+                replace(
+                    plan,
+                    actions=[action, release],
+                    input_issues=[HVAC_DRY_ZONE_TARGETS_ABSENT],
+                )
+            )
             assert released is release
             assert store.data["outcomes"][-1].result == OutcomeResult.RESTORED
             assert store.data["ownership"] == {}
@@ -1364,13 +1457,17 @@ def test_daikin_dry_mode_replay(
 @pytest.mark.parametrize("dry_during_reconciliation", [False, True])
 @pytest.mark.parametrize("action_requests_sync", [False, True])
 def test_queued_dry_takeover_is_reported_before_minimum_cycle_rejection(
-    monkeypatch: pytest.MonkeyPatch, dry_during_reconciliation: bool, action_requests_sync: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    dry_during_reconciliation: bool,
+    action_requests_sync: bool,
 ) -> None:
     head, zone = "climate.daikin", "climate.daikin_bedroom"
-    hass = FakeHass({
-        head: FakeState("cool", {"temperature": 21}),
-        zone: FakeState("cool", {"zone_id": 0, "temperature": 21}),
-    })
+    hass = FakeHass(
+        {
+            head: FakeState("cool", {"temperature": 21}),
+            zone: FakeState("cool", {"zone_id": 0, "temperature": 21}),
+        }
+    )
     daikin = SimpleNamespace(platform="daikin", config_entry_id="daikin", device_id="airbase")
     registry = dict.fromkeys((head, zone), daikin)
     monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
@@ -1379,7 +1476,9 @@ def test_queued_dry_takeover_is_reported_before_minimum_cycle_rejection(
     store = FakeStore()
     store.data["hvac_cycle"] = {"entity_id": head, "changed_at": now.isoformat(), "mode": "cool"}
     executor = Executor(
-        store, hass=hass, entry_data={CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone]},
+        store,
+        hass=hass,
+        entry_data={CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone]},
         options={
             CONF_CLIMATE_CONTROL_ENABLED: True,
             CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: not action_requests_sync,
@@ -1392,6 +1491,7 @@ def test_queued_dry_takeover_is_reported_before_minimum_cycle_rejection(
         hass.states.values[zone] = FakeState("dry", {"zone_id": 0})
 
     if dry_during_reconciliation:
+
         async def reconcile() -> None:
             enter_dry()
 
@@ -1402,14 +1502,31 @@ def test_queued_dry_takeover_is_reported_before_minimum_cycle_rejection(
     transitions: list[bool] = []
     executor.log_dry_takeover_transition = transitions.append
     action = PlanAction(
-        "queued-cool", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-        ActionAsset.DAIKIN, ActionKind.SET_HVAC,
+        "queued-cool",
+        "plan-1",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+        ActionAsset.DAIKIN,
+        ActionKind.SET_HVAC,
         {"hvac_mode": "cool", "target_temperature": 20, "configured_zones_only": action_requests_sync},
-        [], [], None, 1.0,
+        [],
+        [],
+        None,
+        1.0,
     )
     plan = EnergyPlan(
-        "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "test", 1.0, None, [action], [],
+        "plan-1",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "test",
+        1.0,
+        None,
+        [action],
+        [],
     )
 
     assert asyncio.run(executor.async_evaluate(plan)) is None
@@ -1420,12 +1537,22 @@ def test_queued_dry_takeover_is_reported_before_minimum_cycle_rejection(
     assert not hass.services.calls
 
 
-@pytest.mark.parametrize("head_mode,confirmed,missing_target,recovery_failed", [
-    ("cool", True, False, False), ("cool", True, True, False), ("cool", False, False, False),
-    ("dry", True, False, False), ("cool", True, False, True),
-])
+@pytest.mark.parametrize(
+    "head_mode,confirmed,missing_target,recovery_failed",
+    [
+        ("cool", True, False, False),
+        ("cool", True, True, False),
+        ("cool", False, False, False),
+        ("dry", True, False, False),
+        ("cool", True, False, True),
+    ],
+)
 def test_queued_dry_release_rechecks_a_provisional_off_start(
-    monkeypatch: pytest.MonkeyPatch, head_mode: str, confirmed: bool, missing_target: bool, recovery_failed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    head_mode: str,
+    confirmed: bool,
+    missing_target: bool,
+    recovery_failed: bool,
 ) -> None:
     head, zone = "climate.daikin", "climate.zone"
     zone_attrs = {"zone_id": 0}
@@ -1443,14 +1570,31 @@ def test_queued_dry_release_rechecks_a_provisional_off_start(
         store.data["ownership"]["hvac_control"]["required_evidence_lost"] = "hvac_release_failed"
     executor = Executor(store, hass=hass, entry_data={CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone]})
     action = PlanAction(
-        "queued-hvac-release", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-        ActionAsset.DAIKIN, ActionKind.RELEASE_HVAC,
+        "queued-hvac-release",
+        "plan-1",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+        ActionAsset.DAIKIN,
+        ActionKind.RELEASE_HVAC,
         {"release_reason": "hvac_required_evidence_lost", HVAC_DRY_RELEASE_DURING_OFF_START: True},
-        [], [], None, 1.0,
+        [],
+        [],
+        None,
+        1.0,
     )
     plan = EnergyPlan(
-        "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "test", 1.0, None, [action], [],
+        "plan-1",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "test",
+        1.0,
+        None,
+        [action],
+        [],
     )
 
     assert asyncio.run(executor.async_evaluate(plan)) is action
@@ -1466,11 +1610,13 @@ def test_queued_dry_release_rechecks_a_provisional_off_start(
 
 def test_pending_automation_recovery_runs_before_a_queued_takeover(monkeypatch: pytest.MonkeyPatch) -> None:
     head, zone, automation = "climate.daikin", "climate.zone", "automation.hvac_schedule"
-    hass = FakeHass({
-        head: FakeState("cool", {"temperature": 21}),
-        zone: FakeState("cool", {"zone_id": 0, "temperature": 21}),
-        automation: FakeState("on", {"current": 0}),
-    })
+    hass = FakeHass(
+        {
+            head: FakeState("cool", {"temperature": 21}),
+            zone: FakeState("cool", {"zone_id": 0, "temperature": 21}),
+            automation: FakeState("on", {"current": 0}),
+        }
+    )
     native = SimpleNamespace(platform="daikin", config_entry_id="daikin", device_id="airbase")
     registry = dict.fromkeys((head, zone), native)
     monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
@@ -1485,19 +1631,38 @@ def test_pending_automation_recovery_runs_before_a_queued_takeover(monkeypatch: 
         },
     }
     executor = Executor(
-        store, hass=hass,
+        store,
+        hass=hass,
         entry_data={CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone], CONF_CLIMATE_AUTOMATIONS: [automation]},
         options={CONF_CLIMATE_CONTROL_ENABLED: True, CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: True},
     )
     _arm_store(store, executor)
     action = PlanAction(
-        "queued-away-off", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-        ActionAsset.DAIKIN, ActionKind.SET_HVAC, {"phase": "away_off", "hvac_mode": "off"},
-        [], [], None, 1.0,
+        "queued-away-off",
+        "plan-1",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+        ActionAsset.DAIKIN,
+        ActionKind.SET_HVAC,
+        {"phase": "away_off", "hvac_mode": "off"},
+        [],
+        [],
+        None,
+        1.0,
     )
     plan = EnergyPlan(
-        "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "test", 1.0, None, [action], [],
+        "plan-1",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "test",
+        1.0,
+        None,
+        [action],
+        [],
     )
 
     assert asyncio.run(executor.async_evaluate(plan)) is None
@@ -1510,14 +1675,17 @@ def test_pending_automation_recovery_runs_before_a_queued_takeover(monkeypatch: 
 
 @pytest.mark.parametrize("interruption", ["timeout", "recovery_cancelled", "dispatch_cancelled", "manual_timeout"])
 def test_release_recovers_unconfirmed_suppression_with_cached_on(
-    monkeypatch: pytest.MonkeyPatch, interruption: str,
+    monkeypatch: pytest.MonkeyPatch,
+    interruption: str,
 ) -> None:
     head, zone, automation = "climate.daikin", "climate.zone", "automation.hvac_schedule"
-    hass = FakeHass({
-        head: FakeState("cool", {"temperature": 21}),
-        zone: FakeState("cool", {"zone_id": 0, "temperature": 21}),
-        automation: FakeState("on", {"current": 0}),
-    })
+    hass = FakeHass(
+        {
+            head: FakeState("cool", {"temperature": 21}),
+            zone: FakeState("cool", {"zone_id": 0, "temperature": 21}),
+            automation: FakeState("on", {"current": 0}),
+        }
+    )
     registration = SimpleNamespace(platform="daikin", config_entry_id="daikin", device_id="airbase")
     registry = dict.fromkeys((head, zone), registration)
     monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
@@ -1529,13 +1697,31 @@ def test_release_recovers_unconfirmed_suppression_with_cached_on(
     executor = Executor(store, hass=hass, entry_data=entry_data, options=options)
     _arm_store(store, executor)
     action = PlanAction(
-        "queued-away-off", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-        ActionAsset.DAIKIN, ActionKind.SET_HVAC, {"phase": "away_off", "hvac_mode": "off"},
-        [], [], None, 1.0,
+        "queued-away-off",
+        "plan-1",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+        ActionAsset.DAIKIN,
+        ActionKind.SET_HVAC,
+        {"phase": "away_off", "hvac_mode": "off"},
+        [],
+        [],
+        None,
+        1.0,
     )
     plan = EnergyPlan(
-        "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "test", 1.0, None, [action], [],
+        "plan-1",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "test",
+        1.0,
+        None,
+        [action],
+        [],
     )
     enabled = True
     first_restore = True
@@ -1631,16 +1817,22 @@ def test_release_recovers_unconfirmed_suppression_with_cached_on(
     ],
 )
 def test_executor_rejects_dry_mode_entered_before_dispatch(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, transition: str, malformed_zone: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    transition: str,
+    malformed_zone: bool,
 ) -> None:
     head, zone = "climate.daikin", "climate.daikin_zone_temperature"
-    hass = FakeHass({
-        head: FakeState("dry" if transition == "zone_recovery" else "cool", {"temperature": 21}),
-        zone: (
-            FakeState("off", {"zone_id": 0}) if transition == "zone_recovery"
-            else FakeState("cool", {"zone_id": 0, "temperature": 21})
-        ),
-    })
+    hass = FakeHass(
+        {
+            head: FakeState("dry" if transition == "zone_recovery" else "cool", {"temperature": 21}),
+            zone: (
+                FakeState("off", {"zone_id": 0})
+                if transition == "zone_recovery"
+                else FakeState("cool", {"zone_id": 0, "temperature": 21})
+            ),
+        }
+    )
     registration = SimpleNamespace(platform="daikin", config_entry_id="daikin", device_id="airbase")
     registry = dict.fromkeys((head, zone), registration)
     monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
@@ -1698,7 +1890,9 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
                     raise preparation_failure
             await super().async_flush()
             if (
-                retirement_failure is not None and self.mode_intent_saved and not self.retirement_interrupted
+                retirement_failure is not None
+                and self.mode_intent_saved
+                and not self.retirement_interrupted
                 and not self.data.get("hvac_cycle", {}).get("pending")
             ):
                 self.retirement_interrupted = True
@@ -1706,9 +1900,13 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
 
         async def async_save_hvac_cycle(self, cycle: dict[str, Any]) -> None:
             if transition in {
-                "command_intent", "command_intent_after_stop_actions", "command_intent_cancelled",
-                "command_intent_manual", "command_intent_retirement_cancelled",
-                "command_intent_retirement_failed", "zone_recovery",
+                "command_intent",
+                "command_intent_after_stop_actions",
+                "command_intent_cancelled",
+                "command_intent_manual",
+                "command_intent_retirement_cancelled",
+                "command_intent_retirement_failed",
+                "zone_recovery",
             } and cycle.get("pending"):
                 self.mode_intent_saved = True
                 enter_dry()
@@ -1719,9 +1917,17 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
     now = datetime(2026, 6, 27, 12, 0, tzinfo=UTC)
     monkeypatch.setattr(dt_util, "utcnow", lambda: now)
     action = PlanAction(
-        "queued-away-off", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-        ActionAsset.DAIKIN, ActionKind.SET_HVAC, {"phase": "away_off", "hvac_mode": "off"},
-        [], ["away_hvac_policy"], None, 1.0,
+        "queued-away-off",
+        "plan-1",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+        ActionAsset.DAIKIN,
+        ActionKind.SET_HVAC,
+        {"phase": "away_off", "hvac_mode": "off"},
+        [],
+        ["away_hvac_policy"],
+        None,
+        1.0,
     )
     entry_data = {CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone]}
     if malformed_zone:
@@ -1742,7 +1948,10 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
         original_call = hass.services.async_call
 
         async def call_with_mode_feedback(
-            domain: str, service: str, data: dict[str, Any], **kwargs: Any,
+            domain: str,
+            service: str,
+            data: dict[str, Any],
+            **kwargs: Any,
         ) -> None:
             await original_call(domain, service, data, **kwargs)
             if (domain, service) == ("climate", "set_hvac_mode"):
@@ -1759,14 +1968,19 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
     suppression_failed = transition == "automation_suppression_failed" or both_automation_failures
     suppression_cancelled = transition == "automation_suppression_cancelled"
     suppression_dispatched = (
-        restore_cancelled or restore_failed or suppression_failed or suppression_cancelled or command_cancelled
+        restore_cancelled
+        or restore_failed
+        or suppression_failed
+        or suppression_cancelled
+        or command_cancelled
         or retirement_failure is not None
         or transition in {"automation_suppressed", "automation_suppressed_manual", "command_intent_after_stop_actions"}
     )
     if transition == "automation_guard" or suppression_dispatched:
         entry_data[CONF_CLIMATE_AUTOMATIONS] = [automation]
         hass.states.values[automation] = (
-            FakeState("off", {}) if transition == "command_intent_after_stop_actions"
+            FakeState("off", {})
+            if transition == "command_intent_after_stop_actions"
             else FakeState("on", {"current": 0})
         )
     if suppression_cancelled:
@@ -1777,7 +1991,10 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
         original_call = hass.services.async_call
 
         async def call_with_dry_feedback(
-            domain: str, service: str, data: dict[str, Any], **kwargs: Any,
+            domain: str,
+            service: str,
+            data: dict[str, Any],
+            **kwargs: Any,
         ) -> None:
             if restore_cancelled and (domain, service) == ("automation", "turn_on"):
                 raise asyncio.CancelledError
@@ -1795,7 +2012,9 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
                 hass.states.values[automation] = FakeState("off", {"current": 0})
                 if (
                     transition != "command_intent_after_stop_actions"
-                    and not command_cancelled and retirement_failure is None and not dry_during_automation_rollback
+                    and not command_cancelled
+                    and retirement_failure is None
+                    and not dry_during_automation_rollback
                 ):
                     enter_dry()
                 if suppression_failed:
@@ -1809,21 +2028,41 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
         hass.states.values["switch.zone"] = FakeState("off", {})
         action = replace(action, desired_state={"hvac_mode": "cool", "enable_zones": True})
     if restore_cancelled or both_automation_failures or retirement_failure is not None:
-        action = replace(action, desired_state={
-            **action.desired_state, "enable_zones": True, "configured_zones_only": True,
-        })
+        action = replace(
+            action,
+            desired_state={
+                **action.desired_state,
+                "enable_zones": True,
+                "configured_zones_only": True,
+            },
+        )
     plan = EnergyPlan(
-        "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "test", 1.0, None, [action], [],
+        "plan-1",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "test",
+        1.0,
+        None,
+        [action],
+        [],
     )
     store = StoreEnteringDry()
     if manual_dry:
-        store.data["ownership"] = {"hvac_control": {
-            "phase": "preconditioning", "main_state_committed": True,
-            "main_state": {"hvac_mode": "cool", "target_temperature": 19},
-        }}
+        store.data["ownership"] = {
+            "hvac_control": {
+                "phase": "preconditioning",
+                "main_state_committed": True,
+                "main_state": {"hvac_mode": "cool", "target_temperature": 19},
+            }
+        }
     executor = Executor(
-        store, hass=hass, entry_data=entry_data,
+        store,
+        hass=hass,
+        entry_data=entry_data,
         options={
             CONF_CLIMATE_CONTROL_ENABLED: True,
             CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: transition != "ownership_flush_failed_without_zone_sync",
@@ -1907,7 +2146,8 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
         assert outcome.reason == "hvac_automation_service_failed"
         assert hass.states.get(automation).state == "on"
         assert [(domain, service) for domain, service, _ in hass.services.calls] == [
-            ("automation", "turn_off"), ("automation", "turn_on"),
+            ("automation", "turn_off"),
+            ("automation", "turn_on"),
         ]
         assert log_state._dry_takeover_blocked is True
         return
@@ -1927,7 +2167,8 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
     if transition in {"automation_suppressed", "automation_suppressed_manual"}:
         assert hass.states.get(automation).state == "on"
         assert [(domain, service) for domain, service, _ in hass.services.calls] == [
-            ("automation", "turn_off"), ("automation", "turn_on"),
+            ("automation", "turn_off"),
+            ("automation", "turn_on"),
         ]
     elif transition == "command_intent_after_stop_actions":
         assert hass.states.get(automation).state == "off"
@@ -1943,27 +2184,46 @@ def test_executor_rejects_dry_mode_entered_before_dispatch(
     hass.states.values[zone] = FakeState("dry", {"zone_id": 0})
     for _ in range(2):
         assert asyncio.run(executor._async_reject_live_dry_takeover(action, now, plan.plan_id))
-    assert [(record.message, record.levelno) for record in caplog.records
-            if record.name == EnergyPlannerCoordinator.__module__] == [
+    assert [
+        (record.message, record.levelno)
+        for record in caplog.records
+        if record.name == EnergyPlannerCoordinator.__module__
+    ] == [
         (HVAC_DRY_TAKEOVER_SUMMARY, logging.INFO),
         ("Daikin Dry mode no longer blocks HVAC takeover", logging.INFO),
         (HVAC_DRY_TAKEOVER_SUMMARY, logging.INFO),
     ]
 
 
-@pytest.mark.parametrize("prior_state", [
-    "pending", "superseded", "confirmed", "save_failed", "late_head", "late_zone", "during_completion",
-    "cancelled_late_head", "cancelled_late_zone", "cancelled_initial_flush", "cancelled_during_recovery_save",
-    "cancelled_during_completion", "settled_head_target", "cancelled_initial_flush_and_recovery_failure",
-])
+@pytest.mark.parametrize(
+    "prior_state",
+    [
+        "pending",
+        "superseded",
+        "confirmed",
+        "save_failed",
+        "late_head",
+        "late_zone",
+        "during_completion",
+        "cancelled_late_head",
+        "cancelled_late_zone",
+        "cancelled_initial_flush",
+        "cancelled_during_recovery_save",
+        "cancelled_during_completion",
+        "settled_head_target",
+        "cancelled_initial_flush_and_recovery_failure",
+    ],
+)
 def test_dry_retires_only_the_unsent_confirmation(monkeypatch: pytest.MonkeyPatch, prior_state: str) -> None:
     now = datetime(2026, 6, 27, 12, 0, tzinfo=UTC)
     monkeypatch.setattr(dt_util, "utcnow", lambda: now)
     head, zone = "climate.daikin", "climate.bedroom"
-    hass = FakeHass({
-        head: FakeState("cool", {"temperature": 21}),
-        zone: FakeState("cool", {"zone_id": 0, "temperature": 21}),
-    })
+    hass = FakeHass(
+        {
+            head: FakeState("cool", {"temperature": 21}),
+            zone: FakeState("cool", {"zone_id": 0, "temperature": 21}),
+        }
+    )
     registered = SimpleNamespace(platform="daikin", config_entry_id="daikin", device_id="airbase")
     registry = dict.fromkeys((head, zone), registered)
     monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
@@ -1976,7 +2236,8 @@ def test_dry_retires_only_the_unsent_confirmation(monkeypatch: pytest.MonkeyPatc
     cancel_completion = prior_state == "cancelled_during_completion"
     settled_head_target = prior_state == "settled_head_target"
     prior = {
-        "context_id": "earlier-accepted-command", "entity_id": zone if zone_superseded else head,
+        "context_id": "earlier-accepted-command",
+        "entity_id": zone if zone_superseded else head,
         "service": "set_temperature" if settled_head_target else "set_hvac_mode",
         "requested": {"temperature": 21} if settled_head_target else {"hvac_mode": "cool"},
         "issued_at": (now - timedelta(seconds=20)).isoformat(),
@@ -2018,30 +2279,44 @@ def test_dry_retires_only_the_unsent_confirmation(monkeypatch: pytest.MonkeyPatc
             await super().async_save_ownership(ownership)
             if self.entered_dry and record == prior:
                 self.recovery_saves += 1
-                if (self.recovery_saves == 1 and prior_state in {
-                    "late_head", "late_zone", "cancelled_late_head", "cancelled_late_zone", "cancelled_initial_flush",
-                    "cancelled_during_recovery_save",
-                }
-                        or self.recovery_saves == 2 and (prior_state == "during_completion" or cancel_completion)):
+                if (
+                    self.recovery_saves == 1
+                    and prior_state
+                    in {
+                        "late_head",
+                        "late_zone",
+                        "cancelled_late_head",
+                        "cancelled_late_zone",
+                        "cancelled_initial_flush",
+                        "cancelled_during_recovery_save",
+                    }
+                    or self.recovery_saves == 2
+                    and (prior_state == "during_completion" or cancel_completion)
+                ):
                     await asyncio.sleep(0)
                     self.superseded_during_save = (
-                        executor.mark_pending_hvac_zone_manual_override(zone) if zone_superseded
+                        executor.mark_pending_hvac_zone_manual_override(zone)
+                        if zone_superseded
                         else executor.mark_pending_hvac_manual_override()
                     )
                     if cancel_recovery_save or cancel_completion:
                         raise asyncio.CancelledError
 
     store = StoreEnteringDry()
-    store.data["ownership"] = {"hvac_control": {
-        "main_state": {"hvac_mode": "cool", "target_temperature": 21},
-        "main_state_committed": True,
-        "command_confirmation": prior,
-        "zone_states": {zone: {"target_temperature": 21}},
-    }}
+    store.data["ownership"] = {
+        "hvac_control": {
+            "main_state": {"hvac_mode": "cool", "target_temperature": 21},
+            "main_state_committed": True,
+            "command_confirmation": prior,
+            "zone_states": {zone: {"target_temperature": 21}},
+        }
+    }
     if prior_state == "confirmed":
         store.data["hvac_cycle"] = {"entity_id": head, "confirmed_context_id": prior["context_id"]}
     executor = Executor(
-        store, hass=hass, entry_data={CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone]},
+        store,
+        hass=hass,
+        entry_data={CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone]},
         options={CONF_CLIMATE_CONTROL_ENABLED: True, CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: True},
     )
     _arm_store(store, executor)
@@ -2049,13 +2324,31 @@ def test_dry_retires_only_the_unsent_confirmation(monkeypatch: pytest.MonkeyPatc
     if settled_head_target:
         desired.update(target_temperature=21, enable_zones=True, configured_zones_only=True, zone_targets={zone: 20})
     action = PlanAction(
-        "upcoming", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-        ActionAsset.DAIKIN, ActionKind.SET_HVAC, desired,
-        [], [], None, 1.0,
+        "upcoming",
+        "plan-1",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+        ActionAsset.DAIKIN,
+        ActionKind.SET_HVAC,
+        desired,
+        [],
+        [],
+        None,
+        1.0,
     )
     plan = EnergyPlan(
-        "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "test", 1.0, None, [action], [],
+        "plan-1",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "test",
+        1.0,
+        None,
+        [action],
+        [],
     )
 
     if cancel_after_intent or cancel_initial_flush or cancel_recovery_save or cancel_completion:
@@ -2086,11 +2379,18 @@ def test_dry_retires_only_the_unsent_confirmation(monkeypatch: pytest.MonkeyPatc
     assert hass.services.calls == []
 
 
-@pytest.mark.parametrize("save_boundary", [
-    "completion", "interrupted_rate_limit", "interrupted_provisional_flush", "interrupted_rate_limit_and_save_failure",
-])
+@pytest.mark.parametrize(
+    "save_boundary",
+    [
+        "completion",
+        "interrupted_rate_limit",
+        "interrupted_provisional_flush",
+        "interrupted_rate_limit_and_save_failure",
+    ],
+)
 def test_takeover_does_not_retain_zone_superseded_during_persistence(
-    monkeypatch: pytest.MonkeyPatch, save_boundary: str,
+    monkeypatch: pytest.MonkeyPatch,
+    save_boundary: str,
 ) -> None:
     now = datetime(2026, 6, 27, 12, 0, tzinfo=UTC)
     monkeypatch.setattr(dt_util, "utcnow", lambda: now)
@@ -2106,8 +2406,11 @@ def test_takeover_does_not_retain_zone_superseded_during_persistence(
             await super().async_save_ownership(ownership)
             if completion_save_fails and self.marked:
                 raise save_error
-            if (save_boundary == "completion" and ownership.get("hvac_control", {}).get("main_state_committed")
-                    and not self.marked):
+            if (
+                save_boundary == "completion"
+                and ownership.get("hvac_control", {}).get("main_state_committed")
+                and not self.marked
+            ):
                 await asyncio.sleep(0)
                 self.marked = executor.mark_pending_hvac_zone_manual_override(zone)
 
@@ -2126,21 +2429,52 @@ def test_takeover_does_not_retain_zone_superseded_during_persistence(
 
     store = StoreWithManualZoneChange()
     if save_boundary == "interrupted_provisional_flush":
-        store.data["ownership"] = {"hvac_control": {"main_state_committed": True, "zone_states": {
-            zone: {"target_temperature": 20.0}, adjacent: {"target_temperature": 21.0},
-        }}}
-    executor = Executor(store, hass=hass, entry_data={
-        CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone, adjacent], CONF_CLIMATE_AUTOMATIONS: [automation],
-    }, options={CONF_CLIMATE_CONTROL_ENABLED: True, CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: True})
+        store.data["ownership"] = {
+            "hvac_control": {
+                "main_state_committed": True,
+                "zone_states": {
+                    zone: {"target_temperature": 20.0},
+                    adjacent: {"target_temperature": 21.0},
+                },
+            }
+        }
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={
+            CONF_DAIKIN_CLIMATE: head,
+            CONF_CLIMATE_ZONES: [zone, adjacent],
+            CONF_CLIMATE_AUTOMATIONS: [automation],
+        },
+        options={CONF_CLIMATE_CONTROL_ENABLED: True, CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: True},
+    )
     _arm_store(store, executor)
     action = PlanAction(
-        "cool", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-        ActionAsset.DAIKIN, ActionKind.SET_HVAC,
-        {"hvac_mode": "cool", "enable_zones": True, "configured_zones_only": True}, [], [], None, 1.0,
+        "cool",
+        "plan-1",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+        ActionAsset.DAIKIN,
+        ActionKind.SET_HVAC,
+        {"hvac_mode": "cool", "enable_zones": True, "configured_zones_only": True},
+        [],
+        [],
+        None,
+        1.0,
     )
     plan = EnergyPlan(
-        "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "test", 1.0, None, [action], [],
+        "plan-1",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "test",
+        1.0,
+        None,
+        [action],
+        [],
     )
 
     if save_boundary.startswith("interrupted"):
@@ -2158,16 +2492,29 @@ def test_takeover_does_not_retain_zone_superseded_during_persistence(
         assert hass.states.get(zone).attributes["temperature"] == 22
 
 
-@pytest.mark.parametrize(("entity", "mode", "malformed", "boundary"), [
-    ("head", "cool", False, "ownership"), ("zone", "cool", "NaN", "ownership"),
-    ("zone", "dry", "NaN", "ownership"), ("zone", "cool", None, "ownership"),
-    ("zone", "cool", None, "confirmation"), ("zone", "unavailable", None, "ownership"),
-    ("zone", "unavailable", None, "confirmation"), ("head", "unavailable", None, "confirmation"),
-    ("zone", "cool", None, "deferred_zone"),
-    pytest.param("zone", "cool", 10**400, "confirmation_after_suppression", id="oversized-setpoint-after-suppression"),
-])
+@pytest.mark.parametrize(
+    ("entity", "mode", "malformed", "boundary"),
+    [
+        ("head", "cool", False, "ownership"),
+        ("zone", "cool", "NaN", "ownership"),
+        ("zone", "dry", "NaN", "ownership"),
+        ("zone", "cool", None, "ownership"),
+        ("zone", "cool", None, "confirmation"),
+        ("zone", "unavailable", None, "ownership"),
+        ("zone", "unavailable", None, "confirmation"),
+        ("head", "unavailable", None, "confirmation"),
+        ("zone", "cool", None, "deferred_zone"),
+        pytest.param(
+            "zone", "cool", 10**400, "confirmation_after_suppression", id="oversized-setpoint-after-suppression"
+        ),
+    ],
+)
 def test_hvac_revalidates_rollback_target_after_persistence(
-    monkeypatch: pytest.MonkeyPatch, entity: str, mode: str, malformed: Any, boundary: str,
+    monkeypatch: pytest.MonkeyPatch,
+    entity: str,
+    mode: str,
+    malformed: Any,
+    boundary: str,
 ) -> None:
     now = datetime(2026, 6, 27, 12, 0, tzinfo=UTC)
     monkeypatch.setattr(dt_util, "utcnow", lambda: now)
@@ -2175,12 +2522,15 @@ def test_hvac_revalidates_rollback_target_after_persistence(
     initially_deferred = boundary == "deferred_zone"
     suppression_only = initially_deferred or mode == "unavailable" and boundary == "ownership"
     after_suppression = boundary == "confirmation_after_suppression"
-    hass = FakeHass({
-        head: FakeState("cool", {"temperature": 21}),
-        zone: FakeState("off", {"zone_id": 0}) if initially_deferred else
-        FakeState("cool", {"zone_id": 0, "temperature": 21}),
-        automation: FakeState("on", {"current": 0}) if suppression_only or after_suppression else "off",
-    })
+    hass = FakeHass(
+        {
+            head: FakeState("cool", {"temperature": 21}),
+            zone: FakeState("off", {"zone_id": 0})
+            if initially_deferred
+            else FakeState("cool", {"zone_id": 0, "temperature": 21}),
+            automation: FakeState("on", {"current": 0}) if suppression_only or after_suppression else "off",
+        }
+    )
     registered = SimpleNamespace(platform="daikin", config_entry_id="daikin", device_id="airbase")
     registry = dict.fromkeys((head, zone), registered)
     monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
@@ -2209,33 +2559,58 @@ def test_hvac_revalidates_rollback_target_after_persistence(
 
         async def async_save_ownership(self, ownership: dict[str, Any]) -> None:
             await super().async_save_ownership(ownership)
-            if (boundary in {"confirmation", "confirmation_after_suppression"}
-                    and ownership.get("hvac_control", {}).get("command_confirmation")):
+            if boundary in {"confirmation", "confirmation_after_suppression"} and ownership.get("hvac_control", {}).get(
+                "command_confirmation"
+            ):
                 await self.change_targets()
 
     store = StoreWithBadTarget()
-    store.data["ownership"] = {"hvac_control": {
-        "main_state": {"hvac_mode": "cool", "target_temperature": 21}, "main_state_committed": True,
-        "zone_states": {} if initially_deferred else {zone: {"target_temperature": 21}},
-    }}
+    store.data["ownership"] = {
+        "hvac_control": {
+            "main_state": {"hvac_mode": "cool", "target_temperature": 21},
+            "main_state_committed": True,
+            "zone_states": {} if initially_deferred else {zone: {"target_temperature": 21}},
+        }
+    }
     executor = Executor(
-        store, hass=hass, entry_data={
-            CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone],
+        store,
+        hass=hass,
+        entry_data={
+            CONF_DAIKIN_CLIMATE: head,
+            CONF_CLIMATE_ZONES: [zone],
             CONF_CLIMATE_AUTOMATIONS: [automation] if suppression_only or after_suppression else [],
         },
         options={CONF_CLIMATE_CONTROL_ENABLED: True, CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: True},
     )
     _arm_store(store, executor)
     action = PlanAction(
-        "cool", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-        ActionAsset.DAIKIN, ActionKind.SET_HVAC,
-        {"suppress_automations": True} if suppression_only else
-        {"hvac_mode": "cool", "target_temperature": 20, "enable_zones": True, "configured_zones_only": True},
-        [], [], None, 1.0,
+        "cool",
+        "plan-1",
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+        ActionAsset.DAIKIN,
+        ActionKind.SET_HVAC,
+        {"suppress_automations": True}
+        if suppression_only
+        else {"hvac_mode": "cool", "target_temperature": 20, "enable_zones": True, "configured_zones_only": True},
+        [],
+        [],
+        None,
+        1.0,
     )
     plan = EnergyPlan(
-        "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-        "test", 1.0, None, [action], [],
+        "plan-1",
+        now,
+        24,
+        5,
+        "current",
+        InputHealth.HEALTHY,
+        PlannerMode.ACTIVE_HEALTHY,
+        "test",
+        1.0,
+        None,
+        [action],
+        [],
     )
 
     assert asyncio.run(executor.async_evaluate(plan)) is None
@@ -2509,7 +2884,8 @@ def ev_start_execution() -> tuple[EnergyPlan, FakeStore, FakeHass, Executor]:
     """Provide an armed automatic start with a cost comparison."""
     now = datetime.now(UTC)
     comparison = {
-        "decision": "start_now", "reason": "ev_start_clear_saving",
+        "decision": "start_now",
+        "reason": "ev_start_clear_saving",
         "start_now": {"start": now.isoformat(), "estimated_cost": 0.10},
         "wait": {"start": (now + timedelta(minutes=5)).isoformat(), "estimated_cost": 0.20},
     }
@@ -2592,7 +2968,8 @@ def test_executor_preserves_ev_start_evidence_and_ownership(
 
 def test_executor_keeps_the_ev_stop_timer_when_audit_save_fails(
     ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor],
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     plan, store, _, executor = ev_start_execution
     deadline = plan.created_at + timedelta(seconds=30)
@@ -2619,7 +2996,8 @@ def test_executor_keeps_the_ev_stop_timer_when_audit_save_fails(
 
 
 def test_executor_records_one_ev_start_decision_across_confirmation_retries(
-    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor], monkeypatch: pytest.MonkeyPatch,
+    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan, store, hass, executor = ev_start_execution
     executor.entry_data[CONF_EV_CHARGING] = "binary_sensor.ev_charging"
@@ -2630,8 +3008,12 @@ def test_executor_records_one_ev_start_decision_across_confirmation_retries(
     starts = 0
 
     async def start_on_retry(
-        domain: str, service: str, data: dict[str, Any], blocking: bool = False,
-        *, context: Context | None = None,
+        domain: str,
+        service: str,
+        data: dict[str, Any],
+        blocking: bool = False,
+        *,
+        context: Context | None = None,
     ) -> None:
         nonlocal starts
         if domain == "input_boolean" and service == "turn_on":
@@ -2651,14 +3033,19 @@ def test_executor_records_one_ev_start_decision_across_confirmation_retries(
 
 
 def test_executor_records_ev_dispatch_when_the_start_service_is_cancelled(
-    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor], monkeypatch: pytest.MonkeyPatch,
+    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan, store, hass, executor = ev_start_execution
     original = hass.services.async_call
 
     async def cancel_after_start(
-        domain: str, service: str, data: dict[str, Any], blocking: bool = False,
-        *, context: Context | None = None,
+        domain: str,
+        service: str,
+        data: dict[str, Any],
+        blocking: bool = False,
+        *,
+        context: Context | None = None,
     ) -> None:
         await original(domain, service, data, blocking, context=context)
         raise asyncio.CancelledError
@@ -2673,7 +3060,8 @@ def test_executor_records_ev_dispatch_when_the_start_service_is_cancelled(
 
 
 def test_executor_preserves_ev_dispatch_when_followup_is_cancelled(
-    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor], monkeypatch: pytest.MonkeyPatch,
+    ev_start_execution: tuple[EnergyPlan, FakeStore, FakeHass, Executor],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan, store, hass, executor = ev_start_execution
     dismiss = executor._async_dismiss_plan_fallback_notification
@@ -2844,7 +3232,6 @@ def test_executor_ev_conflict_uses_actual_command_and_feedback_entities() -> Non
     )
     keep_on_entry_data = {
         CONF_EV_CHARGER: "switch.ev_control",
-
         CONF_EV_CHARGING: "binary_sensor.ev_charging",
     }
     keep_on_store = FakeStore()
@@ -3672,7 +4059,8 @@ def test_executor_returns_without_outcome_for_no_or_not_due_action() -> None:
 
 
 @pytest.mark.parametrize(
-    ("asset", "kind"), [(ActionAsset.EV, ActionKind.EV_START), (ActionAsset.DAIKIN, ActionKind.SET_HVAC)],
+    ("asset", "kind"),
+    [(ActionAsset.EV, ActionKind.EV_START), (ActionAsset.DAIKIN, ActionKind.SET_HVAC)],
 )
 def test_executor_records_mode_rejections_without_hass(asset: ActionAsset, kind: ActionKind) -> None:
     now = datetime.now(UTC)
@@ -3928,13 +4316,13 @@ def test_executor_applies_daikin_action_and_records_takeover(monkeypatch: object
     assert store.data["ownership"]["planner_takeover_started_at"] == takeover_started_at
     assert store.flush_count == 4
 
-
     # A new executor after restart must restore the original main baseline,
     # not the setpoint from the later coast command.
     restored_main = []
 
     async def restore(self: Any, automations: Any, zones: Any, main: Any) -> Any:
         from custom_components.ha_energy_planner.hvac_adapter import HVACCommandResult
+
         restored_main.append(main)
         return HVACCommandResult(True, "hvac_control_released", {}, {}, {}, rollback_succeeded=True)
 
@@ -4306,11 +4694,19 @@ def test_persisted_preconditioning_accounts_for_commands_after_limits(
     assert store.data["ownership"]["hvac_control"]["suppression_min_price_delta"] == 0.15
 
 
-@pytest.mark.parametrize(("optional_hooks", "stale_at"), [
-    (True, None), (False, None), (True, "before_persistence"), (True, "after_persistence"),
-])
+@pytest.mark.parametrize(
+    ("optional_hooks", "stale_at"),
+    [
+        (True, None),
+        (False, None),
+        (True, "before_persistence"),
+        (True, "after_persistence"),
+    ],
+)
 def test_executor_clears_provisional_hvac_ownership_after_successful_rollback(
-    monkeypatch: object, optional_hooks: bool, stale_at: str | None,
+    monkeypatch: object,
+    optional_hooks: bool,
+    stale_at: str | None,
 ) -> None:
     executed = []
 
@@ -4399,7 +4795,8 @@ def test_executor_clears_provisional_hvac_ownership_after_successful_rollback(
 
 @pytest.mark.parametrize("manual_supersession", [True, False])
 def test_hvac_acquisition_exception_persists_inflight_manual_supersession(
-    monkeypatch: object, manual_supersession: bool,
+    monkeypatch: object,
+    manual_supersession: bool,
 ) -> None:
     class RaisingDaikinAdapter(_HVACAdapterDouble):
         def __init__(self, hass: object, entry_data: dict[str, Any]) -> None:
@@ -4951,7 +5348,9 @@ def test_planned_hvac_release_bypasses_normal_execution_gates() -> None:
 
 @pytest.mark.parametrize(("live_dry", "cancelled_audit"), [(False, False), (True, False), (True, True)])
 def test_blocked_owned_hvac_continuation_releases_before_competing_action(
-    monkeypatch: pytest.MonkeyPatch, live_dry: bool, cancelled_audit: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    live_dry: bool,
+    cancelled_audit: bool,
 ) -> None:
     now = datetime.now(UTC)
     competing_action = PlanAction(
@@ -4997,10 +5396,12 @@ def test_blocked_owned_hvac_continuation_releases_before_competing_action(
     store = FakeStore()
     store.data["ownership"] = {"hvac_control": {"phase": "preconditioning"}}
     head, zone = "climate.daikin", "climate.bedroom"
-    hass = FakeHass({
-        head: FakeState("dry" if live_dry else "heat", {"temperature": 21}),
-        zone: FakeState("dry", {"zone_id": 0}) if live_dry else FakeState("heat", {"temperature": 21}),
-    })
+    hass = FakeHass(
+        {
+            head: FakeState("dry" if live_dry else "heat", {"temperature": 21}),
+            zone: FakeState("dry", {"zone_id": 0}) if live_dry else FakeState("heat", {"temperature": 21}),
+        }
+    )
     native = SimpleNamespace(platform="daikin", config_entry_id="daikin", device_id="airbase")
     registry = dict.fromkeys((head, zone), native)
     monkeypatch.setattr(entity_registry, "async_get", lambda _hass: SimpleNamespace(async_get=registry.get))
@@ -5009,7 +5410,9 @@ def test_blocked_owned_hvac_continuation_releases_before_competing_action(
         hass=hass,
         entry_data={CONF_DAIKIN_CLIMATE: head, CONF_CLIMATE_ZONES: [zone]},
         options={
-            **DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
+            **DEFAULT_OPTIONS,
+            "planner_enabled": True,
+            "dry_run": False,
             CONF_HVAC_PRECONDITION_CONFIGURED_ZONES_ONLY: True,
         },
     )
@@ -5056,19 +5459,27 @@ def test_blocked_owned_hvac_continuation_releases_before_competing_action(
         assert dry_transitions == [False]
 
 
-@pytest.mark.parametrize("prior_work", [
-    "ev_safety_stop", "ev_safety_before_export", "continuation_audit", "capability_check",
-])
+@pytest.mark.parametrize(
+    "prior_work",
+    [
+        "ev_safety_stop",
+        "ev_safety_before_export",
+        "continuation_audit",
+        "capability_check",
+    ],
+)
 def test_manual_hvac_handoff_blocks_stale_plan_after_an_await(monkeypatch, prior_work):
     now = datetime.now(UTC)
     ev_safety = prior_work in {"ev_safety_stop", "ev_safety_before_export"}
     kind = ActionKind.RELEASE_HVAC if ev_safety else ActionKind.SET_HVAC
     desired = {"phase": "peak_coast"} if prior_work == "continuation_audit" else {"hvac_mode": "off"}
-    hvac = PlanAction("hvac", "plan", now, now + timedelta(minutes=1), ActionAsset.DAIKIN, kind,
-                      desired, [], [], None, 1.0)
+    hvac = PlanAction(
+        "hvac", "plan", now, now + timedelta(minutes=1), ActionAsset.DAIKIN, kind, desired, [], [], None, 1.0
+    )
     safety = replace(hvac, action_id="ev-safety", asset=ActionAsset.EV, kind=ActionKind.EV_STOP)
-    plan = EnergyPlan("plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-                      "test", 1.0, None, [hvac], [])
+    plan = EnergyPlan(
+        "plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY, "test", 1.0, None, [hvac], []
+    )
     store = FakeStore()
     store.data["ownership"] = {"hvac_control": {"main_state": {"hvac_mode": "heat"}}}
     executor = Executor(store, hass=FakeHass({"climate.daikin": "off"}), options={"dry_run": False})
@@ -5111,10 +5522,14 @@ def test_manual_hvac_handoff_blocks_stale_plan_after_an_await(monkeypatch, prior
         executor._async_reject_live_dry_takeover = accept_manual_edit
     else:
         executor._async_notify_ev_infeasible = accept_manual_edit
-        monkeypatch.setattr(executor_module, "CapabilityDiscovery", lambda *args, **kwargs: SimpleNamespace(
-            dry_takeover_issues=lambda: [],
-            inspect=lambda: SimpleNamespace(for_asset=lambda _asset: SimpleNamespace(issues=[])),
-        ))
+        monkeypatch.setattr(
+            executor_module,
+            "CapabilityDiscovery",
+            lambda *args, **kwargs: SimpleNamespace(
+                dry_takeover_issues=lambda: [],
+                inspect=lambda: SimpleNamespace(for_asset=lambda _asset: SimpleNamespace(issues=[])),
+            ),
+        )
 
         def unexpected_adapter(*_args, **_kwargs):
             pytest.fail("A stale plan must leave HVAC dispatch to the manual handoff")
@@ -6082,7 +6497,8 @@ def test_executor_restore_retains_hvac_after_adapter_exception(monkeypatch: obje
 
 @pytest.mark.parametrize("main_superseded", [True, False])
 def test_safe_state_exception_does_not_reintroduce_inflight_manual_hvac_changes(
-    monkeypatch: object, main_superseded: bool,
+    monkeypatch: object,
+    main_superseded: bool,
 ) -> None:
     class RaisingDaikinAdapter(_HVACAdapterDouble):
         def __init__(self, hass: object, entry_data: dict[str, Any]) -> None:
@@ -6234,17 +6650,29 @@ def test_concurrent_ev_starts_hold_capacity_across_persistence_and_dispatch(inte
         now = datetime.now(UTC)
         hass = FakeHass({"switch.a": "off", "switch.b": "off", "binary_sensor.connected": "on"})
         hass.data = {}
-        hass.config_entries = SimpleNamespace(async_entries=lambda domain: [
-            SimpleNamespace(entry_id=name, runtime_data=object()) for name in ("a", "b")
-        ])
+        hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: [SimpleNamespace(entry_id=name, runtime_data=object()) for name in ("a", "b")]
+        )
         options = {
-            CONF_EV_CHARGE_RATE_KW: 7.0, CONF_GRID_IMPORT_LIMIT_KW: 10.0,
-            CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0, CONF_EV_CONFIRMATION_RETRIES: 0,
+            CONF_EV_CHARGE_RATE_KW: 7.0,
+            CONF_GRID_IMPORT_LIMIT_KW: 10.0,
+            CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0,
+            CONF_EV_CONFIRMATION_RETRIES: 0,
         }
-        first = Executor(BarrierStore(), hass=hass, entry_id="a", options=options,
-                         entry_data={CONF_EV_CHARGER: "switch.a", CONF_EV_CONNECTED: "binary_sensor.connected"})
-        second = Executor(FakeStore(), hass=hass, entry_id="b", options=options,
-                          entry_data={CONF_EV_CHARGER: "switch.b", CONF_EV_CONNECTED: "binary_sensor.connected"})
+        first = Executor(
+            BarrierStore(),
+            hass=hass,
+            entry_id="a",
+            options=options,
+            entry_data={CONF_EV_CHARGER: "switch.a", CONF_EV_CONNECTED: "binary_sensor.connected"},
+        )
+        second = Executor(
+            FakeStore(),
+            hass=hass,
+            entry_id="b",
+            options=options,
+            entry_data={CONF_EV_CHARGER: "switch.b", CONF_EV_CONNECTED: "binary_sensor.connected"},
+        )
         context = _context(now)
         context.ev_connected = True
         context.slots[0].projected_ev_load_kw = 7.0
@@ -6310,16 +6738,23 @@ def test_concurrent_ev_start_cannot_use_capacity_until_stop_is_confirmed(stop_co
         release_stop = asyncio.Event()
         hass = FakeHass({"switch.a": "off", "switch.b": "off", "binary_sensor.connected": "on"})
         hass.data = {}
-        hass.config_entries = SimpleNamespace(async_entries=lambda domain: [
-            SimpleNamespace(entry_id=name, runtime_data=object()) for name in ("a", "b")
-        ])
+        hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: [SimpleNamespace(entry_id=name, runtime_data=object()) for name in ("a", "b")]
+        )
         options = {
-            CONF_EV_CHARGE_RATE_KW: 7.0, CONF_GRID_IMPORT_LIMIT_KW: 10.0,
-            CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0, CONF_EV_CONFIRMATION_RETRIES: 0,
+            CONF_EV_CHARGE_RATE_KW: 7.0,
+            CONF_GRID_IMPORT_LIMIT_KW: 10.0,
+            CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0,
+            CONF_EV_CONFIRMATION_RETRIES: 0,
         }
         first, second = [
-            Executor(FakeStore(), hass=hass, entry_id=name, options=options,
-                     entry_data={CONF_EV_CHARGER: f"switch.{name}", CONF_EV_CONNECTED: "binary_sensor.connected"})
+            Executor(
+                FakeStore(),
+                hass=hass,
+                entry_id=name,
+                options=options,
+                entry_data={CONF_EV_CHARGER: f"switch.{name}", CONF_EV_CONNECTED: "binary_sensor.connected"},
+            )
             for name in ("a", "b")
         ]
         context = _context(datetime.now(UTC))
@@ -6681,7 +7116,9 @@ def test_ev_auto_start_compensation_uses_audited_stop_path() -> None:
     assert result.applied is True
     assert hass.states.values["input_boolean.ev_charger"] == "off"
     assert _without_ev_restore_dismissals(hass)[0] == (
-        "input_boolean", "turn_off", {"entity_id": "input_boolean.ev_charger"},
+        "input_boolean",
+        "turn_off",
+        {"entity_id": "input_boolean.ev_charger"},
     )
     assert _without_ev_restore_dismissals(hass)[1][0:2] == ("persistent_notification", "create")
     assert "Charge now" in _without_ev_restore_dismissals(hass)[1][2]["message"]
@@ -6704,7 +7141,8 @@ def test_auto_start_compensation_noop_does_not_report_charging_interrupted() -> 
 
 @pytest.mark.parametrize("confirmed", [True, False])
 def test_auto_start_compensation_dispatches_when_switch_feedback_is_stale(
-    monkeypatch: pytest.MonkeyPatch, confirmed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    confirmed: bool,
 ) -> None:
     charger = "switch.ev_charger"
     connector = "sensor.ev_connector"
@@ -6818,8 +7256,10 @@ def test_unconfirmed_owned_manual_ev_stop_fails_closed() -> None:
             "ev_grid_reservations": {"ev-a": reservation},
         }
     }
+
     async def ignore_stop(domain, service, data, blocking=False):
         hass.services.calls.append((domain, service, data))
+
     hass.services.async_call = ignore_stop
     ownership = {
         "ev_smart_charging_state": {CONF_EV_CHARGER: "off"},
@@ -7781,8 +8221,15 @@ def test_confirmed_safe_stop_closes_backoff_without_historical_revival(monkeypat
     now = datetime.now(UTC)
     monkeypatch.setattr(executor_module.dt_util, "utcnow", lambda: now)
     failure = now - timedelta(minutes=5)
-    audit = [{"asset": "ev", "kind": "ev_stop", "result": "failed", "attempted_at": failure,
-              "desired_state": {"ev_safety_stop": True}}]
+    audit = [
+        {
+            "asset": "ev",
+            "kind": "ev_stop",
+            "result": "failed",
+            "attempted_at": failure,
+            "desired_state": {"ev_safety_stop": True},
+        }
+    ]
     confirmed = (now - timedelta(minutes=confirmed_age)).replace(tzinfo=None)
     limits = {"ev_safety_stop_failed_at": failure, "ev_safe_stop_confirmed_at": confirmed}
     assert _ev_safety_stop_backoff_active(audit, now, limits=limits) is (confirmed_age in {-1, 6})
@@ -7819,10 +8266,15 @@ def test_releasing_ev_policy_preserves_unconfirmed_stop_backoff(monkeypatch, per
     monkeypatch.setattr(executor_module.dt_util, "utcnow", lambda: now)
     failure = now - timedelta(minutes=1)
     store = StoreWithTelemetry()
-    store.data["execution_audit"] = [{
-        "asset": "ev", "kind": "ev_stop", "result": "failed", "attempted_at": failure,
-        "desired_state": {"ev_safety_stop": True},
-    }]
+    store.data["execution_audit"] = [
+        {
+            "asset": "ev",
+            "kind": "ev_stop",
+            "result": "failed",
+            "attempted_at": failure,
+            "desired_state": {"ev_safety_stop": True},
+        }
+    ]
     limits = {"ev_safety_stop_failed_at": failure} if persisted else {}
     store.data["command_rate_limits"] = dict(limits)
     store.data["ownership"] = {"ev_smart_charging_state": {CONF_EV_CHARGER: "off"}}
@@ -7899,7 +8351,9 @@ def test_unhealthy_plan_stops_and_releases_planner_owned_ev_power() -> None:
     asyncio.run(executor.async_evaluate(plan, context))
 
     assert _without_ev_restore_dismissals(hass)[0] == (
-        "input_boolean", "turn_off", {"entity_id": "input_boolean.ev_stop"},
+        "input_boolean",
+        "turn_off",
+        {"entity_id": "input_boolean.ev_stop"},
     )
     assert _without_ev_restore_dismissals(hass)[1][0:2] == ("persistent_notification", "create")
     assert store.data["ownership"] == {}
@@ -8281,8 +8735,6 @@ def test_disconnected_ev_retains_capacity_when_safety_stop_fails(
     context_b.slots[0].projected_ev_load_kw = 3.0
     assert executor_b._ev_reservation_safety_issue(context_b) == "multi_ev_grid_import_limit_exceeded"
     assert hass.data["ha_energy_planner"]["ev_grid_shedding_entry_id"] == "ev-b"
-
-
 
 
 def test_compensated_owned_safety_stop_clears_ownership_and_capacity() -> None:
@@ -9125,17 +9577,21 @@ def test_hvac_transaction_manual_change_discards_committed_baseline(applied: boo
     from custom_components.ha_energy_planner.hvac_adapter import HVACCommandResult
     from custom_components.ha_energy_planner.hvac_control import HVACOwnershipTransaction
 
-    previous = {"hvac_control": {
-        "main_state": {"hvac_mode": "heat", "target_temperature": 20},
-        "main_state_committed": True,
-        "zone_states": {"switch.zone": "off"},
-    }}
+    previous = {
+        "hvac_control": {
+            "main_state": {"hvac_mode": "heat", "target_temperature": 20},
+            "main_state_committed": True,
+            "zone_states": {"switch.zone": "off"},
+        }
+    }
     transaction = HVACOwnershipTransaction(previous, datetime.now(UTC))
     provisional = transaction.prepare({"phase": "peak_coast"}, {}, {}, {})
     result = transaction.complete(
         HVACCommandResult(applied, "manual_change", {}, {}, {}, rollback_succeeded=True),
-        provisional, {"phase": "peak_coast"},
-        main_state_superseded=True, superseded_zone_entity_ids=set(),
+        provisional,
+        {"phase": "peak_coast"},
+        main_state_superseded=True,
+        superseded_zone_entity_ids=set(),
     )
     assert result is not None
     control = result["hvac_control"]
@@ -9149,18 +9605,30 @@ def test_hvac_rollback_enrichment_preserves_original_cycle_baseline() -> None:
     original = {"hvac_mode": "off", "target_temperature": 20}
     store.data["ownership"] = {"hvac_control": {"main_state": original}}
     executor = Executor(store)
-    asyncio.run(executor._async_persist_provisional_hvac_main_state({
-        "hvac_mode": "off", "target_temperature": 24,
-        "rollback_hvac_mode_changed": True, "rollback_active_hvac_mode": "cool",
-    }))
+    asyncio.run(
+        executor._async_persist_provisional_hvac_main_state(
+            {
+                "hvac_mode": "off",
+                "target_temperature": 24,
+                "rollback_hvac_mode_changed": True,
+                "rollback_active_hvac_mode": "cool",
+            }
+        )
+    )
     expected = {**original, "rollback_hvac_mode_changed": True, "rollback_active_hvac_mode": "cool"}
     assert store.data["ownership"]["hvac_control"]["main_state"] == expected
     # A second phase must not replace either the original target or the
     # remembered mode that startup recovery would read after a crash.
-    asyncio.run(executor._async_persist_provisional_hvac_main_state({
-        "hvac_mode": "off", "target_temperature": 25,
-        "rollback_hvac_mode_changed": True, "rollback_active_hvac_mode": "heat",
-    }))
+    asyncio.run(
+        executor._async_persist_provisional_hvac_main_state(
+            {
+                "hvac_mode": "off",
+                "target_temperature": 25,
+                "rollback_hvac_mode_changed": True,
+                "rollback_active_hvac_mode": "heat",
+            }
+        )
+    )
     assert store.data["ownership"]["hvac_control"]["main_state"] == expected
     assert store.flush_count == 2
 
@@ -9202,17 +9670,33 @@ def test_failed_acquisition_recovery_progress_only_merges_matching_owned_baselin
 def test_ev_action_limit_notification_explains_configuration():
     now = datetime.now(UTC)
     action = PlanAction(
-        action_id="ev", plan_id="plan", execute_not_before=now,
-        execute_not_after=now + timedelta(minutes=5), asset=ActionAsset.EV,
+        action_id="ev",
+        plan_id="plan",
+        execute_not_before=now,
+        execute_not_after=now + timedelta(minutes=5),
+        asset=ActionAsset.EV,
         kind=ActionKind.EV_SCHEDULE,
-        desired_state={"infeasible": True, "target_soc_percent": 100, "ready_by": "08:00",
-                       "optimization": {"search_status": "ev_daily_action_cap_reached",
-                                        "remaining_actions": 1, "action_limit": 10}},
-        hard_constraints=[], reason_codes=[], expected_cost_delta=None, confidence=1.0,
+        desired_state={
+            "infeasible": True,
+            "target_soc_percent": 100,
+            "ready_by": "08:00",
+            "optimization": {
+                "search_status": "ev_daily_action_cap_reached",
+                "remaining_actions": 1,
+                "action_limit": 10,
+            },
+        },
+        hard_constraints=[],
+        reason_codes=[],
+        expected_cost_delta=None,
+        confidence=1.0,
     )
     hass = FakeHass()
     executor = Executor(
-        FakeStore(), hass=hass, entry_data={}, options={**DEFAULT_OPTIONS, CONF_EV_CONTROL_ENABLED: True},
+        FakeStore(),
+        hass=hass,
+        entry_data={},
+        options={**DEFAULT_OPTIONS, CONF_EV_CONTROL_ENABLED: True},
     )
     asyncio.run(executor._async_notify_ev_infeasible(action))
     notification = hass.services.calls[-1][2]
@@ -9225,6 +9709,7 @@ def test_ev_action_limit_notification_explains_configuration():
 def test_confirmed_climate_phase_start_is_stable_until_phase_changes():
     from custom_components.ha_energy_planner.hvac_adapter import HVACCommandResult
     from custom_components.ha_energy_planner.hvac_control import HVACOwnershipTransaction
+
     start = datetime.now(UTC)
     result = HVACCommandResult(True, "hvac_action_applied", {}, {}, {})
     saved = {"hvac_control": {"main_state": {"hvac_mode": "off"}}}
@@ -9232,22 +9717,30 @@ def test_confirmed_climate_phase_start_is_stable_until_phase_changes():
         at = start + timedelta(minutes=offset)
         transaction = HVACOwnershipTransaction(saved, at)
         provisional = transaction.prepare({"phase": phase}, {}, {}, {})
-        saved = transaction.complete(result, provisional, {"phase": phase}, main_state_superseded=False,
-                                     superseded_zone_entity_ids=set())
+        saved = transaction.complete(
+            result, provisional, {"phase": phase}, main_state_superseded=False, superseded_zone_entity_ids=set()
+        )
         assert saved["hvac_control"]["phase_started_at"] == start + timedelta(minutes=10 if offset >= 10 else 0)
 
 
 def test_compact_action_ledger_does_not_bypass_safety_stop_retry_cap():
     now = datetime.now(UTC)
     store = FakeStore()
-    failed = {"asset": "ev", "kind": "ev_stop", "result": "failed",
-              "attempted_at": (now - timedelta(hours=1)).isoformat(),
-              "desired_state": {"ev_safety_stop": True}}
+    failed = {
+        "asset": "ev",
+        "kind": "ev_stop",
+        "result": "failed",
+        "attempted_at": (now - timedelta(hours=1)).isoformat(),
+        "desired_state": {"ev_safety_stop": True},
+    }
     store.data["execution_audit"] = [failed] * 3
     store.data["action_attempts"] = [{k: v for k, v in failed.items() if k != "desired_state"}] * 3
     executor = Executor(store)
-    action = SimpleNamespace(asset=ActionAsset.EV, kind=ActionKind.EV_STOP,
-                             desired_state={"ev_safety_stop": True, "owned_ev_safety_stop": True})
+    action = SimpleNamespace(
+        asset=ActionAsset.EV,
+        kind=ActionKind.EV_STOP,
+        desired_state={"ev_safety_stop": True, "owned_ev_safety_stop": True},
+    )
     assert executor._control_rejection_reason(action, now) == "ev_safety_stop_retry_limit_reached"
 
 
@@ -9256,16 +9749,28 @@ def test_charge_now_bypasses_price_ceiling_with_a_timer_but_not_target_or_capaci
     hass = FakeHass({"binary_sensor.ev_connected": "on", "input_boolean.ev_charger": "off"})
     hass.data = {}
     hass.config_entries = SimpleNamespace(
-        async_entries=lambda domain: [SimpleNamespace(entry_id="ev-a", runtime_data=object())])
+        async_entries=lambda domain: [SimpleNamespace(entry_id="ev-a", runtime_data=object())]
+    )
     store = FakeStore()
     deadlines = []
-    executor = Executor(store, hass=hass, entry_data={
-        CONF_EV_CONNECTED: "binary_sensor.ev_connected", CONF_EV_CHARGER: "input_boolean.ev_charger",
-    }, options={CONF_EV_CHARGE_RATE_KW: 7, CONF_GRID_IMPORT_LIMIT_KW: 10,
-                "ev_price_limit_enabled": True, "ev_max_import_price": 0}, entry_id="ev-a")
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={
+            CONF_EV_CONNECTED: "binary_sensor.ev_connected",
+            CONF_EV_CHARGER: "input_boolean.ev_charger",
+        },
+        options={
+            CONF_EV_CHARGE_RATE_KW: 7,
+            CONF_GRID_IMPORT_LIMIT_KW: 10,
+            "ev_price_limit_enabled": True,
+            "ev_max_import_price": 0,
+        },
+        entry_id="ev-a",
+    )
     executor.ev_allocation_deadline_callback = deadlines.append
     ctx = _context(now)
-    until = now+timedelta(minutes=30)
+    until = now + timedelta(minutes=30)
     assert not asyncio.run(executor.async_manual_ev_charging(True, ctx, charge_now_until=until)).applied
     ctx.ev_connected = True
     ctx.ev_target_soc_percent = 80
@@ -9284,11 +9789,13 @@ def test_charge_now_expiring_during_confirmation_retains_uncertain_load(monkeypa
     now = datetime.now(UTC)
     clock = [now]
     monkeypatch.setattr(executor_module.dt_util, "utcnow", lambda: clock[0])
-    hass = FakeHass({"binary_sensor.ev_connected": "on", "input_boolean.ev_charger": "off",
-                     "sensor.feedback": "SUSPENDED_EVSE"})
+    hass = FakeHass(
+        {"binary_sensor.ev_connected": "on", "input_boolean.ev_charger": "off", "sensor.feedback": "SUSPENDED_EVSE"}
+    )
     hass.data = {}
     hass.config_entries = SimpleNamespace(
-        async_entries=lambda domain: [SimpleNamespace(entry_id="ev-a", runtime_data=object())])
+        async_entries=lambda domain: [SimpleNamespace(entry_id="ev-a", runtime_data=object())]
+    )
     original_call = hass.services.async_call
 
     async def dispatch(domain, service, data, blocking=False):
@@ -9300,11 +9807,17 @@ def test_charge_now_expiring_during_confirmation_retains_uncertain_load(monkeypa
 
     hass.services.async_call = dispatch
     store = FakeStore()
-    executor = Executor(store, hass=hass, entry_data={
-        CONF_EV_CONNECTED: "binary_sensor.ev_connected", CONF_EV_CHARGER: "input_boolean.ev_charger",
-        CONF_EV_CHARGING: "sensor.feedback",
-    }, options={CONF_EV_CHARGE_RATE_KW: 7, CONF_GRID_IMPORT_LIMIT_KW: 10,
-                CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0}, entry_id="ev-a")
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={
+            CONF_EV_CONNECTED: "binary_sensor.ev_connected",
+            CONF_EV_CHARGER: "input_boolean.ev_charger",
+            CONF_EV_CHARGING: "sensor.feedback",
+        },
+        options={CONF_EV_CHARGE_RATE_KW: 7, CONF_GRID_IMPORT_LIMIT_KW: 10, CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0},
+        entry_id="ev-a",
+    )
     deadlines = []
     executor.ev_allocation_deadline_callback = deadlines.append
     ctx = _context(now)
@@ -9328,14 +9841,20 @@ def test_charge_now_expiring_during_confirmation_retains_uncertain_load(monkeypa
 def test_charge_now_fallback_capacity_failure_is_audited_before_any_start() -> None:
     now = datetime.now(UTC)
     hass = FakeHass({"binary_sensor.ev_connected": "on", "input_boolean.ev_charger": "off"})
-    executor = Executor(FakeStore(), hass=hass, entry_data={
-        CONF_EV_CONNECTED: "binary_sensor.ev_connected", CONF_EV_CHARGER: "input_boolean.ev_charger",
-    }, options={CONF_EV_CHARGE_RATE_KW: 7, CONF_GRID_IMPORT_LIMIT_KW: 10})
+    executor = Executor(
+        FakeStore(),
+        hass=hass,
+        entry_data={
+            CONF_EV_CONNECTED: "binary_sensor.ev_connected",
+            CONF_EV_CHARGER: "input_boolean.ev_charger",
+        },
+        options={CONF_EV_CHARGE_RATE_KW: 7, CONF_GRID_IMPORT_LIMIT_KW: 10},
+    )
     ctx = _context(now)
     ctx.ev_connected, ctx.ev_target_soc_percent = True, 80
     ctx.slots[0].baseline_load_forecast_upper_kw = 8
     ctx.ev_evidence = {"commanded_kw": 7, "load_fallback": {"fallback_applied": True}}
-    result = asyncio.run(executor.async_manual_ev_charging(True, ctx, charge_now_until=now+timedelta(minutes=30)))
+    result = asyncio.run(executor.async_manual_ev_charging(True, ctx, charge_now_until=now + timedelta(minutes=30)))
     assert result.reason == "ev_load_fallback_capacity_pause"
     assert not hass.services.calls
 
@@ -9361,14 +9880,25 @@ def test_charge_now_target_reached_stops_even_with_automatic_ev_control_disabled
     store = FakeStore()
     store.data["ownership"] = {"ev_smart_charging_state": {"switch.ev": "off"}}
     hass = FakeHass({"switch.ev": "on", "binary_sensor.ev_connected": "on"})
-    executor = Executor(store, hass=hass, entry_data={CONF_EV_CHARGER: "switch.ev",
-                        CONF_EV_CONNECTED: "binary_sensor.ev_connected", CONF_EV_CHARGING: "switch.ev"},
-                        options={**DEFAULT_OPTIONS, CONF_EV_CONTROL_ENABLED: False,
-                                 "ev_price_limit_enabled": True, "ev_max_import_price": 0})
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={
+            CONF_EV_CHARGER: "switch.ev",
+            CONF_EV_CONNECTED: "binary_sensor.ev_connected",
+            CONF_EV_CHARGING: "switch.ev",
+        },
+        options={
+            **DEFAULT_OPTIONS,
+            CONF_EV_CONTROL_ENABLED: False,
+            "ev_price_limit_enabled": True,
+            "ev_max_import_price": 0,
+        },
+    )
     context = _context(now)
     context.ev_connected = True
     context.ev_target_soc_percent = 80
-    context.active_overrides = [Override("manual_ev_charging", "charge_now", now+timedelta(minutes=30), "charge_now")]
+    context.active_overrides = [Override("manual_ev_charging", "charge_now", now + timedelta(minutes=30), "charge_now")]
     plan = SimpleNamespace(plan_id="manual", created_at=now, interval_minutes=5, input_issues=[])
     assert executor._owned_ev_safety_stop(plan, context) is None  # Economic ceiling is explicitly overridden.
     context.current_ev_soc_percent = 80
@@ -9377,9 +9907,20 @@ def test_charge_now_target_reached_stops_even_with_automatic_ev_control_disabled
     assert action.desired_state["charging_reason"] == "ev_charge_now_target_reached"
     assert not action.desired_state["charging_required_now"]
 
-    executable = EnergyPlan(plan_id="manual", created_at=now, horizon_hours=12, interval_minutes=5,
-                            status="current", health=InputHealth.HEALTHY, mode=PlannerMode.DISABLED,
-                            summary="manual target", confidence=1, estimated_daily_cost=None, actions=[], preview=[])
+    executable = EnergyPlan(
+        plan_id="manual",
+        created_at=now,
+        horizon_hours=12,
+        interval_minutes=5,
+        status="current",
+        health=InputHealth.HEALTHY,
+        mode=PlannerMode.DISABLED,
+        summary="manual target",
+        confidence=1,
+        estimated_daily_cost=None,
+        actions=[],
+        preview=[],
+    )
     asyncio.run(executor.async_evaluate(executable, context))
     assert hass.states.values["switch.ev"] == "off"
     assert not any(call[:2] == ("persistent_notification", "create") for call in hass.services.calls)
@@ -9390,37 +9931,72 @@ def test_interruption_alert_clears_on_confirmed_resume_and_alerts_on_recurrence(
     now = datetime.now(UTC)
     hass = FakeHass({"input_boolean.ev_charger": "off", "binary_sensor.ev_connected": "on"})
     store = FakeStore()
-    executor = Executor(store, hass=hass, entry_data={
-        CONF_EV_CONNECTED: "binary_sensor.ev_connected", CONF_EV_CHARGER: "input_boolean.ev_charger",
-    }, options={**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, "ev_control_enabled": True})
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={
+            CONF_EV_CONNECTED: "binary_sensor.ev_connected",
+            CONF_EV_CHARGER: "input_boolean.ev_charger",
+        },
+        options={**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, "ev_control_enabled": True},
+    )
     _arm_store(store, executor)
     ctx = _context(now)
     reason = "ev_input_health_safety_stop"
     asyncio.run(executor._async_notify_ev_interrupted(reason))
     if automatic:
-        action = PlanAction("resume", "resume", now, now+timedelta(minutes=5), ActionAsset.EV,
-                            ActionKind.EV_START, {"charging_required_now": True}, [], [], 0, 1)
-        plan = EnergyPlan(plan_id="resume", created_at=now, horizon_hours=12, interval_minutes=5,
-                         status="current", health=InputHealth.HEALTHY, mode=PlannerMode.ACTIVE_HEALTHY,
-                         summary="resume", confidence=1, estimated_daily_cost=None, actions=[action], preview=[])
+        action = PlanAction(
+            "resume",
+            "resume",
+            now,
+            now + timedelta(minutes=5),
+            ActionAsset.EV,
+            ActionKind.EV_START,
+            {"charging_required_now": True},
+            [],
+            [],
+            0,
+            1,
+        )
+        plan = EnergyPlan(
+            plan_id="resume",
+            created_at=now,
+            horizon_hours=12,
+            interval_minutes=5,
+            status="current",
+            health=InputHealth.HEALTHY,
+            mode=PlannerMode.ACTIVE_HEALTHY,
+            summary="resume",
+            confidence=1,
+            estimated_daily_cost=None,
+            actions=[action],
+            preview=[],
+        )
         asyncio.run(executor.async_evaluate(plan, ctx))
     else:
         assert asyncio.run(executor.async_manual_ev_charging(True, ctx)).applied
     assert hass.states.values["input_boolean.ev_charger"] == "on"
     asyncio.run(executor._async_notify_ev_interrupted(reason))
-    alerts = [call for call in hass.services.calls if call[0] == "persistent_notification"
-              and call[2].get("notification_id") == "ha_energy_planner_ev_interrupted"]
+    alerts = [
+        call
+        for call in hass.services.calls
+        if call[0] == "persistent_notification" and call[2].get("notification_id") == "ha_energy_planner_ev_interrupted"
+    ]
     assert [call[1] for call in alerts] == ["create", "dismiss", "create"]
 
 
 @pytest.mark.parametrize("elapsed_minutes, expected", [(10, True), (29, True), (30, False)])
 def test_fallback_notifications_share_thirty_minute_warmup(
-    monkeypatch: Any, elapsed_minutes: int, expected: bool,
+    monkeypatch: Any,
+    elapsed_minutes: int,
+    expected: bool,
 ) -> None:
     from custom_components.ha_energy_planner import executor as executor_module
+
     now = datetime.now(UTC)
     executor = Executor(
-        FakeStore(), hass=FakeHass(),
+        FakeStore(),
+        hass=FakeHass(),
         notification_grace_until=now + executor_module.PLAN_FALLBACK_STARTUP_NOTIFICATION_GRACE,
     )
     monkeypatch.setattr(executor_module.dt_util, "utcnow", lambda: now + timedelta(minutes=elapsed_minutes))
@@ -9433,11 +10009,14 @@ def test_missing_charger_switch_is_rejected_without_command_or_allowance():
 
     hass = FakeHass({"sensor.ev_charging": "CHARGING"})
     store = FakeStore()
-    executor = Executor(store, hass=hass, entry_data={
-        CONF_EV_CHARGER: "switch.ev_charger",
-
-        CONF_EV_CHARGING: "sensor.ev_charging",
-    })
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={
+            CONF_EV_CHARGER: "switch.ev_charger",
+            CONF_EV_CHARGING: "sensor.ev_charging",
+        },
+    )
     for _ in range(12):
         result = asyncio.run(executor.async_compensate_ev_auto_start(None))
         assert result.reason == "ev_control_unavailable"
@@ -9454,9 +10033,12 @@ def test_retired_controls_are_ignored_and_switch_recovers_owned_charging(monkeyp
     from custom_components.ha_energy_planner.entry_data import remove_retired_config_keys
 
     switch = "switch.renamed_charger"
-    old = {CONF_EV_CHARGER: switch, CONF_EV_CHARGING: switch,
-           CONF_EV_CHARGER_START: "button.iq_ev_charger_1234_start_charging",
-           CONF_EV_CHARGER_STOP: "button.iq_ev_charger_1234_stop_charging"}
+    old = {
+        CONF_EV_CHARGER: switch,
+        CONF_EV_CHARGING: switch,
+        CONF_EV_CHARGER_START: "button.iq_ev_charger_1234_start_charging",
+        CONF_EV_CHARGER_STOP: "button.iq_ev_charger_1234_stop_charging",
+    }
     hass = FakeHass({switch: "off"})
     assert CapabilityDiscovery(hass, old).inspect().ev.supported
     repaired = remove_retired_config_keys(old)
@@ -9466,14 +10048,17 @@ def test_retired_controls_are_ignored_and_switch_recovers_owned_charging(monkeyp
     assert asyncio.run(executor.async_manual_ev_charging(True, _context(datetime.now(UTC)))).applied
     assert asyncio.run(executor.async_compensate_ev_auto_start(None)).applied
     assert [(domain, service, data) for domain, service, data in hass.services.calls if domain == "switch"] == [
-        ("switch", "turn_on", {"entity_id": switch}), ("switch", "turn_off", {"entity_id": switch}),
+        ("switch", "turn_on", {"entity_id": switch}),
+        ("switch", "turn_off", {"entity_id": switch}),
     ]
     # Keep the old command identity and snapshot: restoration safely stops the
     # verified charger rather than trying to replay the retired start button.
     hass.states.values[switch] = "on"
-    store.data["ownership"] = {"ev_smart_charging_control_topology": repaired,
-                               "ev_smart_charging_command_entity_id": old[CONF_EV_CHARGER_START],
-                               "ev_smart_charging_state": {CONF_EV_CHARGER: "off", CONF_EV_CHARGER_START: None}}
+    store.data["ownership"] = {
+        "ev_smart_charging_control_topology": repaired,
+        "ev_smart_charging_command_entity_id": old[CONF_EV_CHARGER_START],
+        "ev_smart_charging_state": {CONF_EV_CHARGER: "off", CONF_EV_CHARGER_START: None},
+    }
     result = asyncio.run(executor.async_restore_device_control("ev", "test_upgrade"))
     assert result.result == OutcomeResult.RESTORED
     assert hass.states.values[switch] == "off"
@@ -9541,15 +10126,27 @@ def test_ev_dispatched_target_loss_counts_toward_allowance_after_reload(monkeypa
         hass.states.values["switch.charger"] = State("switch.charger", "unavailable")
 
     hass.services.async_call = lose_charger
-    data = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected",
-            CONF_EV_CHARGING: "binary_sensor.charging"}
+    data = {
+        CONF_EV_CHARGER: "switch.charger",
+        CONF_EV_CONNECTED: "binary_sensor.connected",
+        CONF_EV_CHARGING: "binary_sensor.charging",
+    }
     limit = {"entity_id": "number.limit", "value": 7, "unit": "kW", "physical_power_kw": 7}
     if failure == "power_limit":
         data.update({"ev_power_limit_entity": "number.limit", "ev_power_entity": "sensor.power"})
-    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, CONF_EV_CONTROL_ENABLED: True,
-               CONF_EV_CHARGE_RATE_KW: 7, CONF_GRID_IMPORT_LIMIT_KW: 10, CONF_MAX_DAILY_EV_ACTIONS: 1,
-               CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0, CONF_EV_CONFIRMATION_RETRIES: 1,
-               "ev_limit_min": 1, "ev_limit_max": 7}
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        CONF_EV_CONTROL_ENABLED: True,
+        CONF_EV_CHARGE_RATE_KW: 7,
+        CONF_GRID_IMPORT_LIMIT_KW: 10,
+        CONF_MAX_DAILY_EV_ACTIONS: 1,
+        CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0,
+        CONF_EV_CONFIRMATION_RETRIES: 1,
+        "ev_limit_min": 1,
+        "ev_limit_max": 7,
+    }
     store = PlannerStore(hass, "ev-a")
     executor = Executor(store, hass=hass, entry_data=data, options=options, entry_id="ev-a")
     context = _context(now)
@@ -9558,12 +10155,33 @@ def test_ev_dispatched_target_loss_counts_toward_allowance_after_reload(monkeypa
         assert result.reason == "ev_control_unavailable" and result.command_sent
     else:
         _arm_store(store, executor)
-        action = PlanAction("loss", "plan-1", now, now + timedelta(minutes=5), ActionAsset.EV, ActionKind.EV_START,
-                            {"charging_required_now": True,
-                             **({"power_limit": limit} if failure == "power_limit" else {})},
-                            [], [], 0, 1)
-        plan = EnergyPlan("plan-1", now, 12, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-                          "loss", 1, None, actions=[action], preview=[])
+        action = PlanAction(
+            "loss",
+            "plan-1",
+            now,
+            now + timedelta(minutes=5),
+            ActionAsset.EV,
+            ActionKind.EV_START,
+            {"charging_required_now": True, **({"power_limit": limit} if failure == "power_limit" else {})},
+            [],
+            [],
+            0,
+            1,
+        )
+        plan = EnergyPlan(
+            "plan-1",
+            now,
+            12,
+            5,
+            "current",
+            InputHealth.HEALTHY,
+            PlannerMode.ACTIVE_HEALTHY,
+            "loss",
+            1,
+            None,
+            actions=[action],
+            preview=[],
+        )
         asyncio.run(executor.async_evaluate(plan, context))
     assert len(hass.services.calls) == 1
     expected_service = ("number", "set_value") if failure == "power_limit" else ("switch", "turn_on")
@@ -9612,9 +10230,14 @@ def test_hvac_confirmation_deadline_survives_executor_reload(monkeypatch, age):
     monkeypatch.setattr(executor_module.dt_util, "utcnow", lambda: now)
     store = FakeStore()
     issued = now - timedelta(seconds=age)
-    record = {"entity_id": "climate.daikin", "context_id": "issued-once", "service": "set_hvac_mode",
-              "requested": {"hvac_mode": "cool"}, "issued_at": issued.isoformat(),
-              "deadline": (issued + timedelta(seconds=180)).isoformat()}
+    record = {
+        "entity_id": "climate.daikin",
+        "context_id": "issued-once",
+        "service": "set_hvac_mode",
+        "requested": {"hvac_mode": "cool"},
+        "issued_at": issued.isoformat(),
+        "deadline": (issued + timedelta(seconds=180)).isoformat(),
+    }
     original = {"hvac_mode": "off", "target_temperature": 19}
     store.data["ownership"] = {"hvac_control": {"main_state": original, "zone_states": {"climate.zone": 20}}}
     executor = Executor(store)
@@ -9639,10 +10262,13 @@ def test_invalid_legacy_confirmation_does_not_create_feedback_authority():
 def test_manual_supersession_atomically_retires_pending_command_and_baseline(main):
     store = FakeStore()
     entity = "climate.daikin" if main else "climate.zone"
-    store.data["ownership"] = {"hvac_control": {
-        "main_state": {"hvac_mode": "off"}, "zone_states": {"climate.zone": {"target_temperature": 20}},
-        "command_confirmation": {"entity_id": entity},
-    }}
+    store.data["ownership"] = {
+        "hvac_control": {
+            "main_state": {"hvac_mode": "off"},
+            "zone_states": {"climate.zone": {"target_temperature": 20}},
+            "command_confirmation": {"entity_id": entity},
+        }
+    }
     executor = Executor(store, entry_data={CONF_DAIKIN_CLIMATE: "climate.daikin"})
     asyncio.run(executor.async_persist_hvac_manual_supersessions(main, set() if main else {entity}))
     control = store.data["ownership"]["hvac_control"]
@@ -9657,9 +10283,16 @@ def test_only_matching_pending_command_gets_extended_reconciliation():
     adapter = DaikinHVACAdapter(SimpleNamespace(states=SimpleNamespace(get=lambda entity: None)), {})
     executor._configure_pending_hvac_adapter(adapter, {})
     for context, entity in (("mode", "climate.daikin"), ("zone", "climate.zone")):
-        adapter._command_callback({"stage": "issued", "context_id": context, "entity_id": entity,
-                                   "domain": "climate", "service": "set_hvac_mode",
-                                   "requested": {"hvac_mode": "cool"}})
+        adapter._command_callback(
+            {
+                "stage": "issued",
+                "context_id": context,
+                "entity_id": entity,
+                "domain": "climate",
+                "service": "set_hvac_mode",
+                "requested": {"hvac_mode": "cool"},
+            }
+        )
     deadlines = [item["deadline"] for item in executor.hvac_feedback_commands]
     adapter._command_callback({"stage": "readback_pending", "context_id": "mode"})
     assert executor.hvac_feedback_commands[0]["reconciling"] is True
@@ -9667,17 +10300,26 @@ def test_only_matching_pending_command_gets_extended_reconciliation():
     assert [item["deadline"] for item in executor.hvac_feedback_commands] == deadlines
 
 
-@pytest.mark.parametrize("save_boundary", [
-    "before_replacement", "after_replacement", "manual_head", "manual_zone_during_retirement", "same_transaction",
-    "before_replacement_takeover", "after_replacement_takeover",
-])
+@pytest.mark.parametrize(
+    "save_boundary",
+    [
+        "before_replacement",
+        "after_replacement",
+        "manual_head",
+        "manual_zone_during_retirement",
+        "same_transaction",
+        "before_replacement_takeover",
+        "after_replacement_takeover",
+    ],
+)
 def test_unsent_cool_confirmation_preserves_earlier_uncertainty(save_boundary: str) -> None:
     head, zone = "climate.daikin", "climate.bedroom"
     hass = FakeHass({head: "cool", zone: "cool"})
     prior = {
         "context_id": "earlier-command",
         "entity_id": zone if save_boundary == "manual_zone_during_retirement" else head,
-        "service": "set_temperature", "requested": {"temperature": 21},
+        "service": "set_temperature",
+        "requested": {"temperature": 21},
         "deadline": (datetime.now(UTC) + timedelta(minutes=2)).isoformat(),
     }
     pending = {"hvac_mode": "cool"}
@@ -9696,8 +10338,12 @@ def test_unsent_cool_confirmation_preserves_earlier_uncertainty(save_boundary: s
                     await super().async_save_ownership(ownership)
                 raise OSError("replacement intent could not be saved")
             await super().async_save_ownership(ownership)
-            if (self.failed and confirmation and save_boundary == "manual_zone_during_retirement"
-                    and not self.superseded_zone):
+            if (
+                self.failed
+                and confirmation
+                and save_boundary == "manual_zone_during_retirement"
+                and not self.superseded_zone
+            ):
                 self.superseded_zone = executor.mark_pending_hvac_zone_manual_override(zone)
 
     store = StoreWithFailedReplacement()
@@ -9718,13 +10364,31 @@ def test_unsent_cool_confirmation_preserves_earlier_uncertainty(save_boundary: s
             _arm_store(store, executor)
             now = datetime.now(UTC)
             action = PlanAction(
-                "cool", "plan-1", now - timedelta(minutes=1), now + timedelta(minutes=1),
-                ActionAsset.DAIKIN, ActionKind.SET_HVAC, {"hvac_mode": "cool", "target_temperature": 19},
-                [], [], None, 1.0,
+                "cool",
+                "plan-1",
+                now - timedelta(minutes=1),
+                now + timedelta(minutes=1),
+                ActionAsset.DAIKIN,
+                ActionKind.SET_HVAC,
+                {"hvac_mode": "cool", "target_temperature": 19},
+                [],
+                [],
+                None,
+                1.0,
             )
             plan = EnergyPlan(
-                "plan-1", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-                "test", 1.0, None, [action], [],
+                "plan-1",
+                now,
+                24,
+                5,
+                "current",
+                InputHealth.HEALTHY,
+                PlannerMode.ACTIVE_HEALTHY,
+                "test",
+                1.0,
+                None,
+                [action],
+                [],
             )
             await executor.async_evaluate(plan)
             refusal = store.data["outcomes"][-1]
@@ -9733,7 +10397,10 @@ def test_unsent_cool_confirmation_preserves_earlier_uncertainty(save_boundary: s
         else:
             with pytest.raises(OSError, match="replacement intent could not be saved"):
                 await adapter._async_command(
-                    hass, "climate", "set_temperature", {"entity_id": head, "temperature": 19},
+                    hass,
+                    "climate",
+                    "set_temperature",
+                    {"entity_id": head, "temperature": 19},
                 )
 
         expected = None if save_boundary.startswith("manual") else previous
@@ -9755,10 +10422,16 @@ def test_local_climate_refusal_preserves_previous_dispatched_feedback():
     executor = Executor(FakeStore(), hass=hass, entry_data={CONF_DAIKIN_CLIMATE: head})
     adapter = DaikinHVACAdapter(hass, executor.entry_data)
     executor._configure_pending_hvac_adapter(adapter, {})
-    adapter._command_callback({
-        "stage": "issued", "context_id": "earlier-mode", "entity_id": head, "domain": "climate",
-        "service": "set_hvac_mode", "requested": {"hvac_mode": "cool"},
-    })
+    adapter._command_callback(
+        {
+            "stage": "issued",
+            "context_id": "earlier-mode",
+            "entity_id": head,
+            "domain": "climate",
+            "service": "set_hvac_mode",
+            "requested": {"hvac_mode": "cool"},
+        }
+    )
     earlier_feedback = deepcopy(executor.hvac_feedback_commands)
 
     with pytest.raises(DeviceTargetUnavailable):
@@ -9777,8 +10450,12 @@ def test_late_hvac_confirmation_starts_a_fresh_control_lease():
     transaction = HVACOwnershipTransaction({}, issued)
     provisional = transaction.prepare({"hvac_mode": "cool"}, {}, {}, {"hvac_mode": "off"})
     result = transaction.complete(
-        HVACCommandResult(True, "hvac_action_applied", {}, {}, {}), provisional, {"hvac_mode": "cool"},
-        main_state_superseded=False, superseded_zone_entity_ids=set(), confirmed_at=confirmed,
+        HVACCommandResult(True, "hvac_action_applied", {}, {}, {}),
+        provisional,
+        {"hvac_mode": "cool"},
+        main_state_superseded=False,
+        superseded_zone_entity_ids=set(),
+        confirmed_at=confirmed,
     )
     assert result["planner_hvac_action_expires_at"] == confirmed + timedelta(minutes=2)
     assert result["hvac_control"]["main_state"] == {"hvac_mode": "off"}
@@ -9799,8 +10476,11 @@ def test_review_failed_acquisition_uses_current_command_uncertainty(rollback, la
     if latest is not None:
         current["hvac_control"]["command_confirmation"] = latest
     result = HVACOwnershipTransaction(previous, datetime.now(UTC)).complete(
-        HVACCommandResult(False, "failed", {}, {}, {}, rollback, saved_main_state=original), current, {},
-        main_state_superseded=False, superseded_zone_entity_ids=set(),
+        HVACCommandResult(False, "failed", {}, {}, {}, rollback, saved_main_state=original),
+        current,
+        {},
+        main_state_superseded=False,
+        superseded_zone_entity_ids=set(),
     )
     assert result["hvac_control"].get("command_confirmation") == latest
     assert result["hvac_control"]["main_state"] == original
@@ -9814,9 +10494,12 @@ def test_review_failed_release_uses_current_command_uncertainty(monkeypatch, pat
 
     store = FakeStore()
     original = {"hvac_mode": "off", "target_temperature": 19}
-    store.data["ownership"] = {"hvac_control": {
-        "main_state": original, "command_confirmation": {"context_id": "old"},
-    }}
+    store.data["ownership"] = {
+        "hvac_control": {
+            "main_state": original,
+            "command_confirmation": {"context_id": "old"},
+        }
+    }
     executor = Executor(store, hass=FakeHass(), entry_data={CONF_DAIKIN_CLIMATE: "climate.daikin"})
 
     class Adapter(_HVACAdapterDouble):
@@ -9839,16 +10522,24 @@ def test_review_failed_release_uses_current_command_uncertainty(monkeypatch, pat
     assert store.data["ownership"]["hvac_control"]["main_state"] == original
 
 
-@pytest.mark.parametrize("history", [None, [None], [{"issued_at": "invalid"}],
-                                     [{"issued_at": "2026-10-17T00:00:00+00:00", "confirmed_at": "bad"}]])
+@pytest.mark.parametrize(
+    "history",
+    [None, [None], [{"issued_at": "invalid"}], [{"issued_at": "2026-10-17T00:00:00+00:00", "confirmed_at": "bad"}]],
+)
 def test_review_invalid_activation_history_grants_no_proof(history):
     assert executor_module._restored_hvac_mode_commands(history) == []
 
 
 def test_review_rehydrated_activation_history_is_bounded_and_keeps_unconfirmed_retirements():
     now = datetime.now(UTC)
-    history = [{"issued_at": now.isoformat(), "context_id": str(index),
-                **({"confirmed_at": now.isoformat()} if index != 32 else {})} for index in range(33)]
+    history = [
+        {
+            "issued_at": now.isoformat(),
+            "context_id": str(index),
+            **({"confirmed_at": now.isoformat()} if index != 32 else {}),
+        }
+        for index in range(33)
+    ]
     result = executor_module._restored_hvac_mode_commands(history)
     assert len(result) == 30
     assert result[0]["context_id"] == "3"
@@ -9882,33 +10573,69 @@ def test_vehicle_refusal_execution_retains_uncertainty_and_counts_real_attempts(
     context.ev_target_soc_percent = 80
     hass = FakeHass({"switch.ev": "off", "sensor.status": "SUSPENDED_EVSE"})
     hass.data = {}
-    hass.config_entries = SimpleNamespace(async_entries=lambda domain: [
-        SimpleNamespace(entry_id="ev", runtime_data=object())])
+    hass.config_entries = SimpleNamespace(
+        async_entries=lambda domain: [SimpleNamespace(entry_id="ev", runtime_data=object())]
+    )
     store = FakeStore()
-    options = {**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-               CONF_EV_CONTROL_ENABLED: True, CONF_EV_CHARGE_RATE_KW: 6, CONF_GRID_IMPORT_LIMIT_KW: 20}
-    executor = Executor(store, hass=hass, options=options, entry_id="ev",
-                        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"})
+    options = {
+        **DEFAULT_OPTIONS,
+        "planner_enabled": True,
+        "dry_run": False,
+        CONF_EV_CONTROL_ENABLED: True,
+        CONF_EV_CHARGE_RATE_KW: 6,
+        CONF_GRID_IMPORT_LIMIT_KW: 20,
+    }
+    executor = Executor(
+        store,
+        hass=hass,
+        options=options,
+        entry_id="ev",
+        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
+    )
     _arm_store(store, executor)
-    store.data["ev_telemetry"] = {"version": 1, "command_exposure": {
-        "at": (now-timedelta(minutes=1)).isoformat(), "cost_per_hour": 1}}
+    store.data["ev_telemetry"] = {
+        "version": 1,
+        "command_exposure": {"at": (now - timedelta(minutes=1)).isoformat(), "cost_per_hour": 1},
+    }
     deadlines = []
     executor.ev_allocation_deadline_callback = deadlines.append
-    result = EVCommandResult(False, "ev_vehicle_suspended", {CONF_EV_CHARGER: "off"},
-                             {CONF_EV_CHARGER: "off" if safe else "on"}, command_sent=True,
-                             rollback_succeeded=safe, safe_state_confirmed=safe)
+    result = EVCommandResult(
+        False,
+        "ev_vehicle_suspended",
+        {CONF_EV_CHARGER: "off"},
+        {CONF_EV_CHARGER: "off" if safe else "on"},
+        command_sent=True,
+        rollback_succeeded=safe,
+        safe_state_confirmed=safe,
+    )
+
     class RefusingAdapter:
         def __init__(self, *args, **kwargs):
             pass
+
         async def async_execute(self, action):
             return result
+
         async def async_set_charging(self, enabled):
             return result
+
     monkeypatch.setattr(executor_module, "EVChargerAdapter", RefusingAdapter)
-    action = PlanAction("ev", "plan", now-timedelta(seconds=1), now+timedelta(minutes=5),
-                        ActionAsset.EV, ActionKind.EV_START, {"charging_required_now": True}, [], [], None, 1)
-    plan = EnergyPlan("plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-                      "test", 1, None, [action], [])
+    action = PlanAction(
+        "ev",
+        "plan",
+        now - timedelta(seconds=1),
+        now + timedelta(minutes=5),
+        ActionAsset.EV,
+        ActionKind.EV_START,
+        {"charging_required_now": True},
+        [],
+        [],
+        None,
+        1,
+    )
+    plan = EnergyPlan(
+        "plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY, "test", 1, None, [action], []
+    )
     if manual:
         asyncio.run(executor.async_manual_ev_charging(True, context))
     else:
@@ -9930,6 +10657,7 @@ def test_vehicle_refusal_execution_retains_uncertainty_and_counts_real_attempts(
 def test_fresh_refusal_stops_stale_plan_and_persists_across_evse_feedback(permission):
     from custom_components.ha_energy_planner.action_limits import counted_attempt
     from custom_components.ha_energy_planner.models import to_jsonable
+
     now = datetime.now(UTC)
     context = _context(now)
     context.ev_connected = True
@@ -9938,15 +10666,29 @@ def test_fresh_refusal_stops_stale_plan_and_persists_across_evse_feedback(permis
     context.ev_target_soc_percent = 80
     hass = FakeHass({"switch.ev": permission, "sensor.status": "SUSPENDED_EV"})
     store = FakeStore()
-    executor = Executor(store, hass=hass, entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
-                        options={**DEFAULT_OPTIONS, "planner_enabled": True,
-                                 "dry_run": False, CONF_EV_CONTROL_ENABLED: True})
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
+        options={**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False, CONF_EV_CONTROL_ENABLED: True},
+    )
     _arm_store(store, executor)
-    action = PlanAction("ev", "plan", now-timedelta(seconds=1), now+timedelta(minutes=5),
-                        ActionAsset.EV, ActionKind.EV_START,
-                        {"charging_required_now": True, "power_limit": {"value": 3}}, [], [], None, 1)
-    plan = EnergyPlan("plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-                      "test", 1, None, [action], [])
+    action = PlanAction(
+        "ev",
+        "plan",
+        now - timedelta(seconds=1),
+        now + timedelta(minutes=5),
+        ActionAsset.EV,
+        ActionKind.EV_START,
+        {"charging_required_now": True, "power_limit": {"value": 3}},
+        [],
+        [],
+        None,
+        1,
+    )
+    plan = EnergyPlan(
+        "plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY, "test", 1, None, [action], []
+    )
     asyncio.run(executor.async_evaluate(plan, context))
     assert hass.states.values["switch.ev"] == "off"
     assert store.data["ev_telemetry"]["vehicle_suspended"]
@@ -9963,43 +10705,53 @@ def test_fresh_refusal_stops_stale_plan_and_persists_across_evse_feedback(permis
 
 def test_explicit_manual_start_resets_latch_once_but_live_refusal_still_blocks():
     from custom_components.ha_energy_planner.ev_telemetry import suspension_identity
+
     now = datetime.now(UTC)
     context = _context(now)
     context.ev_connected = True
     hass = FakeHass({"switch.ev": "off", "sensor.status": "SUSPENDED_EV"})
     store = FakeStore()
-    executor = Executor(store, hass=hass, entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
-                        options={CONF_EV_CHARGE_RATE_KW: 6, CONF_GRID_IMPORT_LIMIT_KW: 20,
-                                 CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0})
-    store.data["ev_telemetry"] = {"vehicle_suspended": True,
-        "vehicle_refusal": {"identity": suspension_identity(executor.entry_data)}}
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
+        options={CONF_EV_CHARGE_RATE_KW: 6, CONF_GRID_IMPORT_LIMIT_KW: 20, CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0},
+    )
+    store.data["ev_telemetry"] = {
+        "vehicle_suspended": True,
+        "vehicle_refusal": {"identity": suspension_identity(executor.entry_data)},
+    }
     result = asyncio.run(executor.async_manual_ev_charging(True, context))
     assert result.reason == "ev_vehicle_suspended" and not result.command_sent
     assert not hass.services.calls
     assert not store.data.get("control_pause")
     hass.states.values["sensor.status"] = "off"
     original = hass.services.async_call
+
     async def confirm(domain, service, data, **kwargs):
         await original(domain, service, data, **kwargs)
         if service == "turn_on":
             hass.states.values["sensor.status"] = FakeState(
-                "charging", {"sampled_at_utc": datetime.now(UTC).isoformat()})
+                "charging", {"sampled_at_utc": datetime.now(UTC).isoformat()}
+            )
+
     hass.services.async_call = confirm
     assert asyncio.run(executor.async_manual_ev_charging(True, context)).applied
     assert not store.data["ev_telemetry"]["vehicle_suspended"]
 
 
-
 def test_executor_refusal_guard_without_context_uses_persisted_scope():
     from custom_components.ha_energy_planner.ev_telemetry import suspension_identity
+
     hass = FakeHass({"sensor.status": "SUSPENDED_EVSE"})
     store = FakeStore()
     executor = Executor(store, hass=hass, entry_data={CONF_EV_CHARGING: "sensor.status"})
-    store.data["ev_telemetry"] = {"vehicle_suspended": True,
-        "vehicle_refusal": {"identity": suspension_identity(executor.entry_data)}}
+    store.data["ev_telemetry"] = {
+        "vehicle_suspended": True,
+        "vehicle_refusal": {"identity": suspension_identity(executor.entry_data)},
+    }
     assert asyncio.run(executor._async_ev_vehicle_suspension(None))
     assert not asyncio.run(Executor(FakeStore())._async_ev_vehicle_suspension(None))
-
 
 
 @pytest.mark.parametrize("failure", ["capacity", "lease", "confirmation"])
@@ -10007,6 +10759,7 @@ def test_rejected_or_unconfirmed_manual_attempt_preserves_refusal(failure):
     from copy import deepcopy
 
     from custom_components.ha_energy_planner.ev_telemetry import suspension_identity
+
     now = datetime.now(UTC)
     context = _context(now)
     context.ev_connected = True
@@ -10015,19 +10768,35 @@ def test_rejected_or_unconfirmed_manual_attempt_preserves_refusal(failure):
     context.ev_target_soc_percent = 80
     hass = FakeHass({"switch.ev": "off", "sensor.status": "SUSPENDED_EVSE"})
     hass.data = {}
-    hass.config_entries = SimpleNamespace(async_entries=lambda domain: [
-        SimpleNamespace(entry_id="ev", runtime_data=object())])
+    hass.config_entries = SimpleNamespace(
+        async_entries=lambda domain: [SimpleNamespace(entry_id="ev", runtime_data=object())]
+    )
     store = FakeStore()
-    executor = Executor(store, hass=hass, entry_id="ev",
-                        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
-                        options={CONF_EV_CHARGE_RATE_KW: 6,
-                                 CONF_GRID_IMPORT_LIMIT_KW: 1 if failure == "capacity" else 20,
-                                 CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0, CONF_EV_CONFIRMATION_RETRIES: 0})
-    store.data["ev_telemetry"] = {"version": 1, "vehicle_suspended": True, "vehicle_refusal": {
-        "identity": suspension_identity(executor.entry_data), "at": (now-timedelta(hours=1)).isoformat(),
-        "target_soc": 80, "feedback": "SuspendedEV", "source": "charging_feedback"}}
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_id="ev",
+        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
+        options={
+            CONF_EV_CHARGE_RATE_KW: 6,
+            CONF_GRID_IMPORT_LIMIT_KW: 1 if failure == "capacity" else 20,
+            CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0,
+            CONF_EV_CONFIRMATION_RETRIES: 0,
+        },
+    )
+    store.data["ev_telemetry"] = {
+        "version": 1,
+        "vehicle_suspended": True,
+        "vehicle_refusal": {
+            "identity": suspension_identity(executor.entry_data),
+            "at": (now - timedelta(hours=1)).isoformat(),
+            "target_soc": 80,
+            "feedback": "SuspendedEV",
+            "source": "charging_feedback",
+        },
+    }
     prior = deepcopy(store.data["ev_telemetry"]["vehicle_refusal"])
-    until = (now+timedelta(minutes=30)) if failure == "lease" else None
+    until = (now + timedelta(minutes=30)) if failure == "lease" else None
     result = asyncio.run(executor.async_manual_ev_charging(True, context, charge_now_until=until))
     assert not result.applied
     assert store.data["ev_telemetry"]["vehicle_suspended"]
@@ -10040,57 +10809,114 @@ def test_blocked_manual_attempt_does_not_fabricate_a_fresh_vehicle_refusal():
     from copy import deepcopy
 
     from custom_components.ha_energy_planner.ev_telemetry import suspension_identity
+
     now = datetime.now(UTC)
     hass = FakeHass({"switch.ev": "off", "sensor.status": "faulted"})
     store = FakeStore()
-    executor = Executor(store, hass=hass,
-                        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
-                        options={CONF_EV_CHARGE_RATE_KW: 6, CONF_GRID_IMPORT_LIMIT_KW: 20})
-    store.data["ev_telemetry"] = {"vehicle_suspended": True, "vehicle_refusal": {
-        "identity": suspension_identity(executor.entry_data), "at": (now-timedelta(hours=1)).isoformat(),
-        "target_soc": 80, "feedback": "SuspendedEV", "source": "charging_feedback"}}
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
+        options={CONF_EV_CHARGE_RATE_KW: 6, CONF_GRID_IMPORT_LIMIT_KW: 20},
+    )
+    store.data["ev_telemetry"] = {
+        "vehicle_suspended": True,
+        "vehicle_refusal": {
+            "identity": suspension_identity(executor.entry_data),
+            "at": (now - timedelta(hours=1)).isoformat(),
+            "target_soc": 80,
+            "feedback": "SuspendedEV",
+            "source": "charging_feedback",
+        },
+    }
     prior = deepcopy(store.data["ev_telemetry"]["vehicle_refusal"])
     result = asyncio.run(executor.async_manual_ev_charging(True, _context(now)))
     assert not result.applied and not result.command_sent
     assert store.data["ev_telemetry"]["vehicle_refusal"] == prior
 
 
-
 @pytest.mark.parametrize("manual", [False, True])
 def test_power_failure_refusal_metadata_is_persisted_without_hiding_the_failure(monkeypatch, manual):
     from custom_components.ha_energy_planner.ev_adapter import EVCommandResult
+
     now = datetime.now(UTC)
     context = _context(now)
     context.ev_connected = True
     context.ev_target_soc_percent = 80
     hass = FakeHass({"switch.ev": "off", "sensor.status": "SUSPENDED_EVSE"})
     hass.data = {}
-    hass.config_entries = SimpleNamespace(async_entries=lambda domain: [
-        SimpleNamespace(entry_id="ev", runtime_data=object())])
+    hass.config_entries = SimpleNamespace(
+        async_entries=lambda domain: [SimpleNamespace(entry_id="ev", runtime_data=object())]
+    )
     store = FakeStore()
-    executor = Executor(store, hass=hass, entry_id="ev",
-                        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
-                        options={**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-                                 CONF_EV_CONTROL_ENABLED: True, CONF_EV_CHARGE_RATE_KW: 6,
-                                 CONF_GRID_IMPORT_LIMIT_KW: 20})
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_id="ev",
+        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
+        options={
+            **DEFAULT_OPTIONS,
+            "planner_enabled": True,
+            "dry_run": False,
+            CONF_EV_CONTROL_ENABLED: True,
+            CONF_EV_CHARGE_RATE_KW: 6,
+            CONF_GRID_IMPORT_LIMIT_KW: 20,
+        },
+    )
     _arm_store(store, executor)
+
     class FailedAdapter:
         def __init__(self, *args, **kwargs):
             pass
+
         async def async_set_charging(self, enabled):
-            return EVCommandResult(False, "ev_power_limit_unconfirmed", {CONF_EV_CHARGER: "off"},
-                {CONF_EV_CHARGER: "off", "vehicle_refusal_feedback": "SuspendedEV",
-                 "vehicle_refusal_at": now.isoformat()}, command_sent=True, safe_state_confirmed=True)
+            return EVCommandResult(
+                False,
+                "ev_power_limit_unconfirmed",
+                {CONF_EV_CHARGER: "off"},
+                {
+                    CONF_EV_CHARGER: "off",
+                    "vehicle_refusal_feedback": "SuspendedEV",
+                    "vehicle_refusal_at": now.isoformat(),
+                },
+                command_sent=True,
+                safe_state_confirmed=True,
+            )
+
         async def async_execute(self, action):
             return await self.async_set_charging(True)
+
     monkeypatch.setattr(executor_module, "EVChargerAdapter", FailedAdapter)
     if manual:
         asyncio.run(executor.async_manual_ev_charging(True, context))
     else:
-        action = PlanAction("ev", "plan", now-timedelta(seconds=1), now+timedelta(minutes=5),
-                            ActionAsset.EV, ActionKind.EV_START, {}, [], [], None, 1)
-        plan = EnergyPlan("plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-                          "test", 1, None, [action], [])
+        action = PlanAction(
+            "ev",
+            "plan",
+            now - timedelta(seconds=1),
+            now + timedelta(minutes=5),
+            ActionAsset.EV,
+            ActionKind.EV_START,
+            {},
+            [],
+            [],
+            None,
+            1,
+        )
+        plan = EnergyPlan(
+            "plan",
+            now,
+            24,
+            5,
+            "current",
+            InputHealth.HEALTHY,
+            PlannerMode.ACTIVE_HEALTHY,
+            "test",
+            1,
+            None,
+            [action],
+            [],
+        )
         asyncio.run(executor.async_evaluate(plan, context))
     assert store.data["ev_telemetry"]["vehicle_suspended"]
     assert store.data["ev_telemetry"]["vehicle_refusal"]["feedback"] == "SuspendedEV"
@@ -10100,28 +10926,37 @@ def test_power_failure_refusal_metadata_is_persisted_without_hiding_the_failure(
     assert store.data["ownership"]
 
 
-
 def test_no_command_refusal_preflight_retains_original_unplug_evidence():
     from custom_components.ha_energy_planner.ev_telemetry import suspension_identity, vehicle_suspension_evidence
+
     now = datetime.now(UTC)
     context = _context(now)
     context.ev_target_soc_percent = 80
     hass = FakeHass({"sensor.status": "SUSPENDED_EV"})
     store = FakeStore()
     executor = Executor(store, hass=hass, entry_data={CONF_EV_CHARGING: "sensor.status"})
-    first_at = (now-timedelta(minutes=5)).isoformat()
-    disconnected_at = (now-timedelta(minutes=4)).isoformat()
-    store.data["ev_telemetry"] = {"vehicle_suspended": True, "vehicle_refusal": {
-        "identity": suspension_identity(executor.entry_data), "at": first_at,
-        "disconnected_at": disconnected_at, "target_soc": 80}}
+    first_at = (now - timedelta(minutes=5)).isoformat()
+    disconnected_at = (now - timedelta(minutes=4)).isoformat()
+    store.data["ev_telemetry"] = {
+        "vehicle_suspended": True,
+        "vehicle_refusal": {
+            "identity": suspension_identity(executor.entry_data),
+            "at": first_at,
+            "disconnected_at": disconnected_at,
+            "target_soc": 80,
+        },
+    }
     asyncio.run(executor._async_remember_ev_refusal(context))
     record = store.data["ev_telemetry"]
     assert record["vehicle_refusal"]["at"] == first_at
     assert record["vehicle_refusal"]["disconnected_at"] == disconnected_at
-    replugged = {"suspension_identity": suspension_identity(executor.entry_data), "connected": True,
-                 "connected_reported_at": now.isoformat(), "target_soc": 80}
+    replugged = {
+        "suspension_identity": suspension_identity(executor.entry_data),
+        "connected": True,
+        "connected_reported_at": now.isoformat(),
+        "target_soc": 80,
+    }
     assert not vehicle_suspension_evidence(record, replugged)["vehicle_suspended"]
-
 
 
 @pytest.mark.parametrize("kind", [ActionKind.EV_STOP, ActionKind.EV_START])
@@ -10129,21 +10964,43 @@ def test_refusal_storage_failure_cannot_block_safe_stop(kind):
     class FailingTelemetryStore(FakeStore):
         async def async_save_ev_telemetry(self, record):
             raise OSError("telemetry storage unavailable")
+
     now = datetime.now(UTC)
     hass = FakeHass({"switch.ev": "on", "sensor.status": "SUSPENDED_EV"})
     store = FailingTelemetryStore()
     store.data["ownership"] = {"ev_smart_charging_state": {CONF_EV_CHARGER: "off"}}
-    executor = Executor(store, hass=hass, entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
-                        options={**DEFAULT_OPTIONS, "planner_enabled": True, "dry_run": False,
-                                 CONF_EV_CONTROL_ENABLED: True, CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0})
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
+        options={
+            **DEFAULT_OPTIONS,
+            "planner_enabled": True,
+            "dry_run": False,
+            CONF_EV_CONTROL_ENABLED: True,
+            CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0,
+        },
+    )
     _arm_store(store, executor)
     context = _context(now)
     context.ev_connected = True
     context.ev_charging = False
-    action = PlanAction("ev", "plan", now-timedelta(seconds=1), now+timedelta(minutes=5),
-                        ActionAsset.EV, kind, {"charging_required_now": kind == ActionKind.EV_START}, [], [], None, 1)
-    plan = EnergyPlan("plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY,
-                      "test", 1, None, [action], [])
+    action = PlanAction(
+        "ev",
+        "plan",
+        now - timedelta(seconds=1),
+        now + timedelta(minutes=5),
+        ActionAsset.EV,
+        kind,
+        {"charging_required_now": kind == ActionKind.EV_START},
+        [],
+        [],
+        None,
+        1,
+    )
+    plan = EnergyPlan(
+        "plan", now, 24, 5, "current", InputHealth.HEALTHY, PlannerMode.ACTIVE_HEALTHY, "test", 1, None, [action], []
+    )
     asyncio.run(executor.async_evaluate(plan, context))
     assert hass.states.values["switch.ev"] == "off"
     assert store.data["ev_telemetry"]["vehicle_suspended"]
@@ -10152,14 +11009,28 @@ def test_refusal_storage_failure_cannot_block_safe_stop(kind):
 
 def test_verified_policy_unplug_clears_refusal_without_a_disconnected_telemetry_sample():
     from custom_components.ha_energy_planner.ev_telemetry import suspension_identity
+
     now = datetime.now(UTC)
     hass = FakeHass({"switch.ev": "off", "sensor.status": "SUSPENDED_EVSE", "binary_sensor.plug": "off"})
     store = FakeStore()
-    executor = Executor(store, hass=hass, entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status",
-                                                    CONF_EV_CONNECTED: "binary_sensor.plug"})
-    store.data["ev_telemetry"] = {"vehicle_suspended": True, "vehicle_refusal": {
-        "identity": suspension_identity(executor.entry_data), "at": (now-timedelta(minutes=5)).isoformat(),
-        "target_soc": 80}, "last_sample": {"connected": True}}
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={
+            CONF_EV_CHARGER: "switch.ev",
+            CONF_EV_CHARGING: "sensor.status",
+            CONF_EV_CONNECTED: "binary_sensor.plug",
+        },
+    )
+    store.data["ev_telemetry"] = {
+        "vehicle_suspended": True,
+        "vehicle_refusal": {
+            "identity": suspension_identity(executor.entry_data),
+            "at": (now - timedelta(minutes=5)).isoformat(),
+            "target_soc": 80,
+        },
+        "last_sample": {"connected": True},
+    }
     asyncio.run(executor.async_release_ev_policy(unplugged=True))
     assert not store.data["ev_telemetry"]["vehicle_suspended"]
     hass.states.values["binary_sensor.plug"] = "on"
@@ -10170,15 +11041,18 @@ def test_verified_policy_unplug_clears_refusal_without_a_disconnected_telemetry_
     assert not asyncio.run(executor._async_ev_vehicle_suspension(context))
 
 
-
 def test_old_policy_release_preserves_refusal_received_during_its_write(monkeypatch):
     now = datetime.now(UTC)
     monkeypatch.setattr(executor_module.dt_util, "utcnow", lambda: now)
+
     class RefusalDuringReleaseStore(FakeStore):
         async def async_save_ownership(self, ownership):
-            self.data["ev_telemetry"] = {"vehicle_suspended": True, "vehicle_refusal": {
-                "at": (now+timedelta(seconds=1)).isoformat(), "feedback": "SUSPENDED_EV"}}
+            self.data["ev_telemetry"] = {
+                "vehicle_suspended": True,
+                "vehicle_refusal": {"at": (now + timedelta(seconds=1)).isoformat(), "feedback": "SUSPENDED_EV"},
+            }
             await super().async_save_ownership(ownership)
+
     store = RefusalDuringReleaseStore()
     executor = Executor(store, hass=FakeHass())
     asyncio.run(executor.async_release_ev_policy(unplugged=True))
@@ -10188,21 +11062,30 @@ def test_old_policy_release_preserves_refusal_received_during_its_write(monkeypa
 @pytest.mark.parametrize("offset,cleared", [(-1, False), (None, False), (1, True)])
 def test_manual_start_cannot_reset_newer_refusal_using_cached_charging(offset, cleared):
     from custom_components.ha_energy_planner.ev_telemetry import suspension_identity
+
     now = datetime.now(UTC)
     context = _context(now)
     context.ev_connected = True
     context.ev_target_soc_percent = 80
-    refusal_at = now-timedelta(minutes=1)
-    source_at = (refusal_at+timedelta(seconds=offset)).isoformat() if offset is not None else None
-    hass = FakeHass({"switch.ev": "off", "sensor.status": FakeState(
-        "Charging", {"sampled_at_utc": source_at})})
+    refusal_at = now - timedelta(minutes=1)
+    source_at = (refusal_at + timedelta(seconds=offset)).isoformat() if offset is not None else None
+    hass = FakeHass({"switch.ev": "off", "sensor.status": FakeState("Charging", {"sampled_at_utc": source_at})})
     store = FakeStore()
-    executor = Executor(store, hass=hass,
-                        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
-                        options={CONF_EV_CHARGE_RATE_KW: 6, CONF_GRID_IMPORT_LIMIT_KW: 20,
-                                 CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0})
-    store.data["ev_telemetry"] = {"version": 1, "vehicle_suspended": True, "vehicle_refusal": {
-        "identity": suspension_identity(executor.entry_data), "at": refusal_at.isoformat(), "target_soc": 80}}
+    executor = Executor(
+        store,
+        hass=hass,
+        entry_data={CONF_EV_CHARGER: "switch.ev", CONF_EV_CHARGING: "sensor.status"},
+        options={CONF_EV_CHARGE_RATE_KW: 6, CONF_GRID_IMPORT_LIMIT_KW: 20, CONF_EV_CONFIRMATION_TIMEOUT_SECONDS: 0},
+    )
+    store.data["ev_telemetry"] = {
+        "version": 1,
+        "vehicle_suspended": True,
+        "vehicle_refusal": {
+            "identity": suspension_identity(executor.entry_data),
+            "at": refusal_at.isoformat(),
+            "target_soc": 80,
+        },
+    }
     assert asyncio.run(executor.async_manual_ev_charging(True, context)).applied
     assert store.data["ev_telemetry"]["vehicle_suspended"] is not cleared
 
@@ -10213,7 +11096,8 @@ def test_discharge_fence_prevents_unowned_profile_fallback(record):
     store.data["battery_dispatch"] = record
     hass = FakeHass({"select.enphase": "Self Consumption"})
     executor = Executor(
-        store, hass=hass,
+        store,
+        hass=hass,
         entry_data={CONF_ENPHASE_PROFILE: "select.enphase", CONF_ENPHASE_AI_PROFILE: "AI Optimisation"},
         options={CONF_ENPHASE_CONTROL_ENABLED: True},
     )
@@ -10298,13 +11182,22 @@ def test_green_adjustment_rechecks_hold_after_waiting_for_command_lock() -> None
     executor = Executor(store, options={CONF_EV_CONTROL_ENABLED: True})
     _arm_store(store, executor)
     action = SimpleNamespace(
-        asset=ActionAsset.EV, kind=ActionKind.EV_SCHEDULE,
-        desired_state={"vehicle_mode": "green_charge", "vehicle_key": "car", "green_adjustment": True,
-                       "charging_required_now": True, "power_limit": {"entity_id": "number.amps", "value": 11}},
+        asset=ActionAsset.EV,
+        kind=ActionKind.EV_SCHEDULE,
+        desired_state={
+            "vehicle_mode": "green_charge",
+            "vehicle_key": "car",
+            "green_adjustment": True,
+            "charging_required_now": True,
+            "power_limit": {"entity_id": "number.amps", "value": 11},
+        },
     )
     assert executor._control_rejection_reason(action, now) is None
     store.data["ev_green_runtime"] = {
-        "key": "car", "entity": "number.amps", "amps": 13, "until": (now + timedelta(minutes=30)).isoformat(),
+        "key": "car",
+        "entity": "number.amps",
+        "amps": 13,
+        "until": (now + timedelta(minutes=30)).isoformat(),
     }
     assert executor._control_rejection_reason(action, now) == "green_holding"
     assert executor._control_rejection_reason(action, now + timedelta(minutes=30)) is None
