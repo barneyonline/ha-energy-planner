@@ -22,6 +22,34 @@
 
 - None
 
+## 2.0.2 - 2027-01-01
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Green charge now lowers a valid charger setting above the planned rate to match the rate and available solar. If the minimum current, a hold or the daily adjustment limit prevents a safe reduction, Planner pauses charging. The higher setting alone no longer triggers a setup alert. ([#277](https://github.com/barneyonline/ha-energy-planner/pull/277))
+- After a confirmed EV start from idle, Planner can wait up to five minutes for temporarily missing power readings. It keeps capacity reserved, blocks new automatic power commands and requests a stop if feedback does not recover. Restarting Planner cannot extend the wait. ([#278](https://github.com/barneyonline/ha-energy-planner/pull/278))
+- Enphase chargers can start at their default current even when the slider shows a lower value. With amp control mapped, Planner reserves the physical maximum for startup, checks actual draw and allows one downward correction. If it cannot verify the correction, it requests a stop. ([#278](https://github.com/barneyonline/ha-energy-planner/pull/278))
+- Fixed Green charge sessions pausing because a solar forecast decision predated confirmation of the charging current. Planner rechecks the decision and verifies manual current changes against the slider, session current, meter and available capacity before renewing at the confirmed limit. ([#278](https://github.com/barneyonline/ha-energy-planner/pull/278))
+- On Home Assistant 2027.1 and later, diagnostics exports redact repair reasons that can reveal battery schedule times. Full details remain visible in Repairs. ([#275](https://github.com/barneyonline/ha-energy-planner/pull/275))
+- Fixed handling of storage write and serialization failures on Home Assistant 2027.1 so Planner blocks commands when it cannot save state and can retry safely. ([#276](https://github.com/barneyonline/ha-energy-planner/pull/276))
+
+### 🔧 Improvements
+
+- Green charge now identifies the interval with the least available power when explaining a wait. For an immediate start with a full battery, verified export caps the solar forecast during startup. Later intervals still need sufficient forecast surplus. ([#278](https://github.com/barneyonline/ha-energy-planner/pull/278))
+- Documented the Home Assistant 2027.1 requirement to enable the Planner entry and complete migration before editing EV settings or vehicle profiles. ([#276](https://github.com/barneyonline/ha-energy-planner/pull/276))
+
+### 🔄 Other changes
+
+- Expanded regression tests and Enphase session fixtures, added vehicle options to runtime compatibility checks and updated smoke test reporting for a known ACME warning. Applied the pinned Ruff formatter.
+
 ## 2.0.1 - 2026-12-30
 
 ### 🚧 Breaking changes
