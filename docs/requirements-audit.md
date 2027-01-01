@@ -510,7 +510,12 @@ use throughout; the Docker and pull-request gates enforce that result.
   changes reduce repeated work on the coordinator path used by tariff and cooldown
   wakeups. EV horizon extension shares tariff and PV state reads and parsed series
   across both grids, including primary and secondary PV freshness and the previous partial
-  tail. The coordinator captures tariff state on the event loop and sends detached
+  tail. Within one refresh, both grids reuse expected and upper household load
+  averages for slots with the same start and duration. Extending a partial slot
+  recalculates both averages. Each horizon still evaluates its own forecast
+  coverage and health. The EV extension test in `tests/test_inputs.py` counts
+  interval calculations and compares the resulting context with an uncached build.
+  The coordinator captures tariff state on the event loop and sends detached
   forecast fields and metadata to an executor job for full-source validation.
   Capture and comparison omit unused provider metadata at the source and within
   rows, including read-only diagnostic objects. Every forecast row, time-map
