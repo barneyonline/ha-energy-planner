@@ -2975,3 +2975,5 @@ An exact Green current acknowledgement advances the plan generation immediately.
 The 6 A startup race is covered by test_green_wait_queued_during_meter_confirmation. A queued economic wait cannot cancel a newer confirmed hold. Safety stops, target completion, missing export evidence, current mismatch, expired leases, provider decisions and later plans are preserved.
 
 Green charging window evidence is covered by test_green_evening_load_peak_explains_wait in tests/test_ev_modes.py. A later household demand peak still prevents an underpowered start.
+
+Manual Green current changes and unchanged session renewals are covered by test_manual_session_limit and test_running_session_reservation in tests/test_enphase_session.py, including loss of charging feedback before dispatch.

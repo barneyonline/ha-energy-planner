@@ -304,3 +304,99 @@ def test_manual_takeover_without_session_mapping_retains_live_capacity(session, 
     assert executor._ev_handover_kw(session.action) == pytest.approx(4.14)
     session.values.pop("number.amps")
     assert executor._ev_handover_kw(session.action) == float("inf")
+
+
+@pytest.fixture
+def running_session(session):
+    from dataclasses import replace
+
+    executor = Executor(
+        FakeStore(), hass=session.hass, entry_id="ev", entry_data=DATA, options=dict(OPTIONS, ev_control_enabled=True)
+    )
+    executor.store.data["ownership"] = {"ev_smart_charging_state": {"ev_charger_entity": "off"}}
+    ctx = context(external_hold=True, green_hold_until=(session.now + timedelta(hours=1)).isoformat())
+    ctx.ev_charging = True
+    ctx.ev_evidence["power_capability"] = replace(ctx.ev_evidence["power_capability"], current=18)
+    session.set("ev_charger_entity", "on")
+    session.set("ev_charging_entity", "on")
+    session.set("mode_sensor", "IMMEDIATE")
+    session.amps(18)
+    session.power(4000)
+    session.action.desired_state.update(charging_observed=True, observed_amps=18, enphase_restart=False)
+    return executor, ctx
+
+
+@pytest.mark.parametrize(
+    "case", ["valid", "expired", "overload", "mismatch", "pending", "missing", "excess", "unreserved", "unconfirmed"]
+)
+def test_manual_session_limit(session, running_session, case, monkeypatch):
+    executor, ctx = running_session
+    executor._session_limit = (MAPPING, 10, 2.3)
+    reservations = executor._ev_grid_reservations()
+    reservations["ev"] = {"load_kw": 2.3, "limit_kw": 10.0}
+    if case == "expired":
+        ctx.ev_evidence["green_hold_until"] = session.now.isoformat()
+    if case == "overload":
+        reservations["other"] = {"load_kw": 8, "limit_kw": 10.0}
+    if case == "mismatch":
+        session.amps(17)
+    if case == "pending":
+        session.set("update_status", "pending")
+    if case == "missing":
+        session.power(0)
+    if case == "excess":
+        session.power(5000)
+    if case == "unreserved":
+        reservations.clear()
+    if case == "unconfirmed":
+        monkeypatch.setattr(executor, "sync_ev_grid_reservation", lambda: False)
+    plan = SimpleNamespace(plan_id="manual", created_at=session.now, interval_minutes=5, input_issues=[])
+    stop = executor._owned_ev_safety_stop(plan, ctx)
+    if case == "valid":
+        assert stop is None
+        assert executor._session_limit[1:] == pytest.approx((18, 4.14))
+        assert reservations["ev"]["load_kw"] >= 4.14
+        session.power(5000)
+        assert executor._owned_ev_safety_stop(plan, ctx) is not None
+    else:
+        assert stop and stop.desired_state["ev_safety_stop"]
+        assert executor._session_limit[1] == 10
+
+
+@pytest.mark.parametrize("case", ["same", "restart", "idle", "adjust", "missing", "pending", "mode", "limit"])
+def test_running_session_reservation(session, running_session, case):
+    executor, ctx = running_session
+    executor.options["grid_import_limit_kw"] = 5.5
+    ctx.slots[0].valid_at = session.now
+    ctx.slots = ctx.slots[:1]
+    ctx.slots[0].pv_forecast_kw = 0
+    if case == "restart":
+        session.action.desired_state["enphase_restart"] = True
+    if case == "idle":
+        session.set("ev_charging_entity", "off")
+    if case == "adjust":
+        session.action.desired_state["power_limit"]["value"] = 16
+    if case == "missing":
+        session.power(0)
+    if case == "pending":
+        session.set("update_status", "pending")
+    if case == "mode":
+        session.set("mode_sensor", "GREEN")
+    if case == "limit":
+        executor.options["ev_charge_rate_kw"] = 3
+    reason, _ = executor._reserve_ev_grid_capacity(session.action, ctx, session.now)
+    if case == "same":
+        assert reason is None
+        assert executor._ev_grid_reservations()["ev"]["load_kw"] == pytest.approx(4.14)
+        assert executor._ev_start_headroom_available(session.action, ctx)
+        session.set("ev_charging_entity", "off")
+        assert not executor._ev_start_headroom_available(session.action, ctx)
+    else:
+        assert reason == "multi_ev_grid_import_limit_exceeded"
+
+
+def test_session_proof_requires_live_matching_charger(session, running_session):
+    executor, _ = running_session
+    assert not executor._confirmed_running_kw(dict(MAPPING, ev_power_entity="sensor.other"), 18, session.now)
+    executor.hass = None
+    assert not executor._confirmed_running_kw(MAPPING, 18, session.now)

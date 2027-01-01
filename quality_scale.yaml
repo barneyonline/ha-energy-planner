@@ -1232,3 +1232,4 @@ rules:
 # test_idle_start_meter_refresh covers pending export reconciliation against Green acknowledgements and conflicting power.
 # test_green_wait_queued_during_meter_confirmation checks dispatch ordering and retained safety evaluation.
 # test_green_evening_load_peak_explains_wait verifies the reported limiting interval and minimum charging power.
+# test_manual_session_limit and test_running_session_reservation cover Green manual holds and dispatch capacity.

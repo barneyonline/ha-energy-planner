@@ -222,3 +222,5 @@ A verified Green session-current acknowledgement queues its own refresh after th
 A local Green solar-wait decision captured during startup is rechecked after command serialization. Only a recent wait predating a matching confirmed current hold with verified surplus and a live lease is discarded. The executor still evaluates owned safety stops against the original context and the coordinator requests an immediate fresh plan. This never extends a lease or authorizes a start.
 
 Green waits identify the first interval with the lowest available power across the required window, relative to plan creation. Instantaneous export cannot cover a later forecast shortfall.
+
+During a manual Green hold, Planner accepts a changed session ceiling only after the live slider, independent session current, positive meter reading and shared capacity agree. An unchanged running session can renew at its confirmed limit. Planner rechecks this evidence at dispatch. Starts, restarts and uncertain sessions still require headroom for the physical maximum.

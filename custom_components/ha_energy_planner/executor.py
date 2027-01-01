@@ -2818,6 +2818,81 @@ class Executor:
         ):
             self._ev_meter_start = adapter.first_start_dispatch
 
+    def _confirmed_running_kw(self, entities: dict[str, str], amps: float, now: datetime) -> float:
+        """Require independent live evidence before relying on a running session's cap."""
+        hass = self.hass
+        if hass is None:
+            return 0.0
+        cap = power_capability(available_state(hass, entities.get("ev_power_limit_entity")), self.options)
+        if (
+            cap is None
+            or cap.unit != "A"
+            or cap.current != amps
+            or not entities.get("update_status")
+            or not entities.get("mode_sensor")
+            or not entities.get("ev_power_entity")
+            or session_amps(hass, entities) != amps
+            or manual_handover_required(hass, self.entry_data)
+            or any(
+                entities.get(key) != self.entry_data.get(key)
+                for key in (
+                    "ev_charger_entity",
+                    "ev_connected_entity",
+                    "ev_charging_entity",
+                    "ev_power_entity",
+                    "ev_power_limit_entity",
+                )
+            )
+            or any(
+                getattr(available_state(hass, entities.get(key)), "state", None) != "on"
+                for key in ("ev_charger_entity", "ev_connected_entity", "ev_charging_entity")
+            )
+        ):
+            return 0.0
+        kw = amps * cap.kw_per_unit
+        power = measured(hass.states.get(entities["ev_power_entity"]), now, "power")
+        if (
+            cap.setpoint(kw) != amps
+            or kw > self.options[CONF_EV_CHARGE_RATE_KW] + 1e-6
+            or not 0 < (power or 0) <= kw + 0.01
+        ):
+            return 0.0
+        return kw
+
+    def _reconcile_manual_session(self, context: DecisionContext, now: datetime) -> None:
+        """Adopt only an independently verified manual Green limit with shared capacity."""
+        evidence = context.ev_evidence
+        cap = evidence.get("power_capability")
+        if (
+            not self._session_limit
+            or not evidence.get("external_hold")
+            or not cap
+            or (timestamp(evidence.get("green_hold_until")) or now) <= now
+            or not context.slots
+            or not self.entry_id
+            or self.ev_start_limit_feedback
+        ):
+            return
+        entities, amps, _ = self._session_limit
+        reservations = self._ev_grid_reservations()
+        if (
+            cap.current == amps
+            or cap.entity_id != entities.get("ev_power_limit_entity")
+            or not reservations
+            or not _planner_controlled_ev_reservation(reservations.get(self.entry_id))
+            or (slot := self.live_load_slot(context)) is None
+            or entities != metered_entities(self.hass, self.entry_data)
+        ):
+            return
+        kw = self._confirmed_running_kw(entities, cap.current, now)
+        if not kw or ev_grid_headroom_reason(
+            reservations, self.entry_id, replace(context, slots=[slot]), kw, self.options[CONF_GRID_IMPORT_LIMIT_KW]
+        ):
+            return
+        self.sync_ev_grid_reservation()
+        if _positive_float(reservations[self.entry_id].get("load_kw")) >= kw:
+            self._session_limit = (entities, cap.current, kw)
+
     def _session_limit_failed(self, now: datetime) -> bool:
         """An observed excess is never covered by the missing-meter grace."""
         if self._session_limit is None or self.hass is None:
@@ -2898,6 +2973,8 @@ class Executor:
                 context,
                 input_issues=[issue for issue in context.input_issues if issue != "ev_power_feedback_unavailable"],
             )
+        if has_owned_ev_state and context is not None and context.ev_charging:
+            self._reconcile_manual_session(context, now)
         if has_owned_ev_state and context is not None and context.ev_charging and self._session_limit_failed(now):
             context = replace(context, input_issues=[*context.input_issues, "ev_session_limit_unconfirmed"])
         ev_input_issue = bool(
@@ -4890,6 +4967,18 @@ class Executor:
             maximum = finite(number.attributes.get("max")) if number else None
             if cap is None or cap.unit != "A" or maximum is None or maximum < cap.current:
                 return float("inf")
+            desired = action.desired_state
+            limit = desired["power_limit"]
+            if (
+                desired.get("charging_observed")
+                and not desired.get("enphase_restart")
+                and desired.get("observed_amps") == cap.current == limit.get("value")
+                and limit.get("entity_id") == cap.entity_id
+                and limit.get("unit") == "A"
+                and (running := self._confirmed_running_kw(entities, cap.current, dt_util.utcnow()))
+                and running == limit.get("physical_power_kw")
+            ):
+                return running
             return maximum * cap.kw_per_unit
         if (
             action.desired_state.get("vehicle_mode") in {GREEN, NOW}
