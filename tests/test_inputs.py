@@ -2687,8 +2687,9 @@ def test_stale_carbon_state_uses_current_final_forecast_bucket():
 def test_ev_horizon_extension_recomputes_the_previous_partial_tail_average(monkeypatch, use_secondary, stale_primary):
     from unittest.mock import Mock
 
-    from custom_components.ha_energy_planner import forecasts
+    from custom_components.ha_energy_planner import forecasts, load_forecast
 
+    monkeypatch.setattr(inputs_module, "uuid4", Mock(return_value=inputs_module.uuid4()))
     now = datetime(2026, 10, 19, 20, 3, tzinfo=UTC)
     monkeypatch.setattr(inputs_module.dt_util, "utcnow", lambda: now)
     origin = now.replace(minute=2)
@@ -2768,6 +2769,8 @@ def test_ev_horizon_extension_recomputes_the_previous_partial_tail_average(monke
     monkeypatch.setattr(inputs_module, "forecast_timestamp_status_from_state", classify)
     read = Mock(wraps=hass.states.get)
     monkeypatch.setattr(hass.states, "get", read)
+    average = Mock(wraps=load_forecast._profile_interval_average)
+    monkeypatch.setattr(load_forecast, "_profile_interval_average", average)
     context = manager.build_context()
     tail = next(s for s in context.slots if s.valid_at == now.replace(hour=21, minute=2))
     assert tail.end_at == now.replace(hour=21, minute=17)
@@ -2780,6 +2783,22 @@ def test_ev_horizon_extension_recomputes_the_previous_partial_tail_average(monke
     assert context.slots[0].pv_forecast_kw == (2.0 if use_secondary and not stale_primary else 1.0)
     assert read.call_args_list.count((("sensor.import",), {})) == 1
     assert read.call_args_list.count((("sensor.pv",), {})) == 1
+    intervals = [(call.args[1], call.kwargs["interval_minutes"], call.kwargs["profile_key"])
+                 for call in average.call_args_list]
+    assert len(intervals) == len(set(intervals)) == 2 * (len(context.slots) + 1)
+    for key in ("expected", "upper"):
+        assert (tail.valid_at, 1, key) in intervals
+        assert (tail.valid_at, 15, key) in intervals
+
+    # Rebuild from a fresh snapshot without reuse to compare both horizons' results.
+    forecast = inputs_module.load_forecast_from_model
+
+    def uncached(*args, **kwargs):
+        assert not kwargs.pop("interval_cache")
+        return forecast(*args, **kwargs)
+
+    monkeypatch.setattr(inputs_module, "load_forecast_from_model", uncached)
+    assert manager.build_context() == context
 
 
 @pytest.mark.parametrize("config_key", [CONF_AMBER_IMPORT_PRICE, CONF_PV_FORECAST, CONF_WEATHER])

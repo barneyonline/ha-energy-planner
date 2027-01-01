@@ -438,6 +438,9 @@ def build_load_forecast_model_from_buckets(
     }
 
 
+LoadIntervalCache = dict[tuple[datetime, float], tuple[float | None, float | None]]
+
+
 def load_forecast_from_model(
     model: dict[str, Any] | None,
     *,
@@ -449,8 +452,9 @@ def load_forecast_from_model(
     slot_starts: list[datetime] | None = None,
     current_load_kw: float | None = None,
     current_ev_charging: bool | None = None,
+    interval_cache: LoadIntervalCache | None = None,
 ) -> LoadForecastResult:
-    """Return planning-interval expected and conservative load forecasts."""
+    """Forecast both series. Only share interval averages within one model and timezone snapshot."""
     slot_count = len(slot_starts) if slot_starts is not None else max(int(horizon_hours * 60 / interval_minutes), 0)
     empty: list[float | None] = [None] * slot_count
     validated = _validated_model(model, source_entity_id, timezone)
@@ -476,20 +480,21 @@ def load_forecast_from_model(
             ((slot_starts[index + 1] if index + 1 < slot_count else now_utc + timedelta(hours=horizon_hours))
              - target).total_seconds() / 60 if slot_starts is not None else interval_minutes
         )
-        expected_value = _profile_interval_average(
-            profiles,
-            target,
-            interval_minutes=duration,
-            zone=zone,
-            profile_key="expected",
-        )
-        upper_value = _profile_interval_average(
-            profiles,
-            target,
-            interval_minutes=duration,
-            zone=zone,
-            profile_key="upper",
-        )
+        # The EV extension may lengthen the last slot without changing its start.
+        key = (target, duration)
+        averages = interval_cache.get(key) if interval_cache is not None else None
+        if averages is None:
+            averages = (
+                _profile_interval_average(
+                    profiles, target, interval_minutes=duration, zone=zone, profile_key="expected",
+                ),
+                _profile_interval_average(
+                    profiles, target, interval_minutes=duration, zone=zone, profile_key="upper",
+                ),
+            )
+            if interval_cache is not None:
+                interval_cache[key] = averages
+        expected_value, upper_value = averages
         if expected_value is None or upper_value is None:
             expected.append(None)
             upper.append(None)

@@ -93,7 +93,7 @@ from .forecasts import (
     tariff_snapshot_matches,
     tariff_source_attributes,
 )
-from .load_forecast import STALE_MODEL_AGE, load_forecast_from_model, normalize_power_kw
+from .load_forecast import STALE_MODEL_AGE, LoadIntervalCache, load_forecast_from_model, normalize_power_kw
 from .models import (
     AIEvidence,
     BatteryExportEvidence,
@@ -195,6 +195,7 @@ class _InputReadCache:
     """State snapshots and source parsing shared by both grids of one build."""
 
     states: dict[str, State | None] = field(default_factory=dict)
+    load_intervals: LoadIntervalCache = field(default_factory=dict)
     forecast_sources: dict[tuple[str, tuple[str, ...], str], ForecastSource] = field(default_factory=dict)
     tariff_payloads: dict[str, TariffForecast] = field(default_factory=dict)
     tariff_sources: dict[str, ForecastSource] = field(default_factory=dict)
@@ -1256,6 +1257,7 @@ class InputManager:
             slot_starts=getattr(self, "_slot_starts", None),
             current_load_kw=clean_current_load if recent_load_is_clean else None,
             current_ev_charging=current_ev_charging,
+            interval_cache=self._read_cache.load_intervals,
         )
         if self.load_source_outage.get("recovering"):
             source_issue = f"{CONF_HOUSEHOLD_LOAD}_unavailable"
