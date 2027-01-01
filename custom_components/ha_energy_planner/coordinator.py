@@ -185,6 +185,7 @@ from .const import (
 )
 from .constraints import ConstraintValidator
 from .discovery import CapabilityDiscovery, CapabilityEvidence
+from .enphase_charger import metered_entities
 from .enphase_export_limit import (
     COMPANION_UPGRADE_REQUIRED,
     EXPORT_IDENTITY_ISSUES,
@@ -217,7 +218,7 @@ from .enphase_profiles import native_profile_options
 from .entry_data import combined_entry_data, merged_entry_options
 from .ev import effective_ev_soc_per_kwh, ev_charger_control_entity, ev_charging_state
 from .ev_adapter import EVChargerAdapter, EVCommandResult
-from .ev_policy import EV_CURRENT_EXPORT_PROJECTION, native_limit_value_matches
+from .ev_policy import EV_CURRENT_EXPORT_PROJECTION, EV_METER_GRACE, native_limit_value_matches
 from .ev_resilience import load_sample_deadline
 from .ev_runtime import EVRestoreFeedback, audit_evidence, ev_cap_may_become_active
 from .ev_telemetry import (
@@ -708,6 +709,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self.executor.export_cooldown_options = lambda: self.options
         self.executor.log_dry_takeover_transition = self._log_dry_takeover_transition
         self.executor.operator_arm_confirmed = self._operator_arm_confirmed
+        self._ev_meter_deadline: datetime | None = None
+        self.executor.ev_meter_deadline_callback = self._schedule_ev_meter_deadline
         self.executor.ev_allocation_deadline_callback = self._schedule_ev_allocation_deadline
         self.executor.current_ev_allocation_deadline = lambda: self._ev_allocation_deadline
         self._ev_allocation_cancel: Callable[[], None] | None = None
@@ -1463,8 +1466,19 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             elif self.pending_areas:
                 self._schedule_debounced_refresh("service_registered", mode=_RefreshMode.IMMEDIATE, force=True)
 
+        receipt_entity: str | None = None
+
         def include_runtime_dependencies(watched: list[str], configured: dict[str, Any]) -> None:
-            nonlocal watching_services
+            nonlocal watching_services, receipt_entity
+            charger = metered_entities(self.hass, configured)
+            receipt_entity = charger.get("update_status")
+            if receipt_entity and receipt_entity not in watched:
+                watched.append(receipt_entity)
+            else:
+                receipt_entity = None
+            current = charger.get("session_amps")
+            if current and current not in watched:
+                watched.append(current)
             options = self.options
             provider = options.get(CONF_AI_PLANNING_PROVIDER)
             if (provider or configured.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY)) and not watching_services:
@@ -1685,6 +1699,13 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             if getattr(self, "_startup_auto_recovery_authorized", False):
                 self._wake_startup_auto_recovery()
             entity_id = str(event.data.get("entity_id") or "")
+            if entity_id == receipt_entity:
+                # A prior default restoration can still be pending when the
+                # next plan arrives. Retry via a fresh plan, never a cached command.
+                if (getattr(event.data.get("old_state"), "state", None) == "pending"
+                        and getattr(event.data.get("new_state"), "state", None) == "idle"):
+                    self._schedule_debounced_refresh("ev_update_settled", force=True, invalidate=False)
+                return
             if self.options.get(CONF_DECISION_SOURCE) == "ai" and entity_id == self.options.get(
                 CONF_AI_PLANNING_PROVIDER
             ):
@@ -1770,6 +1791,48 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     entry_data.get("ev_power_limit_entity"),
                 )
             )
+            # Keep replanning for every consumer. Only an in-flight Green
+            # write may account for these generations in its dispatch guard.
+            adjusting = getattr(executor, "green_start_in_progress", False)
+            expected = getattr(executor, "ev_start_limit_feedback", None)
+            if adjusting and expected and entity_id.startswith("sensor."):
+                prior, report = event.data.get("old_state"), event.data.get("new_state")
+                groups = _decision_input_groups(entry_data, include_load=True)
+                session = metered_entities(self.hass, entry_data).get("session_amps")
+                if entity_id == session or groups.measurements.get(entity_id) == "temperature":
+                    independent = (
+                        prior is not None and report is not None
+                        and report.context.user_id is None and report.context.parent_id in (None, expected[0])
+                        and not is_restored_state(prior) and not is_restored_state(report)
+                        and (
+                            entity_id not in groups.all_ids
+                            and entity_id == session
+                            and report.attributes.get("unit_of_measurement") == "A"
+                            and not report.attributes.get("safe_limit_active")
+                            and report.attributes.get("amp_control_applicable") is not False
+                            and _green_current_acknowledged(
+                                self.hass, entry_data, power_entity, prior, report, expected[1], now
+                            )
+                            or entity_id != session
+                            and prior.attributes == report.attributes
+                            and entity_id not in _mapped_entity_ids(entry_data, *_PV_FORECAST_KEYS)
+                            and _valid_measurement("temperature", prior)
+                            and _valid_measurement("temperature", report)
+                        )
+                    )
+                    # An exact session receipt still fences other actions. With a
+                    # pending area, scheduling state_change here immediately
+                    # reopens export reconciliation behind our own command lock.
+                    # Publish the refresh after evaluation releases the adapter.
+                    generation = self._refresh_generation
+                    if independent and entity_id == session:
+                        self._mark_replan_requested()
+                        self._green_receipt_refresh = True
+                    else:
+                        self._schedule_debounced_refresh("state_change")
+                    if independent and self._refresh_generation == generation + 1:
+                        self._green_feedback_count = getattr(self, "_green_feedback_count", 0) + 1
+                    return
             if entity_id in (power_entity, limit_entity) and executor is not None:
                 expected_feedback = getattr(executor, "ev_start_limit_feedback", None)
                 old, new = event.data.get("old_state"), event.data.get("new_state")
@@ -1805,6 +1868,11 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
                     # original charger rating and cancel the pending lower cap.
                     increased = executor.note_ev_grid_power_report(new, on_evidence_changed=record_ev_evidence)
                 else:
+                    # A full startup reservation may already cover the charger
+                    # rating. A stale or active report must still veto an idle start.
+                    if (entity_id == power_entity and expected_feedback is not None
+                            and state_value(self.hass, ev_charger_control_entity(entry_data)) == "off"):
+                        self._mark_replan_requested()
                     increased = executor.sync_ev_grid_reservation(
                         power_state=new if entity_id == power_entity else None,
                         limit_state=new if event.data.get("entity_id") == limit_entity else None,
@@ -2430,7 +2498,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             self._async_create_listener_task(self._async_refresh_ev_capacity(work))
 
     def _resume_ev_capacity_feedback(self) -> None:
-        if (deadline := getattr(self, "_ev_allocation_deadline", None)) is not None:
+        deadline = getattr(self, "_ev_allocation_deadline", None)
+        if deadline is not None or getattr(self, "_ev_meter_deadline", None):
             self._schedule_ev_allocation_deadline(deadline)
         work = getattr(self, "_ev_capacity_work", None)
         if work is not None and work.invalidate_on_resume:
@@ -2618,29 +2687,46 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         self._debounce_cancel = async_call_later(self.hass, delay, _refresh)
 
     @callback
+    def _schedule_ev_meter_deadline(self, deadline: datetime | None) -> None:
+        """Share the serialized stop timer without extending the charging lease."""
+        self._ev_meter_deadline = deadline
+        self._schedule_ev_allocation_deadline(self._ev_allocation_deadline)
+
+    @callback
     def _schedule_ev_allocation_deadline(self, deadline: Any) -> None:
         if self._ev_allocation_cancel is not None:
             self._ev_allocation_cancel()
         self._ev_allocation_deadline = deadline
         self._ev_allocation_cancel = None
-        if deadline is None:
+        meter = getattr(self, "_ev_meter_deadline", None)
+        wake = min(deadline, meter) if deadline and meter else deadline or meter
+        if wake is None:
             return
 
         async def expire() -> None:
             async with self._command_lock:
-                if self._tearing_down or self._ev_allocation_deadline != deadline:
+                if (self._tearing_down or self._ev_allocation_deadline != deadline
+                        or getattr(self, "_ev_meter_deadline", None) != meter):
                     return
-                await self.executor.async_restore_device_control("ev", "ev_allocation_expired")
+                if meter is not None and (deadline is None or dt_util.utcnow() < deadline and meter < deadline):
+                    entity = self.entry_data.get("ev_power_entity")
+                    power = self.hass.states.get(entity) if entity else None
+                    self.executor._clear_meter_start()
+                    if measured(power, dt_util.utcnow(), "power") is None:
+                        await self.executor.async_restore_device_control("ev", "ev_power_feedback_unavailable")
+                else:
+                    await self.executor.async_restore_device_control("ev", "ev_allocation_expired")
             self._mark_forced_refresh("ev_allocation_expired")
             await self.async_request_refresh()
 
         @callback
         def due(_now: Any) -> None:
-            self._ev_allocation_cancel = None
+            if self._ev_allocation_cancel is cancel:
+                self._ev_allocation_cancel = None
             self._async_create_listener_task(expire())
 
-        self._ev_allocation_cancel = async_call_later(
-            self.hass, max((deadline - dt_util.utcnow()).total_seconds(), 0), due
+        self._ev_allocation_cancel = cancel = async_call_later(
+            self.hass, max((wake - dt_util.utcnow()).total_seconds(), 0), due
         )
 
     @callback
@@ -4166,6 +4252,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             }
         )
         if ev_sample["power_limit_mapped"] and ev_sample["power_kw"] is None:
+            start = getattr(self.executor, "_ev_meter_start", None)
+            context.ev_evidence["startup_meter_gap"] = bool(
+                start and start <= context.created_at < start + EV_METER_GRACE and ev_sample["power_capability"]
+            )
             context.ev_evidence["power_capability"] = None
             context.input_issues.append("ev_power_feedback_unavailable")
         context.ev_evidence.update(audit_evidence(budget_history(self.store.data), options, context.created_at))
@@ -7332,6 +7422,40 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     def _generation_changed_only_by_export_replan(self, started_generation: int) -> bool:
         return (started_generation, self._refresh_generation) == getattr(self, "_export_replan_generations", None)
 
+    def _green_wait_predates_confirmation(
+        self, action: PlanAction, context: DecisionContext | None, now: datetime,
+    ) -> bool:
+        """Discard only a solar wait captured before the same current was confirmed."""
+        from .ev_modes import DEDICATED, GREEN, hold_duration
+        from .ev_runtime import timestamp
+
+        desired = action.desired_state
+        if not (
+            action.asset == ActionAsset.EV and action.kind == ActionKind.EV_SCHEDULE
+            and desired.get("charging_reason") == "green_waiting_for_solar"
+            and desired.get("vehicle_mode") == GREEN and desired.get("charging_required_now") is False
+            and not desired.get("ev_safety_stop") and not desired.get("input_health_safety_stop")
+            and isinstance(context, DecisionContext) and context.ev_connected and context.ev_charging
+            and context.input_health == InputHealth.HEALTHY
+        ):
+            return False
+        held = self.store.data.get("ev_green_runtime", {})
+        evidence = context.ev_evidence
+        cap = evidence.get("power_capability")
+        until = timestamp(held.get("until"))
+        deadline = self._ev_allocation_deadline
+        return bool(
+            until and deadline and now < min(until, deadline)
+            and now - timedelta(seconds=30) <= context.created_at <= until - hold_duration(self.options) <= now
+            and not held.get("manual") and not evidence.get("green_hold_until")
+            and not evidence.get("green_deficit_kw") and not evidence.get("vehicle_suspended")
+            and (finite(evidence.get("green_net_solar_kw")) or 0) > 0
+            and held.get("key") == desired.get("vehicle_key") == (context.ev_vehicle_id or DEDICATED)
+            and cap and cap.unit == "A" and cap.current == held.get("amps")
+            and cap.entity_id == held.get("entity") == self.entry_data.get("ev_power_limit_entity")
+            and native_limit_value_matches(available_state(self.hass, cap.entity_id), cap.current)
+        )
+
     async def _async_execute_plan_if_current(
         self,
         started_generation: int,
@@ -7348,8 +7472,16 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         independent_of_export = not any(_action_depends_on_export_projection(action) for action in plan.actions)
         invalidated = False
 
+        feedback_at_start = getattr(self, "_green_feedback_count", 0)
+
         def has_current_generation() -> bool:
-            if started_generation == self._refresh_generation:
+            # A single unrelated invalidation must still veto the write. Once
+            # the adapter exits, even climate-only changes fence later actions.
+            acknowledged = getattr(self, "_green_feedback_count", 0) - feedback_at_start
+            if started_generation == self._refresh_generation or (
+                acknowledged and getattr(self.executor, "green_start_in_progress", False)
+                and started_generation + acknowledged == self._refresh_generation
+            ):
                 return independent_of_export or not getattr(self, "_export_reconcile_pending", False)
             return independent_of_export and self._generation_changed_only_by_export_replan(started_generation)
 
@@ -7393,6 +7525,18 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         entry_data = self.entry_data
         if getattr(self, "_tearing_down", False) or not is_current() or not inputs_current():
             return False
+        # A meter report can publish an economic stop while the adapter is
+        # committing a successful start. Never replay that stop against a
+        # newer hold. Still evaluate the original context for owned safety
+        # stops, and keep the original allocation timer and reservation.
+        if plan.decision_audit.get("source") != "ai" and plan.health == InputHealth.HEALTHY:
+            now = dt_util.utcnow()
+            actions = [a for a in plan.actions if not self._green_wait_predates_confirmation(a, context, now)]
+            if len(actions) != len(plan.actions):
+                plan = replace(plan, actions=actions)
+                self._schedule_debounced_refresh(
+                    "green_hold_confirmed", mode=_RefreshMode.IMMEDIATE, force=True, invalidate=False,
+                )
         self._admit_export_after_restart(plan)
         if self.forced_areas or self.pending_areas:
             evidence = evaluate_preflight(self.hass, self)
@@ -7435,6 +7579,8 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             finally:
                 from .calendar import calendar_event_records
 
+                if self.__dict__.pop("_green_receipt_refresh", False):
+                    self._schedule_debounced_refresh("state_change", invalidate=False)
                 self._schedule_export_retry()
                 ownership = getattr(getattr(self, "store", None), "data", {}).get("ownership", {})
                 export_ownership = ownership.get(EXPORT_ASSET, {})
@@ -9562,6 +9708,29 @@ def _event_reports_ev_charging_started(
         return False
     old_state = event.data.get("old_state")
     return old_state is None or ev_charging_state(old_state.state) is not True
+
+
+def _green_current_acknowledged(
+    hass: HomeAssistant, entry_data: dict[str, Any], power_entity: str | None,
+    prior: State, report: State, requested: float, now: datetime,
+) -> bool:
+    """Separate a default-only acknowledgement from a live session current change."""
+    if prior.attributes == report.attributes:
+        return native_limit_value_matches(report, requested)
+    default = report.attributes.get("default_charge_level")
+    if finite(default) != requested or dict(prior.attributes, default_charge_level=default) != report.attributes:
+        return False
+    if native_limit_value_matches(report, requested):
+        return True
+    # Enphase can retain an old session value while idle. This receipt
+    # never proves charging or reduces the startup capacity reservation.
+    meter = available_state(hass, power_entity)
+    amps = finite(report.state)
+    return (
+        prior.state == report.state and amps is not None
+        and 0 < amps <= (finite(report.attributes.get("max_amp")) or 0)
+        and meter is not None and _idle_ev_meter_refresh(hass, entry_data, meter, meter, now)
+    )
 
 
 def _idle_ev_meter_refresh(

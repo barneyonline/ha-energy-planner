@@ -2941,3 +2941,37 @@ requires packaging. Mixed implementation changes retain full validation.
 See tests/scripts/test_select_ci_checks.py and tests/scripts/test_repository_checks.py.
 
 Shutdown resource checks in tests/test_shutdown_resources.py complement the existing in-flight execution tests. See docs/validation-warnings.md for CI evidence.
+
+## EV startup power feedback
+
+`ev_adapter.py` timestamps the first actual start dispatch. `executor.py` limits
+the exception to the missing power issue in the owned stop decision, including
+its confidence penalty. `coordinator.py` schedules the earlier of the five-minute
+cutoff and the existing allocation deadline under the command lock.
+The startup_meter tests in `tests/test_executor.py` and `tests/test_coordinator.py`
+exercise dispatch, expiry without a state change, recovery, stale timers,
+restart and independent safety failures with simulated Home Assistant states.
+
+## Enphase session current confirmation
+
+- `enphase_charger.py` resolves the independent session current by device,
+  config entry and unique ID. `ev_adapter.py` bounds pending writes, verifies
+  the live session and compensates failed adjustments.
+- `executor.py` reserves startup capacity and checks continuing draw.
+  `coordinator.py` watches session changes. `ev_modes.py` preserves charging
+  intent through a bounded startup meter gap.
+- `tests/test_enphase_session.py` uses a sanitized timing and power fixture.
+  The observed manual change was to 16 A. Automatic correction to 18 A is a
+  simulated scenario. `tests/test_control_runtime.py` and
+  `tests/test_enphase_dispatch.py` cover stale input and takeover safety.
+- Green dispatch still invalidates the general plan on room temperature and session feedback. Only valid, dedicated temperature reports and matching Enphase current acknowledgements count toward the pending Green write. The runtime tests also inject conflicting readbacks, user intervention, changed bounds, stale power and unplugging.
+- A Green adjustment queued during startup must respect a current hold confirmed before dispatch. A stop remains eligible throughout the hold.
+- A default-only Enphase receipt can retain an unchanged prior session reading only while both charging indications are off and the meter is fresh at zero. It cannot confirm a running session or release capacity.
+
+Green starts with Enphase session current and update status require a further 90 seconds of forecast cover for default-current confirmation. Verified full-battery solar export caps each interval of the entire immediate local start window, including confirmation. Meter freshness, signed allocations, minimum hold and five-minute feedback deadlines are unchanged. A pending update blocks acquisition. Settlement triggers fresh planning. A missing startup sensor alone cannot supersede a confirmed Manual baseline. Live confirmation remains mandatory.
+
+An exact Green current acknowledgement advances the plan generation immediately. The coordinator schedules its follow-up refresh after adapter evaluation so an unrelated pending export area cannot recursively start export reconciliation during that receipt. Any additional invalidating event still vetoes dispatch. See test_idle_start_meter_refresh for the 20 A to 14 A default change, idle 32 A session and concurrent draw cases.
+
+The 6 A startup race is covered by test_green_wait_queued_during_meter_confirmation. A queued economic wait cannot cancel a newer confirmed hold. Safety stops, target completion, missing export evidence, current mismatch, expired leases, provider decisions and later plans are preserved.
+
+Green charging window evidence is covered by test_green_evening_load_peak_explains_wait in tests/test_ev_modes.py. A later household demand peak still prevents an underpowered start.

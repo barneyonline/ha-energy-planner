@@ -84,6 +84,9 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
             if change == "lost_record":
                 states[MAPPING["update_status"]] = State("sensor.update_status", "idle", {"updates": {}})
             states["number.amps"] = State("number.amps", str(payload["value"]), meta)
+            states[MAPPING["session_amps"]] = State(
+                MAPPING["session_amps"], str(payload["value"]), {"unit_of_measurement": "A"}
+            )
             if change in {"mode", "charge_now_mode_loss"}:
                 states[MAPPING["mode_sensor"]] = State("sensor.charge_mode", "GREEN_CHARGING")
             if change == "receipt":
@@ -122,6 +125,7 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
     assert executor._reserve_ev_grid_capacity(action, ctx, now)[0] is None
     result = asyncio.run(executor._async_dispatch_ev(adapter, action, lambda: True, ctx))
     if change == "pending_amps":
+        assert result.reason == "ev_charger_update_pending"
         assert not calls and not result.command_sent
         assert not executor.store.data.get("ev_native_mode")
         return
@@ -178,6 +182,9 @@ def test_manual_handover_needs_capacity_at_the_old_current(monkeypatch):
     assert not executor._ev_start_headroom_available(action, ctx)
     states[sensor] = State(sensor, native.MANUAL)
     reservation["load_kw"] = 1.39
+    # Manual mode alone cannot prove the upcoming session will retain 6 A.
+    assert not executor._ev_start_headroom_available(action, ctx)
+    reservation["load_kw"] = 7.36
     assert executor._ev_start_headroom_available(action, ctx)
 
 

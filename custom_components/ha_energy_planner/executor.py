@@ -98,7 +98,10 @@ from .enphase_charger import (
     async_forget_native_mode,
     charger_entities,
     manual_handover_required,
+    metered_entities,
     native_mode,
+    session_amps,
+    update_pending,
 )
 from .enphase_control import (
     EnphaseControlTransaction,
@@ -130,7 +133,14 @@ from .ev_control import (
     reserve_ev_grid_capacity,
 )
 from .ev_modes import DEDICATED, GREEN, NOW
-from .ev_policy import EV_CONTROL_STILL_ON, finite, native_limit_value_matches, power_capability, power_limit_options
+from .ev_policy import (
+    EV_CONTROL_STILL_ON,
+    EV_METER_GRACE,
+    finite,
+    native_limit_value_matches,
+    power_capability,
+    power_limit_options,
+)
 from .ev_resilience import load_sample_timestamp, stale_load_source_since
 from .ev_runtime import (
     EV_CAP_FEEDBACK_CLOCK_INVALID,
@@ -495,6 +505,10 @@ class Executor:
         self.ev_start_feedback_expected_until: datetime | None = None
         self.ev_start_limit_feedback: tuple[str, float] | None = None
         self._green_failures = 0
+        self.ev_meter_deadline_callback: Callable[[datetime | None], None] | None = None
+        self._ev_meter_start: datetime | None = None
+        self._ev_meter_waiting = False
+        self._session_limit: tuple[dict[str, str], float, float] | None = None
         self.ev_allocation_deadline_callback: Any = None
         self.ev_grid_reservation_persisted: Callable[[], None] | None = None
         self.ev_grid_draw_observed: Callable[[], None] | None = None
@@ -541,6 +555,17 @@ class Executor:
         """Acquire Manual under the same reservation and session guard as the amp write."""
         attempt = dispatch or _EVDispatch()
         desired = action.desired_state
+
+        async def reserve_correction() -> bool:
+            # Corrections are real Enphase restarts. Persist the Green budget
+            # before sending one, even if its receipt is subsequently lost.
+            if desired.get("vehicle_mode") == GREEN and await record_adjustment_attempt(
+                self.store, dt_util.utcnow(), self.options["green_daily_adjustments"],
+            ) is None:
+                return False
+            return self._ev_start_headroom_available(action, context)
+
+        adapter.reserve_correction = reserve_correction
         if not _ev_action_wants_power(action) or desired.get("vehicle_mode") not in {GREEN, NOW}:
             attempt.may_have_dispatched = True
             return await adapter.async_execute(action)
@@ -570,6 +595,8 @@ class Executor:
             if not refusal and state is not None and not is_restored_state(state):
                 refusal.update(vehicle_refusal_snapshot(state.state))
 
+        if update_pending(self.hass, metered_entities(self.hass, self.entry_data).get("update_status")):
+            return EVCommandResult(False, "ev_charger_update_pending", {}, {})
         already_owned = bool(self.store.data.get("ev_native_mode"))
         with ExitStack() as listeners:
             if isinstance(self.hass, HomeAssistant) and charging_id and not desired.get("keep_charger_on"):
@@ -667,7 +694,10 @@ class Executor:
         # No commands to the outgoing vehicle after an identity or plug boundary.
         saved = self.store.data.get("ev_native_mode")
         if saved and (not retained_vehicle or saved.get("key") != retained_vehicle):
-            await async_forget_native_mode(self.hass, self.store, saved)
+            await async_forget_native_mode(
+                self.hass, self.store, saved, startup=not unplugged and retained_vehicle is None
+                and getattr(self.hass, "is_running", True) is False,
+            )
         if not retained_vehicle or self.store.data.get("ev_green_runtime", {}).get("key") != retained_vehicle:
             await clear_green_hold(self.store)
         previous_topology = self._owned_ev_control_topology()
@@ -1148,6 +1178,8 @@ class Executor:
             return result
         if enabled:
             self._reconcile_ev_start_feedback_expectation(result)
+            if result.applied:
+                self._record_meter_start(manual_adapter, context, previous_ownership, action)
             if charge_now_guard is not None and result.applied:
                 # Charge Now has no emergency price charge. Close any existing
                 # priced exposure only after the new command was accepted.
@@ -1376,6 +1408,9 @@ class Executor:
                     or self._control_rejection_reason(candidate, current))
 
         action = plan.next_action
+        if (self._ev_meter_waiting and action is not None and action.asset == ActionAsset.EV
+                and _ev_action_wants_power(action)):
+            return None
         if not self.hvac_command_guard():
             if action is not None and action.asset == ActionAsset.DAIKIN:
                 # The coordinator will evaluate the remaining actions. Do
@@ -1856,6 +1891,8 @@ class Executor:
                     self.ev_allocation_deadline_callback(lease_deadline)
             if wants_power and not guarded_rollback:
                 self._reconcile_ev_start_feedback_expectation(ev_result)
+                if ev_result.applied:
+                    self._record_meter_start(ev_adapter, context, previous_ownership, action)
             # Consume the adapter's confirmation before yielding to notification
             # or ledger I/O. Later power events must supersede this evidence.
             if not guarded_rollback and not native_stop:
@@ -2389,6 +2426,55 @@ class Executor:
         )
         return None
 
+    def _record_meter_start(
+        self, adapter: EVChargerAdapter, context: DecisionContext | None, previous: dict[str, Any],
+        action: ControlAction,
+    ) -> None:
+        """Only a confirmed start from idle with valid metering can open a window."""
+        if getattr(adapter, "session", None):
+            limit = action.desired_state["power_limit"]
+            self._session_limit = (adapter.session, limit["value"], limit["physical_power_kw"])
+        if (context is not None and context.ev_charging is False and not previous.get("ev_smart_charging_state")
+                and context.ev_evidence.get("power_capability") is not None):
+            self._ev_meter_start = adapter.first_start_dispatch
+
+    def _session_limit_failed(self, now: datetime) -> bool:
+        """An observed excess is never covered by the missing-meter grace."""
+        if self._session_limit is None or self.hass is None:
+            return False
+        entities, amps, kw = self._session_limit
+        actual = session_amps(self.hass, entities)
+        power = measured(self.hass.states.get(entities["ev_power_entity"]), now, "power")
+        return actual is None or actual > amps or (power is not None and power > kw + .01)
+
+    def _clear_meter_start(self) -> None:
+        self._ev_meter_start = None
+        if self._ev_meter_waiting and self.ev_meter_deadline_callback is not None:
+            self._ev_meter_waiting = False
+            self.ev_meter_deadline_callback(None)
+
+    def _awaiting_startup_meter(self, context: DecisionContext, now: datetime) -> bool:
+        """Defer only missing power feedback for a confirmed, newly dispatched start."""
+        start = self._ev_meter_start
+        if start is None or self.ev_meter_deadline_callback is None:
+            return False
+        deadline = start + EV_METER_GRACE
+        if not start <= now < deadline or context.ev_connected is not True:
+            self._clear_meter_start()
+            return False
+        if "ev_power_feedback_unavailable" not in context.input_issues:
+            # The executor may evaluate other actions from the pre-start snapshot.
+            if context.ev_charging is True or self._ev_meter_waiting:
+                self._clear_meter_start()
+            return False
+        if context.ev_charging is not True:
+            self._clear_meter_start()
+            return False
+        if not self._ev_meter_waiting:
+            self.ev_meter_deadline_callback(deadline)
+            self._ev_meter_waiting = True
+        return True
+
     def _owned_ev_safety_stop(
         self,
         plan: EnergyPlan,
@@ -2425,11 +2511,16 @@ class Executor:
         if not has_owned_ev_state and not has_ev_reservation:
             return None
         disconnected = context is not None and context.ev_connected is False
+        if has_owned_ev_state and context is not None and self._awaiting_startup_meter(context, now):
+            # The same issue also caps EV confidence. Scope the exception to this
+            # stop decision, leaving the plan, diagnostics and acquisition gates intact.
+            context = replace(context, input_issues=[
+                issue for issue in context.input_issues if issue != "ev_power_feedback_unavailable"
+            ])
+        if has_owned_ev_state and context is not None and context.ev_charging and self._session_limit_failed(now):
+            context = replace(context, input_issues=[*context.input_issues, "ev_session_limit_unconfirmed"])
         ev_input_issue = bool(
-            context is not None
-            and any(
-                str(issue).startswith("ev_") for issue in context.input_issues if not str(issue).startswith("advisory_")
-            )
+            context is not None and any(str(issue).startswith("ev_") for issue in context.input_issues)
         )
         manual_starts = {
             override.reason for override in (context.active_overrides if context else ())
@@ -2937,7 +3028,9 @@ class Executor:
                     )
                     if "ev_power_limit_entity" in ev_state:
                         self._observe_native_ev_adapter(observations, ev_adapter, ev_entry_data)
-                    ev_stop_required = assets == {"ev"} and reason in {"ev_control_disabled", "ev_allocation_expired"}
+                    ev_stop_required = assets == {"ev"} and reason in {
+                        "ev_control_disabled", "ev_allocation_expired", "ev_power_feedback_unavailable",
+                    }
                     if ev_stop_required and "ev_power_limit_entity" not in ev_state:
                         # Disabling control or expiring a charging lease requires
                         # a safe stop even when the saved baseline was active.
@@ -3245,6 +3338,8 @@ class Executor:
                         ev_save_error = error
                 elif ev_result.applied:
                     self._release_ev_grid_reservation()
+                self._session_limit = None
+                self._clear_meter_start()
                 if callable(self.ev_allocation_deadline_callback):
                     self.ev_allocation_deadline_callback(None)
                 if ev_result.applied:
@@ -3403,6 +3498,8 @@ class Executor:
         if settled:
             if updated.applied or release_capacity_on_stop:
                 self._release_ev_grid_reservation()
+            self._session_limit = None
+            self._clear_meter_start()
             if callable(self.ev_allocation_deadline_callback):
                 self.ev_allocation_deadline_callback(None)
         return updated, settled
@@ -3643,6 +3740,21 @@ class Executor:
             and action.desired_state.get("phase") in {"preconditioning", "pre_peak_coast", "peak_coast"}
             and dict(self.store.data.get("ownership", {})).get("hvac_control")
         )
+        # A refresh can calculate another adjustment while the first current
+        # is still awaiting confirmation. Honour the hold saved under the
+        # command lock before reserving or writing that queued adjustment.
+        desired = action.desired_state
+        held = self.store.data.get("ev_green_runtime", {})
+        if (
+            action.asset == ActionAsset.EV and not safety_ev_stop and _ev_action_wants_power(action)
+            and desired.get("vehicle_mode") == GREEN and desired.get("green_adjustment")
+            and (limit := desired.get("power_limit"))
+            and held.get("key") == desired.get("vehicle_key")
+            and held.get("entity") == limit.get("entity_id")
+            and held.get("amps") != limit.get("value")
+            and (timestamp(held.get("until")) or now) > now
+        ):
+            return "green_holding"
         if not safety_ev_stop and not hvac_continuation and not action.desired_state.get("green_adjustment"):
             cap_reason = _daily_action_cap_reason(
                 action.asset,
@@ -4199,6 +4311,16 @@ class Executor:
 
     def _ev_handover_kw(self, action: ControlAction) -> float:
         """Cover the live cap until Manual has been confirmed and the new limit can be applied."""
+        if (_ev_action_wants_power(action) and action.desired_state.get("power_limit") and self.hass is not None
+                and (entities := metered_entities(self.hass, self.entry_data))):
+            # The slider may retain 18 A while a new session defaults to 32 A.
+            # The planning maximum is not an upper bound on that physical draw.
+            number = available_state(self.hass, entities["ev_power_limit_entity"])
+            cap = power_capability(number, self.options)
+            maximum = finite(number.attributes.get("max")) if number else None
+            if cap is None or cap.unit != "A" or maximum is None or maximum < cap.current:
+                return float("inf")
+            return maximum * cap.kw_per_unit
         if (action.desired_state.get("vehicle_mode") in {GREEN, NOW} and _ev_action_wants_power(action)
                 and manual_handover_required(self.hass, self.entry_data)):
             return self._live_ev_grid_limit_kw() or float("inf")
@@ -4471,6 +4593,8 @@ class Executor:
         return None
 
     async def _async_end_ev_exposure(self, *, safe_stop_confirmed: bool = False) -> None:
+        self._session_limit = None
+        self._clear_meter_start()
         if safe_stop_confirmed and (limits := self._confirmed_ev_stop_limits(dt_util.utcnow())) is not None:
             await self.store.async_save_command_rate_limits(limits)
         if callable(self.ev_allocation_deadline_callback):
@@ -4942,6 +5066,7 @@ class Executor:
             observed = None
         pending = reservation.get("pending_power_limit", {})
         command_at = timestamp(pending.get("at")) if isinstance(pending, dict) else None
+        session = metered_entities(self.hass, entry_data) if command_at else {}
         confirmed_limit = (
             capability is not None and command_at is not None and reported is not None and reported >= command_at
             and _ev_cap_report_is_current(reservation, capability.current * capability.kw_per_unit, reported)
@@ -4949,6 +5074,7 @@ class Executor:
             and pending.get("unit") == capability.unit and finite(pending.get("value")) == capability.current
             and finite(pending.get("physical_power_kw")) == capability.current * capability.kw_per_unit
             and observed is not None and observed <= capability.current * capability.kw_per_unit + .01
+            and (not session or observed > 0 and session_amps(self.hass, session) == capability.current)
         )
         draw_changed = _note_ev_draw_report(reservation, observed, reported)
         if confirmed_limit:

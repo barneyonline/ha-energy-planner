@@ -10395,13 +10395,20 @@ def test_ai_joint_dispatch_does_not_count_synchronised_ev_rise_twice(tmp_path) -
     pytest.param(None, {"restored": True}, False, False, id="restored"),
     pytest.param(None, {"actual_charging": True}, False, False, id="active"),
     pytest.param(None, {}, True, False, id="unplug"),
+    pytest.param(None, {"conflict": "amps"}, False, False, id="wrong-current"),
+    pytest.param(None, {"conflict": "idle"}, False, True, id="default-only"),
+    pytest.param(None, {"conflict": "receipt"}, False, True, id="pending-export-receipt"),
+    pytest.param(None, {"conflict": "receipt", "draw": True}, False, False, id="pending-export-draw"),
+    pytest.param(None, {"conflict": "user"}, False, False, id="user-current"),
+    pytest.param(None, {"conflict": "bounds"}, False, False, id="new-bounds"),
 ])
 @pytest.mark.parametrize("mode", [GREEN, AUTO])
 def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, unplug, should_start):
     """A fresh idle meter sample while Enphase lowers the current must not restore 32 A."""
     from custom_components.ha_energy_planner import enphase_charger as native
 
-    amps = 11 if mode == GREEN else 29
+    receipt = mode == GREEN and (after or {}).get("conflict") == "receipt"
+    amps = 14 if receipt else 13 if mode == GREEN else 29
 
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -10409,14 +10416,16 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
         data = {CONF_EV_CHARGER: "switch.charger", CONF_EV_CONNECTED: "binary_sensor.connected",
                 CONF_EV_CHARGING: "binary_sensor.charging", "ev_power_limit_entity": "number.amps",
                 "ev_power_entity": "sensor.ev_power"}
-        mapping = dict(data, mode_select="select.mode", mode_sensor="sensor.mode", update_status="sensor.update")
+        data["hvac_zone_mappings"] = {"bedroom": {"temperature": "sensor.room"}}
+        mapping = dict(data, mode_select="select.mode", mode_sensor="sensor.mode",
+                       update_status="sensor.update", session_amps="sensor.session_amps")
         monkeypatch.setattr(native, "charger_entities", lambda *_: mapping)
         options = dict(DEFAULT_OPTIONS, planner_enabled=True, dry_run=False, ev_control_enabled=True,
                        ev_charge_rate_kw=7.68, grid_import_limit_kw=10, ev_voltage=240, ev_phases=1,
                        ev_confirmation_timeout_seconds=0, ev_confirmation_retries=0,
                        ev_limit_min=6, ev_limit_max=32)
         attributes = {"min": 6, "max": 32, "step": 1, "unit_of_measurement": "A"}
-        hass.states.async_set("number.amps", 32, attributes)
+        hass.states.async_set("number.amps", 20 if receipt else 32, attributes)
         hass.states.async_set("sensor.ev_power", 0, {
             "unit_of_measurement": "W", "sampled_at_utc": (dt_util.utcnow() - timedelta(seconds=15)).isoformat(),
         })
@@ -10424,6 +10433,9 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
         hass.states.async_set("sensor.mode", native.MANUAL)
         hass.states.async_set("select.mode", "Manual", {"options": ["Green", "Manual"]})
         hass.states.async_set("sensor.update", "idle", {"updates": {}})
+
+        hass.states.async_set("sensor.room", 22, {"unit_of_measurement": "°C"})
+        hass.states.async_set("sensor.session_amps", 32, {"unit_of_measurement": "A", "max_amp": 32})
 
         def report_power(*, watts=0, age_minutes=0, restored=False, actual_charging=False):
             stamp = dt_util.utcnow() - timedelta(minutes=age_minutes)
@@ -10438,15 +10450,43 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
             if value == amps and before is not None:
                 report_power(**before)
                 await asyncio.sleep(0)
+            if receipt and value == amps:
+                hass.states.async_set("sensor.update", "pending", {"updates": {}})
+                report_power()
             hass.states.async_set("number.amps", value, attributes)
-            if value == amps and after is not None:
+            conflict = (after or {}).get("conflict")
+            if value == amps and (mode == GREEN or conflict and conflict not in ("idle", "receipt")):
+                hass.states.async_set("sensor.update", "pending", {"updates": {}})
+                hass.states.async_set("sensor.update", "idle", {"updates": {}})
+                if not receipt:
+                    hass.states.async_set("sensor.room", 22.1, {"unit_of_measurement": "°C"})
+                attrs = {"unit_of_measurement": "A", "default_charge_level": amps, "max_amp": 32}
+                if before is not None and not conflict:
+                    attrs.pop("default_charge_level")
+                if conflict == "bounds":
+                    attrs["max_amp"] = 30
+                if receipt:
+                    attrs["default_charge_level"] = "14.0"
+                reading = 32 if receipt or conflict == "idle" else amps + 1 if conflict == "amps" else amps
+                hass.states.async_set(
+                    "sensor.session_amps", reading, attrs,
+                    context=Context(user_id="driver") if conflict == "user" else None,
+                )
+            if value == amps and after is not None and not conflict:
                 report_power(**after)
                 if unplug:
                     hass.states.async_set("binary_sensor.connected", "off")
             await asyncio.sleep(0)
+            if (after or {}).get("draw") and value == amps:
+                report_power(watts=3500)
+            if receipt:
+                # Let a zero-delay direct refresh reach export admission.
+                for _ in range(6):
+                    await asyncio.sleep(0)
 
         async def start(call):
             calls.append("start")
+            hass.states.async_set("sensor.session_amps", amps, {"unit_of_measurement": "A"})
             hass.states.async_set("switch.charger", "on", context=call.context)
             hass.states.async_set("binary_sensor.charging", "on", context=call.context)
 
@@ -10469,11 +10509,24 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
             _arm(store, owner.executor)
             owner.async_start_listeners()
             plan, ctx = _command("ev")
+            if receipt:
+                from custom_components.ha_energy_planner import coordinator as coordinator_module
+
+                owner.pending_areas = ("enphase_export_limit",)
+                monkeypatch.setattr(coordinator_module, "evaluate_preflight",
+                                    lambda *_: SimpleNamespace(authorized_areas={"ev"}))
+                plan.actions[0].hard_constraints.append("ev_current_export_projection")
+
+                async def admit_refresh():
+                    owner._export_reconcile_pending = True
+
+                monkeypatch.setattr(owner, "async_refresh", admit_refresh)
             ctx.ev_target_soc_percent = 80
             ctx.ev_evidence.update(vehicle_mode=mode)
             if mode == GREEN:
                 plan.actions[0].desired_state.update(
-                    vehicle_mode=GREEN, vehicle_key="dedicated", observed_amps=32, green_adjustment=False,
+                    vehicle_mode=GREEN, vehicle_key="dedicated", observed_amps=20 if receipt else 32,
+                    green_adjustment=False,
                 )
             else:
                 plan.actions[0].kind = ActionKind.EV_SCHEDULE
@@ -10489,7 +10542,13 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
                     assert store.data["execution_audit"][-1]["reason"] == "plan_superseded_before_dispatch"
                 return
             assert calls == [amps, "start"], store.data["execution_audit"][-1]["reason"]
-            assert store.data["ownership"]["ev_smart_charging_state"]["ev_power_limit_entity"] == "32"
+            saved = store.data["ownership"]["ev_smart_charging_state"]
+            assert saved["ev_power_limit_entity"] == ("20" if receipt else "32")
+            if receipt:
+                assert not getattr(owner, "_green_receipt_refresh", False)
+                for _ in range(6):
+                    await asyncio.sleep(0)
+                assert owner._export_reconcile_pending
         finally:
             await owner.async_shutdown()
             await hass.async_stop(force=True)

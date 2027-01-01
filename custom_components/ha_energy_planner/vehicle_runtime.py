@@ -117,6 +117,7 @@ async def capture_vehicle_mode(coordinator: Any, context: Any, manager: Any, dat
     now = context.created_at
     runtime = store.data.get("ev_green_runtime", {})
     cap = evidence.get("power_capability")
+    evidence["tracked_amps"] = bool(entities.get("update_status") and entities.get("session_amps"))
     supported = compatible(data, entities) and not store.data.get("ev_native_superseded")
     evidence.update(vehicle_mode=mode, green_supported=supported, has_battery=bool(data.get("battery_soc_entity")),
                     green_other_kw=coordinator.executor.ai_grid_capacity()[1])

@@ -10220,3 +10220,93 @@ def test_discharge_fence_prevents_unowned_profile_fallback(record):
     asyncio.run(executor.async_restore_safe_state("manual"))
     assert hass.states.values["select.enphase"] == "Self Consumption"
     assert not any(call[0] == "select" for call in hass.services.calls)
+
+
+def test_startup_meter_gap_after_confirmed_dispatch(ev_start_execution, monkeypatch):
+    plan, store, hass, executor = ev_start_execution
+    now = plan.created_at
+    monkeypatch.setattr(executor_module.dt_util, "utcnow", lambda: now)
+    deadlines = []
+    executor.ev_meter_deadline_callback = deadlines.append
+    context = _context(now)
+    context.ev_connected = True
+    context.ev_charging = False
+    context.ev_evidence.update(power_limit_mapped=True, power_capability=object())
+    asyncio.run(executor.async_evaluate(plan, context))
+    assert hass.states.values["input_boolean.ev_start"] == "on"
+    assert executor._ev_meter_start == now
+    assert executor._owned_ev_safety_stop(plan, context) is None
+    calls = list(hass.services.calls)
+    context.ev_charging = True
+    context.ev_evidence["power_capability"] = None
+    context.input_issues = ["ev_power_feedback_unavailable"]
+    now += timedelta(seconds=14)
+    assert executor._owned_ev_safety_stop(plan, context) is None
+    asyncio.run(executor.async_evaluate(plan, context))
+    assert hass.services.calls == calls
+    assert context.input_issues == ["ev_power_feedback_unavailable"]
+    now = plan.created_at + timedelta(seconds=299)
+    assert executor._owned_ev_safety_stop(plan, context) is None
+    assert deadlines == [plan.created_at + timedelta(minutes=5)]
+    now += timedelta(seconds=1)
+    assert executor._owned_ev_safety_stop(plan, context) is not None
+    asyncio.run(executor.async_restore_device_control("ev", "ev_power_feedback_unavailable"))
+    assert ("input_boolean", "turn_off", {"entity_id": "input_boolean.ev_start"}) in hass.services.calls
+    assert hass.states.values["input_boolean.ev_start"] == "off"
+
+
+@pytest.mark.parametrize("fault", ["soc", "price", "confidence", "grid", "disconnect", "unsafe", "idle", "recovered"])
+def test_startup_meter_only_defers_missing_power(ev_start_execution, fault):
+    plan, store, _, executor = ev_start_execution
+    context = _context(plan.created_at)
+    context.ev_connected = context.ev_charging = True
+    context.input_issues = ["ev_power_feedback_unavailable"]
+    store.data["ownership"] = {"ev_smart_charging_state": {CONF_EV_CHARGER: "off"}}
+    deadlines = []
+    executor.ev_meter_deadline_callback = deadlines.append
+    # No window after restart or adoption.
+    assert executor._owned_ev_safety_stop(plan, context) is not None
+    executor._ev_meter_start = plan.created_at
+    if fault == "soc":
+        context.input_issues.append("ev_soc_unavailable")
+    elif fault == "price":
+        executor.options["ev_price_limit_enabled"] = True
+        context.slots.clear()
+    elif fault == "confidence":
+        context.forecast_confidence_by_source = {CONF_PV_FORECAST: 0.1}
+    elif fault == "grid":
+        plan.input_issues = ["grid_import_limit_exceeded"]
+    elif fault == "disconnect":
+        context.ev_connected = False
+    elif fault == "unsafe":
+        context.input_health = InputHealth.UNSAFE
+    elif fault == "idle":
+        context.ev_charging = False
+    else:
+        assert executor._owned_ev_safety_stop(plan, context) is None
+        context.input_issues.clear()
+        assert executor._owned_ev_safety_stop(plan, context) is None
+        assert deadlines[-1] is None
+        context.input_issues.append("ev_power_feedback_unavailable")
+    assert executor._owned_ev_safety_stop(plan, context) is not None
+
+
+def test_green_adjustment_rechecks_hold_after_waiting_for_command_lock() -> None:
+    """A plan captured during 13 A startup cannot immediately restart at 11 A."""
+    now = datetime.now(UTC)
+    store = FakeStore()
+    executor = Executor(store, options={CONF_EV_CONTROL_ENABLED: True})
+    _arm_store(store, executor)
+    action = SimpleNamespace(
+        asset=ActionAsset.EV, kind=ActionKind.EV_SCHEDULE,
+        desired_state={"vehicle_mode": "green_charge", "vehicle_key": "car", "green_adjustment": True,
+                       "charging_required_now": True, "power_limit": {"entity_id": "number.amps", "value": 11}},
+    )
+    assert executor._control_rejection_reason(action, now) is None
+    store.data["ev_green_runtime"] = {
+        "key": "car", "entity": "number.amps", "amps": 13, "until": (now + timedelta(minutes=30)).isoformat(),
+    }
+    assert executor._control_rejection_reason(action, now) == "green_holding"
+    assert executor._control_rejection_reason(action, now + timedelta(minutes=30)) is None
+    action.desired_state["charging_required_now"] = False
+    assert executor._control_rejection_reason(action, now) is None

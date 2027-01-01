@@ -1,0 +1,11 @@
+{
+  "number": {"min": 6, "max": 32, "step": 1, "unit_of_measurement": "A"},
+  "requested": 18,
+  "start_pending_seconds": 69,
+  "session_amps": 32,
+  "initial_watts": 2318,
+  "full_watts": 7002,
+  "adjust_pending_seconds": 63,
+  "manual_amps": 16,
+  "manual_watts": 3595
+}

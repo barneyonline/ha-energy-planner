@@ -1223,3 +1223,12 @@ rules:
 # tests/test_export_limit.py verifies the Recovery sensor retains the latest AI wait across retries.
 # Repository validation: .github/workflows/tests.yml aggregates the reusable checks tested in tests/scripts/test_repository_checks.py.
 # Shutdown resource evidence: tests/test_shutdown_resources.py observes timer and task cancellation before loop teardown.
+# EV startup power feedback: tests/test_executor.py and tests/test_coordinator.py cover the bounded metering wait, recovery and independent stops in ev_adapter.py, executor.py and coordinator.py. See docs/requirements-audit.md.
+# Enphase session confirmation: tests/test_enphase_session.py, tests/test_enphase_dispatch.py and tests/test_control_runtime.py cover independent amp feedback, bounded restarts, grid capacity and safe stops. See docs/requirements-audit.md.
+# Green dispatch invalidation and current acknowledgements: tests/test_control_runtime.py::test_idle_start_meter_refresh.
+# tests/test_executor.py::test_green_adjustment_rechecks_hold_after_waiting_for_command_lock checks the live hold at dispatch.
+# test_green_slow_default_confirmation_needs_forecast_cover and test_boot_waits_for_manual_readback_without_reacquiring_another_car cover Enphase startup and allocation timing.
+# test_verified_export_supports_first_green_hold covers the complete tracked startup window.
+# test_idle_start_meter_refresh covers pending export reconciliation against Green acknowledgements and conflicting power.
+# test_green_wait_queued_during_meter_confirmation checks dispatch ordering and retained safety evaluation.
+# test_green_evening_load_peak_explains_wait verifies the reported limiting interval and minimum charging power.

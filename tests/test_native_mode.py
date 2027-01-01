@@ -215,3 +215,28 @@ def test_restore_interrupted_after_dispatch_cannot_reacquire(charger, interrupti
     assert not request(True)
     assert saved.data["ev_native_superseded"]
     hass.services.async_call.assert_awaited_once()
+
+
+def test_boot_waits_for_manual_readback_without_reacquiring_another_car(charger):
+    hass, states, saved = charger
+    baseline = {"mode": native.MANUAL, "confirmed": True, "key": "mini", "entities": MAPPING, "option": "Manual"}
+    saved.data["ev_native_mode"] = baseline
+    sensor = states["sensor.charge_mode"]
+    sensor.state = "unavailable"
+    asyncio.run(native.async_forget_native_mode(hass, saved, baseline, startup=True))
+    assert saved.data == {"ev_native_mode": baseline}
+
+    def acquire(key):
+        return asyncio.run(native.native_mode(hass, saved, MAPPING, acquire=True, guard=lambda: True, key=key))
+
+    assert not acquire("mini")
+    sensor.state = native.MANUAL
+    states["select.mode"].state = "Manual"
+    assert not acquire("mini")
+    states["sensor.update_status"].attributes["updates"] = {}
+    assert not acquire("other")
+    assert acquire("mini")
+    sensor.state = "SMART_CHARGING"
+    asyncio.run(native.async_forget_native_mode(hass, saved, baseline, startup=True))
+    assert saved.data["ev_native_superseded"]["mode"] == "SMART_CHARGING"
+    hass.services.async_call.assert_not_awaited()

@@ -12,7 +12,7 @@ from homeassistant.helpers.translation import async_get_cached_translations
 
 from .adapter_helpers import async_call_device_service
 from .ev import ev_charger_control_entity
-from .ev_policy import native_limit_value_matches
+from .ev_policy import finite, native_limit_value_matches
 from .safety import is_restored_state
 from .storage import async_save_provisional_ev_setting
 
@@ -20,7 +20,7 @@ ROLES = {
     "ev_charger_entity": "charging_switch", "ev_connected_entity": "plugged",
     "ev_charging_entity": "charging", "ev_power_limit_entity": "amps_number",
     "ev_power_entity": "power", "mode_select": "charge_mode_select", "mode_sensor": "charge_mode",
-    "update_status": "update_status",
+    "update_status": "update_status", "session_amps": "charging_amps",
 }
 MANUAL = "MANUAL_CHARGING"
 _MODE_LABELS = {
@@ -63,6 +63,27 @@ def charger_entities(hass: Any, data: Mapping[str, Any], *, suggest: bool = Fals
     return {key: indexed[prefix + suffix] for key, suffix in ROLES.items() if prefix + suffix in indexed}
 
 
+def metered_entities(hass: Any, data: Mapping[str, Any]) -> dict[str, str]:
+    """Only associate a session with its own Enphase current control."""
+    entities = charger_entities(hass, data)
+    if entities.get("ev_power_limit_entity") and entities["ev_power_limit_entity"] == data.get("ev_power_limit_entity"):
+        return entities
+    return {}
+
+
+def session_amps(hass: Any, entities: Mapping[str, str]) -> float | None:
+    """Read the session sensor independently of the writable number."""
+    state = hass.states.get(entities["session_amps"]) if "session_amps" in entities else None
+    if (state is None or is_restored_state(state) or state.attributes.get("unit_of_measurement") != "A"
+            or state.attributes.get("safe_limit_active") or state.attributes.get("amp_control_applicable") is False):
+        return None
+    status = hass.states.get(entities["update_status"]) if "update_status" in entities else None
+    if "update_status" in entities and (status is None or is_restored_state(status) or status.state != "idle"):
+        return None
+    amps = finite(state.state)
+    return amps if amps is not None and amps > 0 else None
+
+
 def compatible(data: Mapping[str, Any], entities: dict[str, str]) -> bool:
     """Never use the persistent default-current number or a different EVSE's controls."""
     return bool(entities.get("ev_power_limit_entity") and all(
@@ -81,8 +102,17 @@ def _read_mode(hass: Any, entities: dict[str, str]) -> str | None:
     return str(state.state) if supported_mode(state.state) else None
 
 
-async def async_forget_native_mode(hass: Any, store: Any, saved: dict[str, Any]) -> None:
+async def async_forget_native_mode(
+    hass: Any, store: Any, saved: dict[str, Any], *, startup: bool = False,
+) -> None:
     """Drop vehicle ownership at a plug boundary without overriding the driver's choice."""
+    # A missing boot-time readback is not a driver mode change. Retain
+    # only a confirmed, already-Manual baseline (no mode write to undo).
+    # Acquisition still requires the same vehicle and live mode evidence.
+    if startup and saved.get("confirmed") and saved.get("mode") == MANUAL:
+        sensor = hass.states.get(saved["entities"]["mode_sensor"])
+        if sensor is None or is_restored_state(sensor) or sensor.state in {"unknown", "unavailable"}:
+            return
     mode = _read_mode(hass, saved["entities"]) if saved.get("confirmed") and hass else None
     if mode == MANUAL and not _confirmed_mode(hass, saved["entities"], mode, after_write=saved["mode"] != MANUAL):
         mode = None

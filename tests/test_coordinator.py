@@ -17864,3 +17864,112 @@ def test_small_room_or_limit_change_fences_queued_preconditioning(monkeypatch, s
         owner._debounce_cancel()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["missing", "recovered", "lease", "stale"])
+def test_startup_meter_deadline(monkeypatch, case):
+    async def run():
+        now = coordinator_module.dt_util.utcnow()
+        coordinator = _coordinator_for_runtime_services(entry_data={"ev_power_entity": "sensor.power"})
+        coordinator._ev_allocation_cancel = None
+        coordinator._ev_allocation_deadline = now + timedelta(seconds=10 if case == "lease" else 330)
+        coordinator._tearing_down = False
+        coordinator.async_request_refresh = AsyncMock()
+        coordinator._mark_forced_refresh = lambda *_: None
+        coordinator.executor = Executor(coordinator.store)
+        executor = coordinator.executor
+        executor.async_restore_device_control = AsyncMock()
+        executor.ev_meter_deadline_callback = coordinator._schedule_ev_meter_deadline
+        executor._ev_meter_waiting = True
+        pending = []
+        callbacks = []
+        coordinator._async_create_listener_task = lambda coroutine: pending.append(asyncio.create_task(coroutine))
+
+        def later(hass, seconds, callback):
+            callbacks.append((seconds, callback))
+            return lambda: None
+
+        monkeypatch.setattr(coordinator_module, "async_call_later", later)
+        monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+        coordinator._schedule_ev_meter_deadline(now + timedelta(minutes=5))
+        seconds, due = callbacks[0]
+        assert seconds == (10 if case == "lease" else 300)
+        now += timedelta(seconds=seconds)
+        if case == "stale":
+            executor._clear_meter_start()
+        if case == "recovered":
+            coordinator.hass.states.values["sensor.power"] = FakeState(
+                "6200", {"unit_of_measurement": "W", "sampled_at_utc": now.isoformat()}, now
+            )
+        due(now)
+        await pending.pop()
+        if case in {"stale", "recovered"}:
+            executor.async_restore_device_control.assert_not_awaited()
+            assert callbacks[-1][0] == 30
+        else:
+            reason = "ev_allocation_expired" if case == "lease" else "ev_power_feedback_unavailable"
+            executor.async_restore_device_control.assert_awaited_once_with("ev", reason)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", [
+    "queued", "expired", "manual", "wrong_car", "wrong_amps", "no_export", "safety", "later", "deficit",
+    "no_lease", "unhealthy", "provider", "target",
+])
+def test_green_wait_queued_during_meter_confirmation(monkeypatch, case):
+    """Replay the 6 A receipt, then dispatch the wait captured 528 ms earlier."""
+    from test_ev_modes import CAP, GREEN, context
+
+    ctx = context(green_net_solar_kw=1.699)
+    ctx.ev_charging = ctx.ev_connected = True
+    ctx.ev_vehicle_id = "car"
+    ctx.input_health = InputHealth.HEALTHY
+    ctx.ev_evidence["power_capability"] = replace(CAP, current=6, kw_per_unit=0.24)
+    confirmed = ctx.created_at + timedelta(milliseconds=528)
+    now = confirmed + timedelta(milliseconds=495)
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now)
+    held = {"key": "car", "entity": CAP.entity_id, "amps": 6, "until": (confirmed + timedelta(minutes=30)).isoformat()}
+    owner = _coordinator_for_runtime_services(
+        entry_data={"ev_power_limit_entity": CAP.entity_id}, options={"green_hold_minutes": 30},
+        hass=FakeHass({CAP.entity_id: "6"}), store_data={"ev_green_runtime": held},
+    )
+    owner._ev_allocation_deadline = confirmed + timedelta(minutes=31)
+    owner._schedule_debounced_refresh = Mock()
+    plan = replace(_plan("queued-solar"), created_at=ctx.created_at)
+    action = _coordinated_action(plan, "wait", ActionAsset.EV, ActionKind.EV_SCHEDULE)
+    action.desired_state.update(vehicle_mode=GREEN, vehicle_key="car", charging_required_now=False,
+                                charging_reason="green_waiting_for_solar")
+    plan.actions = [action]
+    if case == "expired":
+        held["until"] = now.isoformat()
+    if case == "manual":
+        held["manual"] = True
+    if case == "wrong_car":
+        held["key"] = "another"
+    if case == "wrong_amps":
+        owner.hass.states.values[CAP.entity_id] = "32"
+    if case == "no_export":
+        ctx.ev_evidence.pop("green_net_solar_kw")
+    if case == "safety":
+        action.desired_state["ev_safety_stop"] = True
+    if case == "later":
+        ctx.created_at = now
+    if case == "deficit":
+        ctx.ev_evidence["green_deficit_kw"] = 2
+    if case == "no_lease":
+        owner._ev_allocation_deadline = None
+    if case == "unhealthy":
+        ctx.input_health = InputHealth.UNSAFE
+    if case == "provider":
+        plan.decision_audit["source"] = "ai"
+    if case == "target":
+        action.desired_state["charging_reason"] = "ev_target_reached"
+    asyncio.run(owner._async_execute_plan_if_current(0, plan, ctx, owner.planner_options))
+    evaluated, original = owner.executor.evaluated[0]
+    assert original is ctx and plan.actions == [action]
+    assert evaluated.actions == ([] if case == "queued" else [action])
+    if case == "queued":
+        owner._schedule_debounced_refresh.assert_called_once_with(
+            "green_hold_confirmed", mode=coordinator_module._RefreshMode.IMMEDIATE, force=True, invalidate=False,
+        )

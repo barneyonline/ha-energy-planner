@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -22,7 +22,7 @@ from .const import (
     CONF_EV_SMART_CHARGING_READY_BY,
     CONF_EV_SMART_CHARGING_TARGET_SOC,
 )
-from .enphase_charger import update_pending
+from .enphase_charger import metered_entities, session_amps, update_pending
 from .ev import (
     ev_charger_control_entity,
     ev_charging_state,
@@ -30,13 +30,18 @@ from .ev import (
     ev_charging_state_proves_active,
     ev_vehicle_suspended,
 )
-from .ev_policy import ENPHASE_RESTART, PowerCapability, finite, native_limit_value_matches, power_capability
+from .ev_policy import (
+    ENPHASE_PENDING_SECONDS,
+    ENPHASE_RESTART,
+    PowerCapability,
+    finite,
+    native_limit_value_matches,
+    power_capability,
+)
 from .ev_runtime import NativeEVStopObservations, timestamp
 from .ev_telemetry import current_sample_reported_at, measured, stop_signal_reported_at
 from .models import ActionKind, PlanAction
 from .vehicles import connection
-
-ENPHASE_PENDING_SECONDS = 90
 
 
 def vehicle_refusal_snapshot(feedback: str | None) -> dict[str, Any]:
@@ -110,6 +115,8 @@ class EVChargerAdapter:
         self.connected_override = connected_override
         self.command_guard = command_guard or (lambda: True)
         self.start_status_entity: str | None = None
+        self.session: dict[str, str] = {}
+        self.reserve_correction: Callable[[], Awaitable[bool]] | None = None
         self._start_limit: dict[str, Any] | None = None
         self.start_guard = start_guard
         self.restart_guard: Callable[[], bool] | None = None
@@ -118,10 +125,13 @@ class EVChargerAdapter:
         self.power_options = dict(power_options or {})
         self.retained_draw_at = retained_draw_at
         self.on_start_dispatch = on_start_dispatch
+        self.first_start_dispatch: datetime | None = None
         self.stop_observations = NativeEVStopObservations()
 
     async def async_execute(self, action: PlanAction) -> EVCommandResult:
         """Execute a supported EV action through Home Assistant services."""
+        self.session = {}
+        self.first_start_dispatch = None
         pre_state = self._snapshot()
         command_started_at = dt_util.utcnow()
         if (action.kind in {ActionKind.EV_START, ActionKind.EV_SCHEDULE}
@@ -139,6 +149,14 @@ class EVChargerAdapter:
         limit_sent = False
         adjusting = False
         if limit and bool(action.desired_state.get("charging_required_now", True)):
+            self.session = metered_entities(self.hass, self.entry_data)
+            if self.session:
+                self.start_status_entity = self.session.get("update_status")
+                if not all(self.session.get(key) and self.session[key] == self.entry_data.get(key)
+                           for key in ("ev_charging_entity", "ev_power_entity", "ev_connected_entity")) or (
+                    "session_amps" not in self.session or limit.get("unit") != "A"
+                ):
+                    return EVCommandResult(False, "ev_power_control_unavailable", pre_state, self._snapshot())
             if update_pending(self.hass, self.start_status_entity):
                 return EVCommandResult(False, "ev_charger_update_pending", pre_state, self._snapshot())
             if self.start_guard is not None:
@@ -190,6 +208,19 @@ class EVChargerAdapter:
             result = await self._async_schedule(action)
         else:
             return EVCommandResult(False, "unsupported_ev_action", pre_state, self._snapshot())
+
+        if result.applied and self.session and not action.desired_state.get("keep_charger_on"):
+            assert limit is not None
+            verified, corrected = await self._async_verify_session(limit, lease_deadline)
+            limit_sent |= corrected
+            if not verified:
+                result = await self._async_confirmation_failure(
+                    reason="ev_power_limit_unconfirmed", initial_pre_state=pre_state,
+                    command_sent=True, requested_enabled=True, command_entity_id=self._start_entity() or "",
+                    force_safe_stop=True, stop_feedback_required=True,
+                )
+            elif corrected:
+                limit_confirmed_at = dt_util.utcnow()
 
         if (
             result.applied and self.start_guard is not None and limit
@@ -276,7 +307,7 @@ class EVChargerAdapter:
             post_state["vehicle_refusal_at"] = result.post_state.get("vehicle_refusal_at")
         if limit and result.applied:
             post_state["pending_power_limit"] = {
-                "version": 1, "at": command_started_at.isoformat(),
+                "version": 1, "at": (self.first_start_dispatch or command_started_at).isoformat(),
                 "entity_id": limit["entity_id"], "value": limit["value"],
                 "unit": limit["unit"], "physical_power_kw": limit["physical_power_kw"],
             }
@@ -286,7 +317,12 @@ class EVChargerAdapter:
             observed = measured(power_state, now, "power")
             reported = self._meter_reported_at(power_state, now)
             if observed is not None and reported is not None and reported >= command_started_at:
-                if observed <= float(limit["physical_power_kw"]) + .01:
+                if observed <= float(limit["physical_power_kw"]) + .01 and (
+                    not self.session or observed > 0 and session_amps(self.hass, self.session) == limit["value"]
+                    and reported >= max(
+                        limit_confirmed_at or command_started_at, self.first_start_dispatch or command_started_at,
+                    )
+                ):
                     post_state["confirmed_power_kw"] = float(limit["physical_power_kw"])
                     post_state["confirmed_power_at"] = reported.isoformat()
         return EVCommandResult(
@@ -425,9 +461,15 @@ class EVChargerAdapter:
             return EVCommandResult(False, "ev_vehicle_suspended", self._snapshot(), self._snapshot())
         if not start_entity:
             return EVCommandResult(False, "ev_start_control_not_configured", self._snapshot(), self._snapshot())
+
+        def dispatched() -> None:
+            self.first_start_dispatch = self.first_start_dispatch or dt_util.utcnow()
+            if self.on_start_dispatch is not None:
+                self.on_start_dispatch()
+
         return await self._async_control_with_confirmation(
             start_entity, enabled=True, valid_until=deadline, power_limit=power_limit,
-            on_dispatch=self.on_start_dispatch,
+            on_dispatch=dispatched,
         )
 
     def _start_connection_rejection(self) -> str | None:
@@ -1205,20 +1247,67 @@ class EVChargerAdapter:
         capability, value = validated
         return abs(capability.current - value) < 1e-6
 
+    async def _async_verify_session(
+        self, limit: dict[str, Any], valid_until: datetime | None,
+    ) -> tuple[bool, bool]:
+        """Correct a default-current start once. Never raise a lower session limit."""
+        requested = float(limit["value"])
+        # A charging transition can precede the final update receipt. Do not
+        # grant another 90 seconds when that transition arrives.
+        deadline = (self.first_start_dispatch or dt_util.utcnow()) + timedelta(seconds=ENPHASE_PENDING_SECONDS)
+        if valid_until is not None:
+            deadline = min(deadline, valid_until)
+        while update_pending(self.hass, self.start_status_entity):
+            remaining = (deadline - dt_util.utcnow()).total_seconds()
+            if remaining <= 0 or not self.command_guard() or self._start_authority_lost():
+                return False, False
+            await asyncio.sleep(min(remaining, self.confirmation_poll_seconds))
+        actual = session_amps(self.hass, self.session)
+        if (not self.command_guard() or self._start_authority_lost() or dt_util.utcnow() >= deadline
+                or not self._charging_feedback_is_active() or not self._power_limit_is_confirmed(limit)
+                or actual is None or actual < requested):
+            return False, False
+        power = measured(self._state(self.entry_data["ev_power_entity"]), dt_util.utcnow(), "power")
+        if actual == requested:
+            return power is None or power <= float(limit["physical_power_kw"]) + .01, False
+
+        number = self._state(limit["entity_id"])
+        maximum = finite(number.attributes.get("max")) if number else None
+        if maximum is None or actual > maximum or (
+            power is not None and power > maximum * float(limit["physical_power_kw"]) / requested + .01
+        ):
+            return False, False
+
+        def may_reduce() -> bool:
+            guard = self.restart_guard or self.start_guard
+            return bool(self.first_start_dispatch and guard and self.command_guard() and guard()
+                        and self._charging_feedback_is_active() and not self._start_connection_rejection()
+                        and self._power_limit_is_confirmed(limit)
+                        and not update_pending(self.hass, self.start_status_entity)
+                        and session_amps(self.hass, self.session) == actual
+                        and (valid_until is None or dt_util.utcnow() < valid_until))
+
+        if (not may_reduce() or self.reserve_correction is None
+                or not await self.reserve_correction() or not may_reduce()):
+            return False, False
+        return await self._async_set_power_limit(limit, valid_until=valid_until, restarting=True, force=True)
+
     async def _async_set_power_limit(
         self, requested: dict[str, Any], *, valid_until: datetime | None = None, restarting: bool = False,
+        force: bool = False,
     ) -> tuple[bool, bool]:
         """Return whether the cap was confirmed and whether a write was sent."""
         validated = self._validated_power_limit(requested)
         if validated is None:
             return False, False
         capability, value = validated
-        if abs(capability.current-value) < 1e-6:
+        if not force and abs(capability.current-value) < 1e-6:
             return True, False
         if restarting:
             # Enphase performs its own stop, delay and restart. Never send a second start in this window.
             started = dt_util.utcnow()
-            deadline = min(valid_until or started + ENPHASE_RESTART, started + ENPHASE_RESTART)
+            window = timedelta(seconds=ENPHASE_PENDING_SECONDS) if self.start_status_entity else ENPHASE_RESTART
+            deadline = min(valid_until or started + window, started + window)
             written = await self._async_write_number(
                 capability.entity_id, value, valid_until=deadline, context=self.power_limit_context,
                 timeout_seconds=(deadline - started).total_seconds(),
@@ -1230,12 +1319,14 @@ class EVChargerAdapter:
                     if (at and at >= started + timedelta(seconds=30) and self._charging_feedback_is_active()
                             and 0 < (measured(sample, dt_util.utcnow(), "power") or 0)
                             <= float(requested["physical_power_kw"]) + .01
-                            and self._power_limit_is_confirmed(requested)):
+                            and self._power_limit_is_confirmed(requested)
+                            and (not self.session or session_amps(self.hass, self.session) == value)):
                         # Enphase has resumed autonomously. Revalidate as for
                         # a new start, including current target and headroom.
                         check = self.restart_guard or self.start_guard
                         return check is None or check(), True
-                    await asyncio.sleep(self.confirmation_poll_seconds)
+                    remaining = (deadline - dt_util.utcnow()).total_seconds()
+                    await asyncio.sleep(min(self.confirmation_poll_seconds, remaining))
             return False, written is not None
         confirmed = await self._async_write_number(
             capability.entity_id, value, valid_until=valid_until, context=self.power_limit_context,

@@ -10,6 +10,7 @@ from typing import Any
 from .enphase_export_limit import owned_feedback_issue
 from .ev import slot_pv_and_baseline_kw
 from .ev_policy import (
+    ENPHASE_PENDING_SECONDS,
     ENPHASE_RESTART,
     GREEN_BATTERY_SHARES,
     GREEN_HOLD_RANGE,
@@ -35,6 +36,8 @@ GREEN_OPERATION = "green_charge_ev"
 def decision_text(desired: dict[str, Any]) -> str:
     """Explain the binding constraint in language suitable for a vehicle device."""
     reason = str(desired.get("charging_reason", "waiting"))
+    if detail := desired.get("solar_wait_detail"):
+        return str(detail)
     return {
         "green_control_unavailable": "Check Enphase charger mappings and manual mode",
         "green_battery_unavailable": "Waiting for battery charge level",
@@ -115,6 +118,8 @@ def _surplus(
     context: DecisionContext,
     options: Mapping[str, Any],
     end: datetime,
+    *,
+    export_window: timedelta | None = None,
 ) -> list[tuple[datetime, datetime, float | None]]:
     """Allocate the battery's share chronologically, carrying unused capacity forward."""
     evidence = context.ev_evidence
@@ -140,7 +145,10 @@ def _surplus(
     verified_export = (
         not zero_export and evidence["has_battery"] and soc == 100 and battery is not None and net_solar_kw is not None
     )
-    initial_end = context.created_at + _local_start_window(context, options) if verified_export or taper else None
+    # Only verified full-battery export may cover the pending receipt.
+    # Keep the shorter battery taper allowance and all meter freshness checks.
+    window = export_window if verified_export and export_window is not None else _local_start_window(context, options)
+    initial_end = context.created_at + window if verified_export or taper else None
     for slot, start, stop in _forecast_intervals(context, options["planning_interval_minutes"], end, initial_end):
         initial = initial_end is not None and start < initial_end
         use_export = initial and verified_export and remaining == 0
@@ -289,9 +297,11 @@ def mode_action(
     begins = max(now, start or now)
     ready = _next_ready_by(now, context.ev_ready_by or options["default_ready_by"], context.local_timezone)
     duration = hold_duration(options)
-    # Local starts also allow a minute for Manual handover before the
-    # same dwell and current-confirmation window required of AI schedules.
+    # Forecast the pending number receipt separately from Manual handover.
+    # Keep signed windows and existing leases unchanged.
     start_window = _local_start_window(context, options)
+    if end is None and mode == GREEN and context.ev_charging is False and context.ev_evidence.get("tracked_amps"):
+        start_window += timedelta(seconds=ENPHASE_PENDING_SECONDS)
     horizon = end or (ready + start_window if mode == GREEN else max(ready, begins + duration))
     evidence = context.ev_evidence
     cap: PowerCapability | None = evidence.get("power_capability")
@@ -314,6 +324,12 @@ def mode_action(
     preserve = False
     if manual and manual.reason == "manual_stop":
         allow, keep, reason = False, False, "ev_manual_stop_override"
+    elif (allow and mode == GREEN and context.ev_charging and soc < target and evidence.get("green_supported")
+          and evidence.get("startup_meter_gap") and not evidence.get("vehicle_suspended")
+          and not _battery_unavailable(context) and slots and not _price_blocked(slots[0].import_price, options)):
+        # Keep the original lease and reservation. A meter gap cannot establish
+        # a new solar allocation or justify an amp change.
+        allow, preserve, reason = False, True, "green_holding"
     elif allow and (not evidence.get("green_supported") or not _usable_current(cap)):
         allow, keep, reason = False, False, "green_control_unavailable"
     elif allow and mode == GREEN and _battery_unavailable(context):
@@ -328,12 +344,15 @@ def mode_action(
         allow, reason = False, "ev_vehicle_suspended"
     elif keep:
         reason = "ev_keep_charger_on_for_preconditioning"
-    rows = _surplus(context, options, horizon) if mode == GREEN and allow and not keep else []
+    rows = _surplus(
+        context, options, horizon, export_window=start_window if begins == now and end is None else None,
+    ) if mode == GREEN and allow and not keep else []
     prior_kw, remaining = _current_allocation(context, begins)
     selected_kw = 0.0
     until = begins
     allocations: list[dict[str, Any]] = []
     finish = None
+    wait_detail = None
     surplus = None
     current_kw = 0.0
     departure_soc = soc
@@ -353,6 +372,17 @@ def mode_action(
                     selected_kw, why = _green_rate(context, options, at, value, prior_kw, remaining)
                     if at == begins:
                         surplus, reason = value, why
+                        if why == "green_waiting_for_solar":
+                            assert cap is not None and value is not None
+                            minimum = cap.minimum * cap.kw_per_unit
+                            if value < minimum:
+                                limiting = next(max(at, left) for left, right, kw in rows if right > at and kw == value)
+                                delay = (limiting - now).total_seconds() / 60
+                                wait_detail = (
+                                    f"Waiting for {minimum:.3f} kW across the charging window. "
+                                    f"The limiting interval starts in {delay:.0f} min "
+                                    f"with {value:.3f} kW available"
+                                )
                     elif end:
                         selected_kw = current_kw if selected_kw >= current_kw else 0.0
                     if prior_kw and selected_kw and selected_kw != prior_kw:
@@ -423,6 +453,8 @@ def mode_action(
         if mode == GREEN and options.get("ev_price_limit_enabled")
         else None,
     }
+    if wait_detail:
+        desired["solar_wait_detail"] = wait_detail
     if current_kw and cap:
         desired["observed_amps"] = cap.current
         desired["enphase_restart"] = bool(
