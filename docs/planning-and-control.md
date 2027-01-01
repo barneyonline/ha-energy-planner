@@ -181,3 +181,46 @@ A new amp-based EV limit requires confirmation of the conservative upper voltage
 and number of charging phases before the mapping can be saved. Use the verified
 vehicle charging limit in the vehicle editor when the vehicle always draws less
 than the shared charger's rating.
+
+### EV power feedback at startup
+
+After a confirmed start from idle with valid power feedback, a connected EV
+reporting charging can wait up to five minutes from the first start command for
+temporarily missing charger power. Planner retains the capacity reservation
+and blocks further automatic power commands while waiting. A shorter charging
+allocation still ends on time. At expiry Planner checks the meter again and
+requests a stop if the reading is still unusable. Other safety checks continue
+throughout. A recovered reading ends the grace period. Reloading or restarting
+does not grant a new window.
+
+### Enphase session current
+
+A new Enphase session can start at the charger default even when Charging Amps
+shows a lower value. For mapped amp control Planner reserves the physical
+maximum using the configured voltage and phase count. The lower planning limit
+does not prove the charger will start at that limit. If there is insufficient
+headroom the command cannot proceed.
+
+Planner checks the same charger's Current Amps sensor, slider and power meter.
+The session sensor can reflect a fallback. Only corroborating positive power
+can reduce the startup reservation. A new session reporting excessive current
+can receive one guarded downward correction, subject to the Green adjustment
+budget when applicable. Enphase handles the restart. Planner does not send
+a second start. An unverified correction requires a safe stop. A lower session
+limit is never automatically raised by this correction.
+
+Tracked pending starts and current changes have a 90-second confirmation
+window, bounded by the applicable lease. The separate five-minute meter grace
+cannot excuse excessive draw or an unconfirmed session limit. Green mode
+preserves the existing allocation while awaiting missing startup power,
+without using the gap to authorize new charging.
+
+For an immediate local Green start, verified solar export at full battery caps the forecast throughout the initial hold and confirmation allowances. Each interval still needs an affordable price and sufficient forecast generation after household load, battery absorption and other reservations. The allowance expires at the startup boundary and does not extend sensor freshness or signed schedules.
+
+A verified Green session-current acknowledgement queues its own refresh after the command transaction. Other plan inputs continue to invalidate dispatch immediately. Export reconciliation already in progress retains its existing veto.
+
+A local Green solar-wait decision captured during startup is rechecked after command serialization. Only a recent wait predating a matching confirmed current hold with verified surplus and a live lease is discarded. The executor still evaluates owned safety stops against the original context and the coordinator requests an immediate fresh plan. This never extends a lease or authorizes a start.
+
+Green waits identify the first interval with the lowest available power across the required window, relative to plan creation. Instantaneous export cannot cover a later forecast shortfall.
+
+During a manual Green hold, Planner accepts a changed session ceiling only after the live slider, independent session current, positive meter reading and shared capacity agree. An unchanged running session can renew at its confirmed limit. Planner rechecks this evidence at dispatch. Starts, restarts and uncertain sessions still require headroom for the physical maximum.

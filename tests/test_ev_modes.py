@@ -1463,9 +1463,14 @@ def solar_export(monkeypatch):
 
 
 @pytest.mark.parametrize("lower_kw", [2.3875, 2.0], ids=["small_surplus", "negative_bound"])
-def test_verified_export_supports_first_green_hold(solar_export, lower_kw):
+def test_verified_export_supports_first_green_hold(solar_export, lower_kw, monkeypatch):
     for slot in solar_export.ctx.slots:
         slot.pv_forecast_lower_kw = lower_kw
+    tracked = solar_export.plan()
+    assert tracked["forecast_surplus_kw"] == pytest.approx(1.5146)
+    assert tracked["power_limit"]["value"] == 6
+    assert tracked["allocation_run_end"] == (_NOW + timedelta(minutes=32, seconds=30)).isoformat()
+    monkeypatch.delitem(MAPPING, "session_amps")
     desired = solar_export.plan()
     assert desired["forecast_surplus_kw"] == pytest.approx(1.5146)
     assert desired["power_limit"]["value"] == 6
@@ -1574,3 +1579,27 @@ def test_export_does_not_override_sustained_import(solar_export):
 
 def test_export_allowance_expires_inside_later_hold(solar_export):
     assert not solar_export.plan(start=_NOW + timedelta(minutes=5))["charging_required_now"]
+
+
+def test_green_slow_default_confirmation_needs_forecast_cover():
+    from custom_components.ha_energy_planner.ai_ownership import acquisition_rejection
+
+    ctx = context(tracked_amps=True)
+    ctx.ev_charging = False
+    ctx.slots[6].pv_forecast_kw = 2.5
+    action = mode_action(ctx, _OPTIONS, GREEN)
+    assert action.desired_state["allocation_run_end"] == (_NOW + timedelta(minutes=32, seconds=30)).isoformat()
+    assert acquisition_rejection(action, _NOW + timedelta(seconds=63), _OPTIONS) is None
+    assert acquisition_rejection(action, _NOW + timedelta(seconds=151), _OPTIONS) == "ev_allocation_expired"
+    ctx.slots[6].import_price = None
+    assert not mode_action(ctx, _OPTIONS, GREEN).desired_state["charging_required_now"]
+
+
+def test_green_evening_load_peak_explains_wait(solar_export):
+    slot = solar_export.ctx.slots[5]
+    slot.pv_forecast_kw, slot.baseline_load_forecast_kw = 2.3512, 1.1415
+    desired = solar_export.plan()
+    assert not desired["charging_required_now"]
+    assert desired["forecast_surplus_kw"] == pytest.approx(1.2097)
+    assert "1.440 kW" in ev_decision_explanation(desired)
+    assert "in 25 min with 1.210 kW" in ev_decision_explanation(desired)

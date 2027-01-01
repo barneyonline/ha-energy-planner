@@ -98,7 +98,10 @@ from .enphase_charger import (
     async_forget_native_mode,
     charger_entities,
     manual_handover_required,
+    metered_entities,
     native_mode,
+    session_amps,
+    update_pending,
 )
 from .enphase_control import (
     EnphaseControlTransaction,
@@ -130,7 +133,14 @@ from .ev_control import (
     reserve_ev_grid_capacity,
 )
 from .ev_modes import DEDICATED, GREEN, NOW
-from .ev_policy import EV_CONTROL_STILL_ON, finite, native_limit_value_matches, power_capability, power_limit_options
+from .ev_policy import (
+    EV_CONTROL_STILL_ON,
+    EV_METER_GRACE,
+    finite,
+    native_limit_value_matches,
+    power_capability,
+    power_limit_options,
+)
 from .ev_resilience import load_sample_timestamp, stale_load_source_since
 from .ev_runtime import (
     EV_CAP_FEEDBACK_CLOCK_INVALID,
@@ -225,11 +235,13 @@ _UNOWNED_ENPHASE_STARTUP_RESTORE_REASONS = frozenset(
         "startup_control_paused",
     }
 )
-_UNAVAILABLE_ENPHASE_FALLBACK_REASONS = frozenset({
-    "enphase_profile_entity_unavailable",
-    "enphase_profile_no_longer_offered",
-    "enphase_profile_roles_invalid",
-})
+_UNAVAILABLE_ENPHASE_FALLBACK_REASONS = frozenset(
+    {
+        "enphase_profile_entity_unavailable",
+        "enphase_profile_no_longer_offered",
+        "enphase_profile_roles_invalid",
+    }
+)
 _PLAN_FALLBACK_NOTIFICATION_IDS = (
     _PLAN_UNSAFE_NOTIFICATION_ID,
     _GRID_LIMIT_NOTIFICATION_ID,
@@ -309,8 +321,15 @@ class _EVSignalClockHandoff:
     subscriptions: list[Callable[[], None]] = field(default_factory=list)
 
     def observe(
-        self, hass: HomeAssistant, reservations: dict[str, dict[str, Any]], entry_id: str,
-        rate_kw: float, grid_limit_kw: float, cap_options: dict[str, Any], *, native: bool,
+        self,
+        hass: HomeAssistant,
+        reservations: dict[str, dict[str, Any]],
+        entry_id: str,
+        rate_kw: float,
+        grid_limit_kw: float,
+        cap_options: dict[str, Any],
+        *,
+        native: bool,
     ) -> None:
         """Retain original device evidence while neither coordinator is running."""
         control_id, charging_id, connection_id, limit_id, power_id = self.binding
@@ -329,14 +348,19 @@ class _EVSignalClockHandoff:
             if reservation is None and native:
                 limit_state = hass.states.get(limit_id) if limit_id else None
                 reservation = reservations[entry_id] = {
-                    "load_kw": max(rate_kw, cap_kw(limit_state)), "limit_kw": grid_limit_kw,
-                    "reserved_at": at.isoformat(), EV_RESERVATION_RETAIN_WHEN_UNLOADED: True,
+                    "load_kw": max(rate_kw, cap_kw(limit_state)),
+                    "limit_kw": grid_limit_kw,
+                    "reserved_at": at.isoformat(),
+                    EV_RESERVATION_RETAIN_WHEN_UNLOADED: True,
                 }
             return reservation
 
         def retain_power(
-            state: State | None, receipt: datetime | None, clock: EVImplicitSignalClock | None,
-            now: datetime, boundary: datetime | None,
+            state: State | None,
+            receipt: datetime | None,
+            clock: EVImplicitSignalClock | None,
+            now: datetime,
+            boundary: datetime | None,
         ) -> None:
             at = current_sample_reported_at(state, now, received_at=receipt, signal_clock=clock)
             draw: float | None
@@ -393,7 +417,10 @@ class _EVSignalClockHandoff:
                 retain_limit(state)
                 return
             changed_clock, clock = updated_ev_signal_clock(
-                state, previous, self.clocks.get(entity_id), receipt,
+                state,
+                previous,
+                self.clocks.get(entity_id),
+                receipt,
             )
             if clock is not None:
                 self.clocks[entity_id] = clock
@@ -404,22 +431,48 @@ class _EVSignalClockHandoff:
             if entity_id == power_id:
                 retain_power(state, receipt, clock, now, boundary)
             elif state is not None:
-                previous_activity = None if changed_clock or "sampled_at_utc" in state.attributes else getattr(
-                    previous, "state", None,
+                previous_activity = (
+                    None
+                    if changed_clock or "sampled_at_utc" in state.attributes
+                    else getattr(
+                        previous,
+                        "state",
+                        None,
+                    )
                 )
-                if ev_cap_may_become_active(
-                    entity_id, previous_activity, state.state, control_ids=(control_id,), charging_id=charging_id,
-                ) and (at := stop_signal_reported_at(
-                    state, now, received_at=receipt, implicit_clock=clock,
-                )) is not None:
+                if (
+                    ev_cap_may_become_active(
+                        entity_id,
+                        previous_activity,
+                        state.state,
+                        control_ids=(control_id,),
+                        charging_id=charging_id,
+                    )
+                    and (
+                        at := stop_signal_reported_at(
+                            state,
+                            now,
+                            received_at=receipt,
+                            implicit_clock=clock,
+                        )
+                    )
+                    is not None
+                ):
                     current = reserve(at)
                     if current is None:
                         return
                     if _note_ev_activity(current, at):
                         current[EV_RESERVATION_HANDOFF_PENDING] = True
-                if not native and limit_id and ev_cap_may_become_active(
-                    entity_id, getattr(previous, "state", None), state.state,
-                    control_ids=(control_id, connection_id), charging_id=charging_id,
+                if (
+                    not native
+                    and limit_id
+                    and ev_cap_may_become_active(
+                        entity_id,
+                        getattr(previous, "state", None),
+                        state.state,
+                        control_ids=(control_id, connection_id),
+                        charging_id=charging_id,
+                    )
                 ):
                     retain_limit(hass.states.get(limit_id))
 
@@ -476,11 +529,16 @@ class Executor:
             issued, deadline = timestamp(recovery.get("issued_at")), timestamp(recovery.get("deadline"))
             if issued is not None and deadline is not None and issued <= dt_util.utcnow() < deadline:
                 phase = recovery.get("phase", "restoration" if recovery.get("restoration") else control.get("phase"))
-                self.hvac_feedback_commands.append({
-                    **recovery, "issued_at": issued, "deadline": deadline, "reconciling": True,
-                    "phase": phase,
-                    "mode_commands": _restored_hvac_mode_commands(recovery.get("mode_commands")),
-                })
+                self.hvac_feedback_commands.append(
+                    {
+                        **recovery,
+                        "issued_at": issued,
+                        "deadline": deadline,
+                        "reconciling": True,
+                        "phase": phase,
+                        "mode_commands": _restored_hvac_mode_commands(recovery.get("mode_commands")),
+                    }
+                )
         self.ev_start_blocked: Callable[[], bool] = lambda: False
         self.green_start_in_progress = False
         self.ev_command_guard: Callable[[], Callable[[], bool]] = lambda: lambda: True
@@ -495,6 +553,10 @@ class Executor:
         self.ev_start_feedback_expected_until: datetime | None = None
         self.ev_start_limit_feedback: tuple[str, float] | None = None
         self._green_failures = 0
+        self.ev_meter_deadline_callback: Callable[[datetime | None], None] | None = None
+        self._ev_meter_start: datetime | None = None
+        self._ev_meter_waiting = False
+        self._session_limit: tuple[dict[str, str], float, float] | None = None
         self.ev_allocation_deadline_callback: Any = None
         self.ev_grid_reservation_persisted: Callable[[], None] | None = None
         self.ev_grid_draw_observed: Callable[[], None] | None = None
@@ -518,6 +580,7 @@ class Executor:
     def _owned_hvac_entry_data(self) -> dict[str, Any]:
         """Resolve aliases against durable ownership until the old controller releases."""
         from .daikin_memory import owned_control_data
+
         control = getattr(getattr(self, "store", None), "data", {}).get("ownership", {}).get("hvac_control", {})
         return owned_control_data(self.entry_data, control)
 
@@ -531,16 +594,38 @@ class Executor:
         entity_ids = {str(item) for item in pending.get(_PENDING_HVAC_MANUAL_ZONE_IDS_KEY, []) if str(item)}
         entity_ids.add(entity_id)
         pending[_PENDING_HVAC_MANUAL_ZONE_IDS_KEY] = sorted(
-            superseded_entities(self._owned_hvac_entry_data(), entity_ids))
+            superseded_entities(self._owned_hvac_entry_data(), entity_ids)
+        )
         return True
 
     async def _async_dispatch_ev(
-        self, adapter: EVChargerAdapter, action: PlanAction, guard: Callable[[], bool],
-        context: DecisionContext | None, dispatch: _EVDispatch | None = None,
+        self,
+        adapter: EVChargerAdapter,
+        action: PlanAction,
+        guard: Callable[[], bool],
+        context: DecisionContext | None,
+        dispatch: _EVDispatch | None = None,
     ) -> EVCommandResult:
         """Acquire Manual under the same reservation and session guard as the amp write."""
         attempt = dispatch or _EVDispatch()
         desired = action.desired_state
+
+        async def reserve_correction() -> bool:
+            # Corrections are real Enphase restarts. Persist the Green budget
+            # before sending one, even if its receipt is subsequently lost.
+            if (
+                desired.get("vehicle_mode") == GREEN
+                and await record_adjustment_attempt(
+                    self.store,
+                    dt_util.utcnow(),
+                    self.options["green_daily_adjustments"],
+                )
+                is None
+            ):
+                return False
+            return self._ev_start_headroom_available(action, context)
+
+        adapter.reserve_correction = reserve_correction
         if not _ev_action_wants_power(action) or desired.get("vehicle_mode") not in {GREEN, NOW}:
             attempt.may_have_dispatched = True
             return await adapter.async_execute(action)
@@ -549,9 +634,12 @@ class Executor:
             attempt.may_have_dispatched = True
 
         def vehicle_allows_charge() -> bool:
-            return (not self.ev_start_blocked() and adapter.command_guard()
-                    and connection(state_value(self.hass, self.entry_data.get(CONF_EV_CONNECTED))) is True
-                    and (bool(desired.get("keep_charger_on")) or below_target(self.hass, self.entry_data, context)))
+            return (
+                not self.ev_start_blocked()
+                and adapter.command_guard()
+                and connection(state_value(self.hass, self.entry_data.get(CONF_EV_CONNECTED))) is True
+                and (bool(desired.get("keep_charger_on")) or below_target(self.hass, self.entry_data, context))
+            )
 
         refusal: dict[str, Any] = {}
 
@@ -570,12 +658,17 @@ class Executor:
             if not refusal and state is not None and not is_restored_state(state):
                 refusal.update(vehicle_refusal_snapshot(state.state))
 
+        if update_pending(self.hass, metered_entities(self.hass, self.entry_data).get("update_status")):
+            return EVCommandResult(False, "ev_charger_update_pending", {}, {})
         already_owned = bool(self.store.data.get("ev_native_mode"))
         with ExitStack() as listeners:
             if isinstance(self.hass, HomeAssistant) and charging_id and not desired.get("keep_charger_on"):
                 listeners.callback(async_track_state_change_event(self.hass, [charging_id], observe_refusal))
             manual_active = await acquire_manual(
-                self.hass, self.store, self.entry_data, desired,
+                self.hass,
+                self.store,
+                self.entry_data,
+                desired,
                 lambda: vehicle_allows_charge() and not refused() and guard() and adapter.can_prepare_limit(desired),
                 dispatched,
             )
@@ -589,9 +682,12 @@ class Executor:
         def restart_safe() -> bool:
             # The expected off/on events can supersede a plan generation.
             # A resumed session still needs its lease, live target and reservation.
-            return (manual_active() and vehicle_allows_charge()
-                    and _pause_rejection_reason(self.store.data.get("control_pause"), action, dt_util.utcnow()) is None
-                    and self._ev_start_headroom_available(action, context))
+            return (
+                manual_active()
+                and vehicle_allows_charge()
+                and _pause_rejection_reason(self.store.data.get("control_pause"), action, dt_util.utcnow()) is None
+                and self._ev_start_headroom_available(action, context)
+            )
 
         def start_safe() -> bool:
             return vehicle_allows_charge() and guard() and manual_active()
@@ -606,13 +702,16 @@ class Executor:
         if desired.get("green_adjustment"):
             # A cancellation during the charger's restart leaves the write uncertain.
             prior_changes = await record_adjustment_attempt(
-                self.store, dt_util.utcnow(), self.options["green_daily_adjustments"],
+                self.store,
+                dt_util.utcnow(),
+                self.options["green_daily_adjustments"],
             )
             if prior_changes is None:
                 return EVCommandResult(False, "green_adjustment_limit", {}, {}, command_sent=sent)
         assert self.hass is not None
         if prior_changes is not None and not native_limit_value_matches(
-            available_state(self.hass, desired["power_limit"]["entity_id"]), desired["observed_amps"],
+            available_state(self.hass, desired["power_limit"]["entity_id"]),
+            desired["observed_amps"],
         ):
             # A driver can change the current while the reservation is being saved.
             result = EVCommandResult(False, "ev_grid_projection_stale", {}, {})
@@ -628,7 +727,9 @@ class Executor:
         return replace(result, command_sent=True) if sent else result
 
     async def _async_release_native_mode(
-        self, command_guard: Callable[[], bool], stopped: EVCommandResult | None = None,
+        self,
+        command_guard: Callable[[], bool],
+        stopped: EVCommandResult | None = None,
     ) -> EVCommandResult:
         """Release only this vehicle's verified Manual takeover after a safe stop."""
         result = replace(stopped) if stopped else EVCommandResult(True, "already_in_desired_state", {}, {})
@@ -640,9 +741,13 @@ class Executor:
 
         try:
             restored = await native_mode(
-                self.hass, self.store, charger_entities(self.hass, self.entry_data), acquire=False,
+                self.hass,
+                self.store,
+                charger_entities(self.hass, self.entry_data),
+                acquire=False,
                 key=self.entry_data.get("ev_vehicle_id") or DEDICATED,
-                guard=lambda: command_guard() and self.ev_restore_guard(), on_dispatch=dispatched,
+                guard=lambda: command_guard() and self.ev_restore_guard(),
+                on_dispatch=dispatched,
             )
         except Exception:
             _LOGGER.warning("Could not confirm Enphase charger mode restoration")
@@ -652,7 +757,10 @@ class Executor:
         return result
 
     async def async_release_ev_policy(
-        self, *, unplugged: bool = False, unplugged_at: datetime | None = None,
+        self,
+        *,
+        unplugged: bool = False,
+        unplugged_at: datetime | None = None,
         retained_vehicle: str | None = None,
     ) -> None:
         """Forget charger command ownership while preserving external load accounting."""
@@ -660,14 +768,20 @@ class Executor:
         # releasing old ownership and must belong to the new connected session.
         connected_id = self.entry_data.get(CONF_EV_CONNECTED)
         connected_state = self.hass.states.get(connected_id) if self.hass and connected_id else None
-        unplug_boundary = unplugged_at or (
-            reported_at(connected_state)
-            if connection(getattr(connected_state, "state", None)) is False else None
-        ) or dt_util.utcnow()
+        unplug_boundary = (
+            unplugged_at
+            or (reported_at(connected_state) if connection(getattr(connected_state, "state", None)) is False else None)
+            or dt_util.utcnow()
+        )
         # No commands to the outgoing vehicle after an identity or plug boundary.
         saved = self.store.data.get("ev_native_mode")
         if saved and (not retained_vehicle or saved.get("key") != retained_vehicle):
-            await async_forget_native_mode(self.hass, self.store, saved)
+            await async_forget_native_mode(
+                self.hass,
+                self.store,
+                saved,
+                startup=not unplugged and retained_vehicle is None and getattr(self.hass, "is_running", True) is False,
+            )
         if not retained_vehicle or self.store.data.get("ev_green_runtime", {}).get("key") != retained_vehicle:
             await clear_green_hold(self.store)
         previous_topology = self._owned_ev_control_topology()
@@ -680,10 +794,12 @@ class Executor:
             self.hass is not None
             and connection(state_value(self.hass, self.entry_data.get(CONF_EV_CONNECTED))) is False
         ):
-            await self._async_dismiss_notifications((
-                self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
-                self._notification_id(_EV_INFEASIBLE_NOTIFICATION_ID),
-            ))
+            await self._async_dismiss_notifications(
+                (
+                    self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
+                    self._notification_id(_EV_INFEASIBLE_NOTIFICATION_ID),
+                )
+            )
             telemetry = dict(self.store.data.get("ev_telemetry", {}))
             if telemetry:
                 telemetry["emergency_spend"] = 0.0
@@ -692,23 +808,27 @@ class Executor:
                 telemetry.pop("last_sample", None)
                 refusal = telemetry.get("vehicle_refusal", {})
                 refusal_at = timestamp(refusal.get("at")) if isinstance(refusal, dict) else None
-                if ((telemetry.get("vehicle_suspended") or refusal)
-                        and (refusal_at is None or refusal_at <= unplug_boundary)):
+                if (telemetry.get("vehicle_suspended") or refusal) and (
+                    refusal_at is None or refusal_at <= unplug_boundary
+                ):
                     telemetry.update(vehicle_suspended=False, vehicle_refusal={})
                 await self.store.async_save_ev_telemetry(telemetry)
             reservation = self.store.data.get("ev_grid_reservation", {})
             external = _external_ev_topology(reservation)
             needs_stop_proof = external is not None and (
-                _ev_control_topology(external) != _ev_control_topology(self.entry_data) or max(
+                _ev_control_topology(external) != _ev_control_topology(self.entry_data)
+                or max(
                     _positive_float(reservation.get("observed_load_kw")),
                     _positive_float(reservation.get("observed_limit_kw")),
-                ) > 0
+                )
+                > 0
             )
             if not needs_stop_proof or self.external_ev_grid_stop_confirmed():
                 self._release_ev_grid_reservation()
         else:
             self._retain_external_ev_grid_reservation(
-                previous_topology, capacity_inputs=previous_ownership.get(_EV_CAPACITY_INPUTS_OWNERSHIP_KEY),
+                previous_topology,
+                capacity_inputs=previous_ownership.get(_EV_CAPACITY_INPUTS_OWNERSHIP_KEY),
             )
         await self.async_persist_ev_grid_reservation()
 
@@ -759,11 +879,17 @@ class Executor:
         entity = self.entry_data.get(CONF_EV_CHARGING)
         feedback = self.hass.states.get(entity) if entity else None
         raw = getattr(feedback, "state", None)
-        sample = sample_ev(self.hass, self.entry_data, self.options, context) if context is not None else {
-            "suspension_identity": suspension_identity(self.entry_data), "at": dt_util.utcnow().isoformat(),
-        }
-        sample.update(vehicle_suspended=ev_vehicle_suspended(raw), charging=ev_charging_state(raw),
-                      charging_feedback=raw)
+        sample = (
+            sample_ev(self.hass, self.entry_data, self.options, context)
+            if context is not None
+            else {
+                "suspension_identity": suspension_identity(self.entry_data),
+                "at": dt_util.utcnow().isoformat(),
+            }
+        )
+        sample.update(
+            vehicle_suspended=ev_vehicle_suspended(raw), charging=ev_charging_state(raw), charging_feedback=raw
+        )
         telemetry = self.store.data.get("ev_telemetry", {})
         evidence = vehicle_suspension_evidence(telemetry, sample)
         if evidence["vehicle_suspended"] or telemetry.get("vehicle_suspended"):
@@ -780,7 +906,9 @@ class Executor:
         return bool(evidence["vehicle_suspended"])
 
     async def _async_remember_ev_refusal(
-        self, context: DecisionContext | None, result: EVCommandResult | None = None,
+        self,
+        context: DecisionContext | None,
+        result: EVCommandResult | None = None,
     ) -> None:
         """Persist refusal seen during confirmation even after compensation changes feedback."""
         from .ev import ev_vehicle_suspended
@@ -796,7 +924,8 @@ class Executor:
             "suspension_identity": suspension_identity(self.entry_data),
             "at": observed_at or dt_util.utcnow().isoformat(),
             "target_soc": context.ev_target_soc_percent if context else None,
-            "vehicle_suspended": True, "charging_feedback": feedback,
+            "vehicle_suspended": True,
+            "charging_feedback": feedback,
         }
         # A no-command preflight observation retains the original event and
         # unplug proof. Refusal from an actual confirmation is a fresh event.
@@ -806,9 +935,13 @@ class Executor:
                 return
         evidence = vehicle_suspension_evidence({}, sample)
         evidence["vehicle_refusal"]["source"] = "adapter_vehicle_refusal"
-        await self.store.async_save_ev_telemetry({
-            **telemetry, "version": telemetry.get("version", 1), **evidence,
-        })
+        await self.store.async_save_ev_telemetry(
+            {
+                **telemetry,
+                "version": telemetry.get("version", 1),
+                **evidence,
+            }
+        )
 
     async def _async_set_ev_charging(
         self,
@@ -853,8 +986,10 @@ class Executor:
             return result
         if enabled:
             if charge_now_until is not None and (
-                context is None or context.ev_connected is not True
-                or context.current_ev_soc_percent is None or context.ev_target_soc_percent is None
+                context is None
+                or context.ev_connected is not True
+                or context.current_ev_soc_percent is None
+                or context.ev_target_soc_percent is None
                 or context.current_ev_soc_percent >= context.ev_target_soc_percent
             ):
                 result = EVCommandResult(False, "ev_charge_now_connection_or_target", {}, {})
@@ -918,8 +1053,7 @@ class Executor:
                 )
                 return result
         ev_entry_data = self._ev_entry_data_for_action(action)
-        selected_now = bool(enabled and charge_now_until and context
-                            and context.ev_evidence.get("vehicle_mode") == NOW)
+        selected_now = bool(enabled and charge_now_until and context and context.ev_evidence.get("vehicle_mode") == NOW)
         if selected_now and not ev_entry_data.get("ev_power_limit_entity"):
             result = EVCommandResult(False, "ev_power_control_unavailable", {}, {})
             await self._async_record_manual_ev_outcome(action, result, now, plan_id=plan_id, rejected=True)
@@ -932,14 +1066,18 @@ class Executor:
                 await self._async_record_manual_ev_outcome(action, result, now, plan_id=plan_id, rejected=True)
                 return result
             action.desired_state["power_limit"] = {
-                "entity_id": capability.entity_id, "value": capability.setpoint(power),
-                "unit": capability.unit, "physical_power_kw": power,
+                "entity_id": capability.entity_id,
+                "value": capability.setpoint(power),
+                "unit": capability.unit,
+                "physical_power_kw": power,
             }
             action.desired_state["projected_load_kw_now"] = power
             if selected_now:
                 assert context is not None
                 action.desired_state.update(
-                    vehicle_mode=NOW, vehicle_key=context.ev_vehicle_id or DEDICATED, observed_amps=capability.current,
+                    vehicle_mode=NOW,
+                    vehicle_key=context.ev_vehicle_id or DEDICATED,
+                    observed_amps=capability.current,
                     enphase_restart=bool(context.ev_charging),
                 )
         if enabled and context is not None:
@@ -958,7 +1096,8 @@ class Executor:
             raw_feedback = getattr(feedback, "state", None)
             telemetry = self.store.data.get("ev_telemetry", {})
             if ev_vehicle_suspended(raw_feedback) or (
-                telemetry.get("vehicle_suspended") and feedback_id
+                telemetry.get("vehicle_suspended")
+                and feedback_id
                 and not (ev_charging_state_proves_safe(raw_feedback) or ev_charging_state(raw_feedback) is True)
             ):
                 if ev_vehicle_suspended(raw_feedback):
@@ -982,11 +1121,26 @@ class Executor:
                     await self._async_record_manual_ev_outcome(action, result, now, plan_id=plan_id, rejected=True)
                     return result
                 action.desired_state["allocation_run_end"] = end.isoformat()
-            lease_action = PlanAction(action.action_id, plan_id, now, now + timedelta(minutes=5),
-                                      ActionAsset.EV, ActionKind.EV_START, action.desired_state, [], [], 0, 1)
+            lease_action = PlanAction(
+                action.action_id,
+                plan_id,
+                now,
+                now + timedelta(minutes=5),
+                ActionAsset.EV,
+                ActionKind.EV_START,
+                action.desired_state,
+                [],
+                [],
+                0,
+                1,
+            )
             manual_lease, manual_cost_rate, lease_reason = allocation_deadline(
-                lease_action, self.options, manual_telemetry, now,
-                context.slots[0].import_price if context is not None and context.slots else None)
+                lease_action,
+                self.options,
+                manual_telemetry,
+                now,
+                context.slots[0].import_price if context is not None and context.slots else None,
+            )
             if manual_lease is not None and not callable(self.ev_allocation_deadline_callback):
                 lease_reason = "ev_allocation_timer_unavailable"
             if lease_reason is not None:
@@ -1042,7 +1196,12 @@ class Executor:
                 result = EVCommandResult(False, "ev_grid_projection_stale", {}, {})
                 await self._async_rollback_ev_start(previous_reservation, previous_ownership)
                 await self._async_record_manual_ev_outcome(
-                    action, result, now, plan_id=plan_id, rejected=True, ev_entry_data=ev_entry_data,
+                    action,
+                    result,
+                    now,
+                    plan_id=plan_id,
+                    rejected=True,
+                    ev_entry_data=ev_entry_data,
                 )
                 return result
             if charge_now_guard is None and (manual_cost_rate > 0 or manual_telemetry.get("command_exposure")):
@@ -1085,15 +1244,30 @@ class Executor:
         metered_cap_start = limit_context is not None and bool(ev_entry_data.get("ev_power_entity"))
         guarded_cap_stop = False
         if enabled and (action.desired_state.get("power_limit") or manual_lease is not None):
-            manual_plan_action = PlanAction(action.action_id, plan_id, now, now + timedelta(minutes=5),
-                                            ActionAsset.EV, ActionKind.EV_START, action.desired_state, [], [], 0, 1)
+            manual_plan_action = PlanAction(
+                action.action_id,
+                plan_id,
+                now,
+                now + timedelta(minutes=5),
+                ActionAsset.EV,
+                ActionKind.EV_START,
+                action.desired_state,
+                [],
+                [],
+                0,
+                1,
+            )
             self.ev_start_limit_feedback = limit_feedback
             with ExitStack() as observations:
                 if metered_cap_start:
                     self._observe_native_ev_adapter(observations, manual_adapter, ev_entry_data)
                 try:
                     result = await self._async_dispatch_ev(
-                        manual_adapter, manual_plan_action, start_authorized, context, dispatch,
+                        manual_adapter,
+                        manual_plan_action,
+                        start_authorized,
+                        context,
+                        dispatch,
                     )
                     if metered_cap_start:
                         result, guarded_cap_stop = await self._async_settle_guarded_cap_stop(manual_adapter, result)
@@ -1101,7 +1275,9 @@ class Executor:
                     if not dispatch.may_have_dispatched:
                         with preserve_cancellation(error):
                             await self._async_rollback_ev_start(
-                                previous_reservation, previous_ownership, dispatch=dispatch,
+                                previous_reservation,
+                                previous_ownership,
+                                dispatch=dispatch,
                             )
                     elif charge_now_guard is not None and manual_lease is not None:
                         # Interrupted dispatch or persistence can leave an unconfirmed start.
@@ -1127,15 +1303,20 @@ class Executor:
                 self.ev_allocation_deadline_callback(min(manual_lease, charge_now_prior_deadline or manual_lease))
             elif result.safe_state_confirmed is True and not guarded_cap_stop:
                 await self._async_end_ev_exposure(safe_stop_confirmed=True)
-        if charge_now_guard is not None and not result.applied and (
-            not result.command_sent or result.rollback_succeeded is True
+        if (
+            charge_now_guard is not None
+            and not result.applied
+            and (not result.command_sent or result.rollback_succeeded is True)
         ):
             if result.command_sent:
                 self.ev_start_feedback_expected_until = None
             if not guarded_cap_stop:
                 await self._async_rollback_ev_start(
-                    previous_reservation, previous_ownership, stopped=result.safe_state_confirmed is True,
-                    command_sent=result.command_sent, dispatch=dispatch,
+                    previous_reservation,
+                    previous_ownership,
+                    stopped=result.safe_state_confirmed is True,
+                    command_sent=result.command_sent,
+                    dispatch=dispatch,
                 )
             if result.command_sent:
                 await self._async_record_command_attempt(action, now)
@@ -1143,11 +1324,18 @@ class Executor:
             if waiting or result.post_state.get("vehicle_refusal_feedback"):
                 await self._async_remember_ev_refusal(context, result)
             await self._async_record_manual_ev_outcome(
-                action, result, now, plan_id=plan_id, rejected=not waiting, ev_entry_data=ev_entry_data,
+                action,
+                result,
+                now,
+                plan_id=plan_id,
+                rejected=not waiting,
+                ev_entry_data=ev_entry_data,
             )
             return result
         if enabled:
             self._reconcile_ev_start_feedback_expectation(result)
+            if result.applied:
+                self._record_meter_start(manual_adapter, context, previous_ownership, action)
             if charge_now_guard is not None and result.applied:
                 # Charge Now has no emergency price charge. Close any existing
                 # priced exposure only after the new command was accepted.
@@ -1187,13 +1375,18 @@ class Executor:
             telemetry = self.store.data.get("ev_telemetry", {})
             refusal_at = timestamp(telemetry.get("vehicle_refusal", {}).get("at"))
             charging_at = reported_at(feedback)
-            if not feedback_id or (ev_charging_state_proves_active(getattr(feedback, "state", None)) and (
-                refusal_at is None or charging_at is not None and charging_at >= refusal_at
-            )):
+            if not feedback_id or (
+                ev_charging_state_proves_active(getattr(feedback, "state", None))
+                and (refusal_at is None or charging_at is not None and charging_at >= refusal_at)
+            ):
                 if telemetry.get("vehicle_suspended"):
-                    await self.store.async_save_ev_telemetry({
-                        **telemetry, "vehicle_suspended": False, "vehicle_refusal": {},
-                    })
+                    await self.store.async_save_ev_telemetry(
+                        {
+                            **telemetry,
+                            "vehicle_suspended": False,
+                            "vehicle_refusal": {},
+                        }
+                    )
         if not result.applied and not _ev_expected_refusal(result):
             if action_id == "ev_auto_start_compensation" and result.command_sent:
                 await self._async_record_ev_safety_stop_failure(now, retry_limit_reached=False)
@@ -1314,8 +1507,7 @@ class Executor:
         if not command_guard():
             plan = replace(plan, actions=[a for a in plan.actions if a.asset != ActionAsset.EV])
         action = plan.next_action
-        if (plan.decision_audit.get("source") == "ai"
-                or action is not None and AI_END in action.desired_state):
+        if plan.decision_audit.get("source") == "ai" or action is not None and AI_END in action.desired_state:
             context = self._dispatch_context_at(context, dt_util.utcnow())
         ownership = self.store.data.get("ownership")
         continuing = isinstance(ownership, dict) and bool(ownership.get("ev_smart_charging_state"))
@@ -1324,44 +1516,66 @@ class Executor:
         if safety_stop is not None and self._ev_safety_stop_attempted_plan_id != plan.plan_id:
             if safety_stop.desired_state.get("charging_reason") == _EV_PREMIUM_LEASE_MISSING:
                 now = dt_util.utcnow()
-                renewal = next((
-                    candidate for candidate in plan.actions if candidate.asset == ActionAsset.EV
-                    and _ev_action_wants_power(candidate) and _inside_execution_window(candidate, now)
-                ), None)
+                renewal = next(
+                    (
+                        candidate
+                        for candidate in plan.actions
+                        if candidate.asset == ActionAsset.EV
+                        and _ev_action_wants_power(candidate)
+                        and _inside_execution_window(candidate, now)
+                    ),
+                    None,
+                )
             if renewal is None:
                 await self._async_execute_owned_ev_stop(plan, context, safety_stop)
-                if (action is None or action.asset == ActionAsset.EV
-                        or (plan_is_current is not None and not plan_is_current())):
+                if (
+                    action is None
+                    or action.asset == ActionAsset.EV
+                    or (plan_is_current is not None and not plan_is_current())
+                ):
                     return None
         # A proposed renewal grants no authority. Even an ordinary
         # continuation can cross into a premium interval while saving.
         try:
             if renewal is not None:
                 await self._async_evaluate_action(
-                    replace(plan, actions=[renewal]), context, command_guard, plan_is_current,
+                    replace(plan, actions=[renewal]),
+                    context,
+                    command_guard,
+                    plan_is_current,
                 )
                 return renewal
             return await self._async_evaluate_action(plan, context, command_guard, plan_is_current)
         finally:
-            if (continuing and self.options.get("ev_price_limit_enabled")
-                    and self._ev_safety_stop_attempted_plan_id != plan.plan_id
-                    and any(a.asset == ActionAsset.EV and _ev_action_wants_power(a) for a in plan.actions)):
+            if (
+                continuing
+                and self.options.get("ev_price_limit_enabled")
+                and self._ev_safety_stop_attempted_plan_id != plan.plan_id
+                and any(a.asset == ActionAsset.EV and _ev_action_wants_power(a) for a in plan.actions)
+            ):
                 with preserve_cancellation(sys.exception()):
                     if stop := self._owned_ev_safety_stop(plan, context):
                         await self._async_execute_owned_ev_stop(plan, context, stop)
 
     async def _async_execute_owned_ev_stop(
-        self, plan: EnergyPlan, context: DecisionContext | None, stop: PlanAction,
+        self,
+        plan: EnergyPlan,
+        context: DecisionContext | None,
+        stop: PlanAction,
     ) -> None:
         """Attempt one owned stop per plan, independent of acquisition authority."""
         self._ev_safety_stop_attempted_plan_id = plan.plan_id
         await self.async_evaluate(replace(plan, actions=[stop]), context)
 
     async def _async_evaluate_action(
-        self, plan: EnergyPlan, context: DecisionContext | None, command_guard: Callable[[], bool],
+        self,
+        plan: EnergyPlan,
+        context: DecisionContext | None,
+        command_guard: Callable[[], bool],
         plan_is_current: Callable[[], bool] | None,
     ) -> PlanAction | None:
         """Run the selected action through its complete execution and audit path."""
+
         def plan_dispatch_rejection() -> str | None:
             if plan_is_current is not None and not plan_is_current():
                 return _PLAN_SUPERSEDED_BEFORE_DISPATCH
@@ -1371,19 +1585,29 @@ class Executor:
             current = dt_util.utcnow()
             if not _inside_execution_window(candidate, current):
                 return "action_outside_execution_window"
-            return (plan_dispatch_rejection() or ai_acquisition_rejection(candidate, current, self.options)
-                    or self._ai_live_safety_rejection(candidate)
-                    or self._control_rejection_reason(candidate, current))
+            return (
+                plan_dispatch_rejection()
+                or ai_acquisition_rejection(candidate, current, self.options)
+                or self._ai_live_safety_rejection(candidate)
+                or self._control_rejection_reason(candidate, current)
+            )
 
         action = plan.next_action
+        if (
+            self._ev_meter_waiting
+            and action is not None
+            and action.asset == ActionAsset.EV
+            and _ev_action_wants_power(action)
+        ):
+            return None
         if not self.hvac_command_guard():
             if action is not None and action.asset == ActionAsset.DAIKIN:
                 # The coordinator will evaluate the remaining actions. Do
                 # not retarget this evaluation after its lead action changed.
                 return None
-            plan = replace(plan, actions=[
-                candidate for candidate in plan.actions if candidate.asset != ActionAsset.DAIKIN
-            ])
+            plan = replace(
+                plan, actions=[candidate for candidate in plan.actions if candidate.asset != ActionAsset.DAIKIN]
+            )
         now = dt_util.utcnow()
         due_hvac_releases = [
             candidate
@@ -1422,12 +1646,16 @@ class Executor:
         if action is None:
             return None
 
-        vehicle_suspended = (await self._async_ev_vehicle_suspension(context)
-                             if action.asset == ActionAsset.EV else False)
-        if (vehicle_suspended and _ev_action_wants_power(action)
-                and not action.desired_state.get("keep_charger_on")):
-            desired = {**action.desired_state, "charging_required_now": False,
-                       "charging_reason": "ev_vehicle_suspended", "projected_load_kw_now": 0.0}
+        vehicle_suspended = (
+            await self._async_ev_vehicle_suspension(context) if action.asset == ActionAsset.EV else False
+        )
+        if vehicle_suspended and _ev_action_wants_power(action) and not action.desired_state.get("keep_charger_on"):
+            desired = {
+                **action.desired_state,
+                "charging_required_now": False,
+                "charging_reason": "ev_vehicle_suspended",
+                "projected_load_kw_now": 0.0,
+            }
             desired.pop("power_limit", None)
             action = replace(action, kind=ActionKind.EV_STOP, desired_state=desired)
         safety_ev_stop = _ev_action_is_safety_stop(action)
@@ -1436,10 +1664,18 @@ class Executor:
             return None
         if action.asset == ActionAsset.DAIKIN and action.kind == ActionKind.RELEASE_HVAC:
             if action.desired_state.get(HVAC_DRY_RELEASE_DURING_OFF_START) is True and self._dry_off_start_finished():
-                await self.store.async_add_outcome(self._action_outcome(
-                    action, now, result=OutcomeResult.SKIPPED, reason="hvac_off_start_confirmed",
-                    plan_id=plan.plan_id, pre_state={}, post_state={}, command_sent=False,
-                ))
+                await self.store.async_add_outcome(
+                    self._action_outcome(
+                        action,
+                        now,
+                        result=OutcomeResult.SKIPPED,
+                        reason="hvac_off_start_confirmed",
+                        plan_id=plan.plan_id,
+                        pre_state={},
+                        post_state={},
+                        command_sent=False,
+                    )
+                )
                 return action
             await self.async_release_hvac_control(
                 str(action.desired_state.get("release_reason") or "planned_hvac_release"),
@@ -1466,10 +1702,12 @@ class Executor:
             )
             return None
         if AI_CONTINUATION in action.desired_state and not safety_ev_stop:
+
             def continuing_is_safe() -> bool:
                 at = dt_util.utcnow()
                 return bool(
-                    plan_is_current is not None and plan_is_current()
+                    plan_is_current is not None
+                    and plan_is_current()
                     and at < action.execute_not_after
                     and self._ai_live_safety_rejection(action) is None
                     and self._control_rejection_reason(action, at) is None
@@ -1478,15 +1716,25 @@ class Executor:
                 )
 
             kept = await async_continue_end(self, action, now=dt_util.utcnow, current=continuing_is_safe)
-            await self.store.async_add_outcome(self._action_outcome(
-                action, now, result=OutcomeResult.SKIPPED if kept else OutcomeResult.REJECTED,
-                reason="ai_control_continued" if kept else "ai_control_continuation_unverified",
-                pre_state={}, post_state={}, plan_id=plan.plan_id, command_sent=False,
-            ))
+            await self.store.async_add_outcome(
+                self._action_outcome(
+                    action,
+                    now,
+                    result=OutcomeResult.SKIPPED if kept else OutcomeResult.REJECTED,
+                    reason="ai_control_continued" if kept else "ai_control_continuation_unverified",
+                    pre_state={},
+                    post_state={},
+                    plan_id=plan.plan_id,
+                    command_sent=False,
+                )
+            )
             return action
         if action.asset == ActionAsset.ENPHASE_EXPORT_LIMIT:
             await self.async_execute_export_limit(
-                action, now, plan_id=plan.plan_id, dispatch_guard=plan_dispatch_rejection,
+                action,
+                now,
+                plan_id=plan.plan_id,
+                dispatch_guard=plan_dispatch_rejection,
             )
             return None
         if action.asset == ActionAsset.DAIKIN:
@@ -1497,9 +1745,17 @@ class Executor:
                 if await self._async_reject_live_dry_takeover(action, now, plan.plan_id):
                     return None
             if self._hvac_cycle_active(action.desired_state.get("hvac_mode"), now):
-                await self.store.async_add_outcome(self._action_outcome(
-                    action, now, result=OutcomeResult.REJECTED, reason="hvac_min_cycle_active",
-                    pre_state={}, post_state={}, plan_id=plan.plan_id))
+                await self.store.async_add_outcome(
+                    self._action_outcome(
+                        action,
+                        now,
+                        result=OutcomeResult.REJECTED,
+                        reason="hvac_min_cycle_active",
+                        pre_state={},
+                        post_state={},
+                        plan_id=plan.plan_id,
+                    )
+                )
                 return None
         ownership = self._ownership_from_store()
         if context is not None and self.options and not safety_ev_stop:
@@ -1509,7 +1765,8 @@ class Executor:
                 live = self.hass.states.get(entity) if self.hass is not None and entity else None
                 cycle = self.store.data.get("hvac_cycle", {})
                 validation_context = replace(
-                    context, hvac_cycle=cycle if cycle.get("entity_id") == entity else {},
+                    context,
+                    hvac_cycle=cycle if cycle.get("entity_id") == entity else {},
                     hvac_control=dict(self.store.data.get("ownership", {}).get("hvac_control", {})),
                     current_hvac_mode=live.state if live is not None else context.current_hvac_mode,
                 )
@@ -1623,8 +1880,10 @@ class Executor:
             return None
         if reason is None and safety_ev_stop and not owned_safety_stop:
             reason = action_dispatch_rejection(action)
-        if reason is None and not owned_safety_stop and (
-            AI_END in action.desired_state or has_ai_end(self.store.data.get("ownership", {}), action.asset)
+        if (
+            reason is None
+            and not owned_safety_stop
+            and (AI_END in action.desired_state or has_ai_end(self.store.data.get("ownership", {}), action.asset))
         ):
             reason = action_dispatch_rejection(action)
             if reason is None and not await async_reserve_end(self, action, now):
@@ -1637,8 +1896,9 @@ class Executor:
 
             def start_authorized() -> bool:
                 nonlocal ev_start_rejection
-                ev_start_rejection = ("ev_start_superseded" if self.ev_start_blocked()
-                                      else action_dispatch_rejection(action))
+                ev_start_rejection = (
+                    "ev_start_superseded" if self.ev_start_blocked() else action_dispatch_rejection(action)
+                )
                 if ev_start_rejection is None and EV_CONTROL_STILL_ON in action.hard_constraints:
                     charger = ev_charger_control_entity(ev_entry_data)
                     if charger and getattr(hass.states.get(charger), "state", None) == "off":
@@ -1647,16 +1907,25 @@ class Executor:
                     at = dt_util.utcnow()
                     price = self._dispatch_import_price(context, at)
                     if price_stop_required(
-                        self.options, settle_spending(self.store.data.get("ev_telemetry", {}), at),
-                        price, lease_at=at,
+                        self.options,
+                        settle_spending(self.store.data.get("ev_telemetry", {}), at),
+                        price,
+                        lease_at=at,
                     ):
                         ev_start_rejection = "ai_ev_price_authority_missing"
                 return ev_start_rejection is None and self._ev_start_headroom_available(action, context)
 
-            start_guard = start_authorized if wants_power and (
-                plan_is_current is not None or AI_END in action.desired_state
-                or "allocation_run_end" in action.desired_state or EV_CONTROL_STILL_ON in action.hard_constraints
-            ) else None
+            start_guard = (
+                start_authorized
+                if wants_power
+                and (
+                    plan_is_current is not None
+                    or AI_END in action.desired_state
+                    or "allocation_run_end" in action.desired_state
+                    or EV_CONTROL_STILL_ON in action.hard_constraints
+                )
+                else None
+            )
             telemetry = settle_spending(self.store.data.get("ev_telemetry", {}), now)
             telemetry.setdefault("version", 1)
             lease_deadline, cost_rate, lease_reason = (None, 0.0, None)
@@ -1664,22 +1933,38 @@ class Executor:
                 if AI_END in action.desired_state or self.options.get("ev_price_limit_enabled"):
                     context = self._dispatch_context_at(context, dt_util.utcnow())
                 lease_deadline, cost_rate, lease_reason = allocation_deadline(
-                    action, self.options, telemetry, now,
-                    context.slots[0].import_price if context is not None and context.slots else None)
+                    action,
+                    self.options,
+                    telemetry,
+                    now,
+                    context.slots[0].import_price if context is not None and context.slots else None,
+                )
                 if lease_deadline is not None and not callable(self.ev_allocation_deadline_callback):
                     lease_reason = "ev_allocation_timer_unavailable"
                 if lease_reason is not None:
                     await async_discard_unsent_end(self, action, now)
-                    await self.store.async_add_outcome(self._action_outcome(
-                        action, now, result=OutcomeResult.REJECTED, reason=lease_reason,
-                        pre_state={}, post_state={}, plan_id=plan.plan_id))
+                    await self.store.async_add_outcome(
+                        self._action_outcome(
+                            action,
+                            now,
+                            result=OutcomeResult.REJECTED,
+                            reason=lease_reason,
+                            pre_state={},
+                            post_state={},
+                            plan_id=plan.plan_id,
+                        )
+                    )
                     return None
             prior_deadline = self.current_ev_allocation_deadline()
 
             def retain_bounded_recovery() -> None:
-                if (lease_deadline is not None and (prior_deadline is None or lease_deadline < prior_deadline)
-                        and callable(self.ev_allocation_deadline_callback)):
+                if (
+                    lease_deadline is not None
+                    and (prior_deadline is None or lease_deadline < prior_deadline)
+                    and callable(self.ev_allocation_deadline_callback)
+                ):
                     self.ev_allocation_deadline_callback(lease_deadline)
+
             reservation_reason, previous_reservation = self._reserve_ev_grid_capacity(action, context, now)
             if reservation_reason is not None:
                 await async_discard_unsent_end(self, action, now)
@@ -1715,7 +2000,9 @@ class Executor:
                 except (Exception, asyncio.CancelledError) as error:
                     with preserve_cancellation(error):
                         await self._async_rollback_ev_start(
-                            previous_reservation, previous_ownership, previous_spending=previous_spending,
+                            previous_reservation,
+                            previous_ownership,
+                            previous_spending=previous_spending,
                         )
                         await async_discard_unsent_end(self, action, now)
                     raise
@@ -1743,12 +2030,20 @@ class Executor:
                 if start_dispatched_at is None:
                     start_dispatched_at = dt_util.utcnow()
                     pending = self._action_outcome(
-                        action, now, result=OutcomeResult.PENDING, reason="ev_start_dispatched",
-                        pre_state={}, post_state={}, plan_id=plan.plan_id, ev_entry_data=ev_entry_data,
-                        command_sent=True, ev_start_dispatched_at=start_dispatched_at,
+                        action,
+                        now,
+                        result=OutcomeResult.PENDING,
+                        reason="ev_start_dispatched",
+                        pre_state={},
+                        post_state={},
+                        plan_id=plan.plan_id,
+                        ev_entry_data=ev_entry_data,
+                        command_sent=True,
+                        ev_start_dispatched_at=start_dispatched_at,
                     )
                     pending.desired_state = {
-                        "charging_required_now": True, "start_comparison": start_comparison,
+                        "charging_required_now": True,
+                        "start_comparison": start_comparison,
                     }
                     self.store.record_ev_start_dispatch(pending)
                     hass.async_create_task(self._async_flush_ev_start_audit(), "energy_planner_ev_start_audit")
@@ -1785,19 +2080,26 @@ class Executor:
                         self._observe_native_ev_adapter(observations, ev_adapter, ev_entry_data)
                     try:
                         ev_result = await self._async_dispatch_ev(
-                            ev_adapter, action, start_authorized, context, dispatch,
+                            ev_adapter,
+                            action,
+                            start_authorized,
+                            context,
+                            dispatch,
                         )
                         if native_stop and _ev_result_proves_safe(ev_result):
                             ev_result, _ = await self._async_settle_native_stop(ev_adapter, ev_result, saved_ev)
                         elif metered_cap_start:
                             ev_result, guarded_rollback = await self._async_settle_guarded_cap_stop(
-                                ev_adapter, ev_result,
+                                ev_adapter,
+                                ev_result,
                             )
                     except (Exception, asyncio.CancelledError) as error:
                         if wants_power and not dispatch.may_have_dispatched:
                             with preserve_cancellation(error):
                                 await self._async_rollback_ev_start(
-                                    previous_reservation, previous_ownership, previous_spending=previous_spending,
+                                    previous_reservation,
+                                    previous_ownership,
+                                    previous_spending=previous_spending,
                                     dispatch=dispatch,
                                 )
                                 await async_discard_unsent_end(self, action, now)
@@ -1806,12 +2108,20 @@ class Executor:
                             retain_bounded_recovery()
                         if start_dispatched_at is not None:
                             with preserve_cancellation(sys.exception()):
-                                await self.store.async_add_outcome(self._action_outcome(
-                                    action, now, result=OutcomeResult.FAILED,
-                                    reason="ev_start_confirmation_interrupted",
-                                    pre_state={}, post_state={}, plan_id=plan.plan_id, ev_entry_data=ev_entry_data,
-                                    command_sent=True, ev_start_dispatched_at=start_dispatched_at,
-                                ))
+                                await self.store.async_add_outcome(
+                                    self._action_outcome(
+                                        action,
+                                        now,
+                                        result=OutcomeResult.FAILED,
+                                        reason="ev_start_confirmation_interrupted",
+                                        pre_state={},
+                                        post_state={},
+                                        plan_id=plan.plan_id,
+                                        ev_entry_data=ev_entry_data,
+                                        command_sent=True,
+                                        ev_start_dispatched_at=start_dispatched_at,
+                                    )
+                                )
                         raise
                     finally:
                         if limit_context is not None:
@@ -1827,8 +2137,12 @@ class Executor:
                     elif ev_result.command_sent:
                         self.ev_start_feedback_expected_until = dispatch.previous_expected_start
                     await self._async_rollback_ev_start(
-                        previous_reservation, previous_ownership, stopped=stopped, command_sent=ev_result.command_sent,
-                        previous_spending=None if stopped else previous_spending, dispatch=dispatch,
+                        previous_reservation,
+                        previous_ownership,
+                        stopped=stopped,
+                        command_sent=ev_result.command_sent,
+                        previous_spending=None if stopped else previous_spending,
+                        dispatch=dispatch,
                     )
                     guarded_rollback = True
                     if not ev_result.command_sent:
@@ -1836,18 +2150,35 @@ class Executor:
                 if stopped:
                     await self._async_end_ev_exposure(safe_stop_confirmed=True)
                 if not ev_result.command_sent and (
-                    ev_start_rejection is not None or ev_result.reason in {
-                        "ev_grid_projection_stale", "ev_allocation_expired", "ev_charger_update_pending",
-                    } or action.desired_state.get("vehicle_mode") in {GREEN, NOW} and ev_result.reason in {
-                        "ev_native_mode_unconfirmed", "green_adjustment_limit",
-                        "ev_not_connected", "ev_connected_state_unavailable",
+                    ev_start_rejection is not None
+                    or ev_result.reason
+                    in {
+                        "ev_grid_projection_stale",
+                        "ev_allocation_expired",
+                        "ev_charger_update_pending",
+                    }
+                    or action.desired_state.get("vehicle_mode") in {GREEN, NOW}
+                    and ev_result.reason
+                    in {
+                        "ev_native_mode_unconfirmed",
+                        "green_adjustment_limit",
+                        "ev_not_connected",
+                        "ev_connected_state_unavailable",
                     }
                 ):
-                    await self.store.async_add_outcome(self._action_outcome(
-                        action, now, result=OutcomeResult.REJECTED, reason=ev_result.reason,
-                        pre_state=ev_result.pre_state, post_state=ev_result.post_state, plan_id=plan.plan_id,
-                        ev_entry_data=ev_entry_data, command_sent=False,
-                    ))
+                    await self.store.async_add_outcome(
+                        self._action_outcome(
+                            action,
+                            now,
+                            result=OutcomeResult.REJECTED,
+                            reason=ev_result.reason,
+                            pre_state=ev_result.pre_state,
+                            post_state=ev_result.post_state,
+                            plan_id=plan.plan_id,
+                            ev_entry_data=ev_entry_data,
+                            command_sent=False,
+                        )
+                    )
                     return action
             if start_guard is not None and not guarded_rollback:
                 if not ev_result.applied:
@@ -1856,6 +2187,8 @@ class Executor:
                     self.ev_allocation_deadline_callback(lease_deadline)
             if wants_power and not guarded_rollback:
                 self._reconcile_ev_start_feedback_expectation(ev_result)
+                if ev_result.applied:
+                    self._record_meter_start(ev_adapter, context, previous_ownership, action)
             # Consume the adapter's confirmation before yielding to notification
             # or ledger I/O. Later power events must supersede this evidence.
             if not guarded_rollback and not native_stop:
@@ -1892,11 +2225,12 @@ class Executor:
                 )
             )
             action_applied = safe_stop_confirmed if planner_owned_stop and not native_stop else ev_result.applied
-            if action_applied and (
-                action.desired_state.get("vehicle_mode") or self.store.data.get("ev_green_runtime")
-            ):
+            if action_applied and (action.desired_state.get("vehicle_mode") or self.store.data.get("ev_green_runtime")):
                 await record_current(
-                    self.store, action.desired_state, ev_result.limit_confirmed_at or dt_util.utcnow(), self.options,
+                    self.store,
+                    action.desired_state,
+                    ev_result.limit_confirmed_at or dt_util.utcnow(),
+                    self.options,
                 )
             if action_applied and safe_stop_confirmed and self.store.data.get("ev_native_mode"):
                 ev_result = await self._async_release_native_mode(command_guard, ev_result)
@@ -1908,30 +2242,46 @@ class Executor:
                 await self._async_dismiss_plan_fallback_notification(
                     self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID)
                 )
-            if action_applied and (owned_safety_stop or
-                    action.desired_state.get("charging_reason") == "ev_load_fallback_capacity_pause"
-            ) and action.desired_state.get("charging_reason") not in {
-                "ev_charge_now_target_reached", "ev_target_reached", "ev_vehicle_suspended",
-            }:
+            if (
+                action_applied
+                and (
+                    owned_safety_stop
+                    or action.desired_state.get("charging_reason") == "ev_load_fallback_capacity_pause"
+                )
+                and action.desired_state.get("charging_reason")
+                not in {
+                    "ev_charge_now_target_reached",
+                    "ev_target_reached",
+                    "ev_vehicle_suspended",
+                }
+            ):
                 await self._async_notify_ev_interrupted(str(action.desired_state.get("charging_reason")))
             result_reason = (
                 "ev_stop_not_confirmed"
                 if planner_owned_stop and ev_result.applied and not safe_stop_confirmed
                 else "ev_safe_stop_compensated"
-                if (ev_result.reason != "ev_native_mode_unconfirmed" and planner_owned_stop and not native_stop
-                    and safe_stop_confirmed and not ev_result.applied)
+                if (
+                    ev_result.reason != "ev_native_mode_unconfirmed"
+                    and planner_owned_stop
+                    and not native_stop
+                    and safe_stop_confirmed
+                    and not ev_result.applied
+                )
                 else ev_result.reason
             )
             if ev_result.command_sent:
                 await self._async_record_command_attempt(action, now)
-            if (not action_applied and not vehicle_declined
-                    and (ev_start_rejection is None or not guarded_rollback)):
+            if not action_applied and not vehicle_declined and (ev_start_rejection is None or not guarded_rollback):
                 pause_duration = ACTION_BACKOFF_DURATION
                 stop_unconfirmed = not safe_stop_confirmed
-                retry_limit_reached = planner_owned_stop and stop_unconfirmed and _ev_safety_stop_attempt_limit_reached(
-                    self.store.data.get("execution_audit"),
-                    now,
-                    additional_failures=1,
+                retry_limit_reached = (
+                    planner_owned_stop
+                    and stop_unconfirmed
+                    and _ev_safety_stop_attempt_limit_reached(
+                        self.store.data.get("execution_audit"),
+                        now,
+                        additional_failures=1,
+                    )
                 )
                 if stop_unconfirmed and (planner_owned_stop or (safety_ev_stop and ev_result.command_sent)):
                     await self._async_record_ev_safety_stop_failure(
@@ -1985,7 +2335,8 @@ class Executor:
                     )
                     ownership_data[_EV_CONTROL_TOPOLOGY_OWNERSHIP_KEY] = _ev_control_topology(ev_entry_data)
                     ownership_data.setdefault(
-                        _EV_CAPACITY_INPUTS_OWNERSHIP_KEY, self._ev_capacity_inputs(ev_entry_data),
+                        _EV_CAPACITY_INPUTS_OWNERSHIP_KEY,
+                        self._ev_capacity_inputs(ev_entry_data),
                     )
                     await self.store.async_save_ownership(ownership_data)
             elif ev_provisional_ownership and not self._has_ev_grid_reservation():
@@ -2022,11 +2373,14 @@ class Executor:
             existing_hvac_control = dict(existing_ownership.get("hvac_control", {}))
             pending_automation = existing_hvac_control.get(HVAC_PENDING_AUTOMATION_OFF)
             recovery_reason = None
-            if (existing_hvac_control.get(_HVAC_MAIN_STATE_OWNERSHIP_KEY)
-                    and not existing_hvac_control.get("main_state_committed")):
+            if existing_hvac_control.get(_HVAC_MAIN_STATE_OWNERSHIP_KEY) and not existing_hvac_control.get(
+                "main_state_committed"
+            ):
                 recovery_reason = "hvac_unresolved_main_state_recovery"
-            elif (isinstance(pending_automation, str)
-                  and existing_ownership.get("climate_automations", {}).get(pending_automation) == "on"):
+            elif (
+                isinstance(pending_automation, str)
+                and existing_ownership.get("climate_automations", {}).get(pending_automation) == "on"
+            ):
                 recovery_reason = "hvac_unresolved_automation_recovery"
             if recovery_reason is not None:
                 # A new acquisition must not overwrite unresolved command or
@@ -2050,9 +2404,15 @@ class Executor:
                 return (
                     pending_hvac_desired_state.get(_PENDING_HVAC_MANUAL_OVERRIDE_KEY) is True
                     or getattr(adapter, "native_main_override", False),
-                    {str(entity_id) for entity_id in pending_hvac_desired_state.get(
-                        _PENDING_HVAC_MANUAL_ZONE_IDS_KEY, [],
-                    ) if str(entity_id)} | getattr(adapter, "native_zone_overrides", set()),
+                    {
+                        str(entity_id)
+                        for entity_id in pending_hvac_desired_state.get(
+                            _PENDING_HVAC_MANUAL_ZONE_IDS_KEY,
+                            [],
+                        )
+                        if str(entity_id)
+                    }
+                    | getattr(adapter, "native_zone_overrides", set()),
                 )
 
             def window_rejection(current: datetime) -> str | None:
@@ -2065,15 +2425,18 @@ class Executor:
                     captured = context.climate_inputs.get("import_interval") if context else None
                     if state is None or not valid or (captured is not None and captured != live):
                         return "import_interval_pending"
-                if (action.desired_state.get(AI_ESTIMATED_PRECONDITIONING)
-                        and not action.desired_state.get("zone_intent")
-                        and self.entry_data.get(CONF_HVAC_ZONE_MAPPINGS)):
+                if (
+                    action.desired_state.get(AI_ESTIMATED_PRECONDITIONING)
+                    and not action.desired_state.get("zone_intent")
+                    and self.entry_data.get(CONF_HVAC_ZONE_MAPPINGS)
+                ):
                     return shared_room_rejection(hass, self.entry_data, self.options, action.desired_state, current)
                 return None
 
             def preparation_rejection() -> str | None:
-                if (pending_hvac_desired_state.get(_PENDING_HVAC_MANUAL_OVERRIDE_KEY)
-                        or pending_hvac_desired_state.get(_PENDING_HVAC_MANUAL_ZONE_IDS_KEY)):
+                if pending_hvac_desired_state.get(_PENDING_HVAC_MANUAL_OVERRIDE_KEY) or pending_hvac_desired_state.get(
+                    _PENDING_HVAC_MANUAL_ZONE_IDS_KEY
+                ):
                     return "manual_hvac_override_detected"
                 current = dt_util.utcnow()
                 if refusal := window_rejection(current):
@@ -2084,9 +2447,12 @@ class Executor:
                     return "manual_hvac_override_active"
                 if AI_END in action.desired_state and not self._ai_hvac_grid_available(context, current):
                     return "ai_hvac_grid_projection_stale"
-                return (plan_dispatch_rejection() or ai_acquisition_rejection(action, current, self.options)
-                        or self._ai_live_safety_rejection(action)
-                        or self._control_rejection_reason(action, current))
+                return (
+                    plan_dispatch_rejection()
+                    or ai_acquisition_rejection(action, current, self.options)
+                    or self._ai_live_safety_rejection(action)
+                    or self._control_rejection_reason(action, current)
+                )
 
             first_write = True
 
@@ -2141,14 +2507,20 @@ class Executor:
                             return
 
                 async def persist_pre_dispatch_recovery(
-                    automations: dict[str, str], unsent: dict[str, Any] | None,
+                    automations: dict[str, str],
+                    unsent: dict[str, Any] | None,
                     prior_confirmation: dict[str, Any] | None = None,
                 ) -> None:
                     # The takeover stopped before any head or zone dispatch.
                     # Keep the earlier ownership and only the new automation
                     # work that may need recovery if this task is interrupted.
                     pending_result = HVACCommandResult(
-                        False, "hvac_acquisition_rollback_failed", {}, {}, automations, not automations,
+                        False,
+                        "hvac_acquisition_rollback_failed",
+                        {},
+                        {},
+                        automations,
+                        not automations,
                     )
 
                     async def write_recovery(main_superseded: bool, zones_superseded: set[str]) -> None:
@@ -2157,16 +2529,22 @@ class Executor:
                         control = current.get("hvac_control", {})
                         # Keep prior memory in the ownership transaction. This
                         # attempt's unused memory must not gate automation recovery.
-                        for field in ("off_start_control_data", "off_start_identity", "attempt_snapshot",
-                                      "running_zone_source"):
+                        for field in (
+                            "off_start_control_data",
+                            "off_start_identity",
+                            "attempt_snapshot",
+                            "running_zone_source",
+                        ):
                             control.pop(field, None)
                         cycle = self.store.data.get("hvac_cycle", {})
                         updated_cycle = cycle
                         if unsent is not None:
                             updated_cycle = retire_cycle_intent(cycle, unsent)
                             current_confirmation = control.get("command_confirmation", {})
-                            if (not current_confirmation
-                                    or current_confirmation.get("context_id") == unsent["context_id"]):
+                            if (
+                                not current_confirmation
+                                or current_confirmation.get("context_id") == unsent["context_id"]
+                            ):
                                 control.pop("command_confirmation", None)
                                 # Use the pending record at replacement time. The acquisition
                                 # snapshot may still contain an already-confirmed write.
@@ -2174,8 +2552,11 @@ class Executor:
                                     control["command_confirmation"] = previous
                         discard_superseded_confirmation(control, head if main_superseded else None, zones_superseded)
                         recovery = ownership_transaction.complete(
-                            pending_result, current, action.desired_state,
-                            main_state_superseded=main_superseded, superseded_zone_entity_ids=zones_superseded,
+                            pending_result,
+                            current,
+                            action.desired_state,
+                            main_state_superseded=main_superseded,
+                            superseded_zone_entity_ids=zones_superseded,
                         )
                         assert recovery is not None
                         pending_off = getattr(adapter, "pending_automation_off", None)
@@ -2208,9 +2589,8 @@ class Executor:
                 preparation_reason = acquisition_rejection or (
                     ",".join(preparation_issues) if preparation_issues else None
                 )
-                preparation_capability_refused = (
-                    HVAC_DRY_ZONE_TARGETS_ABSENT in preparation_issues
-                    or (acquisition_rejection is None and bool(preparation_issues))
+                preparation_capability_refused = HVAC_DRY_ZONE_TARGETS_ABSENT in preparation_issues or (
+                    acquisition_rejection is None and bool(preparation_issues)
                 )
                 adapter.set_main_state_persistence_callback(self._async_persist_provisional_hvac_main_state)
                 # Preparation has issued no commands. Only now may requested
@@ -2225,8 +2605,15 @@ class Executor:
                     if preparation_reason is not None:
                         # A rejected preparation has no actuator work to undo.
                         hvac_result = HVACCommandResult(
-                            False, preparation_reason, {}, {}, {}, True, command_sent=False,
-                            capability_issues=preparation_issues, capability_refused=preparation_capability_refused,
+                            False,
+                            preparation_reason,
+                            {},
+                            {},
+                            {},
+                            True,
+                            command_sent=False,
+                            capability_issues=preparation_issues,
+                            capability_refused=preparation_capability_refused,
                         )
                     else:
                         hvac_result = await adapter.async_execute(action)
@@ -2243,7 +2630,9 @@ class Executor:
                 no_change = hvac_result.reason == "already_in_desired_hvac_state" and not bool(hvac_result.command_sent)
                 live_capability_issues = getattr(hvac_result, "capability_issues", ())
                 capability_refused = hvac_result.rollback_succeeded is True and getattr(
-                    hvac_result, "capability_refused", False,
+                    hvac_result,
+                    "capability_refused",
+                    False,
                 )
                 rejected_before_dispatch = acquisition_rejection is not None and not hvac_result.command_sent
                 admission_refused = capability_refused or rejected_before_dispatch
@@ -2270,12 +2659,20 @@ class Executor:
                 try:
                     if not (no_change or admission_refused):
                         await self._async_record_command_attempt(action, now)
-                    if (not hvac_result.applied and not admission_refused
-                            and hvac_result.reason not in {
-                                "hvac_action_outside_execution_window", "import_interval_pending",
-                            }):
+                    if (
+                        not hvac_result.applied
+                        and not admission_refused
+                        and hvac_result.reason
+                        not in {
+                            "hvac_action_outside_execution_window",
+                            "import_interval_pending",
+                        }
+                    ):
                         await self._async_pause_asset_control(
-                            action.asset, now, hvac_result.reason, ACTION_BACKOFF_DURATION,
+                            action.asset,
+                            now,
+                            hvac_result.reason,
+                            ACTION_BACKOFF_DURATION,
                         )
                 finally:
                     # Bookkeeping can be interrupted after the adapter has returned a definite result.
@@ -2283,9 +2680,12 @@ class Executor:
                         await persist_with_supersessions(write_completion)
             finally:
                 self.pending_hvac_desired_state = None
-            if (not hvac_result.applied and not admission_refused
-                    and (action.desired_state.get("zone_intent") or action.desired_state.get("zone_control_blocked"))
-                    and self.hvac_command_guard()):
+            if (
+                not hvac_result.applied
+                and not admission_refused
+                and (action.desired_state.get("zone_intent") or action.desired_state.get("zone_control_blocked"))
+                and self.hvac_command_guard()
+            ):
                 await self.async_release_hvac_control("zone_subset_failed", plan_id=plan.plan_id)
             await self.store.async_add_outcome(
                 self._action_outcome(
@@ -2306,7 +2706,8 @@ class Executor:
                     plan_id=plan.plan_id,
                     command_sent=(
                         hvac_result.command_sent
-                        if AI_END in action.desired_state or admission_refused or live_capability_issues else None
+                        if AI_END in action.desired_state or admission_refused or live_capability_issues
+                        else None
                     ),
                     capability_issues=live_capability_issues,
                 )
@@ -2334,13 +2735,14 @@ class Executor:
                         with preserve_cancellation(sys.exception()):
                             await self._async_record_command_attempt(action, now)
 
-            transaction = EnphaseControlTransaction(
-                self.store, EnphaseProfileAdapter(self.hass, self.entry_data), now
-            )
+            transaction = EnphaseControlTransaction(self.store, EnphaseProfileAdapter(self.hass, self.entry_data), now)
             try:
                 enphase_result = await transaction.async_execute(action, dispatch_guard=recheck_enphase_dispatch)
-                if (not enphase_result.command_sent or enphase_result.rollback_succeeded is True
-                        or enphase_result.reason == PROFILE_SUPERSEDED):
+                if (
+                    not enphase_result.command_sent
+                    or enphase_result.rollback_succeeded is True
+                    or enphase_result.reason == PROFILE_SUPERSEDED
+                ):
                     await async_discard_unsent_end(self, action, now)
                 elif enphase_result.applied:
                     await async_confirm_enphase_end(self, action, now)
@@ -2349,10 +2751,18 @@ class Executor:
                 # are uncertain attempts. Local admission failures are free.
                 if transaction.dispatched:
                     with preserve_cancellation(error):
-                        await record_profile_outcome(self._action_outcome(
-                            action, now, result=OutcomeResult.FAILED, reason="enphase_profile_dispatch_interrupted",
-                            pre_state={}, post_state={}, plan_id=plan.plan_id, command_sent=True,
-                        ))
+                        await record_profile_outcome(
+                            self._action_outcome(
+                                action,
+                                now,
+                                result=OutcomeResult.FAILED,
+                                reason="enphase_profile_dispatch_interrupted",
+                                pre_state={},
+                                post_state={},
+                                plan_id=plan.plan_id,
+                                command_sent=True,
+                            )
+                        )
                 raise
             if enphase_dispatch_rejected or (not enphase_result.applied and not enphase_result.command_sent):
                 result = OutcomeResult.REJECTED
@@ -2388,6 +2798,137 @@ class Executor:
             )
         )
         return None
+
+    def _record_meter_start(
+        self,
+        adapter: EVChargerAdapter,
+        context: DecisionContext | None,
+        previous: dict[str, Any],
+        action: ControlAction,
+    ) -> None:
+        """Only a confirmed start from idle with valid metering can open a window."""
+        if getattr(adapter, "session", None):
+            limit = action.desired_state["power_limit"]
+            self._session_limit = (adapter.session, limit["value"], limit["physical_power_kw"])
+        if (
+            context is not None
+            and context.ev_charging is False
+            and not previous.get("ev_smart_charging_state")
+            and context.ev_evidence.get("power_capability") is not None
+        ):
+            self._ev_meter_start = adapter.first_start_dispatch
+
+    def _confirmed_running_kw(self, entities: dict[str, str], amps: float, now: datetime) -> float:
+        """Require independent live evidence before relying on a running session's cap."""
+        hass = self.hass
+        if hass is None:
+            return 0.0
+        cap = power_capability(available_state(hass, entities.get("ev_power_limit_entity")), self.options)
+        if (
+            cap is None
+            or cap.unit != "A"
+            or cap.current != amps
+            or not entities.get("update_status")
+            or not entities.get("mode_sensor")
+            or not entities.get("ev_power_entity")
+            or session_amps(hass, entities) != amps
+            or manual_handover_required(hass, self.entry_data)
+            or any(
+                entities.get(key) != self.entry_data.get(key)
+                for key in (
+                    "ev_charger_entity",
+                    "ev_connected_entity",
+                    "ev_charging_entity",
+                    "ev_power_entity",
+                    "ev_power_limit_entity",
+                )
+            )
+            or any(
+                getattr(available_state(hass, entities.get(key)), "state", None) != "on"
+                for key in ("ev_charger_entity", "ev_connected_entity", "ev_charging_entity")
+            )
+        ):
+            return 0.0
+        kw = amps * cap.kw_per_unit
+        power = measured(hass.states.get(entities["ev_power_entity"]), now, "power")
+        if (
+            cap.setpoint(kw) != amps
+            or kw > self.options[CONF_EV_CHARGE_RATE_KW] + 1e-6
+            or not 0 < (power or 0) <= kw + 0.01
+        ):
+            return 0.0
+        return kw
+
+    def _reconcile_manual_session(self, context: DecisionContext, now: datetime) -> None:
+        """Adopt only an independently verified manual Green limit with shared capacity."""
+        evidence = context.ev_evidence
+        cap = evidence.get("power_capability")
+        if (
+            not self._session_limit
+            or not evidence.get("external_hold")
+            or not cap
+            or (timestamp(evidence.get("green_hold_until")) or now) <= now
+            or not context.slots
+            or not self.entry_id
+            or self.ev_start_limit_feedback
+        ):
+            return
+        entities, amps, _ = self._session_limit
+        reservations = self._ev_grid_reservations()
+        if (
+            cap.current == amps
+            or cap.entity_id != entities.get("ev_power_limit_entity")
+            or not reservations
+            or not _planner_controlled_ev_reservation(reservations.get(self.entry_id))
+            or (slot := self.live_load_slot(context)) is None
+            or entities != metered_entities(self.hass, self.entry_data)
+        ):
+            return
+        kw = self._confirmed_running_kw(entities, cap.current, now)
+        if not kw or ev_grid_headroom_reason(
+            reservations, self.entry_id, replace(context, slots=[slot]), kw, self.options[CONF_GRID_IMPORT_LIMIT_KW]
+        ):
+            return
+        self.sync_ev_grid_reservation()
+        if _positive_float(reservations[self.entry_id].get("load_kw")) >= kw:
+            self._session_limit = (entities, cap.current, kw)
+
+    def _session_limit_failed(self, now: datetime) -> bool:
+        """An observed excess is never covered by the missing-meter grace."""
+        if self._session_limit is None or self.hass is None:
+            return False
+        entities, amps, kw = self._session_limit
+        actual = session_amps(self.hass, entities)
+        power = measured(self.hass.states.get(entities["ev_power_entity"]), now, "power")
+        return actual is None or actual > amps or (power is not None and power > kw + 0.01)
+
+    def _clear_meter_start(self) -> None:
+        self._ev_meter_start = None
+        if self._ev_meter_waiting and self.ev_meter_deadline_callback is not None:
+            self._ev_meter_waiting = False
+            self.ev_meter_deadline_callback(None)
+
+    def _awaiting_startup_meter(self, context: DecisionContext, now: datetime) -> bool:
+        """Defer only missing power feedback for a confirmed, newly dispatched start."""
+        start = self._ev_meter_start
+        if start is None or self.ev_meter_deadline_callback is None:
+            return False
+        deadline = start + EV_METER_GRACE
+        if not start <= now < deadline or context.ev_connected is not True:
+            self._clear_meter_start()
+            return False
+        if "ev_power_feedback_unavailable" not in context.input_issues:
+            # The executor may evaluate other actions from the pre-start snapshot.
+            if context.ev_charging is True or self._ev_meter_waiting:
+                self._clear_meter_start()
+            return False
+        if context.ev_charging is not True:
+            self._clear_meter_start()
+            return False
+        if not self._ev_meter_waiting:
+            self.ev_meter_deadline_callback(deadline)
+            self._ev_meter_waiting = True
+        return True
 
     def _owned_ev_safety_stop(
         self,
@@ -2425,24 +2966,33 @@ class Executor:
         if not has_owned_ev_state and not has_ev_reservation:
             return None
         disconnected = context is not None and context.ev_connected is False
-        ev_input_issue = bool(
-            context is not None
-            and any(
-                str(issue).startswith("ev_") for issue in context.input_issues if not str(issue).startswith("advisory_")
+        if has_owned_ev_state and context is not None and self._awaiting_startup_meter(context, now):
+            # The same issue also caps EV confidence. Scope the exception to this
+            # stop decision, leaving the plan, diagnostics and acquisition gates intact.
+            context = replace(
+                context,
+                input_issues=[issue for issue in context.input_issues if issue != "ev_power_feedback_unavailable"],
             )
+        if has_owned_ev_state and context is not None and context.ev_charging:
+            self._reconcile_manual_session(context, now)
+        if has_owned_ev_state and context is not None and context.ev_charging and self._session_limit_failed(now):
+            context = replace(context, input_issues=[*context.input_issues, "ev_session_limit_unconfirmed"])
+        ev_input_issue = bool(
+            context is not None and any(str(issue).startswith("ev_") for issue in context.input_issues)
         )
         manual_starts = {
-            override.reason for override in (context.active_overrides if context else ())
-            if override.kind == "manual_ev_charging" and override.reason in {"manual_start", "charge_now"}
+            override.reason
+            for override in (context.active_overrides if context else ())
+            if override.kind == "manual_ev_charging"
+            and override.reason in {"manual_start", "charge_now"}
             and (now < override.expires_at if override.expires_at is not None else override.reason == "manual_start")
         }
-        charge_now = "charge_now" in manual_starts or bool(
-            context and context.ev_evidence.get("vehicle_mode") == NOW
-        )
+        charge_now = "charge_now" in manual_starts or bool(context and context.ev_evidence.get("vehicle_mode") == NOW)
         green_owned = bool(self.store.data.get("ev_green_runtime", {}).get("key"))
         target_reached = bool(
             (charge_now or green_owned and not self.options.get("ev_keep_charger_on"))
-            and context is not None and context.current_ev_soc_percent is not None
+            and context is not None
+            and context.current_ev_soc_percent is not None
             and context.ev_target_soc_percent is not None
             and context.current_ev_soc_percent >= context.ev_target_soc_percent
         )
@@ -2452,7 +3002,10 @@ class Executor:
             price = self._dispatch_import_price(context, now)
             telemetry = settle_spending(self.store.data.get("ev_telemetry", {}), now)
             ev_input_issue = ev_input_issue or price_stop_required(
-                self.options, telemetry, price, lease_at=now if ai_owned else None,
+                self.options,
+                telemetry,
+                price,
+                lease_at=now if ai_owned else None,
             )
             if not ev_input_issue and price is not None and premium_price(self.options, price):
                 prior = self.current_ev_allocation_deadline()
@@ -2592,11 +3145,13 @@ class Executor:
             # snapshot; a release must not overwrite the user's new state.
             hvac_control.pop(_HVAC_MAIN_STATE_OWNERSHIP_KEY, None)
         owned_data = self._owned_hvac_entry_data()
-        preserved_zone_ids = superseded_entities(owned_data, {preserve_zone_entity_id}) if (
-            preserve_zone_entity_id
-        ) else set()
+        preserved_zone_ids = (
+            superseded_entities(owned_data, {preserve_zone_entity_id}) if (preserve_zone_entity_id) else set()
+        )
         superseded_confirmation = discard_superseded_confirmation(
-            hvac_control, owned_data.get(CONF_DAIKIN_CLIMATE) if preserve_main_state else None, preserved_zone_ids,
+            hvac_control,
+            owned_data.get(CONF_DAIKIN_CLIMATE) if preserve_main_state else None,
+            preserved_zone_ids,
         )
         zone_state_superseded = bool(preserved_zone_ids & zone_states.keys())
         if preserve_zone_entity_id:
@@ -2644,6 +3199,7 @@ class Executor:
         else:
             try:
                 from .daikin_memory import owned_control_data
+
                 restore_data = owned_control_data(self.entry_data, hvac_control)
                 adapter = DaikinHVACAdapter(self.hass, restore_data)
                 adapter.set_zone_control_context(dict(self.options), hvac_control)
@@ -2846,7 +3402,10 @@ class Executor:
         with ExitStack() as observations:
             try:
                 return await self._async_restore_devices(
-                    reason, assets=assets, preserve_export_retry=preserve_export_retry, observations=observations,
+                    reason,
+                    assets=assets,
+                    preserve_export_retry=preserve_export_retry,
+                    observations=observations,
                     profile_attempt=profile_attempt,
                 )
             finally:
@@ -2893,29 +3452,49 @@ class Executor:
             enphase_owned or (reason != "startup_recovery_save_failed" and not unresolved(self))
         )
         if assets is None and self.options.get(CONF_ENPHASE_EXPORT_LIMIT_CONTROL_ENABLED) is True:
-            preserve_export = preserve_export_retry or reason in {
-                "startup_grace_unsafe", "startup_auto_recovery", "startup_control_paused",
-            } or (
-                self.hass is not None and reason in {
-                    "startup_auto_recovery_replan_failed", "startup_auto_recovery_replan_unsafe",
-                    "production_evidence_contract_changed",
-                } and preserve_retry_on_reload(ownership.get(EXPORT_ASSET, {}), export_target_identity(
-                    self.hass, self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY, ""),
-                ))
+            preserve_export = (
+                preserve_export_retry
+                or reason
+                in {
+                    "startup_grace_unsafe",
+                    "startup_auto_recovery",
+                    "startup_control_paused",
+                }
+                or (
+                    self.hass is not None
+                    and reason
+                    in {
+                        "startup_auto_recovery_replan_failed",
+                        "startup_auto_recovery_replan_unsafe",
+                        "production_evidence_contract_changed",
+                    }
+                    and preserve_retry_on_reload(
+                        ownership.get(EXPORT_ASSET, {}),
+                        export_target_identity(
+                            self.hass,
+                            self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY, ""),
+                        ),
+                    )
+                )
             )
         else:
             preserve_export = False
         restore_export = (assets is None or EXPORT_ASSET in assets) and not preserve_export
         attempted_assets = {
-            asset for asset, enabled in (("ev", restore_ev), ("daikin", restore_hvac),
-                                        ("enphase", restore_enphase), (EXPORT_ASSET, restore_export))
+            asset
+            for asset, enabled in (
+                ("ev", restore_ev),
+                ("daikin", restore_hvac),
+                ("enphase", restore_enphase),
+                (EXPORT_ASSET, restore_export),
+            )
             if enabled
         }
         failed_assets: set[str] = set()
         pending_assets: set[str] = set()
         restore_requested = bool(
-            (restore_export and ownership.get(EXPORT_ASSET, {}).get("baseline")) or
-            (restore_ev and (ev_state or has_ev_reservation))
+            (restore_export and ownership.get(EXPORT_ASSET, {}).get("baseline"))
+            or (restore_ev and (ev_state or has_ev_reservation))
             or (restore_hvac and (hvac_state or hvac_zone_state or hvac_control))
             or (restore_enphase and enphase_owned)
         )
@@ -2937,7 +3516,11 @@ class Executor:
                     )
                     if "ev_power_limit_entity" in ev_state:
                         self._observe_native_ev_adapter(observations, ev_adapter, ev_entry_data)
-                    ev_stop_required = assets == {"ev"} and reason in {"ev_control_disabled", "ev_allocation_expired"}
+                    ev_stop_required = assets == {"ev"} and reason in {
+                        "ev_control_disabled",
+                        "ev_allocation_expired",
+                        "ev_power_feedback_unavailable",
+                    }
                     if ev_stop_required and "ev_power_limit_entity" not in ev_state:
                         # Disabling control or expiring a charging lease requires
                         # a safe stop even when the saved baseline was active.
@@ -2964,7 +3547,11 @@ class Executor:
                     release_native = "ev_power_limit_entity" in ev_state
                     if release_native and _ev_result_proves_safe(ev_result):
                         native_release = _NativeEVRelease(
-                            ev_adapter, ev_result, ev_result.stopped_at or dt_util.utcnow(), len(results), len(reasons),
+                            ev_adapter,
+                            ev_result,
+                            ev_result.stopped_at or dt_util.utcnow(),
+                            len(results),
+                            len(reasons),
                             restore_active_baseline,
                         )
                     elif not release_native and _ev_result_proves_safe(ev_result):
@@ -2983,7 +3570,8 @@ class Executor:
                             remaining_ownership.pop(key, None)
                         if restore_active_baseline:
                             self._retain_external_ev_grid_reservation(
-                                ev_entry_data, capacity_inputs=ownership.get(_EV_CAPACITY_INPUTS_OWNERSHIP_KEY),
+                                ev_entry_data,
+                                capacity_inputs=ownership.get(_EV_CAPACITY_INPUTS_OWNERSHIP_KEY),
                             )
                         else:
                             self._release_ev_grid_reservation()
@@ -2992,6 +3580,7 @@ class Executor:
             if restore_hvac and (hvac_state or hvac_zone_state or hvac_control):
                 try:
                     from .daikin_memory import owned_control_data
+
                     adapter = DaikinHVACAdapter(self.hass, owned_control_data(self.entry_data, hvac_control))
                     adapter.set_zone_control_context(dict(self.options), hvac_control)
                     adapter.set_main_state_persistence_callback(self._async_persist_provisional_hvac_main_state)
@@ -3124,20 +3713,41 @@ class Executor:
                         target, service = enphase_adapter.profile_target()
                         feedback = enphase_adapter.observed_state(target)
                         settled_baseline = False
-                        if (feedback is not None and feedback.state == saved_enphase_profile
-                                and (reserved := timestamp(record.get("reserved_at"))) is not None):
+                        if (
+                            feedback is not None
+                            and feedback.state == saved_enphase_profile
+                            and (reserved := timestamp(record.get("reserved_at"))) is not None
+                        ):
                             settled_baseline = feedback.last_reported >= reserved + configured_window(
-                                ActionAsset.ENPHASE, self.options,
+                                ActionAsset.ENPHASE,
+                                self.options,
                             )
-                        if (feedback is None or target != record.get("entity_id") or service != record.get("service")
-                                or (feedback.state != record.get("profile") and record.get("confirmed") is not True
-                                    and not settled_baseline)):
+                        if (
+                            feedback is None
+                            or target != record.get("entity_id")
+                            or service != record.get("service")
+                            or (
+                                feedback.state != record.get("profile")
+                                and record.get("confirmed") is not True
+                                and not settled_baseline
+                            )
+                        ):
                             enphase_result = EnphaseCommandResult(
-                                False, "enphase_owned_profile_unverified", {}, {}, None, False,
+                                False,
+                                "enphase_owned_profile_unverified",
+                                {},
+                                {},
+                                None,
+                                False,
                             )
                         elif feedback.state != record.get("profile"):
                             enphase_result = EnphaseCommandResult(
-                                True, PROFILE_SUPERSEDED, {}, {}, None, False,
+                                True,
+                                PROFILE_SUPERSEDED,
+                                {},
+                                {},
+                                None,
+                                False,
                             )
                         else:
                             enphase_result = await enphase_adapter.async_restore_profile(saved_enphase_profile)
@@ -3194,7 +3804,10 @@ class Executor:
         export_result = None
         if restore_export and self.hass is not None and ownership.get(EXPORT_ASSET, {}).get("baseline"):
             export_result, export_reason, _sent = await ExportLimitControl(
-                self.hass, self.store, self.entry_data, options=self.options,
+                self.hass,
+                self.store,
+                self.entry_data,
+                options=self.options,
                 read_cooldown_options=self.export_cooldown_options,
             ).restore(now)
             reasons.append(export_reason)
@@ -3211,10 +3824,12 @@ class Executor:
             remaining_ownership.pop(EXPORT_ASSET, None)
         if restore_hvac and isinstance(remaining_ownership.get("hvac_control"), dict):
             copy_off_start_recovery(
-                remaining_ownership["hvac_control"], self.store.data.get("ownership", {}).get("hvac_control"),
+                remaining_ownership["hvac_control"],
+                self.store.data.get("ownership", {}).get("hvac_control"),
             )
             copy_pending_confirmation(
-                remaining_ownership["hvac_control"], self.store.data.get("ownership", {}).get("hvac_control"),
+                remaining_ownership["hvac_control"],
+                self.store.data.get("ownership", {}).get("hvac_control"),
             )
         if native_release is not None:
             ev_adapter = native_release.adapter
@@ -3225,7 +3840,10 @@ class Executor:
             if ev_save_error is None:
                 try:
                     ev_result, settled = await self._async_publish_native_ev_stop(
-                        ev_adapter, native_release.result, ev_state, native_release.stopped_at,
+                        ev_adapter,
+                        native_release.result,
+                        ev_state,
+                        native_release.stopped_at,
                         retain_external=restore_active_baseline,
                     )
                 except Exception as error:
@@ -3237,7 +3855,8 @@ class Executor:
             if settled:
                 if ev_result.applied and restore_active_baseline:
                     self._retain_external_ev_grid_reservation(
-                        ev_entry_data, capacity_inputs=ownership.get(_EV_CAPACITY_INPUTS_OWNERSHIP_KEY),
+                        ev_entry_data,
+                        capacity_inputs=ownership.get(_EV_CAPACITY_INPUTS_OWNERSHIP_KEY),
                     )
                     try:
                         await self.async_persist_ev_grid_reservation()
@@ -3245,6 +3864,8 @@ class Executor:
                         ev_save_error = error
                 elif ev_result.applied:
                     self._release_ev_grid_reservation()
+                self._session_limit = None
+                self._clear_meter_start()
                 if callable(self.ev_allocation_deadline_callback):
                     self.ev_allocation_deadline_callback(None)
                 if ev_result.applied:
@@ -3264,9 +3885,9 @@ class Executor:
             live_ownership = dict(self.store.data.get("ownership", {}))
             for key in ownership.keys() - remaining_ownership.keys():
                 live_ownership.pop(key, None)
-            live_ownership.update({
-                key: value for key, value in remaining_ownership.items() if ownership.get(key, _MISSING) != value
-            })
+            live_ownership.update(
+                {key: value for key, value in remaining_ownership.items() if ownership.get(key, _MISSING) != value}
+            )
             remaining_ownership = live_ownership
         restore_command_sent = None
         if restore_ev and "ev" not in failed_assets:
@@ -3302,8 +3923,13 @@ class Executor:
         outcome = ActionOutcome(
             action_id="restore_safe_state",
             attempted_at=now,
-            result=(OutcomeResult.FAILED if restore_failed else OutcomeResult.PENDING
-                    if pending_assets else OutcomeResult.RESTORED),
+            result=(
+                OutcomeResult.FAILED
+                if restore_failed
+                else OutcomeResult.PENDING
+                if pending_assets
+                else OutcomeResult.RESTORED
+            ),
             reason=":".join(reasons),
             pre_state=pre_state,
             post_state=post_state,
@@ -3313,14 +3939,24 @@ class Executor:
         )
         await self.store.async_add_outcome(outcome)
         notification_scope = None if assets is None else next(iter(assets))
-        if (reason == "ai_control_window_ended" and outcome.result == OutcomeResult.RESTORED
-                and notification_scope in {"ev", "daikin"} and results):
-            await self.store.async_add_outcome(replace(
-                outcome, action_id=f"{notification_scope}-ai-closeout-{now.isoformat()}",
-                plan_id="ai_closeout", asset=notification_scope, kind="restore_ai_control",
-            ))
+        if (
+            reason == "ai_control_window_ended"
+            and outcome.result == OutcomeResult.RESTORED
+            and notification_scope in {"ev", "daikin"}
+            and results
+        ):
+            await self.store.async_add_outcome(
+                replace(
+                    outcome,
+                    action_id=f"{notification_scope}-ai-closeout-{now.isoformat()}",
+                    plan_id="ai_closeout",
+                    asset=notification_scope,
+                    kind="restore_ai_control",
+                )
+            )
         await self._async_notify_restore(
-            outcome, scope=notification_scope,
+            outcome,
+            scope=notification_scope,
             restored_assets=attempted_assets - failed_assets - pending_assets,
             unresolved_assets=failed_assets | pending_assets,
         )
@@ -3350,7 +3986,8 @@ class Executor:
             changes: dict[str, Any] = {}
             if candidate.applied:
                 changes["ownership"] = {
-                    key: value for key, value in self.store.data.get("ownership", {}).items()
+                    key: value
+                    for key, value in self.store.data.get("ownership", {}).items()
                     if key not in _EV_OWNERSHIP_KEYS
                 }
             if not retain_external and (candidate.applied or release_capacity_on_stop):
@@ -3364,7 +4001,8 @@ class Executor:
         def is_current() -> bool:
             current = adapter.native_restore_stop_evidence()
             return (
-                current is not None and current.activity_at == activity_at
+                current is not None
+                and current.activity_at == activity_at
                 and current.settlement_time(stopped_at) == stopped_at
                 and (not candidate.applied or adapter.native_restore_limit_is_current(saved_state))
             )
@@ -3385,14 +4023,22 @@ class Executor:
         return candidate, False
 
     async def _async_settle_native_stop(
-        self, adapter: EVChargerAdapter, result: EVCommandResult, saved_state: dict[str, Any],
-        *, release_capacity_on_stop: bool = False,
+        self,
+        adapter: EVChargerAdapter,
+        result: EVCommandResult,
+        saved_state: dict[str, Any],
+        *,
+        release_capacity_on_stop: bool = False,
     ) -> tuple[EVCommandResult, bool]:
         stopped_at = result.stopped_at or dt_util.utcnow()
         try:
             await self.async_persist_ev_grid_reservation()
             updated, settled = await self._async_publish_native_ev_stop(
-                adapter, result, saved_state, stopped_at, release_capacity_on_stop=release_capacity_on_stop,
+                adapter,
+                result,
+                saved_state,
+                stopped_at,
+                release_capacity_on_stop=release_capacity_on_stop,
             )
         except (Exception, asyncio.CancelledError):
             try:
@@ -3403,18 +4049,25 @@ class Executor:
         if settled:
             if updated.applied or release_capacity_on_stop:
                 self._release_ev_grid_reservation()
+            self._session_limit = None
+            self._clear_meter_start()
             if callable(self.ev_allocation_deadline_callback):
                 self.ev_allocation_deadline_callback(None)
         return updated, settled
 
     async def _async_settle_guarded_cap_stop(
-        self, adapter: EVChargerAdapter, result: EVCommandResult,
+        self,
+        adapter: EVChargerAdapter,
+        result: EVCommandResult,
     ) -> tuple[EVCommandResult, bool]:
         """Admit a metered start compensation through the native stop ledger."""
         if result.applied or result.safe_state_confirmed is not True:
             return result, False
-        saved = (result.post_state if result.power_limit_superseded else
-                 self.store.data.get("ownership", {}).get("ev_smart_charging_state", {}))
+        saved = (
+            result.post_state
+            if result.power_limit_superseded
+            else self.store.data.get("ownership", {}).get("ev_smart_charging_state", {})
+        )
         stop = replace(result, applied=result.rollback_succeeded is True)
         updated, settled = await self._async_settle_native_stop(adapter, stop, saved, release_capacity_on_stop=True)
         if settled:
@@ -3424,20 +4077,33 @@ class Executor:
     def _dry_off_start_finished(self) -> bool:
         """Verify the provisional start before retiring its Dry-only release."""
         control = self.store.data.get("ownership", {}).get("hvac_control", {})
-        if (self.hass is None or control.get("main_state_committed") is not True
-                or control.get("required_evidence_lost")):
+        if (
+            self.hass is None
+            or control.get("main_state_committed") is not True
+            or control.get("required_evidence_lost")
+        ):
             return False
         head = available_state(self.hass, self.entry_data.get(CONF_DAIKIN_CLIMATE))
-        return head is not None and head.state in {"heat", "cool"} and not CapabilityDiscovery(
-            self.hass, self.entry_data, self.options, hvac_desired_state={"configured_zones_only": True},
-        ).synchronized_takeover_issues()
+        return (
+            head is not None
+            and head.state in {"heat", "cool"}
+            and not CapabilityDiscovery(
+                self.hass,
+                self.entry_data,
+                self.options,
+                hvac_desired_state={"configured_zones_only": True},
+            ).synchronized_takeover_issues()
+        )
 
     async def _async_reject_live_dry_takeover(self, action: PlanAction, now: datetime, plan_id: str) -> bool:
         """Preserve a live Dry block ahead of the remaining HVAC admission checks."""
         if self.hass is None:
             return False
         issues = CapabilityDiscovery(
-            self.hass, self.entry_data, self.options, hvac_desired_state=action.desired_state,
+            self.hass,
+            self.entry_data,
+            self.options,
+            hvac_desired_state=action.desired_state,
         ).dry_takeover_issues()
         if not issues:
             self.log_dry_takeover_transition(False)
@@ -3446,7 +4112,11 @@ class Executor:
         return True
 
     async def _async_record_capability_refusal(
-        self, action: PlanAction, now: datetime, plan_id: str, issues: list[str],
+        self,
+        action: PlanAction,
+        now: datetime,
+        plan_id: str,
+        issues: list[str],
     ) -> None:
         """Audit the current capability rejection before attempting a command."""
         dry_mode_blocked = HVAC_DRY_ZONE_TARGETS_ABSENT in issues
@@ -3454,8 +4124,13 @@ class Executor:
             self.log_dry_takeover_transition(True)
         await self.store.async_add_outcome(
             self._action_outcome(
-                action, now, result=OutcomeResult.REJECTED, reason=",".join(issues),
-                pre_state={}, post_state={}, plan_id=plan_id,
+                action,
+                now,
+                result=OutcomeResult.REJECTED,
+                reason=",".join(issues),
+                pre_state={},
+                post_state={},
+                plan_id=plan_id,
                 command_sent=False if dry_mode_blocked else None,
                 capability_issues=tuple(issues) if dry_mode_blocked else (),
             )
@@ -3504,7 +4179,12 @@ class Executor:
         )
 
     async def async_execute_export_limit(
-        self, action: PlanAction, now: datetime, *, plan_id: str | None = None, retry: dict[str, Any] | None = None,
+        self,
+        action: PlanAction,
+        now: datetime,
+        *,
+        plan_id: str | None = None,
+        retry: dict[str, Any] | None = None,
         dispatch_guard: Callable[[], str | None] | None = None,
         retry_apply: RetryApply | None = None,
     ) -> tuple[OutcomeResult, str, bool]:
@@ -3530,8 +4210,10 @@ class Executor:
                 if self.entry_data.get(CONF_ENPHASE_EXPORT_LIMIT_ENTITY) != mapped_target:
                     return "export_limit_target_changed"
                 current = dt_util.utcnow()
-                if (AI_END in action.desired_state
-                        and not action.execute_not_before <= current < action.execute_not_after):
+                if (
+                    AI_END in action.desired_state
+                    and not action.execute_not_before <= current < action.execute_not_after
+                ):
                     return "action_outside_execution_window"
                 return (
                     (dispatch_guard() if dispatch_guard else None)
@@ -3540,7 +4222,11 @@ class Executor:
                 )
 
             result, reason, sent = await ExportLimitControl(
-                self.hass, self.store, self.entry_data, recheck, options=self.options,
+                self.hass,
+                self.store,
+                self.entry_data,
+                recheck,
+                options=self.options,
                 read_cooldown_options=self.export_cooldown_options,
             ).execute(action, now, retry=retry, retry_apply=retry_apply)
         if lease_reserved and not sent:
@@ -3548,10 +4234,18 @@ class Executor:
         if sent:
             await self._async_record_command_attempt(action, now)
         if result != OutcomeResult.PENDING and not (sent and result == OutcomeResult.FAILED):
-            await self.store.async_add_outcome(self._action_outcome(
-                action, now, result=result, reason=reason, pre_state={}, post_state={},
-                plan_id=plan_id or action.plan_id, command_sent=sent,
-            ))
+            await self.store.async_add_outcome(
+                self._action_outcome(
+                    action,
+                    now,
+                    result=result,
+                    reason=reason,
+                    pre_state={},
+                    post_state={},
+                    plan_id=plan_id or action.plan_id,
+                    command_sent=sent,
+                )
+            )
         return result, reason, sent
 
     def _export_limit_rejection_reason(self, action: PlanAction, now: datetime) -> str | None:
@@ -3594,8 +4288,13 @@ class Executor:
     def _control_rejection_reason(self, action: ControlAction, now: datetime) -> str | None:
         """Return production-control rejection reason for active device commands."""
         climate_rejection = command_rejection(
-            self.hass, self.entry_data, self.options, dict(self.store.data.get("climate_engine", {})),
-            action.desired_state, now, hvac_control=self.store.data.get("ownership", {}).get("hvac_control"),
+            self.hass,
+            self.entry_data,
+            self.options,
+            dict(self.store.data.get("climate_engine", {})),
+            action.desired_state,
+            now,
+            hvac_control=self.store.data.get("ownership", {}).get("hvac_control"),
         )
         if climate_rejection is not None:
             return climate_rejection
@@ -3643,6 +4342,24 @@ class Executor:
             and action.desired_state.get("phase") in {"preconditioning", "pre_peak_coast", "peak_coast"}
             and dict(self.store.data.get("ownership", {})).get("hvac_control")
         )
+        # A refresh can calculate another adjustment while the first current
+        # is still awaiting confirmation. Honour the hold saved under the
+        # command lock before reserving or writing that queued adjustment.
+        desired = action.desired_state
+        held = self.store.data.get("ev_green_runtime", {})
+        if (
+            action.asset == ActionAsset.EV
+            and not safety_ev_stop
+            and _ev_action_wants_power(action)
+            and desired.get("vehicle_mode") == GREEN
+            and desired.get("green_adjustment")
+            and (limit := desired.get("power_limit"))
+            and held.get("key") == desired.get("vehicle_key")
+            and held.get("entity") == limit.get("entity_id")
+            and held.get("amps") != limit.get("value")
+            and (timestamp(held.get("until")) or now) > now
+        ):
+            return "green_holding"
         if not safety_ev_stop and not hvac_continuation and not action.desired_state.get("green_adjustment"):
             cap_reason = _daily_action_cap_reason(
                 action.asset,
@@ -3703,8 +4420,10 @@ class Executor:
         if self.hass is None:
             return None
         persistent_power_control = bool(
-            action.asset == ActionAsset.EV and self.entry_data.get("ev_power_limit_entity")
-            and self.store.data.get("ownership", {}).get("ev_smart_charging_state"))
+            action.asset == ActionAsset.EV
+            and self.entry_data.get("ev_power_limit_entity")
+            and self.store.data.get("ownership", {}).get("ev_smart_charging_state")
+        )
         target = (
             _ev_command_entity_for_action(action, self.entry_data)
             if action.asset == ActionAsset.EV
@@ -3714,7 +4433,10 @@ class Executor:
         if not entity_id:
             return None
         recent = _latest_applied_audit_for_asset(
-            self.store.data.get("execution_audit"), action.asset, now, persistent=persistent_power_control,
+            self.store.data.get("execution_audit"),
+            action.asset,
+            now,
+            persistent=persistent_power_control,
             selector=entity_id if action.asset == ActionAsset.ENPHASE else None,
         )
         if recent is None:
@@ -3724,8 +4446,11 @@ class Executor:
             power_id = self.entry_data.get("ev_power_limit_entity")
             expected_power = action.desired_state.get("observed_amps", post_state.get("ev_power_limit_entity"))
             actual_power = self.hass.states.get(power_id) if power_id else None
-            if (expected_power is not None and actual_power is not None
-                    and not native_limit_value_matches(actual_power, finite(expected_power))):
+            if (
+                expected_power is not None
+                and actual_power is not None
+                and not native_limit_value_matches(actual_power, finite(expected_power))
+            ):
                 return "external_ev_power_limit_conflict"
 
         if action.asset == ActionAsset.ENPHASE:
@@ -3734,8 +4459,12 @@ class Executor:
                 return None
             observed = str(getattr(state, "state", "") or "")
             prior = recent.get("desired_state")
-            expected = (post_state.get(CONF_ENPHASE_PROFILE) or post_state.get("current_profile")
-                        or post_state.get("profile") or (prior.get("profile") if isinstance(prior, dict) else None))
+            expected = (
+                post_state.get(CONF_ENPHASE_PROFILE)
+                or post_state.get("current_profile")
+                or post_state.get("profile")
+                or (prior.get("profile") if isinstance(prior, dict) else None)
+            )
             if expected and observed != str(expected):
                 return "external_enphase_profile_conflict"
         recent_desired_state = recent.get("desired_state")
@@ -3790,16 +4519,21 @@ class Executor:
         """Use the existing EV interruption alert for actionable control failures only."""
         invalid = action.desired_state.get("charging_reason") == "green_control_unavailable"
         self._green_failures = 0 if applied else self._green_failures + 1
-        if (not self.options.get(CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED, True)
-                or not invalid and self._green_failures < 2):
+        if (
+            not self.options.get(CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED, True)
+            or not invalid
+            and self._green_failures < 2
+        ):
             return
         message = (
             "Check the Enphase charger bindings, Charging Amps limits, measured power and native charging mode."
-            if invalid else "Check the Enphase mode and charging feedback. "
+            if invalid
+            else "Check the Enphase mode and charging feedback. "
             + f"Repeated attempts failed with {reason.replace('_', ' ')}."
         )
         await self._async_create_plan_fallback_notification(
-            title=self._notification_title("EV charging needs attention"), message=message,
+            title=self._notification_title("EV charging needs attention"),
+            message=message,
             notification_id=self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
         )
 
@@ -3826,9 +4560,12 @@ class Executor:
             self.options.get(CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED),
             default=True,
         ):
-            await self._async_dismiss_notifications((
-                *self._plan_fallback_notification_ids(), self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
-            ))
+            await self._async_dismiss_notifications(
+                (
+                    *self._plan_fallback_notification_ids(),
+                    self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
+                )
+            )
             return
         clean_violations = _clean_reason_codes(violations)
         grid_violations = [
@@ -3838,9 +4575,12 @@ class Executor:
             await self._async_dismiss_notifications(self._plan_fallback_notification_ids())
             return
         if plan.mode in {PlannerMode.DISABLED, PlannerMode.DRY_RUN}:
-            await self._async_dismiss_notifications((
-                *self._plan_fallback_notification_ids(), self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
-            ))
+            await self._async_dismiss_notifications(
+                (
+                    *self._plan_fallback_notification_ids(),
+                    self._notification_id(_EV_INTERRUPTED_NOTIFICATION_ID),
+                )
+            )
             return
         target_faults = HVAC_ROLLBACK_TARGET_FAULTS.intersection(plan.input_issues)
         details: dict[str, Any] = {}
@@ -3870,9 +4610,9 @@ class Executor:
             await self._async_dismiss_plan_fallback_notification(
                 self._notification_id(_HVAC_CAPABILITY_NOTIFICATION_ID)
             )
-        actionable_input_issues = _actionable_input_issues([
-            issue for issue in plan.input_issues if issue not in HVAC_ROLLBACK_TARGET_FAULTS or issue in target_faults
-        ])
+        actionable_input_issues = _actionable_input_issues(
+            [issue for issue in plan.input_issues if issue not in HVAC_ROLLBACK_TARGET_FAULTS or issue in target_faults]
+        )
         if "input_health_unsafe" in violations and actionable_input_issues:
             await self._async_create_plan_fallback_notification(
                 title=self._notification_title("configuration needs attention"),
@@ -3900,8 +4640,14 @@ class Executor:
         # Remove notifications created by releases that supported the retired
         # optimizer. This is intentionally cleanup-only and never creates one.
         await self._async_dismiss_plan_fallback_notification(self._notification_id(_RETIRED_FALLBACK_NOTIFICATION_ID))
-        infeasible = next((action for action in plan.actions
-                           if action.asset == ActionAsset.EV and action.desired_state.get("infeasible")), None)
+        infeasible = next(
+            (
+                action
+                for action in plan.actions
+                if action.asset == ActionAsset.EV and action.desired_state.get("infeasible")
+            ),
+            None,
+        )
         if self.options.get(CONF_EV_CONTROL_ENABLED, True) and infeasible is not None:
             await self._async_notify_ev_infeasible(infeasible)
         else:
@@ -3950,7 +4696,10 @@ class Executor:
         return self._notification_id(key)
 
     def _record_restore_failure(
-        self, failures: dict[str, list[str]], scope: str, unresolved_assets: set[str] | None,
+        self,
+        failures: dict[str, list[str]],
+        scope: str,
+        unresolved_assets: set[str] | None,
     ) -> None:
         """Merge failed assets and let a new incident replace unconfirmed cleanup."""
         if failures.get(scope) == []:
@@ -3958,20 +4707,18 @@ class Executor:
         failures[scope] = sorted(set(failures.get(scope, [])) | (unresolved_assets or {scope}))
 
     async def _async_reconcile_restore_notifications_locked(
-        self, *assets: str, all_restored: bool = False,
-        combined_failure: ActionOutcome | None = None, unresolved_assets: set[str] | None = None,
+        self,
+        *assets: str,
+        all_restored: bool = False,
+        combined_failure: ActionOutcome | None = None,
+        unresolved_assets: set[str] | None = None,
     ) -> None:
         """Retire confirmed recoveries and publish the current combined failure, if any."""
         failures = dict(self.store.data.get("restore_notification_failures", {}))
-        updated = {
-            scope: sorted(set(unresolved) - set(assets))
-            for scope, unresolved in failures.items()
-        }
+        updated = {scope: sorted(set(unresolved) - set(assets)) for scope, unresolved in failures.items()}
         pending_dismissals = {scope for scope, unresolved in updated.items() if scope != "all" and not unresolved}
         for asset in sorted(set(assets) | pending_dismissals):
-            dismissed = await self._async_dismiss_plan_fallback_notification(
-                self._restore_notification_id(asset)
-            )
+            dismissed = await self._async_dismiss_plan_fallback_notification(self._restore_notification_id(asset))
             if dismissed:
                 updated.pop(asset, None)
             else:
@@ -4019,15 +4766,21 @@ class Executor:
         self._pending_restore_message = None if delivered else message
 
     async def _async_notify_restore(
-        self, outcome: ActionOutcome, *, scope: str | None = None,
-        restored_assets: set[str] | None = None, unresolved_assets: set[str] | None = None,
+        self,
+        outcome: ActionOutcome,
+        *,
+        scope: str | None = None,
+        restored_assets: set[str] | None = None,
+        unresolved_assets: set[str] | None = None,
     ) -> None:
         """Reconcile full and device-scoped alerts without hiding pending recovery."""
         async with self._restore_notification_lock:
             if restored_assets is None:
-                restored_assets = (set(_RESTORE_ASSETS) if scope is None else {scope}) if (
-                    outcome.result == OutcomeResult.RESTORED
-                ) else set()
+                restored_assets = (
+                    (set(_RESTORE_ASSETS) if scope is None else {scope})
+                    if (outcome.result == OutcomeResult.RESTORED)
+                    else set()
+                )
             await self._async_reconcile_restore_notifications_locked(
                 *sorted(restored_assets),
                 all_restored=scope is None and restored_assets == _RESTORE_ASSETS,
@@ -4045,14 +4798,16 @@ class Executor:
                 notification_id=self._restore_notification_id(scope),
             )
 
-
     async def _async_notify_ev_infeasible(self, action: ControlAction) -> None:
         """Create a persistent notification for infeasible EV ready-by plans."""
-        if (action.asset != ActionAsset.EV or not action.desired_state.get("infeasible")
-                or action.desired_state.get("vehicle_mode")
-                or not self.options.get(CONF_EV_CONTROL_ENABLED, True)
-                or not strict_bool(self.options.get(CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED), default=True)
-                or self._in_notification_grace_period()):
+        if (
+            action.asset != ActionAsset.EV
+            or not action.desired_state.get("infeasible")
+            or action.desired_state.get("vehicle_mode")
+            or not self.options.get(CONF_EV_CONTROL_ENABLED, True)
+            or not strict_bool(self.options.get(CONF_PLAN_FALLBACK_NOTIFICATIONS_ENABLED), default=True)
+            or self._in_notification_grace_period()
+        ):
             return
         evidence = action.desired_state.get("optimization", {})
         action_limited = evidence.get("search_status") == "ev_daily_action_cap_reached"
@@ -4199,8 +4954,37 @@ class Executor:
 
     def _ev_handover_kw(self, action: ControlAction) -> float:
         """Cover the live cap until Manual has been confirmed and the new limit can be applied."""
-        if (action.desired_state.get("vehicle_mode") in {GREEN, NOW} and _ev_action_wants_power(action)
-                and manual_handover_required(self.hass, self.entry_data)):
+        if (
+            _ev_action_wants_power(action)
+            and action.desired_state.get("power_limit")
+            and self.hass is not None
+            and (entities := metered_entities(self.hass, self.entry_data))
+        ):
+            # The slider may retain 18 A while a new session defaults to 32 A.
+            # The planning maximum is not an upper bound on that physical draw.
+            number = available_state(self.hass, entities["ev_power_limit_entity"])
+            cap = power_capability(number, self.options)
+            maximum = finite(number.attributes.get("max")) if number else None
+            if cap is None or cap.unit != "A" or maximum is None or maximum < cap.current:
+                return float("inf")
+            desired = action.desired_state
+            limit = desired["power_limit"]
+            if (
+                desired.get("charging_observed")
+                and not desired.get("enphase_restart")
+                and desired.get("observed_amps") == cap.current == limit.get("value")
+                and limit.get("entity_id") == cap.entity_id
+                and limit.get("unit") == "A"
+                and (running := self._confirmed_running_kw(entities, cap.current, dt_util.utcnow()))
+                and running == limit.get("physical_power_kw")
+            ):
+                return running
+            return maximum * cap.kw_per_unit
+        if (
+            action.desired_state.get("vehicle_mode") in {GREEN, NOW}
+            and _ev_action_wants_power(action)
+            and manual_handover_required(self.hass, self.entry_data)
+        ):
             return self._live_ev_grid_limit_kw() or float("inf")
         return 0.0
 
@@ -4221,37 +5005,59 @@ class Executor:
             self.sync_ev_grid_reservation()
         previous_feedback = reservations.get(self.entry_id, {})
         result = reserve_ev_grid_capacity(
-            reservations, self.entry_id, action, context, now, self.options, handover_kw=self._ev_handover_kw(action),
+            reservations,
+            self.entry_id,
+            action,
+            context,
+            now,
+            self.options,
+            handover_kw=self._ev_handover_kw(action),
         )
         if result[0] is None and _ev_action_wants_power(action):
             # Planning can replace executor inputs during an acquisition.
             # Read feedback and any restored cap on the original charger.
             entry_data = dict(self.entry_data)
             self._provisional_ev_capacity = _ProvisionalEVCapacity(
-                entry_data, self._ev_capacity_inputs(entry_data), _positive_float(previous_feedback.get("load_kw")),
+                entry_data,
+                self._ev_capacity_inputs(entry_data),
+                _positive_float(previous_feedback.get("load_kw")),
             )
             reservation = reservations[self.entry_id]
             for key in (
-                "pending_power_limit", "confirmed_power_at", "confirmed_cap_kw", "observed_load_at",
-                "observed_load_kw", "observed_report_kw", "observed_activity_at", "cap_reduction",
+                "pending_power_limit",
+                "confirmed_power_at",
+                "confirmed_cap_kw",
+                "observed_load_at",
+                "observed_load_kw",
+                "observed_report_kw",
+                "observed_activity_at",
+                "cap_reduction",
                 EV_RETIRED_CAP_KW,
             ):
                 if value := previous_feedback.get(key):
                     reservation[key] = value
             requested_cap = action.desired_state.get("power_limit")
-            if (previous_feedback.get("confirmed_power_limit") is True
-                    and isinstance(requested_cap, dict)
-                    and requested_cap.get("entity_id") == entry_data.get("ev_power_limit_entity")
-                    and finite(requested_cap.get("physical_power_kw"))
-                    == reservation["load_kw"] == previous_feedback.get("load_kw")):
+            if (
+                previous_feedback.get("confirmed_power_limit") is True
+                and isinstance(requested_cap, dict)
+                and requested_cap.get("entity_id") == entry_data.get("ev_power_limit_entity")
+                and finite(requested_cap.get("physical_power_kw"))
+                == reservation["load_kw"]
+                == previous_feedback.get("load_kw")
+            ):
                 reservation["confirmed_power_limit"] = True
         return result
 
     def _ev_start_headroom_available(self, action: ControlAction, context: DecisionContext | None) -> bool:
         """Require a current reservation covering the requested load and shared headroom."""
-        if context is not None and (AI_END in action.desired_state or action.desired_state.get("vehicle_mode") in {
-            GREEN, NOW,
-        }):
+        if context is not None and (
+            AI_END in action.desired_state
+            or action.desired_state.get("vehicle_mode")
+            in {
+                GREEN,
+                NOW,
+            }
+        ):
             now = dt_util.utcnow()
             context = self._dispatch_context_at(context, now)
             if context is None or not context.slots or (slot := self.live_load_slot(context)) is None:
@@ -4267,11 +5073,18 @@ class Executor:
         # Confirmation of an earlier, lower cap can reduce the provisional
         # reservation while this start waits for persistence or readback.
         needed = max(ev_requested_load_kw(action, self.options), self._ev_handover_kw(action))
-        return reserved_load >= needed and ev_grid_headroom_reason(
-            reservations, self.entry_id, context, reserved_load,
-            _positive_float(self.options.get(CONF_GRID_IMPORT_LIMIT_KW)),
-            green_other_kw=action.desired_state.get("green_other_kw"),
-        ) is None
+        return (
+            reserved_load >= needed
+            and ev_grid_headroom_reason(
+                reservations,
+                self.entry_id,
+                context,
+                reserved_load,
+                _positive_float(self.options.get(CONF_GRID_IMPORT_LIMIT_KW)),
+                green_other_kw=action.desired_state.get("green_other_kw"),
+            )
+            is None
+        )
 
     def ai_grid_capacity(self) -> tuple[float, float, float]:
         """Capture reserved EV loads for planning on the event loop."""
@@ -4303,7 +5116,11 @@ class Executor:
         return None
 
     def ai_continuation_verified(
-        self, action: PlanAction, ownership: dict[str, Any], record: dict[str, Any], now: datetime,
+        self,
+        action: PlanAction,
+        ownership: dict[str, Any],
+        record: dict[str, Any],
+        now: datetime,
     ) -> bool:
         """Confirm the same equipment is still in the locally owned state."""
         if self.hass is None:
@@ -4312,9 +5129,13 @@ class Executor:
         if action.asset == ActionAsset.ENPHASE:
             entity = self.entry_data.get(CONF_ENPHASE_PROFILE)
             state = EnphaseProfileAdapter(self.hass, self.entry_data).observed_state(entity)
-            return (record.get("confirmed") is True and entity == record.get("entity_id")
-                    and _profile_control_service_for_target(self.entry_data, entity) == record.get("service")
-                    and state is not None and state.state == desired.get("profile"))
+            return (
+                record.get("confirmed") is True
+                and entity == record.get("entity_id")
+                and _profile_control_service_for_target(self.entry_data, entity) == record.get("service")
+                and state is not None
+                and state.state == desired.get("profile")
+            )
         if action.asset == ActionAsset.EV:
             live = available_state(self.hass, self.entry_data.get(CONF_EV_CHARGING))
             spending = self.store.data.get("ev_telemetry", {})
@@ -4324,36 +5145,52 @@ class Executor:
             if power_entity := self.entry_data.get("ev_power_limit_entity"):
                 cap = desired.get("power_limit")
                 state = available_state(self.hass, power_entity)
-                if (not isinstance(cap, dict) or state is None or cap.get("entity_id") != power_entity
-                        or state.attributes.get("unit_of_measurement") != cap.get("unit")
-                        or finite(state.state) is None or finite(state.state) != finite(cap.get("value"))):
+                if (
+                    not isinstance(cap, dict)
+                    or state is None
+                    or cap.get("entity_id") != power_entity
+                    or state.attributes.get("unit_of_measurement") != cap.get("unit")
+                    or finite(state.state) is None
+                    or finite(state.state) != finite(cap.get("value"))
+                ):
                     return False
-            return (live is not None and ev_charging_state_proves_active(live.state)
-                    and ownership.get(_EV_COMMAND_ENTITY_OWNERSHIP_KEY)
-                    == _ev_command_entity_for_action(action, self.entry_data)
-                    and (premium is None or (end is not None and premium >= end)))
+            return (
+                live is not None
+                and ev_charging_state_proves_active(live.state)
+                and ownership.get(_EV_COMMAND_ENTITY_OWNERSHIP_KEY)
+                == _ev_command_entity_for_action(action, self.entry_data)
+                and (premium is None or (end is not None and premium >= end))
+            )
         if action.asset == ActionAsset.DAIKIN:
             control = ownership.get("hvac_control", {})
             target = self.entry_data.get(CONF_DAIKIN_CLIMATE)
             state = available_state(self.hass, target)
-            return (control.get("main_state_committed") is True and not control.get("required_evidence_lost")
-                    and self._owned_hvac_entry_data().get(CONF_DAIKIN_CLIMATE) == target
-                    and state is not None and state.state == desired.get("hvac_mode")
-                    and hvac_feedback_is_observed(state)
-                    and temperature_targets_match(
-                        state.attributes.get("temperature"), desired.get("target_temperature"),
-                    )
-                    and self._ai_zone_settings_match(desired)
-                    and live_zone_control_rejection(self.hass, self.entry_data, self.options, desired, control, now)
-                    is None)
+            return (
+                control.get("main_state_committed") is True
+                and not control.get("required_evidence_lost")
+                and self._owned_hvac_entry_data().get(CONF_DAIKIN_CLIMATE) == target
+                and state is not None
+                and state.state == desired.get("hvac_mode")
+                and hvac_feedback_is_observed(state)
+                and temperature_targets_match(
+                    state.attributes.get("temperature"),
+                    desired.get("target_temperature"),
+                )
+                and self._ai_zone_settings_match(desired)
+                and live_zone_control_rejection(self.hass, self.entry_data, self.options, desired, control, now) is None
+            )
         export = ownership.get(EXPORT_ASSET, {})
         evidence = export_limit_evidence(self.hass, self.entry_data, self.options, now)
         observed = evidence["feedback"]
         return bool(
-            export.get("baseline") and export.get("expected")
-            and not export.get("pending") and not export.get("restoring")
-            and evidence.get("ready") and owned_feedback_issue(export, observed, evidence.get("feedback_issue")) is None
-            and expected_setting_matches(export, observed) and matches_export_tariff(desired, evidence["blocks"])
+            export.get("baseline")
+            and export.get("expected")
+            and not export.get("pending")
+            and not export.get("restoring")
+            and evidence.get("ready")
+            and owned_feedback_issue(export, observed, evidence.get("feedback_issue")) is None
+            and expected_setting_matches(export, observed)
+            and matches_export_tariff(desired, evidence["blocks"])
         )
 
     def _ai_zone_settings_match(self, desired: dict[str, Any]) -> bool:
@@ -4414,8 +5251,11 @@ class Executor:
         gross_at = load_sample_timestamp(state)
         if gross_at is None or gross_at > now or stale_load_source_since(state, now, self.options) is not None:
             return None
-        hvac = (0.0 if context.climate_inputs.get("power_source_type") == "estimated"
-                else self._ai_already_metered_power(self.entry_data.get(CONF_DAIKIN_POWER), gross_at, now))
+        hvac = (
+            0.0
+            if context.climate_inputs.get("power_source_type") == "estimated"
+            else self._ai_already_metered_power(self.entry_data.get(CONF_DAIKIN_POWER), gross_at, now)
+        )
         ev = self._ai_already_metered_power(self.entry_data.get("ev_power_entity"), gross_at, now)
         # Contradictory meters cannot establish that either planned load
         # is already included in the measured household consumption.
@@ -4426,15 +5266,15 @@ class Executor:
         # The projected EV load already covers this part of a rise in gross draw.
         # Missing or asynchronous evidence at either end earns no deduction.
         prior_ev = finite(context.ev_evidence.get("ai_ev_at_capture_kw"))
-        ev_rise = (max(metered_ev - prior_ev, 0)
-                   if prior_ev is not None and 0 <= prior_ev <= captured else 0)
+        ev_rise = max(metered_ev - prior_ev, 0) if prior_ev is not None and 0 <= prior_ev <= captured else 0
         upper = max(slot.baseline_load_forecast_upper_kw or 0, slot.baseline_load_forecast_kw)
         pv_lower = slot.pv_forecast_lower_kw
         if pv_entity := self.entry_data.get(CONF_PV_OBSERVED):
             pv = measured(self.hass.states.get(pv_entity), now, "power") or 0
             pv_lower = min(pv, slot.pv_forecast_kw or 0, pv_lower if pv_lower is not None else pv)
         return replace(
-            slot, baseline_load_forecast_upper_kw=max(upper + max(current - captured - ev_rise, 0), live_base),
+            slot,
+            baseline_load_forecast_upper_kw=max(upper + max(current - captured - ev_rise, 0), live_base),
             pv_forecast_lower_kw=pv_lower,
         )
 
@@ -4446,10 +5286,10 @@ class Executor:
 
     def _confirmed_ev_stop_limits(self, stopped_at: datetime) -> dict[str, Any] | None:
         limits = dict(self.store.data.get("command_rate_limits", {}))
-        if (
-            _EV_SAFETY_STOP_FAILED_AT_KEY in limits or _ev_safety_stop_backoff_active(
-                self.store.data.get("execution_audit"), stopped_at, limits=limits,
-            )
+        if _EV_SAFETY_STOP_FAILED_AT_KEY in limits or _ev_safety_stop_backoff_active(
+            self.store.data.get("execution_audit"),
+            stopped_at,
+            limits=limits,
         ):
             # A proven safe stop closes the failed command episode. Retain an
             # acknowledgement so historical audit failures cannot revive it.
@@ -4471,6 +5311,8 @@ class Executor:
         return None
 
     async def _async_end_ev_exposure(self, *, safe_stop_confirmed: bool = False) -> None:
+        self._session_limit = None
+        self._clear_meter_start()
         if safe_stop_confirmed and (limits := self._confirmed_ev_stop_limits(dt_util.utcnow())) is not None:
             await self.store.async_save_command_rate_limits(limits)
         if callable(self.ev_allocation_deadline_callback):
@@ -4494,27 +5336,35 @@ class Executor:
         confirmed_power = _positive_float(post_state.get("confirmed_power_kw"))
         pending = post_state.get("pending_power_limit")
         reservations = self._ev_grid_reservations()
-        if reservations is not None and self.entry_id and self._external_ev_topology_changed(
-            reservations.get(self.entry_id), action,
+        if (
+            reservations is not None
+            and self.entry_id
+            and self._external_ev_topology_changed(
+                reservations.get(self.entry_id),
+                action,
+            )
         ):
             return
-        if (wants_power and result.applied and isinstance(pending, dict)
-                and reservations is not None and self.entry_id in reservations):
+        if (
+            wants_power
+            and result.applied
+            and isinstance(pending, dict)
+            and reservations is not None
+            and self.entry_id in reservations
+        ):
             reservation = reservations[self.entry_id]
             now = dt_util.utcnow()
             check_ev_cap_feedback_clock(reservation, now)
             retained_pending = reservation.get("pending_power_limit")
-            same_pending_limit = (
-                isinstance(retained_pending, dict)
-                and all(retained_pending.get(key) == pending.get(key)
-                        for key in ("entity_id", "value", "unit", "physical_power_kw"))
+            same_pending_limit = isinstance(retained_pending, dict) and all(
+                retained_pending.get(key) == pending.get(key)
+                for key in ("entity_id", "value", "unit", "physical_power_kw")
             )
             confirmed_cap = finite(reservation.get("confirmed_cap_kw"))
             retired_cap = finite(reservation.get(EV_RETIRED_CAP_KW))
             requested_cap = finite(pending.get("physical_power_kw"))
-            same_confirmed_limit = (
-                (requested_cap is not None and requested_cap in (confirmed_cap, retired_cap))
-                or (confirmed_cap is None and timestamp(reservation.get("confirmed_power_at")) is not None)
+            same_confirmed_limit = (requested_cap is not None and requested_cap in (confirmed_cap, retired_cap)) or (
+                confirmed_cap is None and timestamp(reservation.get("confirmed_power_at")) is not None
             )
             if getattr(result, "power_limit_written", False) or (not same_pending_limit and not same_confirmed_limit):
                 reservation["pending_power_limit"] = pending
@@ -4565,7 +5415,10 @@ class Executor:
         self._clear_ev_grid_shedding_claim(self.entry_id)
 
     def _restore_ev_grid_reservation(
-        self, reservation: dict[str, Any], *, cap_rollback_confirmed: bool = False,
+        self,
+        reservation: dict[str, Any],
+        *,
+        cap_rollback_confirmed: bool = False,
         provisional: _ProvisionalEVCapacity | None = None,
     ) -> None:
         """Restore a prior reservation while retaining independent feedback."""
@@ -4577,16 +5430,23 @@ class Executor:
             if isinstance(pending, dict) and pending.get(EV_CAP_FEEDBACK_CLOCK_INVALID) is True:
                 reservation = dict(reservation)
                 invalidate_ev_cap_feedback_clock(reservation)
-            elif ("confirmed_power_at" in reservation and isinstance(proof := reservation.get("cap_reduction"), dict)
-                  and proof.get(EV_CAP_FEEDBACK_CLOCK_INVALID) is True):
+            elif (
+                "confirmed_power_at" in reservation
+                and isinstance(proof := reservation.get("cap_reduction"), dict)
+                and proof.get(EV_CAP_FEEDBACK_CLOCK_INVALID) is True
+            ):
                 # The shared proof was retired while its snapshot still held the old timestamp.
                 reservation = dict(reservation)
                 reservation.pop("confirmed_power_at")
             confirmed_at = timestamp(current.get("confirmed_power_at"))
             previous_confirmation = timestamp(reservation.get("confirmed_power_at"))
             confirmed_load = _positive_float(current.get("load_kw"))
-            if (not cap_rollback_confirmed and confirmed_load > 0 and confirmed_at is not None
-                    and (previous_confirmation is None or confirmed_at > previous_confirmation)):
+            if (
+                not cap_rollback_confirmed
+                and confirmed_load > 0
+                and confirmed_at is not None
+                and (previous_confirmation is None or confirmed_at > previous_confirmation)
+            ):
                 # An unsent acquisition can still confirm the previous command's reduction.
                 reservation = {
                     **reservation,
@@ -4595,23 +5455,29 @@ class Executor:
                     "confirmed_power_at": confirmed_at.isoformat(),
                 }
                 _copy_retained_ev_cap_evidence(reservation, current)
-            elif (current and previous_confirmation is not None
-                  and (confirmed_at is None or confirmed_at < previous_confirmation)
-                  and isinstance(reduction := reservation.get("cap_reduction"), dict)):
+            elif (
+                current
+                and previous_confirmation is not None
+                and (confirmed_at is None or confirmed_at < previous_confirmation)
+                and isinstance(reduction := reservation.get("cap_reduction"), dict)
+            ):
                 # A contradictory sample can retract the snapshot's proof while
                 # the acquisition is saving. Later reports may have moved on
                 # from that sample by the time we restore the snapshot.
                 reservation = dict(reservation)
                 if provisional is not None and not cap_rollback_confirmed:
                     reservation["load_kw"] = max(
-                        _positive_float(reservation.get("load_kw")), provisional.retained_load_kw,
+                        _positive_float(reservation.get("load_kw")),
+                        provisional.retained_load_kw,
                     )
                     _copy_retained_ev_cap_evidence(reservation, current)
                 else:
                     _reopen_ev_cap_reduction(reservation, reduction)
-            elif (confirmed_at == previous_confirmation
-                  and current.get("cap_reduction") != reservation.get("cap_reduction")
-                  and isinstance(proof := current.get("cap_reduction"), dict)):
+            elif (
+                confirmed_at == previous_confirmation
+                and current.get("cap_reduction") != reservation.get("cap_reduction")
+                and isinstance(proof := current.get("cap_reduction"), dict)
+            ):
                 # The newest proof can survive while older evidence is disputed.
                 reservation = {**reservation, "cap_reduction": _retained_ev_cap_proof(proof)}
             observed_kw = _positive_float(current.get("observed_load_kw"))
@@ -4662,8 +5528,13 @@ class Executor:
         """Read the current physical cap using the acquisition's original settings."""
         assert self.hass is not None
         provisional = self._provisional_ev_capacity
-        entry_data, options = (provisional.entry_data, provisional.options) if provisional else (
-            self.entry_data, self.options,
+        entry_data, options = (
+            (provisional.entry_data, provisional.options)
+            if provisional
+            else (
+                self.entry_data,
+                self.options,
+            )
         )
         limit_id = entry_data.get("ev_power_limit_entity")
         state = self.hass.states.get(limit_id) if limit_id else None
@@ -4671,7 +5542,10 @@ class Executor:
         return limit.current * limit.kw_per_unit if limit is not None else None
 
     def _retain_external_ev_grid_reservation(
-        self, entry_data: dict[str, Any] | None = None, *, capacity_inputs: dict[str, Any] | None = None,
+        self,
+        entry_data: dict[str, Any] | None = None,
+        *,
+        capacity_inputs: dict[str, Any] | None = None,
     ) -> None:
         """Keep restored active baseline load without planner stop ownership."""
         reservations = self._ev_grid_reservations()
@@ -4723,8 +5597,13 @@ class Executor:
         assert self.hass is not None
         self.sync_ev_grid_reservation()
         provisional = self._provisional_ev_capacity
-        entry_data, capacity_inputs = (provisional.entry_data, provisional.options) if provisional else (
-            self.entry_data, self._ev_capacity_inputs(self.entry_data),
+        entry_data, capacity_inputs = (
+            (provisional.entry_data, provisional.options)
+            if provisional
+            else (
+                self.entry_data,
+                self._ev_capacity_inputs(self.entry_data),
+            )
         )
         observed_load_kw = _positive_float(current.get("observed_load_kw"))
         observed_limit_kw = _positive_float(current.get("observed_limit_kw"))
@@ -4744,10 +5623,13 @@ class Executor:
             "observed_load_kw": observed_load_kw,
             "observed_limit_kw": observed_limit_kw,
         }
-        reservations[self.entry_id].update({
-            key: current[key] for key in ("observed_load_at", "observed_report_kw", "observed_activity_at")
-            if key in current
-        })
+        reservations[self.entry_id].update(
+            {
+                key: current[key]
+                for key in ("observed_load_at", "observed_report_kw", "observed_activity_at")
+                if key in current
+            }
+        )
         self._retain_external_ev_grid_reservation(entry_data, capacity_inputs=capacity_inputs)
         self._provisional_ev_capacity = None
         return True
@@ -4787,8 +5669,11 @@ class Executor:
             clock = self._ev_meter_clock(power_state)
             power_at = current_sample_reported_at(power_state, now, signal_clock=clock)
             observed_at = timestamp(reservation.get("observed_load_at")) or reserved_at
-            return (power_at is not None and power_at > max(boundary, observed_at)
-                    and measured(power_state, now, "power") == 0)
+            return (
+                power_at is not None
+                and power_at > max(boundary, observed_at)
+                and measured(power_state, now, "power") == 0
+            )
         return latest_stop_feedback > boundary
 
     def _external_ev_stop_source(self, entity_id: str, now: datetime) -> tuple[State | None, datetime | None]:
@@ -4807,7 +5692,10 @@ class Executor:
         return True
 
     def note_ev_grid_power_report(
-        self, power_state: State, *, on_evidence_changed: Callable[[], None] | None = None,
+        self,
+        power_state: State,
+        *,
+        on_evidence_changed: Callable[[], None] | None = None,
         received_at: datetime | None = None,
     ) -> bool:
         """Retain newly usable draw and keep later stop evidence ordered."""
@@ -4817,7 +5705,9 @@ class Executor:
         reservation = reservations.get(self.entry_id or "")
         if not isinstance(reservation, dict):
             return self.sync_ev_grid_reservation(
-                power_state=power_state, received_at=received_at, on_evidence_changed=on_evidence_changed,
+                power_state=power_state,
+                received_at=received_at,
+                on_evidence_changed=on_evidence_changed,
             )
         external_topology = _external_ev_topology(reservation)
         topology = external_topology
@@ -4830,7 +5720,9 @@ class Executor:
         confirmed_at, clock_changed = check_ev_cap_feedback_clock(reservation, now)
         if clock_changed:
             increased = self.sync_ev_grid_reservation(
-                power_state=power_state, received_at=received_at, on_evidence_changed=on_evidence_changed,
+                power_state=power_state,
+                received_at=received_at,
+                on_evidence_changed=on_evidence_changed,
             )
             if not increased:
                 if on_evidence_changed is None:
@@ -4859,24 +5751,41 @@ class Executor:
             "pending_power_limit" in reservation
             or new_external_meter_activity
             or (observed is not None and observed > _positive_float(reservation.get("load_kw")))
-            or (isinstance(reduction, dict) and observed is not None and reported is not None
-                and (_ev_cap_readback_changes_proof(reduction, observed, reported) or any(
-                    _ev_cap_readback_changes_proof(proof, observed, reported)
-                    for proof in reduction.get("history", ())
-                )))
+            or (
+                isinstance(reduction, dict)
+                and observed is not None
+                and reported is not None
+                and (
+                    _ev_cap_readback_changes_proof(reduction, observed, reported)
+                    or any(
+                        _ev_cap_readback_changes_proof(proof, observed, reported)
+                        for proof in reduction.get("history", ())
+                    )
+                )
+            )
         ):
             return self.sync_ev_grid_reservation(
-                power_state=power_state, received_at=received_at, on_evidence_changed=on_evidence_changed,
+                power_state=power_state,
+                received_at=received_at,
+                on_evidence_changed=on_evidence_changed,
             )
-        if (observed is not None and observed > 0 and reported is not None
-                and (confirmed_at is None or reported >= confirmed_at)):
+        if (
+            observed is not None
+            and observed > 0
+            and reported is not None
+            and (confirmed_at is None or reported >= confirmed_at)
+        ):
             reservation["observed_load_kw"] = max(_positive_float(reservation.get("observed_load_kw")), observed)
             if _note_ev_draw_report(reservation, observed, reported):
                 self._notify_ev_draw_changed(reservation)
         return False
 
     def sync_ev_grid_reservation(
-        self, *, power_state: Any = None, limit_state: State | None = None, received_at: datetime | None = None,
+        self,
+        *,
+        power_state: Any = None,
+        limit_state: State | None = None,
+        received_at: datetime | None = None,
         on_evidence_changed: Callable[[], None] | None = None,
     ) -> bool:
         """Refresh capacity and report whether its retained load increased."""
@@ -4885,15 +5794,19 @@ class Executor:
             return False
         reservation = reservations.get(self.entry_id)
         ownership = self.store.data.get("ownership", {})
-        if (reservation is None
-                and "ev_power_limit_entity" not in ownership.get("ev_smart_charging_state", {})):
+        if reservation is None and "ev_power_limit_entity" not in ownership.get("ev_smart_charging_state", {}):
             return False
         topology = _external_ev_topology(reservation)
         # Missing original settings leave measured draw authoritative for an
         # external mapping. Legacy reservations without a mapping use live settings.
         provisional = self._provisional_ev_capacity
-        entry_data, power_options = (provisional.entry_data, provisional.options) if provisional else (
-            self.entry_data, self.options,
+        entry_data, power_options = (
+            (provisional.entry_data, provisional.options)
+            if provisional
+            else (
+                self.entry_data,
+                self.options,
+            )
         )
         fixed_source = provisional is not None
         if topology is not None:
@@ -4926,7 +5839,9 @@ class Executor:
             if not observed or draw_at is None:
                 return False
             reservation = reservations[self.entry_id] = {
-                "load_kw": 0.0, "reserved_at": draw_at.isoformat(), EV_RESERVATION_RETAIN_WHEN_UNLOADED: True,
+                "load_kw": 0.0,
+                "reserved_at": draw_at.isoformat(),
+                EV_RESERVATION_RETAIN_WHEN_UNLOADED: True,
             }
         previous_load_kw = _positive_float(reservation.get("load_kw"))
         activity_changed = fallback is not None and _note_ev_activity(reservation, fallback[1])
@@ -4942,13 +5857,21 @@ class Executor:
             observed = None
         pending = reservation.get("pending_power_limit", {})
         command_at = timestamp(pending.get("at")) if isinstance(pending, dict) else None
+        session = metered_entities(self.hass, entry_data) if command_at else {}
         confirmed_limit = (
-            capability is not None and command_at is not None and reported is not None and reported >= command_at
+            capability is not None
+            and command_at is not None
+            and reported is not None
+            and reported >= command_at
             and _ev_cap_report_is_current(reservation, capability.current * capability.kw_per_unit, reported)
-            and pending.get("version") == 1 and pending.get("entity_id") == limit_id
-            and pending.get("unit") == capability.unit and finite(pending.get("value")) == capability.current
+            and pending.get("version") == 1
+            and pending.get("entity_id") == limit_id
+            and pending.get("unit") == capability.unit
+            and finite(pending.get("value")) == capability.current
             and finite(pending.get("physical_power_kw")) == capability.current * capability.kw_per_unit
-            and observed is not None and observed <= capability.current * capability.kw_per_unit + .01
+            and observed is not None
+            and observed <= capability.current * capability.kw_per_unit + 0.01
+            and (not session or observed > 0 and session_amps(self.hass, session) == capability.current)
         )
         draw_changed = _note_ev_draw_report(reservation, observed, reported)
         if confirmed_limit:
@@ -4956,22 +5879,32 @@ class Executor:
             confirmed_at = reported
             _record_ev_cap_confirmation(reservation, capability.current * capability.kw_per_unit, reported, provisional)
         observed_limit_kw = capability.current * capability.kw_per_unit if capability is not None else 0
-        if (limit_state is not None and limit_state is not current_limit
-                and (not fixed_source or limit_state.entity_id == limit_id)):
+        if (
+            limit_state is not None
+            and limit_state is not current_limit
+            and (not fixed_source or limit_state.entity_id == limit_id)
+        ):
             # A queued higher setpoint remains load evidence even when its
             # successor is unavailable. Use only the live state to prove a reduction.
             limit_reported = reported_at(limit_state)
-            if (limit_reported is not None and (confirmed_at is None or limit_reported >= confirmed_at)
-                    and (event_capability := power_capability(limit_state, power_options)) is not None):
+            if (
+                limit_reported is not None
+                and (confirmed_at is None or limit_reported >= confirmed_at)
+                and (event_capability := power_capability(limit_state, power_options)) is not None
+            ):
                 observed_limit_kw = max(observed_limit_kw, event_capability.current * event_capability.kw_per_unit)
         if (
-            topology is not None and observed_limit_kw
+            topology is not None
+            and observed_limit_kw
             and not _external_ev_limit_supported(self.hass, topology, observed or 0)
         ):
             observed_limit_kw = 0
-        still_confirmed = bool(reservation.get("confirmed_power_limit") and capability is not None
-                               and observed_limit_kw <= _positive_float(reservation.get("load_kw"))
-                               and (observed is None or observed <= _positive_float(reservation.get("load_kw")) + .01))
+        still_confirmed = bool(
+            reservation.get("confirmed_power_limit")
+            and capability is not None
+            and observed_limit_kw <= _positive_float(reservation.get("load_kw"))
+            and (observed is None or observed <= _positive_float(reservation.get("load_kw")) + 0.01)
+        )
         if not still_confirmed:
             # Fresh physical draw can exceed a configured rate or a previously
             # confirmed limit. Preserve that higher load until a confirmed
@@ -4979,7 +5912,8 @@ class Executor:
             reservation.pop("confirmed_power_limit", None)
             if observed is not None:
                 reservation["observed_load_kw"] = max(
-                    _positive_float(reservation.get("observed_load_kw")), observed,
+                    _positive_float(reservation.get("observed_load_kw")),
+                    observed,
                 )
             if observed_limit_kw > _positive_float(reservation.get("observed_limit_kw")):
                 reservation["observed_limit_kw"] = observed_limit_kw
@@ -5001,8 +5935,9 @@ class Executor:
         if self.ev_grid_draw_observed is None:
             return
         saved = self.store.data.get("ownership", {}).get("ev_smart_charging_state", {})
-        if ((isinstance(saved, dict) and "ev_power_limit_entity" in saved)
-                or reservation.get(EV_RESERVATION_EXTERNAL_BASELINE) is True):
+        if (isinstance(saved, dict) and "ev_power_limit_entity" in saved) or reservation.get(
+            EV_RESERVATION_EXTERNAL_BASELINE
+        ) is True:
             self.ev_grid_draw_observed()
 
     async def async_persist_ev_grid_reservation(self) -> None:
@@ -5098,7 +6033,8 @@ class Executor:
         if not isinstance(self.hass, HomeAssistant) or not self.entry_id:
             return {}
         handoffs = cast(
-            dict[str, _EVSignalClockHandoff], self.hass.data.get(DOMAIN, {}).get(EV_SIGNAL_CLOCK_HANDOFFS, {}),
+            dict[str, _EVSignalClockHandoff],
+            self.hass.data.get(DOMAIN, {}).get(EV_SIGNAL_CLOCK_HANDOFFS, {}),
         )
         handoff = handoffs.get(self.entry_id)
         if handoff is None:
@@ -5153,9 +6089,13 @@ class Executor:
         if native_binding is None:
             cap_options = reservations[self.entry_id].get(EV_RESERVATION_EXTERNAL_POWER_OPTIONS, {})
         handoff.observe(
-            self.hass, reservations, self.entry_id, _positive_float(self.options.get(CONF_EV_CHARGE_RATE_KW)),
+            self.hass,
+            reservations,
+            self.entry_id,
+            _positive_float(self.options.get(CONF_EV_CHARGE_RATE_KW)),
             _positive_float(self.options.get(CONF_GRID_IMPORT_LIMIT_KW)),
-            cap_options if isinstance(cap_options, dict) else self.options, native=native_binding is not None,
+            cap_options if isinstance(cap_options, dict) else self.options,
+            native=native_binding is not None,
         )
 
     def _remember_ev_signal_clock_handoff(self, entity_id: str, state: State | None) -> None:
@@ -5186,18 +6126,34 @@ class Executor:
         now = dt_util.utcnow()
         clock_invalidated = self._ev_feedback_clock_changed(now)
         clock_changed = self._record_native_ev_signal_clock(
-            entity_id, state, previous, (*binding[:3], binding[4]),
+            entity_id,
+            state,
+            previous,
+            (*binding[:3], binding[4]),
             received_at=state.last_updated if state is not None else None,
         )
         if state is None:
             return False if clock_invalidated else None
         control, charging = binding[:2]
-        previous_activity = None if clock_changed or "sampled_at_utc" in state.attributes else getattr(
-            previous, "state", None,
+        previous_activity = (
+            None
+            if clock_changed or "sampled_at_utc" in state.attributes
+            else getattr(
+                previous,
+                "state",
+                None,
+            )
         )
-        if ev_cap_may_become_active(
-            entity_id, previous_activity, state.state, control_ids=(control,), charging_id=charging,
-        ) and (at := self.native_ev_signal_reported_at(state, now)) is not None:
+        if (
+            ev_cap_may_become_active(
+                entity_id,
+                previous_activity,
+                state.state,
+                control_ids=(control,),
+                charging_id=charging,
+            )
+            and (at := self.native_ev_signal_reported_at(state, now)) is not None
+        ):
             capacity_changed = self._retain_native_ev_activity(at)
             if capacity_changed is not None:
                 return capacity_changed
@@ -5210,12 +6166,20 @@ class Executor:
             return False
         if received_at < state.last_updated:
             self._record_native_ev_signal_clock(
-                state.entity_id, state, state, (*binding[:3], binding[4]), received_at=received_at,
+                state.entity_id,
+                state,
+                state,
+                (*binding[:3], binding[4]),
+                received_at=received_at,
             )
         return self._ev_feedback_clock_changed(dt_util.utcnow())
 
     def note_external_ev_signal_clock(
-        self, entity_id: str, state: State | None, previous: State | None, received_at: datetime | None = None,
+        self,
+        entity_id: str,
+        state: State | None,
+        previous: State | None,
+        received_at: datetime | None = None,
     ) -> bool:
         """Keep source timing and report newer activity on the original charger."""
         binding = self._external_ev_signal_binding()
@@ -5224,15 +6188,29 @@ class Executor:
         now = dt_util.utcnow()
         clock_invalidated = self._ev_feedback_clock_changed(now)
         clock_changed = self._record_native_ev_signal_clock(
-            entity_id, state, previous, (*binding[:3], binding[4]), received_at=received_at,
+            entity_id,
+            state,
+            previous,
+            (*binding[:3], binding[4]),
+            received_at=received_at,
         )
         if state is None:
             return clock_invalidated
-        previous_activity = None if clock_changed or "sampled_at_utc" in state.attributes else getattr(
-            previous, "state", None,
+        previous_activity = (
+            None
+            if clock_changed or "sampled_at_utc" in state.attributes
+            else getattr(
+                previous,
+                "state",
+                None,
+            )
         )
         if not ev_cap_may_become_active(
-            entity_id, previous_activity, state.state, control_ids=(binding[0],), charging_id=binding[1],
+            entity_id,
+            previous_activity,
+            state.state,
+            control_ids=(binding[0],),
+            charging_id=binding[1],
         ):
             return clock_invalidated
         at = self.native_ev_signal_reported_at(state, now, received_at=received_at)
@@ -5247,7 +6225,9 @@ class Executor:
         return reservation is not None and check_ev_cap_feedback_clock(reservation, now)[1]
 
     def _ev_meter_clock(
-        self, state: State | None, received_at: datetime | None = None,
+        self,
+        state: State | None,
+        received_at: datetime | None = None,
     ) -> EVImplicitSignalClock | None:
         if state is not None and "sampled_at_utc" in state.attributes:
             binding = self._native_ev_signal_binding() or self._external_ev_signal_binding()
@@ -5258,19 +6238,34 @@ class Executor:
         return None
 
     def native_ev_signal_reported_at(
-        self, state: State, now: datetime, *, received_at: datetime | None = None,
+        self,
+        state: State,
+        now: datetime,
+        *,
+        received_at: datetime | None = None,
     ) -> datetime | None:
         """Read an implicit report in the clock mode that was active at its receipt."""
         return stop_signal_reported_at(
-            state, now, received_at=received_at, implicit_clock=self._native_ev_signal_clocks.get(state.entity_id),
+            state,
+            now,
+            received_at=received_at,
+            implicit_clock=self._native_ev_signal_clocks.get(state.entity_id),
         )
 
     def _record_native_ev_signal_clock(
-        self, entity_id: str, state: State | None, previous: State | None, sources: tuple[str | None, ...],
-        *, received_at: datetime | None = None,
+        self,
+        entity_id: str,
+        state: State | None,
+        previous: State | None,
+        sources: tuple[str | None, ...],
+        *,
+        received_at: datetime | None = None,
     ) -> bool:
         clock_changed, clock = updated_ev_signal_clock(
-            state, previous, self._native_ev_signal_clocks.get(entity_id), received_at,
+            state,
+            previous,
+            self._native_ev_signal_clocks.get(entity_id),
+            received_at,
         )
         if clock is not None:
             for old_source in self._native_ev_signal_clocks.keys() - set(sources):
@@ -5291,13 +6286,19 @@ class Executor:
         new_claim = reservation is None
         if reservation is None:
             reservation = reservations[self.entry_id] = {
-                "load_kw": 0.0, "reserved_at": at.isoformat(), EV_RESERVATION_RETAIN_WHEN_UNLOADED: True,
+                "load_kw": 0.0,
+                "reserved_at": at.isoformat(),
+                EV_RESERVATION_RETAIN_WHEN_UNLOADED: True,
             }
             self.sync_ev_grid_reservation()
         return new_claim if _note_ev_activity(reservation, at) else None
 
     def observe_ev_unload(
-        self, observations: ExitStack, on_feedback: Callable[[bool], None], *, preserve_control: bool,
+        self,
+        observations: ExitStack,
+        on_feedback: Callable[[bool], None],
+        *,
+        preserve_control: bool,
     ) -> None:
         """Retain applicable EV feedback from listener shutdown through handoff."""
         reservations = self._ev_grid_reservations() or {}
@@ -5308,7 +6309,10 @@ class Executor:
         self._retain_ev_grid_reservation_when_unloaded()
         entry_data = _external_ev_topology(reservation) or self._ev_restore_entry_data(ownership)
         retained = self._observe_native_ev_stop(
-            observations, entry_data, on_feedback=on_feedback, preserve_control=preserve_control,
+            observations,
+            entry_data,
+            on_feedback=on_feedback,
+            preserve_control=preserve_control,
         )
         key = (*_ev_stop_inputs(entry_data), entry_data.get(CONF_EV_CONNECTED))
         self._ev_unload_draw = (key, retained)
@@ -5322,8 +6326,10 @@ class Executor:
         topology = _external_ev_topology(reservation)
         previous_load = _positive_float(reservation.get("load_kw")) if reservation is not None else 0.0
         self._observe_native_ev_stop(
-            observations, topology if topology is not None else self._ev_restore_entry_data(ownership),
-            on_feedback=on_feedback, preserve_control=True,
+            observations,
+            topology if topology is not None else self._ev_restore_entry_data(ownership),
+            on_feedback=on_feedback,
+            preserve_control=True,
         )
         if self.sync_ev_grid_reservation(on_evidence_changed=partial(on_feedback, False)):
             on_feedback(True)
@@ -5331,14 +6337,21 @@ class Executor:
         return _positive_float(current.get("load_kw")) > previous_load
 
     def _observe_native_ev_adapter(
-        self, observations: ExitStack, adapter: EVChargerAdapter, entry_data: dict[str, Any],
+        self,
+        observations: ExitStack,
+        adapter: EVChargerAdapter,
+        entry_data: dict[str, Any],
     ) -> None:
         adapter.stop_observations = self._observe_native_ev_stop(observations, entry_data)
         adapter.retained_draw_at = self.ev_grid_draw_at
 
     def _observe_native_ev_stop(
-        self, observations: ExitStack, entry_data: dict[str, Any], *,
-        on_feedback: Callable[[bool], None] | None = None, preserve_control: bool = False,
+        self,
+        observations: ExitStack,
+        entry_data: dict[str, Any],
+        *,
+        on_feedback: Callable[[bool], None] | None = None,
+        preserve_control: bool = False,
     ) -> NativeEVStopObservations:
         """Retain meter and control evidence through one restore or unload."""
         control_id, charging_id, power_id = _ev_stop_inputs(entry_data)
@@ -5375,7 +6388,9 @@ class Executor:
                 if fallback is None:
                     retained.note_stop_receipt(state.entity_id, None, received_at or state.last_updated)
                     self.note_ev_grid_power_report(
-                        state, on_evidence_changed=on_evidence_changed, received_at=received_at,
+                        state,
+                        on_evidence_changed=on_evidence_changed,
+                        received_at=received_at,
                     )
                     return
                 draw, at = fallback
@@ -5396,14 +6411,19 @@ class Executor:
             previous_report_kw = current.get("observed_report_kw")
             if draw and current.get(EV_RESERVATION_EXTERNAL_BASELINE) is True:
                 increased = self.sync_ev_grid_reservation(
-                    power_state=state, on_evidence_changed=on_evidence_changed, received_at=received_at,
+                    power_state=state,
+                    on_evidence_changed=on_evidence_changed,
+                    received_at=received_at,
                 )
             else:
                 increased = self.note_ev_grid_power_report(
-                    state, on_evidence_changed=on_evidence_changed, received_at=received_at,
+                    state,
+                    on_evidence_changed=on_evidence_changed,
+                    received_at=received_at,
                 )
             if on_feedback is not None and (
-                increased or self.ev_grid_activity_at() != previous_activity
+                increased
+                or self.ev_grid_activity_at() != previous_activity
                 or current.get("observed_report_kw") != previous_report_kw
             ):
                 on_feedback(increased)
@@ -5413,12 +6433,15 @@ class Executor:
             now = dt_util.utcnow()
             explicit_sample = "sampled_at_utc" in state.attributes
             clock_changed = self._record_native_ev_signal_clock(
-                entity_id, state, previous, key, received_at=received_at,
+                entity_id,
+                state,
+                previous,
+                key,
+                received_at=received_at,
             )
             at = self.native_ev_signal_reported_at(state, now, received_at=received_at)
-            stopped = (
-                (entity_id in (control_id, connection_id) and connection(state.state) is False)
-                or (entity_id == charging_id and ev_charging_state_for_stop(state.state) is False)
+            stopped = (entity_id in (control_id, connection_id) and connection(state.state) is False) or (
+                entity_id == charging_id and ev_charging_state_for_stop(state.state) is False
             )
             if stopped and at is not None:
                 receipt = state.last_updated if explicit_sample else at
@@ -5429,7 +6452,11 @@ class Executor:
                 return
             previous_activity = None if explicit_sample or clock_changed else getattr(previous, "state", None)
             active = ev_cap_may_become_active(
-                entity_id, previous_activity, state.state, control_ids=(control_id,), charging_id=charging_id,
+                entity_id,
+                previous_activity,
+                state.state,
+                control_ids=(control_id,),
+                charging_id=charging_id,
             )
             if active or stopped:
                 retained.note_signal(at, active)
@@ -5459,11 +6486,23 @@ class Executor:
             previous = event.data.get("old_state")
             if entity_id != limit_id:
                 retain_signal(state, previous, state.last_updated)
-            if limit_id is not None and on_feedback is not None and (entity_id == limit_id or ev_cap_may_become_active(
-                entity_id, getattr(previous, "state", None), state.state,
-                control_ids=(control_id, connection_id), charging_id=charging_id,
-            )) and self.sync_ev_grid_reservation(
-                limit_state=state if entity_id == limit_id else None, on_evidence_changed=on_evidence_changed,
+            if (
+                limit_id is not None
+                and on_feedback is not None
+                and (
+                    entity_id == limit_id
+                    or ev_cap_may_become_active(
+                        entity_id,
+                        getattr(previous, "state", None),
+                        state.state,
+                        control_ids=(control_id, connection_id),
+                        charging_id=charging_id,
+                    )
+                )
+                and self.sync_ev_grid_reservation(
+                    limit_state=state if entity_id == limit_id else None,
+                    on_evidence_changed=on_evidence_changed,
+                )
             ):
                 on_feedback(True)
 
@@ -5572,9 +6611,14 @@ class Executor:
             _LOGGER.exception("Unable to save EV start dispatch evidence")
 
     async def _async_rollback_ev_start(
-        self, previous_reservation: dict[str, Any] | None, previous_ownership: dict[str, Any], *,
-        stopped: bool = False, command_sent: bool = False,
-        previous_spending: dict[str, Any] | None = None, dispatch: _EVDispatch | None = None,
+        self,
+        previous_reservation: dict[str, Any] | None,
+        previous_ownership: dict[str, Any],
+        *,
+        stopped: bool = False,
+        command_sent: bool = False,
+        previous_spending: dict[str, Any] | None = None,
+        dispatch: _EVDispatch | None = None,
     ) -> None:
         """Revert the provisional claim, or clear it after a confirmed stop."""
         if dispatch is not None and not command_sent and not stopped:
@@ -5624,8 +6668,11 @@ class Executor:
             # Retire only the marker for the exact, still-owned recovery.
             for control in (hvac_control, hvac_control.get("attempt_snapshot", {})):
                 saved = control.get(_HVAC_MAIN_STATE_OWNERSHIP_KEY)
-                if (isinstance(saved, dict) and saved.get("off_start_restore_attempted")
-                        and saved.get("off_start_memory") == main_state["off_start_memory"]):
+                if (
+                    isinstance(saved, dict)
+                    and saved.get("off_start_restore_attempted")
+                    and saved.get("off_start_memory") == main_state["off_start_memory"]
+                ):
                     saved.pop("off_start_restore_attempted")
                     saved["zone_recovery_blocker"] = main_state["zone_recovery_blocker"]
                     ownership["hvac_control"] = hvac_control
@@ -5680,7 +6727,9 @@ class Executor:
             hvac_control.pop(_HVAC_MAIN_STATE_OWNERSHIP_KEY, None)
             hvac_control.pop("main_state_committed", None)
         discard_superseded_confirmation(
-            hvac_control, owned_data.get(CONF_DAIKIN_CLIMATE) if main_superseded else None, zone_entity_ids,
+            hvac_control,
+            owned_data.get(CONF_DAIKIN_CLIMATE) if main_superseded else None,
+            zone_entity_ids,
         )
         zone_states = dict(hvac_control.get("zone_states", {}))
         for entity_id in zone_entity_ids:
@@ -5691,7 +6740,10 @@ class Executor:
         await self._async_flush_provisional_state()
 
     async def _async_persist_hvac_confirmation(
-        self, record: dict[str, Any] | None, *, restoration: bool = False,
+        self,
+        record: dict[str, Any] | None,
+        *,
+        restoration: bool = False,
     ) -> None:
         """Flush command uncertainty without replacing the original restoration baseline."""
         ownership = deepcopy(self.store.data.get("ownership", {}))
@@ -5720,8 +6772,13 @@ class Executor:
         if not hvac_feedback_is_observed(state):
             return
         feedback_at = self.hvac_mode_feedback.mode_feedback_at(entity, state)
-        updated = reconcile_cycle(cycle, dt_util.utcnow(), state.state, feedback_at,
-                                  getattr(state, "last_reported", getattr(state, "last_updated", None)))
+        updated = reconcile_cycle(
+            cycle,
+            dt_util.utcnow(),
+            state.state,
+            feedback_at,
+            getattr(state, "last_reported", getattr(state, "last_updated", None)),
+        )
         if updated != cycle:
             await self.store.async_save_hvac_cycle(updated)
             await self.store.async_flush()
@@ -5732,11 +6789,18 @@ class Executor:
         if cycle.get("entity_id") != entity:
             return False
         state = self.hass.states.get(entity) if self.hass is not None and entity else None
-        return cycle_active(cycle, now, int(self.options.get("hvac_min_cycle_minutes", 20)),
-                            desired_mode, state.state if hvac_feedback_is_observed(state) else None)
+        return cycle_active(
+            cycle,
+            now,
+            int(self.options.get("hvac_min_cycle_minutes", 20)),
+            desired_mode,
+            state.state if hvac_feedback_is_observed(state) else None,
+        )
 
     def _configure_pending_hvac_adapter(
-        self, adapter: DaikinHVACAdapter, pending: dict[str, Any],
+        self,
+        adapter: DaikinHVACAdapter,
+        pending: dict[str, Any],
     ) -> Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]:
         """Wire one adapter to the shared pending-transaction protocol."""
         previous_intents: dict[str, dict[str, Any]] = {}
@@ -5754,14 +6818,22 @@ class Executor:
             async def persist_cycle(record: dict[str, Any]) -> None:
                 now = dt_util.utcnow()
                 restoration = record.get("restoration") or "restore_main" in pending or "restore_zones" in pending
-                mandatory = restoration or record["service"] == "turn_off" or (
-                    record["service"] == "set_hvac_mode" and record.get("requested", {}).get("hvac_mode") == "off")
+                mandatory = (
+                    restoration
+                    or record["service"] == "turn_off"
+                    or (record["service"] == "set_hvac_mode" and record.get("requested", {}).get("hvac_mode") == "off")
+                )
                 if record["stage"] in {"intent", "dispatch"}:
-                    desired_mode = ("off" if record["service"] == "turn_off" else
-                                    record.get("requested", {}).get("hvac_mode") or pending.get("hvac_mode"))
+                    desired_mode = (
+                        "off"
+                        if record["service"] == "turn_off"
+                        else record.get("requested", {}).get("hvac_mode") or pending.get("hvac_mode")
+                    )
                     current_cycle = self.store.data.get("hvac_cycle", {})
-                    own_cycle = (current_cycle.get("pending", {}).get("context_id") in cycle_transaction_contexts
-                                 or current_cycle.get("confirmed_context_id") in cycle_transaction_contexts)
+                    own_cycle = (
+                        current_cycle.get("pending", {}).get("context_id") in cycle_transaction_contexts
+                        or current_cycle.get("confirmed_context_id") in cycle_transaction_contexts
+                    )
                     if not restoration and not own_cycle and self._hvac_cycle_active(desired_mode, now):
                         raise RuntimeError("hvac_min_cycle_active")
                     cycle_transaction_contexts.add(record["context_id"])
@@ -5774,7 +6846,8 @@ class Executor:
                         prior = record_cycle({}, {**record["prior_mode_intent"], "stage": "intent"}, now).get("pending")
                     previous_intents[record["context_id"]] = deepcopy(prior or {})
                 updated = (
-                    retire_cycle_intent(current, record) if record["stage"] == "not_dispatched"
+                    retire_cycle_intent(current, record)
+                    if record["stage"] == "not_dispatched"
                     else record_cycle(current, record, now)
                 )
                 if updated != current:
@@ -5788,9 +6861,14 @@ class Executor:
                         self.store.data["hvac_cycle"] = updated
 
             cycle = self.store.data.get("hvac_cycle", {})
-            cycle_callback(persist_cycle, mode_feedback=self.hvac_mode_feedback, unresolved_mode=bool(
-                cycle.get("entity_id") == getattr(adapter, "entry_data", {}).get(CONF_DAIKIN_CLIMATE)
-                and isinstance(cycle.get("pending"), dict)))
+            cycle_callback(
+                persist_cycle,
+                mode_feedback=self.hvac_mode_feedback,
+                unresolved_mode=bool(
+                    cycle.get("entity_id") == getattr(adapter, "entry_data", {}).get(CONF_DAIKIN_CLIMATE)
+                    and isinstance(cycle.get("pending"), dict)
+                ),
+            )
         pending["deferred_zone_entities"] = adapter.deferred_zone_entities
         transaction_id = pending.setdefault("transaction_id", Context().id)
 
@@ -5816,8 +6894,8 @@ class Executor:
                         record = {
                             **record,
                             **command_attribution(),
-                            "zone_targets": pending.get("restore_zones") or self.store.data.get("ownership", {}).get(
-                                "hvac_control", {}).get("zone_states", {}),
+                            "zone_targets": pending.get("restore_zones")
+                            or self.store.data.get("ownership", {}).get("hvac_control", {}).get("zone_states", {}),
                             "mode_commands": deepcopy(pending.get("mode_commands", [])[-30:]),
                         }
                     await self._async_persist_hvac_confirmation(record, restoration=restoration)
@@ -5839,8 +6917,10 @@ class Executor:
             histories = [mode_commands]
             for item in self.hvac_feedback_commands:
                 history = item.get("mode_commands")
-                if history is not None and item.get("service") == "set_temperature" and not any(
-                    history is existing for existing in histories
+                if (
+                    history is not None
+                    and item.get("service") == "set_temperature"
+                    and not any(history is existing for existing in histories)
                 ):
                     histories.append(history)
             return histories
@@ -5856,8 +6936,9 @@ class Executor:
                 # Failed writes leave the live cache. Retain their conflicts
                 # on older head evidence for coupled zone feedback.
                 for command in self.hvac_feedback_commands:
-                    if (command.get("entity_id") == adapter.entry_data.get(CONF_DAIKIN_CLIMATE)
-                            and command.get("service") in {"set_hvac_mode", "set_temperature"}):
+                    if command.get("entity_id") == adapter.entry_data.get(CONF_DAIKIN_CLIMATE) and command.get(
+                        "service"
+                    ) in {"set_hvac_mode", "set_temperature"}:
                         retired = command.setdefault("coupled_feedback_superseding_entities", [])
                         if record["entity_id"] not in retired:
                             retired.append(record["entity_id"])
@@ -5876,9 +6957,11 @@ class Executor:
                 ).get("zone_states", {})
                 self.hvac_feedback_commands.append(
                     {
-                        **evidence, "zone_targets": zone_targets,
+                        **evidence,
+                        "zone_targets": zone_targets,
                         "mode_commands": mode_commands if record["service"] == "set_temperature" else [],
-                        "issued_at": now, "deadline": now + timedelta(seconds=HVAC_ZONE_SETTLE_MAX_SECONDS),
+                        "issued_at": now,
+                        "deadline": now + timedelta(seconds=HVAC_ZONE_SETTLE_MAX_SECONDS),
                     }
                 )
                 if record["service"] in {"turn_on", "turn_off", "set_hvac_mode"}:
@@ -6138,7 +7221,9 @@ def _external_ev_topology(reservation: Any) -> dict[str, str] | None:
 
 
 def _external_ev_limit_supported(
-    hass: HomeAssistant | None, topology: dict[str, Any], observed_load_kw: float,
+    hass: HomeAssistant | None,
+    topology: dict[str, Any],
+    observed_load_kw: float,
 ) -> bool:
     """Require connection and evidence of activity before counting an external cap."""
     from .ev import ev_charging_state_proves_active
@@ -6184,7 +7269,9 @@ def _raise_ev_draw_reservation(reservation: dict[str, Any], draw: float) -> bool
 
 
 def _note_ev_draw_report(
-    reservation: dict[str, Any], observed: float | None, reported: datetime | None,
+    reservation: dict[str, Any],
+    observed: float | None,
+    reported: datetime | None,
 ) -> bool:
     if not observed or reported is None:
         return False
@@ -6196,9 +7283,13 @@ def _note_ev_draw_report(
     if reported != observed_at:
         return False
     previous = reservation.get("observed_report_kw")
-    retained_kw = _positive_float(previous) or _positive_float(
-        reservation.get("observed_load_kw"),
-    ) or _positive_float(reservation.get("load_kw"))
+    retained_kw = (
+        _positive_float(previous)
+        or _positive_float(
+            reservation.get("observed_load_kw"),
+        )
+        or _positive_float(reservation.get("load_kw"))
+    )
     report_kw = max(retained_kw, observed)
     reservation["observed_report_kw"] = report_kw
     return bool(report_kw != previous)
@@ -6212,40 +7303,53 @@ def _ev_cap_report_is_current(reservation: dict[str, Any], limit_kw: float, repo
     if latest_draw is None or reported > latest_draw:
         return True
     latest_kw = finite(reservation.get("observed_report_kw"))
-    return reported == latest_draw and latest_kw is not None and latest_kw <= limit_kw + .01
+    return reported == latest_draw and latest_kw is not None and latest_kw <= limit_kw + 0.01
 
 
 def _record_ev_cap_confirmation(
-    reservation: dict[str, Any], limit_kw: float, reported: datetime, provisional: _ProvisionalEVCapacity | None = None,
+    reservation: dict[str, Any],
+    limit_kw: float,
+    reported: datetime,
+    provisional: _ProvisionalEVCapacity | None = None,
 ) -> None:
     """Retain enough evidence to reopen a reduction disputed at the same source time."""
     pending = reservation.pop("pending_power_limit", None)
     previous = reservation.get("cap_reduction")
     previous_clock_invalid = isinstance(previous, dict) and previous.get(EV_CAP_FEEDBACK_CLOCK_INVALID) is True
     if isinstance(pending, dict):
-        if (isinstance(previous, dict) and not previous_clock_invalid and previous["cap_kw"] == limit_kw
-                and timestamp(previous.get("confirmed_at")) == reported):
+        if (
+            isinstance(previous, dict)
+            and not previous_clock_invalid
+            and previous["cap_kw"] == limit_kw
+            and timestamp(previous.get("confirmed_at")) == reported
+        ):
             # The listener can consume the report while the adapter is still
             # finishing a real write. Keep the peak that same report retired.
             reservation["cap_reduction"] = {**previous, "pending_limit": dict(pending)}
         else:
             prior_load = _positive_float(reservation.get("load_kw"))
-            retained_load = prior_load if provisional is None else max(
-                provisional.retained_load_kw,
-                _positive_float(reservation.get("observed_load_kw")),
-                _positive_float(reservation.get("observed_limit_kw")),
+            retained_load = (
+                prior_load
+                if provisional is None
+                else max(
+                    provisional.retained_load_kw,
+                    _positive_float(reservation.get("observed_load_kw")),
+                    _positive_float(reservation.get("observed_limit_kw")),
+                )
             )
             reservation["cap_reduction"] = {
                 "prior_load_kw": prior_load,
                 "retained_load_kw": retained_load,
                 "cap_kw": limit_kw,
                 "confirmed_at": reported.isoformat(),
-                "prior_confirmation_at": None if previous_clock_invalid else reservation.get("confirmed_power_at") or (
-                    previous.get("confirmed_at") if isinstance(previous, dict) else None
-                ),
-                "prior_confirmed_cap_kw": None if previous_clock_invalid else reservation.get("confirmed_cap_kw") or (
-                    previous.get("cap_kw") if isinstance(previous, dict) else None
-                ),
+                "prior_confirmation_at": None
+                if previous_clock_invalid
+                else reservation.get("confirmed_power_at")
+                or (previous.get("confirmed_at") if isinstance(previous, dict) else None),
+                "prior_confirmed_cap_kw": None
+                if previous_clock_invalid
+                else reservation.get("confirmed_cap_kw")
+                or (previous.get("cap_kw") if isinstance(previous, dict) else None),
                 "pending_limit": dict(pending),
             }
             if isinstance(previous, dict):
@@ -6272,10 +7376,14 @@ def _ev_cap_history(previous: dict[str, Any]) -> list[dict[str, Any]]:
         history[-1] = {
             **history[-1],
             "prior_load_kw": max(
-                history[-1]["prior_load_kw"], dropped["prior_load_kw"], dropped.get("disputed_load_kw", 0),
+                history[-1]["prior_load_kw"],
+                dropped["prior_load_kw"],
+                dropped.get("disputed_load_kw", 0),
             ),
             "retained_load_kw": max(
-                history[-1]["retained_load_kw"], dropped["retained_load_kw"], dropped.get("disputed_load_kw", 0),
+                history[-1]["retained_load_kw"],
+                dropped["retained_load_kw"],
+                dropped.get("disputed_load_kw", 0),
             ),
             "prior_confirmation_at": None,
             "prior_confirmed_cap_kw": None,
@@ -6293,8 +7401,13 @@ def _retained_ev_cap_proof(proof: dict[str, Any]) -> dict[str, Any]:
 
 def _copy_retained_ev_cap_evidence(reservation: dict[str, Any], current: dict[str, Any]) -> None:
     for key in (
-        "pending_power_limit", "confirmed_power_limit", "confirmed_power_at", "confirmed_cap_kw",
-        "observed_limit_kw", "cap_reduction", EV_RETIRED_CAP_KW,
+        "pending_power_limit",
+        "confirmed_power_limit",
+        "confirmed_power_at",
+        "confirmed_cap_kw",
+        "observed_limit_kw",
+        "cap_reduction",
+        EV_RETIRED_CAP_KW,
     ):
         if key not in current:
             reservation.pop(key, None)
@@ -6308,15 +7421,22 @@ def _ev_cap_readback_changes_proof(proof: dict[str, Any], observed: float, repor
     confirmed_at = timestamp(proof.get("confirmed_at"))
     if confirmed_at == reported:
         return observed > max(
-            _positive_float(proof.get("cap_kw")) + .01, _positive_float(proof.get("disputed_load_kw")),
+            _positive_float(proof.get("cap_kw")) + 0.01,
+            _positive_float(proof.get("disputed_load_kw")),
         )
     prior = timestamp(proof.get("prior_confirmation_at"))
-    return (confirmed_at is not None and reported < confirmed_at and (prior is None or reported > prior)
-            and observed > _positive_float(proof.get("retained_load_kw")))
+    return (
+        confirmed_at is not None
+        and reported < confirmed_at
+        and (prior is None or reported > prior)
+        and observed > _positive_float(proof.get("retained_load_kw"))
+    )
 
 
 def _retain_ev_cap_readback(
-    reservation: dict[str, Any], observed: float | None, reported: datetime | None,
+    reservation: dict[str, Any],
+    observed: float | None,
+    reported: datetime | None,
     provisional: _ProvisionalEVCapacity | None = None,
 ) -> bool:
     reduction = reservation.get("cap_reduction")
@@ -6367,11 +7487,13 @@ def _reopen_ev_cap_reduction(reservation: dict[str, Any], reduction: dict[str, A
     reservation.pop("cap_reduction", None)
     for index, proof in enumerate(history):
         if not (disputed_load := proof.get("disputed_load_kw")):
-            reservation["cap_reduction"] = {**proof, "history": history[index + 1:]}
+            reservation["cap_reduction"] = {**proof, "history": history[index + 1 :]}
             break
         load = max(load, disputed_load, proof["prior_load_kw"])
         retained_load = max(
-            retained_load, _positive_float(disputed_load), _positive_float(proof.get("retained_load_kw")),
+            retained_load,
+            _positive_float(disputed_load),
+            _positive_float(proof.get("retained_load_kw")),
         )
         prior_confirmation = proof.get("prior_confirmation_at")
         prior_cap = proof.get("prior_confirmed_cap_kw")
@@ -6446,7 +7568,12 @@ def _entity_id_from_service_target(target: str | None) -> str | None:
 
 
 def _latest_applied_audit_for_asset(
-    audit: Any, asset: ActionAsset, now: datetime, *, persistent: bool = False, selector: str | None = None,
+    audit: Any,
+    asset: ActionAsset,
+    now: datetime,
+    *,
+    persistent: bool = False,
+    selector: str | None = None,
 ) -> dict[str, Any] | None:
     """Return the latest recent applied audit row for an asset."""
     if not isinstance(audit, list):
@@ -6563,8 +7690,7 @@ def _daily_action_cap_reason(asset: ActionAsset, options: dict[str, Any], audit:
         ActionAsset.EV: (CONF_MAX_DAILY_EV_ACTIONS, "ev_daily_action_cap_reached"),
         ActionAsset.DAIKIN: (CONF_MAX_DAILY_CLIMATE_ACTIONS, "climate_daily_action_cap_reached"),
         ActionAsset.ENPHASE: (CONF_MAX_DAILY_ENPHASE_ACTIONS, "enphase_daily_action_cap_reached"),
-        ActionAsset.ENPHASE_EXPORT_LIMIT: (
-            CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS, EXPORT_ACTION_CAP_REACHED),
+        ActionAsset.ENPHASE_EXPORT_LIMIT: (CONF_MAX_DAILY_EXPORT_LIMIT_ACTIONS, EXPORT_ACTION_CAP_REACHED),
     }
     option_key, reason = option_by_asset[asset]
     cap = int(options.get(option_key, 0) or 0)
@@ -6574,7 +7700,6 @@ def _daily_action_cap_reason(asset: ActionAsset, options: dict[str, Any], audit:
         return None
     budget = action_budget(audit, options, now, str(asset))
     return reason if budget["used"] >= cap else None
-
 
 
 def _restore_notification_message(reason: str) -> str:
@@ -6647,6 +7772,4 @@ def _restored_hvac_mode_commands(value: Any) -> list[dict[str, Any]]:
 
 def _ev_expected_refusal(result: EVCommandResult) -> bool:
     """Expected waiting is distinct from an unconfirmed compensation failure."""
-    return result.reason == "ev_vehicle_suspended" and (
-        not result.command_sent or result.safe_state_confirmed is True
-    )
+    return result.reason == "ev_vehicle_suspended" and (not result.command_sent or result.safe_state_confirmed is True)

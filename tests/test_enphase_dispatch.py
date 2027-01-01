@@ -21,11 +21,24 @@ from custom_components.ha_energy_planner.ev_modes import NOW
 from custom_components.ha_energy_planner.storage import PlannerStore
 
 
-@pytest.mark.parametrize("change", [
-    "mode", "charge_now_mode_loss", "receipt", "lost_record", "target", "capacity", "load", "stable",
-    "started_during_takeover", "refusal", "pending_amps",
-    "missing_manual_receipt", "vehicle_swap",
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "mode",
+        "charge_now_mode_loss",
+        "receipt",
+        "lost_record",
+        "target",
+        "capacity",
+        "load",
+        "stable",
+        "started_during_takeover",
+        "refusal",
+        "pending_amps",
+        "missing_manual_receipt",
+        "vehicle_swap",
+    ],
+)
 def test_charger_rechecks_after_number_service(monkeypatch, change):
     executor, _, _, _ = dispatch_setup([0.1, 0.8, 0.8, 0.8])
     executor.store = store()
@@ -56,8 +69,14 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
         ctx.ev_evidence["ai_load_at_capture_kw"] = 1
     if change == "pending_amps":
         states[MAPPING["update_status"]] = State("sensor.update_status", "pending", {"updates": {}})
-    if change in {"lost_record", "started_during_takeover", "refusal", "missing_manual_receipt", "vehicle_swap",
-                  "pending_amps"}:
+    if change in {
+        "lost_record",
+        "started_during_takeover",
+        "refusal",
+        "missing_manual_receipt",
+        "vehicle_swap",
+        "pending_amps",
+    }:
         states["select.mode"] = State("select.mode", "Green", {"options": ["Manual", "Green"]})
         states[MAPPING["mode_sensor"]] = State("sensor.charge_mode", "GREEN_CHARGING")
     calls = []
@@ -84,6 +103,9 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
             if change == "lost_record":
                 states[MAPPING["update_status"]] = State("sensor.update_status", "idle", {"updates": {}})
             states["number.amps"] = State("number.amps", str(payload["value"]), meta)
+            states[MAPPING["session_amps"]] = State(
+                MAPPING["session_amps"], str(payload["value"]), {"unit_of_measurement": "A"}
+            )
             if change in {"mode", "charge_now_mode_loss"}:
                 states[MAPPING["mode_sensor"]] = State("sensor.charge_mode", "GREEN_CHARGING")
             if change == "receipt":
@@ -122,6 +144,7 @@ def test_charger_rechecks_after_number_service(monkeypatch, change):
     assert executor._reserve_ev_grid_capacity(action, ctx, now)[0] is None
     result = asyncio.run(executor._async_dispatch_ev(adapter, action, lambda: True, ctx))
     if change == "pending_amps":
+        assert result.reason == "ev_charger_update_pending"
         assert not calls and not result.command_sent
         assert not executor.store.data.get("ev_native_mode")
         return
@@ -178,6 +201,9 @@ def test_manual_handover_needs_capacity_at_the_old_current(monkeypatch):
     assert not executor._ev_start_headroom_available(action, ctx)
     states[sensor] = State(sensor, native.MANUAL)
     reservation["load_kw"] = 1.39
+    # Manual mode alone cannot prove the upcoming session will retain 6 A.
+    assert not executor._ev_start_headroom_available(action, ctx)
+    reservation["load_kw"] = 7.36
     assert executor._ev_start_headroom_available(action, ctx)
 
 
@@ -224,7 +250,8 @@ def test_unsent_refusal_does_not_reuse_another_vehicles_evidence():
         "vehicle_suspended": True,
         "vehicle_refusal": {
             "identity": suspension_identity(dict(executor.entry_data, ev_vehicle_id="A")),
-            "at": (_NOW - timedelta(hours=1)).isoformat(), "source": "charging_feedback",
+            "at": (_NOW - timedelta(hours=1)).isoformat(),
+            "source": "charging_feedback",
         },
     }
     asyncio.run(executor._async_remember_ev_refusal(ctx))
@@ -233,15 +260,25 @@ def test_unsent_refusal_does_not_reuse_another_vehicles_evidence():
     assert current["source"] == "adapter_vehicle_refusal"
 
 
-@pytest.mark.parametrize("review,stage,failure", [
-    (review, stage, failure)
-    for review, stage in [(True, "baseline"), (False, "baseline"), (False, "adjustment"),
-                          (False, "refund"), (False, "sent")]
-    for failure in (OSError, asyncio.CancelledError)
-] + [(False, stage, None) for stage in ("stale", "stale_native", "lease", "metadata", "refusal", "transient")]
-  + [(True, "refusal", None), (False, "timeout", None), (True, "timeout", None)])
+@pytest.mark.parametrize(
+    "review,stage,failure",
+    [
+        (review, stage, failure)
+        for review, stage in [
+            (True, "baseline"),
+            (False, "baseline"),
+            (False, "adjustment"),
+            (False, "refund"),
+            (False, "sent"),
+        ]
+        for failure in (OSError, asyncio.CancelledError)
+    ]
+    + [(False, stage, None) for stage in ("stale", "stale_native", "lease", "metadata", "refusal", "transient")]
+    + [(True, "refusal", None), (False, "timeout", None), (True, "timeout", None)],
+)
 def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, monkeypatch, review, stage, failure):
     """Reload the real Store after a lost acknowledgement on each side of Manual dispatch."""
+
     async def run():
         hass = HomeAssistant(str(tmp_path))
         calls = _devices(hass)
@@ -265,7 +302,10 @@ def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, m
         end = ctx.created_at + timedelta(hours=1)
         action = plan.actions[0]
         action.desired_state.update(
-            vehicle_mode=GREEN, vehicle_key="dedicated", observed_amps=10, green_adjustment=manual,
+            vehicle_mode=GREEN,
+            vehicle_key="dedicated",
+            observed_amps=10,
+            green_adjustment=manual,
             power_limit={"entity_id": "number.amps", "unit": "A", "value": 20, "physical_power_kw": 4.6},
             allocation_run_end=end.isoformat(),
         )
@@ -273,7 +313,8 @@ def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, m
         if stage == "lease":
             completion = (ctx.created_at + timedelta(seconds=30)).isoformat()
             action.desired_state.update(
-                allocation_run_end=completion, optimization={"estimated_completion": completion},
+                allocation_run_end=completion,
+                optimization={"estimated_completion": completion},
             )
         ownership = {"unrelated": "preserved"}
         await saved.async_save_ownership(ownership)
@@ -281,12 +322,17 @@ def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, m
         if review and stage == "refusal":
             from custom_components.ha_energy_planner.ev_telemetry import suspension_identity
 
-            prior.update(vehicle_suspended=True, vehicle_refusal={
-                "identity": suspension_identity(executor.entry_data),
-                "at": (ctx.created_at - timedelta(hours=1)).isoformat(),
-                "disconnected_at": (ctx.created_at - timedelta(minutes=30)).isoformat(),
-                "feedback": "SuspendedEV", "target_soc": 75, "source": "charging_feedback",
-            })
+            prior.update(
+                vehicle_suspended=True,
+                vehicle_refusal={
+                    "identity": suspension_identity(executor.entry_data),
+                    "at": (ctx.created_at - timedelta(hours=1)).isoformat(),
+                    "disconnected_at": (ctx.created_at - timedelta(minutes=30)).isoformat(),
+                    "feedback": "SuspendedEV",
+                    "target_soc": 75,
+                    "source": "charging_feedback",
+                },
+            )
         await saved.async_save_ev_telemetry(prior)
         deadlines = []
         executor.ev_allocation_deadline_callback = deadlines.append
@@ -344,7 +390,10 @@ def test_interrupted_enphase_preparation_restores_only_unsent_claims(tmp_path, m
         async def execute():
             if review:
                 result = await executor.async_manual_ev_charging(
-                    True, ctx, charge_now_until=end, charge_now_guard=lambda: True,
+                    True,
+                    ctx,
+                    charge_now_until=end,
+                    charge_now_guard=lambda: True,
                 )
                 assert result.reason == ("ev_native_mode_unconfirmed" if stage == "timeout" else "ev_vehicle_suspended")
             else:

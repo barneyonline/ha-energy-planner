@@ -65,7 +65,8 @@ def test_inconsistent_native_baseline_never_dispatches(charger, conflict):
 
 
 @pytest.mark.parametrize(
-    "change", ["session", "select", "receipt", "pending_amps", "mapping", "unplug", "target", "soc"],
+    "change",
+    ["session", "select", "receipt", "pending_amps", "mapping", "unplug", "target", "soc"],
 )
 def test_native_dispatch_rechecks_after_saving(charger, monkeypatch, change):
     hass, states, saved = charger
@@ -77,8 +78,9 @@ def test_native_dispatch_rechecks_after_saving(charger, monkeypatch, change):
         store=saved,
         entry_data=dict(DATA, ev_soc_entity="sensor.soc", ev_smart_charging_target_soc_entity="sensor.target"),
     )
-    adapter = SimpleNamespace(command_guard=Mock(return_value=True), async_execute=AsyncMock(),
-                              can_prepare_limit=lambda _: True)
+    adapter = SimpleNamespace(
+        command_guard=Mock(return_value=True), async_execute=AsyncMock(), can_prepare_limit=lambda _: True
+    )
     action = mode_action(context(NOW), _OPTIONS, NOW)
 
     async def intervene():
@@ -215,3 +217,28 @@ def test_restore_interrupted_after_dispatch_cannot_reacquire(charger, interrupti
     assert not request(True)
     assert saved.data["ev_native_superseded"]
     hass.services.async_call.assert_awaited_once()
+
+
+def test_boot_waits_for_manual_readback_without_reacquiring_another_car(charger):
+    hass, states, saved = charger
+    baseline = {"mode": native.MANUAL, "confirmed": True, "key": "mini", "entities": MAPPING, "option": "Manual"}
+    saved.data["ev_native_mode"] = baseline
+    sensor = states["sensor.charge_mode"]
+    sensor.state = "unavailable"
+    asyncio.run(native.async_forget_native_mode(hass, saved, baseline, startup=True))
+    assert saved.data == {"ev_native_mode": baseline}
+
+    def acquire(key):
+        return asyncio.run(native.native_mode(hass, saved, MAPPING, acquire=True, guard=lambda: True, key=key))
+
+    assert not acquire("mini")
+    sensor.state = native.MANUAL
+    states["select.mode"].state = "Manual"
+    assert not acquire("mini")
+    states["sensor.update_status"].attributes["updates"] = {}
+    assert not acquire("other")
+    assert acquire("mini")
+    sensor.state = "SMART_CHARGING"
+    asyncio.run(native.async_forget_native_mode(hass, saved, baseline, startup=True))
+    assert saved.data["ev_native_superseded"]["mode"] == "SMART_CHARGING"
+    hass.services.async_call.assert_not_awaited()

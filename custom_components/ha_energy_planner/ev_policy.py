@@ -17,7 +17,9 @@ EV_VOLTAGE_RANGE = (100, 300)
 EV_PHASE_COUNTS = (1, 3)
 GREEN = "green_charge"
 GREEN_BATTERY_SHARES = {"battery_first": 1.0, "ev_first": 0.0, "shared": 0.5}
+ENPHASE_PENDING_SECONDS = 90
 ENPHASE_RESTART = timedelta(seconds=60)
+EV_METER_GRACE = timedelta(minutes=5)
 MANUAL_CURRENT_HOLD = timedelta(hours=1)
 GREEN_HOLD_RANGE = (30, 120)
 GREEN_LIMITS = {"green_hold_minutes": GREEN_HOLD_RANGE, "green_daily_adjustments": (1, 1440)}
