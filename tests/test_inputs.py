@@ -2783,8 +2783,9 @@ def test_ev_horizon_extension_recomputes_the_previous_partial_tail_average(monke
     assert context.slots[0].pv_forecast_kw == (2.0 if use_secondary and not stale_primary else 1.0)
     assert read.call_args_list.count((("sensor.import",), {})) == 1
     assert read.call_args_list.count((("sensor.pv",), {})) == 1
-    intervals = [(call.args[1], call.kwargs["interval_minutes"], call.kwargs["profile_key"])
-                 for call in average.call_args_list]
+    intervals = [
+        (call.args[1], call.kwargs["interval_minutes"], call.kwargs["profile_key"]) for call in average.call_args_list
+    ]
     assert len(intervals) == len(set(intervals)) == 2 * (len(context.slots) + 1)
     for key in ("expected", "upper"):
         assert (tail.valid_at, 1, key) in intervals

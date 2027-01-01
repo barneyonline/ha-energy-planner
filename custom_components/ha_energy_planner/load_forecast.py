@@ -98,7 +98,8 @@ class LoadCleaning:
         """Set the cache boundary before synthesizing any missing cleaner events."""
         if self.first_observation is None:
             self.first_observation = min(
-                (max(start, events[0].at) for events in sources if events), default=None,
+                (max(start, events[0].at) for events in sources if events),
+                default=None,
             )
 
     def record_exclusion(self, day: date, seconds: dict[str, float]) -> None:
@@ -187,8 +188,13 @@ def clean_load_history_buckets(
     hvac_events = _mapped_events(hvac_events, hvac_power_states is not None, start_utc)
     effective_start = max(start_utc, load_events[0].at)
     buckets = _time_weighted_buckets(
-        load_events, ev_events, hvac_events, start=effective_start, end=end_utc,
-        zone=_timezone(timezone), cleaning=cleaning,
+        load_events,
+        ev_events,
+        hvac_events,
+        start=effective_start,
+        end=end_utc,
+        zone=_timezone(timezone),
+        cleaning=cleaning,
     )
     cleaning.record(bool(ev_events), bool(hvac_events), bool(buckets))
     return buckets, effective_start
@@ -215,8 +221,7 @@ def _cached_prefix(
             cursor -= timedelta(days=1)
             continue
         row = saved.get(cursor.isoformat())
-        if (not isinstance(row, list) or len(row) != BUCKETS_PER_DAY
-                or not all(map(_valid_profile_number, row))):
+        if not isinstance(row, list) or len(row) != BUCKETS_PER_DAY or not all(map(_valid_profile_number, row)):
             break
         midnight = datetime.combine(cursor, time.min, tzinfo=zone)
         for index, value in enumerate(row):
@@ -277,8 +282,12 @@ def _training_evidence(days: list[_HistoricalDay]) -> _TrainingWindow:
 
 
 def _recovery_window(
-    recent: list[_HistoricalDay], saved: list[_HistoricalDay], cutoff: date,
-    recorder_days: list[_HistoricalDay], *, partial_first_day: bool,
+    recent: list[_HistoricalDay],
+    saved: list[_HistoricalDay],
+    cutoff: date,
+    recorder_days: list[_HistoricalDay],
+    *,
+    partial_first_day: bool,
 ) -> _TrainingWindow:
     """Extend for missing evidence only. Stop on failed recent quality checks."""
     selected = _training_evidence(recent)
@@ -329,26 +338,31 @@ def build_load_forecast_model_from_buckets(
     zone = _timezone(timezone)
     recorder_start = _as_utc(history_start)
     prefix, cache_start = _cached_prefix(
-        cache, cache_key, cleaning.first_observation or recorder_start, now_utc, zone,
+        cache,
+        cache_key,
+        cleaning.first_observation or recorder_start,
+        now_utc,
+        zone,
     )
     effective_start = cache_start if prefix else recorder_start
     # Preserve purged data for the next attempt even when today's query
     # cannot qualify it for scoring. Never override a Recorder interval.
     saved_days = _historical_days(
-        prefix + bucket_values, start=effective_start, end=now_utc, zone=zone,
+        prefix + bucket_values,
+        start=effective_start,
+        end=now_utc,
+        zone=zone,
     )
     yesterday = now_utc.astimezone(zone).date() - timedelta(days=1)
     # A token fresh reading must not renew a profile trained entirely from cache.
     fresh_slots = {at for at, _ in bucket_values if at.date() == yesterday}
     cache_eligible = (
-        not _is_dst_transition_day(yesterday, zone)
-        and len(fresh_slots) / BUCKETS_PER_DAY >= MIN_DAY_COVERAGE
+        not _is_dst_transition_day(yesterday, zone) and len(fresh_slots) / BUCKETS_PER_DAY >= MIN_DAY_COVERAGE
     )
     cutoff = now_utc.astimezone(zone).date() - HISTORY_LOOKBACK
     cached_dates = {at.date() for at, _ in prefix} if cache_eligible else set()
     recorder_days = (
-        _historical_days(bucket_values, start=recorder_start, end=now_utc, zone=zone)
-        if prefix else saved_days
+        _historical_days(bucket_values, start=recorder_start, end=now_utc, zone=zone) if prefix else saved_days
     )
     if any(day >= cutoff for day in cached_dates):
         recent = [day for day in saved_days if day.local_date >= cutoff]
@@ -357,10 +371,14 @@ def build_load_forecast_model_from_buckets(
         recent = recorder_days
     window = (
         _recovery_window(
-            recent, saved_days, cutoff, recorder_days,
+            recent,
+            saved_days,
+            cutoff,
+            recorder_days,
             partial_first_day=recorder_start.astimezone(zone).date() == cutoff,
         )
-        if cached_dates else _training_evidence(recent)
+        if cached_dates
+        else _training_evidence(recent)
     )
     all_days = window.days
     cached_days = sum(day.local_date in cached_dates for day in all_days)
@@ -401,7 +419,8 @@ def build_load_forecast_model_from_buckets(
             "key": cache_key,
             "days": {
                 day.local_date.isoformat(): [day.values.get(i) for i in range(BUCKETS_PER_DAY)]
-                for day in saved_days if cache_key
+                for day in saved_days
+                if cache_key
             },
         },
         "model_version": MODEL_VERSION,
@@ -474,11 +493,17 @@ def load_forecast_from_model(
     expected: list[float | None] = []
     upper: list[float | None] = []
     for index in range(slot_count):
-        target = (slot_starts[index] if slot_starts is not None
-                  else now_utc + timedelta(minutes=index * interval_minutes))
+        target = (
+            slot_starts[index] if slot_starts is not None else now_utc + timedelta(minutes=index * interval_minutes)
+        )
         duration = (
-            ((slot_starts[index + 1] if index + 1 < slot_count else now_utc + timedelta(hours=horizon_hours))
-             - target).total_seconds() / 60 if slot_starts is not None else interval_minutes
+            (
+                (slot_starts[index + 1] if index + 1 < slot_count else now_utc + timedelta(hours=horizon_hours))
+                - target
+            ).total_seconds()
+            / 60
+            if slot_starts is not None
+            else interval_minutes
         )
         # The EV extension may lengthen the last slot without changing its start.
         key = (target, duration)
@@ -486,10 +511,18 @@ def load_forecast_from_model(
         if averages is None:
             averages = (
                 _profile_interval_average(
-                    profiles, target, interval_minutes=duration, zone=zone, profile_key="expected",
+                    profiles,
+                    target,
+                    interval_minutes=duration,
+                    zone=zone,
+                    profile_key="expected",
                 ),
                 _profile_interval_average(
-                    profiles, target, interval_minutes=duration, zone=zone, profile_key="upper",
+                    profiles,
+                    target,
+                    interval_minutes=duration,
+                    zone=zone,
+                    profile_key="upper",
                 ),
             )
             if interval_cache is not None:
@@ -724,9 +757,7 @@ def _historical_days(
     while current <= last_date:
         if not _is_dst_transition_day(current, zone):
             values = {
-                index: sum(samples) / len(samples)
-                for index, samples in accumulated.get(current, {}).items()
-                if samples
+                index: sum(samples) / len(samples) for index, samples in accumulated.get(current, {}).items() if samples
             }
             days.append(_HistoricalDay(current, _day_type(current), values))
         current += timedelta(days=1)
@@ -780,10 +811,7 @@ def _rolling_validation(
     upper_hits = 0
     samples = 0
     origins = 0
-    by_date = {
-        day.local_date: day
-        for day in (comparison_days if comparison_days is not None else days)
-    }
+    by_date = {day.local_date: day for day in (comparison_days if comparison_days is not None else days)}
 
     def accuracy() -> tuple[float | None, float | None, float | None]:
         """Keep the same precision when extending and scoring the final window."""
@@ -832,9 +860,7 @@ def _rolling_validation(
             origin_samples += 1
         if origin_samples:
             origins += 1
-            origin_residual_scores.append(
-                _finite_sample_upper_quantile(origin_positive_residuals, MIN_UPPER_COVERAGE)
-            )
+            origin_residual_scores.append(_finite_sample_upper_quantile(origin_positive_residuals, MIN_UPPER_COVERAGE))
     mae, baseline_mae, upper_coverage = accuracy()
     rmse = sqrt(sum(squared_errors) / samples) if samples else None
     metrics: _ValidationMetrics = {
@@ -878,9 +904,7 @@ def _leave_one_out_buffer(
             if expected is not None:
                 target_residuals.append(max(actual - expected, 0.0))
         if target_residuals:
-            daily_residual_scores.append(
-                _finite_sample_upper_quantile(target_residuals, MIN_UPPER_COVERAGE)
-            )
+            daily_residual_scores.append(_finite_sample_upper_quantile(target_residuals, MIN_UPPER_COVERAGE))
     return _finite_sample_upper_quantile(
         daily_residual_scores,
         UPPER_CALIBRATION_COVERAGE,
@@ -911,9 +935,13 @@ def _quality_failures(
         failures.append("insufficient_history_coverage")
     if validation.get("origin_count", 0) < HOLDOUT_ORIGINS or validation.get("sample_count", 0) < MIN_HOLDOUT_SAMPLES:
         failures.append("insufficient_holdout_samples")
-    failures.extend(_accuracy_failures(
-        validation.get("mae_kw"), validation.get("persistence_mae_kw"), validation.get("upper_coverage"),
-    ))
+    failures.extend(
+        _accuracy_failures(
+            validation.get("mae_kw"),
+            validation.get("persistence_mae_kw"),
+            validation.get("upper_coverage"),
+        )
+    )
     if any(not _profile_is_forecastable(profile) for profile in profiles.values()):
         failures.append("forecast_profile_unavailable")
     return failures
@@ -952,8 +980,7 @@ def _validated_model(
         if not isinstance(profile, dict):
             return None
         if not all(
-            isinstance(profile.get(key), list) and len(profile[key]) == BUCKETS_PER_DAY
-            for key in ("expected", "upper")
+            isinstance(profile.get(key), list) and len(profile[key]) == BUCKETS_PER_DAY for key in ("expected", "upper")
         ):
             return None
         expected = profile["expected"]
@@ -992,9 +1019,7 @@ def _validated_model(
         or not _valid_validation_metrics(validation)
         or _quality_failures(
             training_days=(
-                training_days
-                if isinstance(training_days, int) and not isinstance(training_days, bool)
-                else 0
+                training_days if isinstance(training_days, int) and not isinstance(training_days, bool) else 0
             ),
             history_coverage=(
                 float(history_coverage)
