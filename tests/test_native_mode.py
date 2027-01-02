@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from test_ai_schedule import _OPTIONS
 from test_ev_modes import DATA, MAPPING, NOW, context, mode_action, store
 
@@ -278,3 +278,69 @@ def test_startup_conflicting_select_is_not_missing_feedback(charger, manual_base
     asyncio.run(native.async_forget_native_mode(hass, saved, manual_baseline, startup=True))
     assert saved.data["ev_native_superseded"] == {"mode": "unknown"}
     hass.services.async_call.assert_not_awaited()
+
+
+@pytest.mark.parametrize("boundary", ["same", "swap", "unplug", "driver"])
+def test_late_enphase_startup_after_core_running(boundary):
+    from test_vehicles import make_coordinator, setup
+
+    async def run():
+        hass, data = setup()
+        hass.is_running = True
+        coordinator = make_coordinator(hass, data)
+        coordinator.store.async_flush = AsyncMock()
+        saved = coordinator.store.data
+        baseline = {
+            "key": "A",
+            "confirmed": True,
+            "mode": "MANUAL_CHARGING",
+            "option": "Manual",
+            "entities": {"mode_sensor": "sensor.mode", "mode_select": "select.mode"},
+        }
+        saved["ev_native_mode"] = baseline
+        values = hass.states.values
+        values.update({"binary_sensor.plug": "unknown", "sensor.a_port": "unknown"})
+        await coordinator._async_reconcile_vehicle_ownership()
+        values["binary_sensor.plug"] = "on"
+        values["sensor.mode"] = "unavailable"
+        await coordinator._async_reconcile_vehicle_ownership()
+        assert saved["ev_native_mode"] == baseline
+        assert not saved.get("ev_native_superseded")
+        assert not coordinator._ev_command_guard()()
+
+        values["sensor.a_port"] = "CONNECTED"
+        if boundary == "swap":
+            values.update({"sensor.a_port": "DISCONNECTED", "sensor.b_port": "CONNECTED"})
+        elif boundary == "unplug":
+            values["binary_sensor.plug"] = "off"
+        elif boundary == "driver":
+            values.update({"sensor.mode": "SMART_CHARGING", "sensor.a_soc": "unknown"})
+        await coordinator._async_reconcile_vehicle_ownership()
+        if boundary == "same":
+            # Vehicle data may arrive, then drop out before Enphase settles.
+            values["sensor.a_soc"] = "unavailable"
+            await coordinator._async_reconcile_vehicle_ownership()
+            assert saved["ev_native_mode"] == baseline
+            assert not saved.get("ev_native_superseded")
+            values["sensor.a_soc"] = "35"
+            await coordinator._async_reconcile_vehicle_ownership()
+            # The settled read can arrive without changing vehicle identity.
+            values.update({"sensor.mode": "MANUAL_CHARGING", "select.mode": "Manual"})
+            get_state = hass.states.get
+            hass.states.get = lambda entity: (
+                State(entity, "Manual", {"options": ["Manual"]}) if entity == "select.mode" else get_state(entity)
+            )
+            await coordinator._async_reconcile_vehicle_ownership()
+            assert saved["ev_native_mode"] == baseline
+            assert not saved.get("ev_native_superseded")
+            # A later outage is no longer part of startup.
+            values.update({"sensor.mode": "unavailable", "sensor.a_soc": "unavailable"})
+            await coordinator._async_reconcile_vehicle_ownership()
+            assert saved["ev_native_superseded"] == {"mode": "unknown"}
+        else:
+            assert not saved["ev_native_mode"]
+            assert saved["ev_native_superseded"]["mode"] == ("SMART_CHARGING" if boundary == "driver" else "unknown")
+        for call in hass.services.async_call.await_args_list:
+            assert call.args[:2] == ("persistent_notification", "dismiss")
+
+    asyncio.run(run())
