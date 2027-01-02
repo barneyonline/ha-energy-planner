@@ -129,6 +129,27 @@ def _read_mode(hass: Any, entities: dict[str, str]) -> str | None:
     return str(state.state) if supported_mode(state.state) else None
 
 
+def manual_feedback_pending(hass: Any, saved: Mapping[str, Any]) -> bool:
+    """Defer only missing startup evidence for a confirmed, already-Manual baseline."""
+    if not saved.get("confirmed") or saved.get("mode") != MANUAL:
+        return False
+    entities = saved["entities"]
+
+    def missing(role: str) -> bool:
+        state = hass.states.get(entities[role])
+        return state is None or is_restored_state(state) or state.state in {"unknown", "unavailable"}
+
+    if missing("mode_sensor"):
+        return True
+    if _read_mode(hass, entities) != MANUAL:
+        return False
+    if missing("mode_select"):
+        return True
+    if hass.states.get(entities["mode_select"]).state != _mode_label(hass, MANUAL):
+        return False
+    return "update_status" in entities and missing("update_status")
+
+
 async def async_forget_native_mode(
     hass: Any,
     store: Any,
@@ -137,13 +158,8 @@ async def async_forget_native_mode(
     startup: bool = False,
 ) -> None:
     """Drop vehicle ownership at a plug boundary without overriding the driver's choice."""
-    # A missing boot-time readback is not a driver mode change. Retain
-    # only a confirmed, already-Manual baseline (no mode write to undo).
-    # Acquisition still requires the same vehicle and live mode evidence.
-    if startup and saved.get("confirmed") and saved.get("mode") == MANUAL:
-        sensor = hass.states.get(saved["entities"]["mode_sensor"])
-        if sensor is None or is_restored_state(sensor) or sensor.state in {"unknown", "unavailable"}:
-            return
+    if startup and manual_feedback_pending(hass, saved):
+        return
     mode = _read_mode(hass, saved["entities"]) if saved.get("confirmed") and hass else None
     if mode == MANUAL and not _confirmed_mode(hass, saved["entities"], mode, after_write=saved["mode"] != MANUAL):
         mode = None

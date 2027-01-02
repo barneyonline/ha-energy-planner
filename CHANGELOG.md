@@ -12,7 +12,7 @@
 
 ### 🐛 Bug fixes
 
-- Keep Green Charge available when Enphase mode feedback arrives after Home Assistant starts and vehicle identification is still pending.
+- None
 
 ### 🔧 Improvements
 

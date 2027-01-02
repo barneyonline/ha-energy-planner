@@ -1607,8 +1607,26 @@ def test_late_enphase_startup_after_core_running(boundary):
             values.update({"sensor.mode": "SMART_CHARGING", "sensor.a_soc": "unknown"})
         await coordinator._async_reconcile_vehicle_ownership()
         if boundary == "same":
+            # Vehicle data may arrive, then drop out before Enphase settles.
+            values["sensor.a_soc"] = "unavailable"
+            await coordinator._async_reconcile_vehicle_ownership()
             assert saved["ev_native_mode"] == baseline
             assert not saved.get("ev_native_superseded")
+            values["sensor.a_soc"] = "35"
+            await coordinator._async_reconcile_vehicle_ownership()
+            # The settled read can arrive without changing vehicle identity.
+            values.update({"sensor.mode": "MANUAL_CHARGING", "select.mode": "Manual"})
+            get_state = hass.states.get
+            hass.states.get = lambda entity: (
+                State(entity, "Manual", {"options": ["Manual"]}) if entity == "select.mode" else get_state(entity)
+            )
+            await coordinator._async_reconcile_vehicle_ownership()
+            assert saved["ev_native_mode"] == baseline
+            assert not saved.get("ev_native_superseded")
+            # A later outage is no longer part of startup.
+            values.update({"sensor.mode": "unavailable", "sensor.a_soc": "unavailable"})
+            await coordinator._async_reconcile_vehicle_ownership()
+            assert saved["ev_native_superseded"] == {"mode": "unknown"}
         else:
             assert not saved["ev_native_mode"]
             assert saved["ev_native_superseded"]["mode"] == ("SMART_CHARGING" if boundary == "driver" else "unknown")

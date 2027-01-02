@@ -185,7 +185,7 @@ from .const import (
 )
 from .constraints import ConstraintValidator
 from .discovery import CapabilityDiscovery, CapabilityEvidence
-from .enphase_charger import metered_entities
+from .enphase_charger import manual_feedback_pending, metered_entities
 from .enphase_export_limit import (
     COMPANION_UPGRADE_REQUIRED,
     EXPORT_IDENTITY_ISSUES,
@@ -912,15 +912,20 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         key = self.vehicle_session.signature.ownership if self.vehicle_session.signature else None
         unplug_generation = getattr(self, "_ev_unplug_generation", 0)
         unplugged = unplug_generation != getattr(self, "_ev_reconciled_unplug_generation", 0)
+        # Core and vehicle telemetry may be ready before Enphase. Close this
+        # window on the first settled read, even without an identity change.
+        if self._ev_startup_pending:
+            saved = self.store.data.get("ev_native_mode", {})
+            plugged, _, vehicle_id, _ = key or (None, None, None, False)
+            self._ev_startup_pending = (
+                not unplugged
+                and plugged is not False
+                and vehicle_id in (None, saved.get("key"))
+                and manual_feedback_pending(self.hass, saved)
+            )
         if key != self._vehicle_ownership_key or unplugged:
-            # Core can be running before Enphase and vehicle telemetry converge.
-            # Only the initial unresolved session may defer a missing mode read.
-            profile = self.vehicle_session.profile
-            startup = self._ev_startup_pending and not unplugged and key is not None and key[0] is not False
-            if profile and profile["id"] != self.store.data.get("ev_native_mode", {}).get("key"):
-                startup = False
             await self.executor.async_release_ev_policy(
-                startup=startup,
+                startup=self._ev_startup_pending,
                 unplugged=unplugged,
                 unplugged_at=getattr(self, "_ev_last_unplug_at", None) if unplugged else None,
                 retained_vehicle=(
@@ -934,7 +939,6 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             )
             self.overrides = [o for o in self.overrides if o.kind != "manual_ev_charging"]
             await self.store.async_save_overrides(self.overrides)
-            self._ev_startup_pending = startup and not self.vehicle_session.allowed
             self._vehicle_ownership_key = key
             # Only acknowledge boundaries included in this release. A newer
             # unplug can arrive while either durable write is awaiting I/O.
