@@ -185,7 +185,7 @@ from .const import (
 )
 from .constraints import ConstraintValidator
 from .discovery import CapabilityDiscovery, CapabilityEvidence
-from .enphase_charger import metered_entities
+from .enphase_charger import manual_feedback_pending, metered_entities
 from .enphase_export_limit import (
     COMPANION_UPGRADE_REQUIRED,
     EXPORT_IDENTITY_ISSUES,
@@ -632,6 +632,7 @@ class _AIWait(TypedDict):
 class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
     """Manage planner refresh and entity state."""
 
+    _ev_startup_pending = True
     forced_areas: tuple[str, ...] = ()
     pending_areas: tuple[str, ...] = ()
     last_ai_wait: _AIWait | None = None
@@ -911,8 +912,20 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         key = self.vehicle_session.signature.ownership if self.vehicle_session.signature else None
         unplug_generation = getattr(self, "_ev_unplug_generation", 0)
         unplugged = unplug_generation != getattr(self, "_ev_reconciled_unplug_generation", 0)
+        # Core and vehicle telemetry may be ready before Enphase. Close this
+        # window on the first settled read, even without an identity change.
+        if self._ev_startup_pending:
+            saved = self.store.data.get("ev_native_mode", {})
+            plugged, _, vehicle_id, _ = key or (None, None, None, False)
+            self._ev_startup_pending = (
+                not unplugged
+                and plugged is not False
+                and vehicle_id in (None, saved.get("key"))
+                and manual_feedback_pending(self.hass, saved)
+            )
         if key != self._vehicle_ownership_key or unplugged:
             await self.executor.async_release_ev_policy(
+                startup=self._ev_startup_pending,
                 unplugged=unplugged,
                 unplugged_at=getattr(self, "_ev_last_unplug_at", None) if unplugged else None,
                 retained_vehicle=(
