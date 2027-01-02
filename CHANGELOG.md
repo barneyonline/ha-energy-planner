@@ -22,6 +22,29 @@
 
 - None
 
+## 2.0.3 - 2027-01-02
+
+### 🚧 Breaking changes
+
+- None
+
+### ✨ New features
+
+- None
+
+### 🐛 Bug fixes
+
+- Shared charging can now start while a partially charged home battery absorbs solar. Planner targets half the smaller of measured and expected surplus, and still requires enough solar under a conservative forecast after accounting for competing loads. This allowance applies only at startup. ([#281](https://github.com/barneyonline/ha-energy-planner/pull/281))
+- Green charging can now start through an export status refresh when the plan is independent of export control. Tariff changes and other unexpected input changes still cancel the start. ([#281](https://github.com/barneyonline/ha-energy-planner/pull/281))
+
+### 🔧 Improvements
+
+- Planner reuses household load estimates for identical intervals across the standard and extended EV forecasts. It recalculates partial intervals when their duration changes and checks forecast coverage separately for each horizon. ([#280](https://github.com/barneyonline/ha-energy-planner/pull/280))
+
+### 🔄 Other changes
+
+- Merge coverage tests now keep generated Python bytecode out of the integration directory. ([#281](https://github.com/barneyonline/ha-energy-planner/pull/281))
+
 ## 2.0.2 - 2027-01-01
 
 ### 🚧 Breaking changes
