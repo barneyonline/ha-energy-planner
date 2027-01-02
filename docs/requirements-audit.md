@@ -2975,6 +2975,8 @@ restart and independent safety failures with simulated Home Assistant states.
 
 Green starts with Enphase session current and update status require a further 90 seconds of forecast cover for default-current confirmation. Verified full-battery solar export caps each interval of the entire immediate local start window, including confirmation. Meter freshness, signed allocations, minimum hold and five-minute feedback deadlines are unchanged. A pending update blocks acquisition. Settlement triggers fresh planning. A missing startup sensor alone cannot supersede a confirmed Manual baseline. Live confirmation remains mandatory.
 
+The 7 A to 17 A replay in `tests/test_control_runtime.py::test_idle_start_meter_refresh` checks an export refresh before or during dispatch and an export-only recovery timer during an idle Green write. Export-dependent plans, mixed recovery and tariff changes still roll back before switch-on.
+
 An exact Green current acknowledgement advances the plan generation immediately. The coordinator schedules its follow-up refresh after adapter evaluation so an unrelated pending export area cannot recursively start export reconciliation during that receipt. Any additional invalidating event still vetoes dispatch. See test_idle_start_meter_refresh for the 20 A to 14 A default change, idle 32 A session and concurrent draw cases.
 
 The 6 A startup race is covered by test_green_wait_queued_during_meter_confirmation. A queued economic wait cannot cancel a newer confirmed hold. Safety stops, target completion, missing export evidence, current mismatch, expired leases, provider decisions and later plans are preserved.
@@ -2982,3 +2984,5 @@ The 6 A startup race is covered by test_green_wait_queued_during_meter_confirmat
 Green charging window evidence is covered by test_green_evening_load_peak_explains_wait in tests/test_ev_modes.py. A later household demand peak still prevents an underpowered start.
 
 Manual Green current changes and unchanged session renewals are covered by test_manual_session_limit and test_running_session_reservation in tests/test_enphase_session.py, including loss of charging feedback before dispatch.
+
+Shared morning solar allocation is covered by test_shared_morning_start in tests/test_ev_modes.py. The replay checks the 6 A start and rejects insufficient live or conservative forecast power, price conflicts, competing loads and unverified site conditions.

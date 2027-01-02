@@ -213,7 +213,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [[ "$(git rev-parse HEAD^{tree})" != "$(git rev-parse "$HEAD_SHA^{tree}")" ]]; then
-            docker run --rm -v "$PWD:/work" -w /work "$(python3 scripts/support_policy.py image)" \
+            docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD:/work" -w /work "$(python3 scripts/support_policy.py image)" \
               sh -ec 'sh scripts/install-test-dependencies.sh
                       python3 -m coverage run --branch -m pytest -q
                       python3 -m coverage json --fail-under=0

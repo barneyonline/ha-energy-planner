@@ -1,3 +1,4 @@
+# test_idle_start_meter_refresh covers independent Green starts across export readiness polls and conflicting changes.
 # tests/test_forecasts.py::test_inferred_tariff_boundaries_match_grid_for_duplicate_timestamps
 # verifies that inferred boundaries and grid prices agree across UTC offsets.
 # test_partial_retention_and_sparse_recent_comparisons and
@@ -1236,3 +1237,4 @@ rules:
 # test_green_wait_queued_during_meter_confirmation checks dispatch ordering and retained safety evaluation.
 # test_green_evening_load_peak_explains_wait verifies the reported limiting interval and minimum charging power.
 # test_manual_session_limit and test_running_session_reservation cover Green manual holds and dispatch capacity.
+# test_shared_morning_start verifies the Shared target against live and conservative solar budgets.

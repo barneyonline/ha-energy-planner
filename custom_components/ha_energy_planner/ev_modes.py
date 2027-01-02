@@ -145,10 +145,23 @@ def _surplus(
     verified_export = (
         not zero_export and evidence["has_battery"] and soc == 100 and battery is not None and net_solar_kw is not None
     )
-    # Only verified full-battery export may cover the pending receipt.
-    # Keep the shorter battery taper allowance and all meter freshness checks.
-    window = export_window if verified_export and export_window is not None else _local_start_window(context, options)
-    initial_end = context.created_at + window if verified_export or taper else None
+    # Sharing is a preference, while the conservative forecast is a ceiling.
+    # Only a coherent non-importing site with a charging battery can demonstrate
+    # that the battery is currently absorbing solar that could be shared.
+    shared_live = None
+    if (
+        export_window is not None
+        and priority == "shared"
+        and not zero_export
+        and evidence["has_battery"]
+        and remaining > 0
+        and battery is not None
+        and battery < 0
+    ):
+        shared_live = evidence.get("green_shared_solar_kw")
+    measured_window = verified_export or shared_live is not None
+    window = export_window if measured_window and export_window is not None else _local_start_window(context, options)
+    initial_end = context.created_at + window if measured_window or taper else None
     for slot, start, stop in _forecast_intervals(context, options["planning_interval_minutes"], end, initial_end):
         initial = initial_end is not None and start < initial_end
         use_export = initial and verified_export and remaining == 0
@@ -178,6 +191,14 @@ def _surplus(
         # A battery can fill partway through a slot. Reserve its initial power
         # for the whole slot rather than spreading the remaining kWh evenly.
         reserved_kw = min(available * share, options["battery_max_charge_kw"]) if remaining > 0 else 0.0
+        if initial and shared_live is not None and remaining > 0:
+            # Apply the 50/50 target to expected surplus before the uncertainty
+            # margin. Never exceed the lower PV / upper load budget in any slot.
+            expected_pv, expected_load = slot_pv_and_baseline_kw(slot, use_forecast_bounds=False)
+            if expected_pv is not None and expected_load is not None:
+                budget = min(expected_pv - expected_load, shared_live) - slot.projected_hvac_load_kw - other
+                target = max(0.0, budget) * (1 - share)
+                reserved_kw = min(reserved_kw, max(0.0, available - target))
         tapered_charge = None
         if initial and taper and not use_export:
             assert battery is not None
