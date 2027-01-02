@@ -2609,6 +2609,10 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
             runtime.reset("ai_inputs_changed", preserve_request_cadence=True)
         if invalidate:
             self._mark_replan_requested(force=force)
+            # The export-only watchdog polls readiness without observing an
+            # input change. Still run the refresh and fence dependent writes.
+            if trigger == "pending_dependencies" and self.pending_areas == (EXPORT_ASSET,):
+                self._export_poll_count = getattr(self, "_export_poll_count", 0) + 1
         elif force:
             self._force_next_refresh = True
         if self.pending_areas and trigger in {
@@ -7498,11 +7502,19 @@ class EnergyPlannerCoordinator(DataUpdateCoordinator[EnergyPlan | None]):
         invalidated = False
 
         feedback_at_start = getattr(self, "_green_feedback_count", 0)
+        polls_at_start = getattr(self, "_export_poll_count", 0)
 
         def has_current_generation() -> bool:
             # A single unrelated invalidation must still veto the write. Once
             # the adapter exits, even climate-only changes fence later actions.
             acknowledged = getattr(self, "_green_feedback_count", 0) - feedback_at_start
+            if independent_of_export:
+                acknowledged += getattr(self, "_export_poll_count", 0) - polls_at_start
+                # Export reconciliation may publish before or during the write.
+                # Count only its recorded single transition in this interval.
+                transition = getattr(self, "_export_replan_generations", None)
+                if transition and started_generation <= transition[0] and transition[1] == transition[0] + 1:
+                    acknowledged += 1
             if started_generation == self._refresh_generation or (
                 acknowledged
                 and getattr(self.executor, "green_start_in_progress", False)

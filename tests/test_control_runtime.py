@@ -12462,6 +12462,18 @@ def test_ai_joint_dispatch_does_not_count_synchronised_ev_rise_twice(tmp_path) -
         pytest.param(None, {"conflict": "amps"}, False, False, id="wrong-current"),
         pytest.param(None, {"conflict": "idle"}, False, True, id="default-only"),
         pytest.param(None, {"conflict": "receipt"}, False, True, id="pending-export-receipt"),
+        *[
+            pytest.param(None, {"conflict": "receipt", "retry": retry}, False, allowed, id=f"raise-idle-{retry}")
+            for retry, allowed in (
+                ("export", True),
+                ("prior", True),
+                ("during", True),
+                ("during-conflict", False),
+                ("dependent", False),
+                ("mixed", False),
+                ("tariff", False),
+            )
+        ],
         pytest.param(None, {"conflict": "receipt", "draw": True}, False, False, id="pending-export-draw"),
         pytest.param(None, {"conflict": "user"}, False, False, id="user-current"),
         pytest.param(None, {"conflict": "bounds"}, False, False, id="new-bounds"),
@@ -12473,7 +12485,12 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
     from custom_components.ha_energy_planner import enphase_charger as native
 
     receipt = mode == GREEN and (after or {}).get("conflict") == "receipt"
-    amps = 14 if receipt else 13 if mode == GREEN else 29
+    retry = (after or {}).get("retry") if receipt else None
+    raising = bool(retry)
+    if mode != GREEN and (after or {}).get("retry"):
+        should_start = True
+    initial = 7 if raising else 20 if receipt else 32
+    amps = 17 if raising else 14 if receipt else 13 if mode == GREEN else 29
 
     async def run():
         hass = HomeAssistant(str(tmp_path))
@@ -12509,7 +12526,7 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
             ev_limit_max=32,
         )
         attributes = {"min": 6, "max": 32, "step": 1, "unit_of_measurement": "A"}
-        hass.states.async_set("number.amps", 20 if receipt else 32, attributes)
+        hass.states.async_set("number.amps", initial, attributes)
         hass.states.async_set(
             "sensor.ev_power",
             0,
@@ -12525,6 +12542,11 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
 
         hass.states.async_set("sensor.room", 22, {"unit_of_measurement": "°C"})
         hass.states.async_set("sensor.session_amps", 32, {"unit_of_measurement": "A", "max_amp": 32})
+
+        if raising:
+            hass.states.async_set(
+                "sensor.session_amps", 7, {"unit_of_measurement": "A", "max_amp": 32, "default_charge_level": "7.0"}
+            )
 
         def report_power(*, watts=0, age_minutes=0, restored=False, actual_charging=False):
             stamp = dt_util.utcnow() - timedelta(minutes=age_minutes)
@@ -12548,9 +12570,27 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
             if receipt and value == amps:
                 hass.states.async_set("sensor.update", "pending", {"updates": {}})
                 report_power()
+            if raising and value == amps:
+                if retry in ("during", "during-conflict"):
+                    previous = owner._refresh_generation
+                    owner._schedule_debounced_refresh("export_reconciled", force=True)
+                    owner._export_replan_generations = (previous, owner._refresh_generation)
+                elif retry != "prior":
+                    owner._schedule_debounced_refresh(
+                        "pending_dependencies", mode=coordinator_module._RefreshMode.IMMEDIATE, force=True
+                    )
+                if retry in ("tariff", "during-conflict"):
+                    owner._schedule_debounced_refresh("export_tariff_boundary", force=True)
+                hass.states.async_set("sensor.update", "idle", {"updates": {}})
+                hass.states.async_set(
+                    "sensor.session_amps",
+                    amps,
+                    {"unit_of_measurement": "A", "max_amp": 32, "default_charge_level": "17.0"},
+                )
+                await asyncio.sleep(0)
             hass.states.async_set("number.amps", value, attributes)
             conflict = (after or {}).get("conflict")
-            if value == amps and (mode == GREEN or conflict and conflict not in ("idle", "receipt")):
+            if not raising and value == amps and (mode == GREEN or conflict and conflict not in ("idle", "receipt")):
                 hass.states.async_set("sensor.update", "pending", {"updates": {}})
                 hass.states.async_set("sensor.update", "idle", {"updates": {}})
                 if not receipt:
@@ -12621,7 +12661,10 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
                 monkeypatch.setattr(
                     coordinator_module, "evaluate_preflight", lambda *_: SimpleNamespace(authorized_areas={"ev"})
                 )
-                plan.actions[0].hard_constraints.append("ev_current_export_projection")
+                if retry == "mixed":
+                    owner.pending_areas = ("enphase_export_limit", "hvac")
+                if retry in (None, "dependent"):
+                    plan.actions[0].hard_constraints.append("ev_current_export_projection")
 
                 async def admit_refresh():
                     owner._export_reconcile_pending = True
@@ -12633,7 +12676,7 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
                 plan.actions[0].desired_state.update(
                     vehicle_mode=GREEN,
                     vehicle_key="dedicated",
-                    observed_amps=20 if receipt else 32,
+                    observed_amps=initial,
                     green_adjustment=False,
                 )
             else:
@@ -12643,8 +12686,12 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
                 projected_load_kw_now=amps * 0.24,
                 allocation_run_end=(ctx.created_at + timedelta(hours=1)).isoformat(),
             )
+            generation = owner._refresh_generation
+            if retry in ("prior", "export", "tariff"):
+                owner._mark_replan_requested(force=True)
+                owner._export_replan_generations = (generation, owner._refresh_generation)
             async with owner._command_lock:
-                await owner._async_execute_plan_if_current(owner._refresh_generation, plan, ctx, owner.planner_options)
+                await owner._async_execute_plan_if_current(generation, plan, ctx, owner.planner_options)
             if not should_start:
                 assert calls[0] == amps and "start" not in calls
                 if not unplug:
@@ -12652,7 +12699,7 @@ def test_idle_start_meter_refresh(tmp_path, monkeypatch, mode, before, after, un
                 return
             assert calls == [amps, "start"], store.data["execution_audit"][-1]["reason"]
             saved = store.data["ownership"]["ev_smart_charging_state"]
-            assert saved["ev_power_limit_entity"] == ("20" if receipt else "32")
+            assert saved["ev_power_limit_entity"] == str(initial)
             if receipt:
                 assert not getattr(owner, "_green_receipt_refresh", False)
                 for _ in range(6):

@@ -173,6 +173,7 @@ async def capture_vehicle_mode(coordinator: Any, context: Any, manager: Any, dat
             "feedback": {"watts": observed.get("watts"), "pending": observed.get("pending")},
         }
     evidence.pop("green_net_solar_kw", None)
+    evidence.pop("green_shared_solar_kw", None)
     power = manager.ai_power_snapshot(now)
     samples = {
         entity: MeterSample(manager.sampled_power_at(entity), power.get(reading))
@@ -212,12 +213,16 @@ async def capture_vehicle_mode(coordinator: Any, context: Any, manager: Any, dat
             # Count only export backed by solar from the same site snapshot.
             # Subtract charging from PV headroom and discharge from grid
             # export. The smaller estimate wins if the meters disagree.
-            if (
-                pair
-                and coherent
-                and power["grid"] < 0
-                and pair.latest == manager.sampled_power_at(data.get(CONF_PV_OBSERVED))
-            ):
+            if pair and coherent and pair.latest == manager.sampled_power_at(data.get(CONF_PV_OBSERVED)):
+                # A battery can absorb all spare PV, leaving exactly zero export.
+                # Derive the flexible solar budget independently from both sides
+                # of the site balance. Never count imports or battery discharge.
+                if power["battery"] < 0 and power["grid"] <= 0:
+                    evidence["green_shared_solar_kw"] = min(
+                        evidence["live_surplus_kw"], -power["grid"] - power["battery"] + included
+                    )
+                if power["grid"] >= 0:
+                    return
                 # Preserve a shortfall until the synchronized EV draw is added back.
                 evidence["green_net_solar_kw"] = min(
                     power["solar"] - gross - max(0.0, -power["battery"]),

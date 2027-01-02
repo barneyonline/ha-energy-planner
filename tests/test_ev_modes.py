@@ -1603,3 +1603,73 @@ def test_green_evening_load_peak_explains_wait(solar_export):
     assert desired["forecast_surplus_kw"] == pytest.approx(1.2097)
     assert "1.440 kW" in ev_decision_explanation(desired)
     assert "in 25 min with 1.210 kW" in ev_decision_explanation(desired)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["live", "weak", "late", "hvac", "other", "import", "discharge", "stale", "missing", "future", "price", "zero"],
+)
+def test_shared_morning_start(solar_export, case):
+    env = solar_export
+    env.ctx.current_battery_soc_percent = 82
+    for meter, watts in dict(pv=5421.663, home=735.839, grid=-287.824, battery=-4398).items():
+        env.states[f"sensor.{meter}"].state = str(watts)
+    for i, slot in enumerate(env.ctx.slots):
+        slot.pv_forecast_kw = slot.pv_forecast_lower_kw = 4.088 if i < 3 else 4.7859
+        slot.baseline_load_forecast_kw = 0.582 if i < 3 else 1.4607
+        slot.baseline_load_forecast_upper_kw = 1.6651 if i < 3 else 2.5444
+    last = env.ctx.slots[6]
+    if case == "weak":
+        env.states["sensor.pv"].state = "2200"
+    if case == "late":
+        last.pv_forecast_lower_kw = 3.9
+    if case == "hvac":
+        last.projected_hvac_load_kw = 1
+    if case == "other":
+        env.executor.ai_grid_capacity = lambda: (0, 1, 10)
+    if case == "import":
+        env.states["sensor.grid"].state = "100"
+    if case == "discharge":
+        env.states["sensor.battery"].state = "100"
+    if case == "stale":
+        env.states["sensor.grid"].attributes["live_status_received_at_utc"] = "invalid"
+    if case == "missing":
+        last.baseline_load_forecast_kw = None
+    if case == "price":
+        env.options.update(ev_price_limit_enabled=True, ev_max_import_price=0.2)
+        last.import_price = 0.4
+    if case == "zero":
+        env.ctx.export_limit = {"feedback_ready": True, "feedback": {"watts": 0}}
+    desired = env.plan(start=_NOW + timedelta(minutes=5) if case == "future" else None)
+    if case == "live":
+        assert desired["forecast_surplus_kw"] == pytest.approx(1.6626)
+        assert desired["power_limit"]["value"] == 6
+    else:
+        assert not desired["charging_required_now"]
+
+
+def test_shared_meter_confirmation_at_grid_balance(solar_export):
+    env = solar_export
+    env.ctx.ev_charging = True
+    env.ctx.current_battery_soc_percent = 90
+    env.ctx.ev_evidence["power_capability"] = replace(CAP, current=7, kw_per_unit=0.24)
+    for meter, watts in dict(pv=5292.026, home=2083.026, grid=0, battery=-3209).items():
+        env.states[f"sensor.{meter}"].state = str(watts)
+    env.states[DATA["ev_power_entity"]] = NS(
+        state="1550.68",
+        attributes={
+            "unit_of_measurement": "W",
+            "sampled_at_utc": env.states["sensor.home"].attributes["live_status_received_at_utc"],
+        },
+    )
+    for slot in env.ctx.slots:
+        slot.pv_forecast_kw = slot.pv_forecast_lower_kw = 4.7859
+        slot.baseline_load_forecast_kw = 1.3124
+        slot.baseline_load_forecast_upper_kw = 2.5444
+    desired = env.plan()
+    assert desired["charging_required_now"]
+    assert desired["power_limit"]["value"] == 7
+    assert "green_net_solar_kw" not in env.ctx.ev_evidence
+    env.states["sensor.grid"].state = "200"
+    assert not env.plan()["charging_required_now"]
+    assert "green_shared_solar_kw" not in env.ctx.ev_evidence

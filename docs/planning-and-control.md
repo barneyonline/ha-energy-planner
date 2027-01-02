@@ -217,6 +217,8 @@ without using the gap to authorize new charging.
 
 For an immediate local Green start, verified solar export at full battery caps the forecast throughout the initial hold and confirmation allowances. Each interval still needs an affordable price and sufficient forecast generation after household load, battery absorption and other reservations. The allowance expires at the startup boundary and does not extend sensor freshness or signed schedules.
 
+For a Green start independent of export control, a matching current receipt preserves a single recorded export reconciliation before or during the write. A periodic check of export readiness alone can run during that write. A tariff change, a mixed recovery check or any other unaccounted input change still cancels dispatch. Plans requiring an export projection retain their export gate.
+
 A verified Green session-current acknowledgement queues its own refresh after the command transaction. Other plan inputs continue to invalidate dispatch immediately. Export reconciliation already in progress retains its existing veto.
 
 A local Green solar-wait decision captured during startup is rechecked after command serialization. Only a recent wait predating a matching confirmed current hold with verified surplus and a live lease is discarded. The executor still evaluates owned safety stops against the original context and the coordinator requests an immediate fresh plan. This never extends a lease or authorizes a start.
@@ -224,3 +226,5 @@ A local Green solar-wait decision captured during startup is rechecked after com
 Green waits identify the first interval with the lowest available power across the required window, relative to plan creation. Instantaneous export cannot cover a later forecast shortfall.
 
 During a manual Green hold, Planner accepts a changed session ceiling only after the live slider, independent session current, positive meter reading and shared capacity agree. An unchanged running session can renew at its confirmed limit. Planner rechecks this evidence at dispatch. Starts, restarts and uncertain sessions still require headroom for the physical maximum.
+
+For immediate local Shared charging with a partially charged battery absorbing solar, synchronized non-importing grid and household meters can support a 50% target based on the smaller of expected and observed surplus. Each interval still caps the EV at lower-bound PV less upper-bound household demand, HVAC and other EV commitments. If demand rises within those bounds the battery may receive less than half. The allowance expires at the startup boundary. It never extends a lease or changes signed provider windows.
