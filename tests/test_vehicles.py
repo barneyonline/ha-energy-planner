@@ -1573,3 +1573,46 @@ def test_queued_first_reconnect_preserves_conflict_before_availability_change(mo
         assert not coordinator.vehicle_session.allowed
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("boundary", ["same", "swap", "unplug", "driver"])
+def test_late_enphase_startup_after_core_running(boundary):
+    async def run():
+        hass, data = setup()
+        hass.is_running = True
+        coordinator = make_coordinator(hass, data)
+        coordinator.store.async_flush = AsyncMock()
+        saved = coordinator.store.data
+        baseline = {
+            "key": "A", "confirmed": True, "mode": "MANUAL_CHARGING", "option": "Manual",
+            "entities": {"mode_sensor": "sensor.mode", "mode_select": "select.mode"},
+        }
+        saved["ev_native_mode"] = baseline
+        values = hass.states.values
+        values.update({"binary_sensor.plug": "unknown", "sensor.a_port": "unknown"})
+        await coordinator._async_reconcile_vehicle_ownership()
+        values["binary_sensor.plug"] = "on"
+        values["sensor.mode"] = "unavailable"
+        await coordinator._async_reconcile_vehicle_ownership()
+        assert saved["ev_native_mode"] == baseline
+        assert not saved.get("ev_native_superseded")
+        assert not coordinator._ev_command_guard()()
+
+        values["sensor.a_port"] = "CONNECTED"
+        if boundary == "swap":
+            values.update({"sensor.a_port": "DISCONNECTED", "sensor.b_port": "CONNECTED"})
+        elif boundary == "unplug":
+            values["binary_sensor.plug"] = "off"
+        elif boundary == "driver":
+            values.update({"sensor.mode": "SMART_CHARGING", "sensor.a_soc": "unknown"})
+        await coordinator._async_reconcile_vehicle_ownership()
+        if boundary == "same":
+            assert saved["ev_native_mode"] == baseline
+            assert not saved.get("ev_native_superseded")
+        else:
+            assert not saved["ev_native_mode"]
+            assert saved["ev_native_superseded"]["mode"] == ("SMART_CHARGING" if boundary == "driver" else "unknown")
+        for call in hass.services.async_call.await_args_list:
+            assert call.args[:2] == ("persistent_notification", "dismiss")
+
+    asyncio.run(run())

@@ -1,5 +1,9 @@
 # Requirements Audit
 
+## Shared charger startup
+
+The coordinator tracks initial vehicle identification independently of Core startup. Only a confirmed Manual baseline can survive missing mode feedback. Commands still require matching vehicle and live charger feedback. Unplugs, swaps and driver mode changes retain their protections. See `tests/test_vehicles.py::test_late_enphase_startup_after_core_running` and `tests/test_native_mode.py`.
+
 ## Home Assistant 2026.12 and 2027.1 compatibility
 
 - `durable_storage.py` translates write and serialization failures before Core can

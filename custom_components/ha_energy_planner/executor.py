@@ -762,6 +762,7 @@ class Executor:
         unplugged: bool = False,
         unplugged_at: datetime | None = None,
         retained_vehicle: str | None = None,
+        startup: bool = False,
     ) -> None:
         """Forget charger command ownership while preserving external load accounting."""
         # Capture the boundary before any I/O: a newer refusal can arrive while
@@ -780,7 +781,7 @@ class Executor:
                 self.hass,
                 self.store,
                 saved,
-                startup=not unplugged and retained_vehicle is None and getattr(self.hass, "is_running", True) is False,
+                startup=startup,
             )
         if not retained_vehicle or self.store.data.get("ev_green_runtime", {}).get("key") != retained_vehicle:
             await clear_green_hold(self.store)
